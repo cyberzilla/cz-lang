@@ -1,11 +1,6 @@
-const STD_OUTPUT_HANDLE: u32 = 0xFFFFFFF5
-extern "kernel32.dll" fn GetStdHandle(h: u32) -> ptr
-extern "kernel32.dll" fn WriteFile(h: ptr, buf: ptr, len: u32, w: *u32, ov: ptr) -> bool
+use std.sys
 
 fn main() -> i32 {
-    let h = GetStdHandle(STD_OUTPUT_HANDLE)
-    let msg = "Halo Golden!\n"
-    var w: u32 = 0
-    WriteFile(h, msg.ptr as ptr, msg.len as u32, &w, null)
+    sys.println("Halo Golden!")
     return 0
 }

@@ -1,3 +1,8 @@
+#ifndef _WIN32
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
+#endif
 #include "build.h"
 #include "design.h"
 #include "lsp.h"
@@ -24,6 +29,11 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#else
+#include <dirent.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
 #endif
 
 static char *read_entire_file(const char *path, size_t *out_len) {
@@ -233,8 +243,27 @@ static int run_process_capture(const char *cmd_line, StrBuf *out_stdout) {
     CloseHandle(pi.hThread);
     return (int)exit_code;
 }
+#else
+static bool file_exists(const char *path) {
+    struct stat st;
+    return stat(path, &st) == 0 && S_ISREG(st.st_mode);
+}
+
+static int run_process_capture_posix(const char *cmd, StrBuf *out_stdout) {
+    FILE *fp = popen(cmd, "r");
+    if (!fp) return -1;
+    char chunk[512];
+    size_t got = 0;
+    while ((got = fread(chunk, 1, sizeof(chunk), fp)) > 0) {
+        strbuf_push_bytes(out_stdout, chunk, got);
+    }
+    int status = pclose(fp);
+    if (WIFEXITED(status)) return WEXITSTATUS(status);
+    return -1;
+}
 #endif
 
+#ifdef _WIN32
 static void append_unique_lib(StrBuf *libs_arg, StrView lib_name) {
     StrBuf item, quoted;
     strbuf_init(&item);
@@ -253,6 +282,7 @@ static void append_unique_lib(StrBuf *libs_arg, StrView lib_name) {
     strbuf_destroy(&item);
     strbuf_destroy(&quoted);
 }
+#endif
 
 typedef struct LoadedModules {
     char **paths;
@@ -448,8 +478,17 @@ static bool load_program_recursive(
     return true;
 }
 
-static bool find_ui_pal_obj(StrBuf *out) {
+static bool target_is_arm64(const BuildOptions *opts) {
+    return opts->target && strcmp(opts->target, "linux-arm64") == 0;
+}
+
+static bool target_is_linux(const BuildOptions *opts) {
+    return opts->target &&
+           (strcmp(opts->target, "linux-x64") == 0 || strcmp(opts->target, "linux-arm64") == 0);
+}
+
 #ifdef _WIN32
+static bool find_ui_pal_obj(StrBuf *out) {
     static const char *CANDS[] = {
         "build/cz_ui_win.obj",
         "../build/cz_ui_win.obj"
@@ -484,13 +523,11 @@ static bool find_ui_pal_obj(StrBuf *out) {
         }
         strbuf_destroy(&ed); strbuf_destroy(&cand);
     }
-#endif
     (void)out;
     return false;
 }
 
 static bool find_zig_exe(StrBuf *out) {
-#ifdef _WIN32
     if (find_on_path("zig.exe", out)) return true;
     const char *known = "C:\\zig-x86_64-windows-0.17.1\\zig.exe";
     if (file_exists(known)) {
@@ -498,18 +535,8 @@ static bool find_zig_exe(StrBuf *out) {
         strbuf_push_cstr(out, known);
         return true;
     }
-#endif
     (void)out;
     return false;
-}
-
-static bool target_is_arm64(const BuildOptions *opts) {
-    return opts->target && strcmp(opts->target, "linux-arm64") == 0;
-}
-
-static bool target_is_linux(const BuildOptions *opts) {
-    return opts->target &&
-           (strcmp(opts->target, "linux-x64") == 0 || strcmp(opts->target, "linux-arm64") == 0);
 }
 
 static bool find_linux_pal_file(const char *fname, StrBuf *out) {
@@ -520,7 +547,6 @@ static bool find_linux_pal_file(const char *fname, StrBuf *out) {
     strbuf_clear(&cand);
     strbuf_push_fmt(&cand, "../pal/linux/%s", fname);
     if (file_exists(cand.data)) { strbuf_clear(out); strbuf_push_view(out, strbuf_view(&cand)); strbuf_destroy(&cand); return true; }
-#ifdef _WIN32
     char exe_buf[MAX_PATH];
     DWORD n = GetModuleFileNameA(NULL, exe_buf, MAX_PATH);
     if (n > 0 && n < MAX_PATH) {
@@ -541,10 +567,10 @@ static bool find_linux_pal_file(const char *fname, StrBuf *out) {
         }
         strbuf_destroy(&ed);
     }
-#endif
     strbuf_destroy(&cand);
     return false;
 }
+#endif
 
 static bool compile_internal(
     const BuildOptions *opts,
@@ -880,9 +906,89 @@ static void normalize_lf(const char *src, size_t len, StrBuf *out) {
 
 static int run_golden_tests(const BuildOptions *base_opts) {
 #ifndef _WIN32
-    (void)base_opts;
-    fprintf(stderr, "error[CZ050]: 'cz test' sementara hanya didukung di Windows\n");
-    return 1;
+    const char *dir = base_opts->input_path ? base_opts->input_path : "tests/golden";
+    DIR *dp = opendir(dir);
+    if (!dp) {
+        fprintf(stderr, "error[CZ070]: direktori golden test tidak ditemukan atau kosong: %s\n", dir);
+        return 1;
+    }
+    int pass = 0, fail = 0;
+    BuildOptions bopts = *base_opts;
+    bopts.cmd = CMD_BUILD;
+    bopts.target = "linux-x64";
+    bopts.asm_tool = ASM_TOOL_DIRECT;
+    bopts.out_path = NULL;
+
+    struct dirent *de;
+    while ((de = readdir(dp)) != NULL) {
+        if (!has_ext(de->d_name, ".cz")) continue;
+        StrBuf cz_path, exp_path, err_path, tmp_bin;
+        strbuf_init(&cz_path); strbuf_init(&exp_path); strbuf_init(&err_path); strbuf_init(&tmp_bin);
+        strbuf_push_fmt(&cz_path, "%s/%s", dir, de->d_name);
+        derive_path(cz_path.data, ".expected", &exp_path);
+        derive_path(cz_path.data, ".err", &err_path);
+        derive_path(cz_path.data, ".golden.elf", &tmp_bin);
+
+        DiagList diags; diag_init(&diags);
+        StrBuf built_bin; strbuf_init(&built_bin);
+
+        if (file_exists(err_path.data)) {
+            size_t elen = 0;
+            char *eraw = read_entire_file(err_path.data, &elen);
+            StrBuf want, got_fmt; strbuf_init(&want); strbuf_init(&got_fmt);
+            if (eraw) normalize_lf(eraw, elen, &want);
+            bool ok = compile_internal(&bopts, cz_path.data, tmp_bin.data, &diags, &built_bin);
+            diag_format_all(&diags, &got_fmt);
+            if (!ok && want.data && got_fmt.data && strstr(got_fmt.data, want.data) != NULL) {
+                printf("PASS [err] %s\n", de->d_name); pass++;
+            } else {
+                printf("FAIL [err] %s (expected '%s')\n", de->d_name, want.data ? want.data : ""); fail++;
+            }
+            remove(tmp_bin.data);
+            strbuf_destroy(&want); strbuf_destroy(&got_fmt); free(eraw);
+        } else if (file_exists(exp_path.data)) {
+            size_t elen = 0;
+            char *eraw = read_entire_file(exp_path.data, &elen);
+            int want_exit = 0;
+            StrBuf want_out, got_raw, got_norm;
+            strbuf_init(&want_out); strbuf_init(&got_raw); strbuf_init(&got_norm);
+            if (eraw) {
+                const char *body = eraw;
+                if (strncmp(eraw, "exit=", 5) == 0) {
+                    want_exit = atoi(eraw + 5);
+                    const char *nl = strchr(eraw, '\n');
+                    body = nl ? (nl + 1) : "";
+                }
+                normalize_lf(body, strlen(body), &want_out);
+            }
+            if (!compile_internal(&bopts, cz_path.data, tmp_bin.data, &diags, &built_bin)) {
+                printf("FAIL [build] %s\n", de->d_name); print_diags(&diags); fail++;
+            } else {
+                chmod(built_bin.data, 0755);
+                StrBuf run_cmd; strbuf_init(&run_cmd);
+                strbuf_push_fmt(&run_cmd, "'%s'", built_bin.data);
+                int rc = run_process_capture_posix(run_cmd.data, &got_raw);
+                strbuf_destroy(&run_cmd);
+                normalize_lf(got_raw.data ? got_raw.data : "", got_raw.len, &got_norm);
+                const char *wn = want_out.data ? want_out.data : "";
+                const char *gn = got_norm.data ? got_norm.data : "";
+                if (rc == want_exit && strcmp(wn, gn) == 0) {
+                    printf("PASS [run] %s\n", de->d_name); pass++;
+                } else {
+                    printf("FAIL [run] %s (exit got=%d want=%d; out got='%s' want='%s')\n",
+                           de->d_name, rc, want_exit, gn, wn); fail++;
+                }
+            }
+            remove(tmp_bin.data);
+            strbuf_destroy(&want_out); strbuf_destroy(&got_raw); strbuf_destroy(&got_norm); free(eraw);
+        }
+
+        strbuf_destroy(&built_bin); diag_destroy(&diags);
+        strbuf_destroy(&cz_path); strbuf_destroy(&exp_path); strbuf_destroy(&err_path); strbuf_destroy(&tmp_bin);
+    }
+    closedir(dp);
+    printf("golden tests: %d passed, %d failed\n", pass, fail);
+    return (fail == 0 && pass > 0) ? 0 : 1;
 #else
     const char *dir = base_opts->input_path ? base_opts->input_path : "tests/golden";
     StrBuf pattern;

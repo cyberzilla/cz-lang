@@ -165,7 +165,10 @@ static int pkg_parse_deps(const char *toml_path, PkgDep *deps, int max_deps) {
         if (!eq) continue;
         *eq = '\0';
         char key[64];
-        snprintf(key, sizeof(key), "%s", line);
+        size_t kl = strlen(line);
+        if (kl >= sizeof(key)) kl = sizeof(key) - 1u;
+        memcpy(key, line, kl);
+        key[kl] = '\0';
         trim_ws(key);
         char *q1 = strchr(eq + 1, '"');
         if (!q1) continue;

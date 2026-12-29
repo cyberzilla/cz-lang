@@ -229,7 +229,7 @@ static void test_error_diagnostics(void) {
     expect_error_code("fn f() -> void { let p = &42 }\n", 31);
     expect_error_code("fn f() -> void { let s = \"hi\"\n let z = s.nope }\n", 32);
     expect_error_code("fn main(x: i32) -> void {}\n", 34);
-    expect_error_code("fn g(a: i32) -> void {}\nfn f() -> void { g(a: 1) }\n", 51);
+    expect_error_code("fn g(a: i32) -> void {}\nfn f() -> void { g(nope: 1) }\n", 24);
     expect_error_code("extern \"\" fn Bad() -> void\n", 53);
 }
 

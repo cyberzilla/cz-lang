@@ -855,11 +855,62 @@ static Type *check_call(SemaCtx *ctx, Expr *e, Type *expected) {
                    (int)sym->name.len, sym->name.data, sym->param_count, e->as.call.arg_count);
     }
 
+    /* Reorder named arguments in-place to match declaration parameter order. */
+    bool has_named = false;
+    for (size_t i = 0; i < e->as.call.arg_count; i++) {
+        if (e->as.call.args[i].name.len > 0) { has_named = true; break; }
+    }
+    if (has_named && sym->param_names && e->as.call.arg_count == sym->param_count) {
+        CallArg *reordered = (CallArg *)arena_alloc_zero(ctx->program->arena, sym->param_count * sizeof(CallArg), 8u);
+        bool *filled = (bool *)calloc(sym->param_count ? sym->param_count : 1u, sizeof(bool));
+        bool seen_named = false;
+        bool map_ok = (reordered != NULL && filled != NULL);
+        for (size_t i = 0; map_ok && i < e->as.call.arg_count; i++) {
+            CallArg *arg = &e->as.call.args[i];
+            size_t slot = sym->param_count;
+            if (arg->name.len == 0) {
+                if (seen_named) {
+                    diag_error(ctx->diags, 24, arg->span, ctx->source_text,
+                               "argumen posisional tidak boleh muncul setelah argumen bernama");
+                    map_ok = false;
+                    break;
+                }
+                slot = i;
+            } else {
+                seen_named = true;
+                for (size_t p = 0; p < sym->param_count; p++) {
+                    if (str_eq(sym->param_names[p], arg->name)) { slot = p; break; }
+                }
+                if (slot >= sym->param_count) {
+                    diag_error(ctx->diags, 24, arg->span, ctx->source_text,
+                               "nama parameter '%.*s' tidak ditemukan pada '%.*s'",
+                               (int)arg->name.len, arg->name.data, (int)sym->name.len, sym->name.data);
+                    map_ok = false;
+                    break;
+                }
+            }
+            if (filled[slot]) {
+                diag_error(ctx->diags, 24, arg->span, ctx->source_text,
+                           "argumen untuk parameter '%.*s' diberikan lebih dari sekali",
+                           (int)sym->param_names[slot].len, sym->param_names[slot].data);
+                map_ok = false;
+                break;
+            }
+            filled[slot] = true;
+            reordered[slot] = *arg;
+            reordered[slot].name = str_view("", 0);
+        }
+        if (map_ok) {
+            memcpy(e->as.call.args, reordered, sym->param_count * sizeof(CallArg));
+        }
+        free(filled);
+    }
+
     size_t n = e->as.call.arg_count < sym->param_count ? e->as.call.arg_count : sym->param_count;
     for (size_t i = 0; i < e->as.call.arg_count; i++) {
         CallArg *arg = &e->as.call.args[i];
-        if (arg->name.len > 0) {
-            diag_error(ctx->diags, 51, arg->span, ctx->source_text, "named arguments belum didukung di v0.2");
+        if (arg->name.len > 0 && !has_named) {
+            diag_error(ctx->diags, 24, arg->span, ctx->source_text, "argumen bernama tidak valid");
         }
         Type *exp = (i < n) ? sym->param_types[i] : NULL;
         Type *act = check_expr(ctx, arg->value, exp);
@@ -1824,8 +1875,10 @@ bool sema_analyze_with_ui(Program *program, const CziDoc *ui_doc, StrView source
             sym.param_count = d->as.extern_fn.param_count;
             if (sym.param_count > 0) {
                 sym.param_types = (Type **)arena_alloc(program->arena, sym.param_count * sizeof(Type *), 8u);
+                sym.param_names = (StrView *)arena_alloc(program->arena, sym.param_count * sizeof(StrView), 8u);
                 for (size_t p = 0; p < sym.param_count; p++) {
                     sym.param_types[p] = resolve_typeref(&ctx, d->as.extern_fn.params[p].type_ann);
+                    sym.param_names[p] = d->as.extern_fn.params[p].name;
                 }
             }
             int32_t existing = scope_lookup_local(global, sym.name);
@@ -1843,8 +1896,10 @@ bool sema_analyze_with_ui(Program *program, const CziDoc *ui_doc, StrView source
             sym.param_count = d->as.fn_decl.param_count;
             if (sym.param_count > 0) {
                 sym.param_types = (Type **)arena_alloc(program->arena, sym.param_count * sizeof(Type *), 8u);
+                sym.param_names = (StrView *)arena_alloc(program->arena, sym.param_count * sizeof(StrView), 8u);
                 for (size_t p = 0; p < sym.param_count; p++) {
                     sym.param_types[p] = resolve_typeref(&ctx, d->as.fn_decl.params[p].type_ann);
+                    sym.param_names[p] = d->as.fn_decl.params[p].name;
                 }
             }
             int32_t id = add_symbol(&ctx, sym);

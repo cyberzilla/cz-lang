@@ -412,6 +412,90 @@ if ($wsl) {
     Assert-True ($LASTEXITCODE -eq 0 -and $dzOut -eq 'DESIGN_OK:platform=linux,nodes=9,roundtrip=pass') "v2.2 Linux X11 designer builds & headless-tests out='$dzOut'"
 }
 
+# 15. v2.3.0: Named arguments (reordering + mixed positional + negative CZ024)
+$naSrc = Join-Path $tmpDir 'named_args.cz'
+@'
+fn sub3(a: i32, b: i32, c: i32) -> i32 {
+    return a * 100 + b * 10 + c
+}
+fn main() -> i32 {
+    let r1 = sub3(c: 3, a: 1, b: 2)
+    let r2 = sub3(4, c: 6, b: 5)
+    if r1 != 123 || r2 != 456 { return 1 }
+    return 0
+}
+'@ | Set-Content -Path $naSrc -Encoding utf8NoBOM
+$naExe = Join-Path $tmpDir 'named_args.exe'
+& $cz build $naSrc --direct "--out=$naExe"
+Assert-True ($LASTEXITCODE -eq 0 -and (Test-Path $naExe)) 'v2.3 named arguments build cleanly'
+if (Test-Path $naExe) {
+    & $naExe
+    Assert-True ($LASTEXITCODE -eq 0) "v2.3 named arguments execute cleanly exit=$LASTEXITCODE"
+}
+$naBad = Join-Path $tmpDir 'named_args_bad.cz'
+@'
+fn f(a: i32, b: i32) -> i32 { return a + b }
+fn main() -> i32 { return f(a: 1, a: 2) }
+'@ | Set-Content -Path $naBad -Encoding utf8NoBOM
+$nabErr = (& $cz build $naBad 2>&1 | Out-String).Trim()
+Assert-True ($LASTEXITCODE -ne 0 -and $nabErr -match 'CZ024') "v2.3 duplicate named arg emits CZ024 out='$nabErr'"
+
+# 16. v2.3.0: Direct emitter SysV mixed GPR+XMM ABI + expanded 16-GPR IR_ASM + PE64 stack guard-page probe (>= 4096B)
+$abiMix = Join-Path $tmpDir 'direct_mix_abi.cz'
+@'
+struct BigBuf {
+    data: [8192]u8
+}
+fn mix(a: i32, x: f64, b: i32, y: f64) -> f64 {
+    return (a as f64) * x + (b as f64) * y
+}
+fn big_frame() -> i32 {
+    var b = BigBuf{}
+    b.data[0] = 7
+    b.data[8191] = 35
+    return (b.data[0] as i32) + (b.data[8191] as i32)
+}
+fn main() -> i32 {
+    let r = mix(2, 3.5, 4, 1.25)
+    if r < 11.9 || r > 12.1 { return 1 }
+    if big_frame() != 42 { return 2 }
+    asm {
+        mov r8, 10
+        mov r9, 32
+        add r8, r9
+        mov r10, r8
+        bswap r10d
+        bswap r10d
+        xor eax, eax
+    }
+    return 0
+}
+'@ | Set-Content -Path $abiMix -Encoding utf8NoBOM
+$amExe = Join-Path $tmpDir 'direct_mix_abi.exe'
+& $cz build $abiMix --direct "--out=$amExe"
+Assert-True ($LASTEXITCODE -eq 0 -and (Test-Path $amExe)) 'v2.3 direct PE64 mixed ABI + stack probe + 16-GPR asm builds'
+if (Test-Path $amExe) {
+    & $amExe
+    Assert-True ($LASTEXITCODE -eq 0) "v2.3 direct PE64 mixed ABI + stack probe + 16-GPR asm runs exit=$LASTEXITCODE"
+}
+if ($wsl) {
+    $amElf = Join-Path $tmpDir 'direct_mix_abi.elf'
+    & $cz build $abiMix --target=linux-x64 --direct "--out=$amElf"
+    Assert-True ($LASTEXITCODE -eq 0 -and (Test-Path $amElf)) 'v2.3 direct ELF64 SysV mixed GPR+XMM ABI builds'
+    if (Test-Path $amElf) {
+        $wam = Convert-ToWslPath $amElf
+        & $wsl.Source -e bash -c "cp '$wam' /tmp/cz_v23_mix.elf && chmod +x /tmp/cz_v23_mix.elf && /tmp/cz_v23_mix.elf"
+        Assert-True ($LASTEXITCODE -eq 0) "v2.3 direct ELF64 SysV mixed GPR+XMM ABI runs exit=$LASTEXITCODE"
+    }
+}
+
+# 17. v2.3.0: Native Linux cz compiler compiles clean (-Werror) and passes `cz test tests/golden` in WSL
+if ($wsl) {
+    $wRoot = Convert-ToWslPath $root
+    $lnxOut = (& $wsl.Source -e bash -c "cd '$wRoot' && gcc -std=c11 -Wall -Wextra -Wpedantic -Werror -O2 -Isrc src/common/*.c src/frontend/*.c src/ir/*.c src/backend/*.c src/driver/*.c src/main.c -lm -o /tmp/cz_linux && /tmp/cz_linux test tests/golden" 2>&1 | Out-String).Trim()
+    Assert-True ($LASTEXITCODE -eq 0 -and $lnxOut -match 'golden tests: 4 passed, 0 failed') "v2.3 full native Linux cz builds (-Werror) & passes golden tests out='$lnxOut'"
+}
+
 Write-Host "release_e2e tests: $pass passed, $fail failed"
 if ($fail -ne 0) { exit 1 }
 exit 0

@@ -540,7 +540,17 @@ static bool emit_function(
             if (ra->used_reg[r]) strbuf_push_fmt(out, "    push %s\n", regalloc_phys_name64((int8_t)r));
         }
     }
-    if (frame_size > 0) {
+    if (frame_size >= 4096u) {
+        size_t pages = frame_size / 4096u;
+        size_t rem = frame_size % 4096u;
+        strbuf_push_fmt(out, "    mov r11d, %zu\n", pages);
+        strbuf_push_fmt(out, "cz_stkprobe_%u:\n", fn_idx);
+        strbuf_push_cstr(out, "    sub rsp, 4096\n");
+        strbuf_push_fmt(out, "    test %s [rsp], rax\n", d->qword_ptr);
+        strbuf_push_cstr(out, "    dec r11d\n");
+        strbuf_push_fmt(out, "    jnz cz_stkprobe_%u\n", fn_idx);
+        if (rem > 0) strbuf_push_fmt(out, "    sub rsp, %zu\n", rem);
+    } else if (frame_size > 0) {
         strbuf_push_fmt(out, "    sub rsp, %zu\n", frame_size);
     }
 

@@ -1,5 +1,17 @@
 # Changelog — Cz-lang
 
+## [2.3.0] - 2026-12-29
+
+Rilis **Cz-lang v2.3.0 — Comprehensive Correctness & Cross-Platform Parity**: menyelesaikan audit menyeluruh seluruh 20 file C11 compiler (Windows Zig, MSVC, dan Linux GCC `-Werror`), memperbaiki bug ABI campuran GPR/XMM SysV di `--direct`, menambah guard-page stack probe Windows (>= 4096 B) di kedua backend x64, mengaktifkan named arguments, memperluas mini-assembler `IR_ASM` ke seluruh 16 GPR x86-64, menambah edit `input` (`WM_CHAR` + focus) pada GUI `--direct`, serta mengaktifkan `cz test` native di Linux.
+
+### Fitur & Perbaikan Utama
+- **Named Arguments (`src/frontend/sema.{h,c}`)**: mendukung pemanggilan bernama penuh (`sub3(c: 3, a: 1, b: 2)`) maupun campuran posisional-lalu-bernama (`sub3(4, c: 6, b: 5)`) dengan reordering in-place sebelum lowering IR (otomatis didukung semua backend + `--direct` + `preview`). Menolak nama ganda, nama tidak dikenal, atau posisional setelah bernama dengan `error[CZ024]`.
+- **Windows Guard-Page Stack Probe (`src/backend/emit_x64_win.c`, `src/backend/direct_emit.c`)**: memancarkan probe halaman 4 KB otomatis (`sub rsp, 4096; test [rsp], rax`) saat frame >= 4096 B sehingga array lokal besar (mis. `[8192]u8`) tidak crash `STATUS_STACK_OVERFLOW`.
+- **Perbaikan SysV AMD64 Mixed GPR/XMM ABI (`src/backend/direct_emit.c`)**: memisahkan counter `gpr` dan `xmm` pada prolog fungsi dan `IR_CALL`/`IR_EXTERN_CALL` untuk target `linux-x64` sehingga `fn mix(a: i32, x: f64, b: i32, y: f64)` mengikuti ABI SysV dengan tepat.
+- **Full 16-GPR Mini-Assembler (`src/backend/direct_emit.c`)**: memperluas `IR_ASM` ke seluruh 16 register (`rax..r15`, `eax..r15d`): `mov r, imm/r`, `add/sub/xor/and/or/cmp/test`, `imul`, `shl/shr/sar` (`cl`/imm), `neg/not/inc/dec`, `push/pop`, `xchg`, `bswap`, `cqo/cdq`, serta `db`.
+- **Interactive `input` Focus & `WM_CHAR` di Direct PE64 GUI (`src/backend/direct_emit.c`)**: melacak `ui_focus_idx` di `.bss` (0 byte di disk) sehingga widget `input` bisa diklik dan diketik/hapus (ASCII + Backspace) secara live di binary GUI `--direct`.
+- **Native Linux Compiler Clean (`-Werror`) & `cz test` (`src/driver/build.c`, `src/driver/pkg.c`)**: seluruh 20 file C11 kini lulus kompilasi native Linux `gcc -std=c11 -Wall -Wextra -Wpedantic -Werror`, dan `cz test tests/golden` berjalan native di Linux menggunakan emitter `--direct` (`4/4` lulus tanpa tool eksternal).
+
 ## [2.2.0] - 2026-12-29
 
 Rilis **Cz-lang v2.2.0 — Zero Major Gaps**: menutup seluruh 4 keterbatasan yang tersisa dari v2.1.0 (LIFO `defer` + `enum` di compiler mandiri, `--direct` `IR_FMT_*`/`IR_ASM`/global/Win32 GUI `*.czi`, multi-yield `async`/`await` state machine dengan round-robin interleaving, serta GUI X11 interaktif zero-`libX11` untuk `cz design` di Linux).

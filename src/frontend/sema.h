@@ -98,6 +98,7 @@ typedef struct Symbol {
     StrView const_str;
     StrView lib_name;  /* SYM_EXTERN_FN */
     Type **param_types;
+    StrView *param_names;
     size_t param_count;
     int32_t owner_fn_id;
 } Symbol;
