@@ -795,24 +795,50 @@ static Expr *parse_primary(Parser *p) {
             if (p->allow_struct_lit && check(p, TOK_LBRACE)) {
                 return parse_struct_lit(p, t->lexeme, t->span);
             }
-            /* Accept turbofish-free generic fn call syntax: `id<i32>(x)` */
+            TypeRef **targs = NULL;
+            size_t targ_count = 0;
+            /* Parse explicit generic call type arguments: `id<i32>(x)` (never emit diagnostics on speculative probe!) */
             if (check(p, TOK_LT)) {
                 size_t saved = p->pos;
+                size_t saved_errs = p->diags ? p->diags->error_count : 0;
+                size_t saved_cnt  = p->diags ? p->diags->count : 0;
+                bool saved_panic  = p->panic;
                 advance(p); /* '<' */
-                uint32_t depth = 1u;
-                while (!at_eof(p) && depth > 0) {
-                    TokenKind tk = cur(p)->kind;
-                    if (tk == TOK_LT) depth++;
-                    else if (tk == TOK_GT) depth--;
-                    else if (tk == TOK_TERM || tk == TOK_SEMI || tk == TOK_LBRACE || tk == TOK_RBRACE) { depth = 999u; break; }
-                    advance(p);
+                TypeRef **tmp_ta = NULL;
+                size_t tc = 0, tcap = 0;
+                bool ok_ta = true;
+                while (!check(p, TOK_GT) && !at_eof(p)) {
+                    size_t before = p->pos;
+                    TypeRef *tr = parse_type(p);
+                    if (!tr || p->pos == before || (p->diags && p->diags->error_count > saved_errs)) {
+                        ok_ta = false; break;
+                    }
+                    if (tc == tcap) {
+                        size_t nc = tcap ? tcap * 2u : 4u;
+                        TypeRef **g = (TypeRef **)realloc(tmp_ta, nc * sizeof(TypeRef *));
+                        if (g) { tmp_ta = g; tcap = nc; }
+                    }
+                    if (tc < tcap) tmp_ta[tc++] = tr;
+                    if (!match(p, TOK_COMMA)) break;
                 }
-                if (depth != 0 || !check(p, TOK_LPAREN)) {
+                if (ok_ta && tc > 0 && match(p, TOK_GT) && check(p, TOK_LPAREN)) {
+                    targs = (TypeRef **)arena_alloc(p->arena, tc * sizeof(TypeRef *), 8u);
+                    if (targs) memcpy(targs, tmp_ta, tc * sizeof(TypeRef *));
+                    targ_count = tc;
+                } else {
                     p->pos = saved;
+                    p->panic = saved_panic;
+                    if (p->diags) {
+                        p->diags->error_count = saved_errs;
+                        p->diags->count = saved_cnt;
+                    }
                 }
+                free(tmp_ta);
             }
             Expr *e = alloc_expr(p, EXPR_IDENT, t->span);
             e->as.ident.name = t->lexeme;
+            e->as.ident.type_args = targs;
+            e->as.ident.type_arg_count = targ_count;
             return e;
         }
         case TOK_KW_AWAIT: {
@@ -911,6 +937,10 @@ static Expr *parse_call(Parser *p, Expr *callee) {
     Expr *call = alloc_expr(p, EXPR_CALL, sp);
     call->as.call.callee = callee;
     call->as.call.arg_count = count;
+    if (callee && callee->kind == EXPR_IDENT && callee->as.ident.type_arg_count > 0) {
+        call->as.call.type_args = callee->as.ident.type_args;
+        call->as.call.type_arg_count = callee->as.ident.type_arg_count;
+    }
     if (count > 0) {
         call->as.call.args = (CallArg *)arena_alloc(p->arena, count * sizeof(CallArg), 8u);
         if (call->as.call.args) {

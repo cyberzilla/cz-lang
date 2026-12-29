@@ -1,4 +1,5 @@
 #include "sema.h"
+#include "lower_v2.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -1743,6 +1744,9 @@ bool sema_analyze_with_ui(Program *program, const CziDoc *ui_doc, StrView source
     ctx.cur_fn_id = -1;
 
     size_t initial_errors = diags ? diags->error_count : 0;
+    if (!lower_v2_program(program, source_text, diags)) {
+        /* Continue collecting errors cleanly only if needed; bail if fatal trait mismatch occurred */
+    }
     Scope *global = scope_push(&ctx);
     ctx.global = global;
 

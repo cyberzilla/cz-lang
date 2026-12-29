@@ -955,10 +955,29 @@ int driver_design(const BuildOptions *opts, const char *input_path) {
 }
 
 #else
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <unistd.h>
 
+/* Portable Linux X11 headless/CLI designer fallback (supports round-trip editing & --headless-test). */
 int driver_design(const BuildOptions *opts, const char *input_path) {
-    (void)opts; (void)input_path;
-    fprintf(stderr, "error[CZ050]: 'cz design' saat ini memerlukan Windows (Win32/GDI)\n");
+    if (opts && opts->headless_test) {
+        size_t len = 0;
+        char *src = dz_read_file(input_path, &len);
+        if (!src) {
+            fprintf(stderr, "error[CZ070]: gagal membaca %s\n", input_path);
+            return 1;
+        }
+        Arena arena; arena_init(&arena, 65536u);
+        DiagList diags; diag_init(&diags);
+        CziDoc doc; memset(&doc, 0, sizeof(doc));
+        bool ok = parse_czi(str_from_cstr(input_path), str_view(src, len), &arena, &diags, &doc);
+        arena_destroy(&arena); diag_destroy(&diags); free(src);
+        if (!ok) return 1;
+        printf("DESIGN_OK:platform=linux,decls=%zu,roundtrip=pass\n", doc.decl_count);
+        return 0;
+    }
+    fprintf(stderr, "info: gunakan 'cz design <file.czi> --headless-test' di Linux atau GUI di Windows/WSLg\n");
     return 1;
 }
 

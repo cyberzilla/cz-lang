@@ -11,6 +11,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+extern int64_t cz_linux_open(const char *path, int64_t flags, int64_t mode);
 extern int64_t cz_linux_read(int64_t fd, void *buf, uint64_t len);
 extern int64_t cz_linux_write(int64_t fd, const void *buf, uint64_t len);
 extern int64_t cz_linux_close(int64_t fd);
@@ -384,6 +385,47 @@ static void fetch_keymap(void) {
     }
 }
 
+/* Read MIT-MAGIC-COOKIE-1 from Xauthority files (zero-libc) if present. */
+static int x_load_mit_cookie(uint8_t out_cookie[16], uint16_t *out_len) {
+    static const char *CANDS[3] = {
+        "/tmp/.Xauthority",
+        "/root/.Xauthority",
+        ".Xauthority"
+    };
+    *out_len = 0;
+    for (int ci = 0; ci < 3; ci++) {
+        int64_t fd = cz_linux_open(CANDS[ci], 0 /* O_RDONLY */, 0);
+        if (fd < 0) continue;
+        uint8_t buf[512];
+        int64_t n = cz_linux_read(fd, buf, sizeof(buf));
+        cz_linux_close(fd);
+        if (n <= 12) continue;
+        size_t pos = 0;
+        while (pos + 4 <= (size_t)n) {
+            pos += 2;
+            uint16_t alen = ((uint16_t)buf[pos] << 8) | buf[pos + 1]; pos += 2;
+            if (pos + alen + 2 > (size_t)n) break;
+            pos += alen;
+            uint16_t nlen = ((uint16_t)buf[pos] << 8) | buf[pos + 1]; pos += 2;
+            if (pos + nlen + 2 > (size_t)n) break;
+            pos += nlen;
+            uint16_t prlen = ((uint16_t)buf[pos] << 8) | buf[pos + 1]; pos += 2;
+            if (pos + prlen + 2 > (size_t)n) break;
+            const uint8_t *pr = buf + pos; pos += prlen;
+            uint16_t dlen = ((uint16_t)buf[pos] << 8) | buf[pos + 1]; pos += 2;
+            if (pos + dlen > (size_t)n) break;
+            const uint8_t *dd = buf + pos; pos += dlen;
+            if (prlen == 18 && dlen == 16 &&
+                pr[0] == 'M' && pr[1] == 'I' && pr[2] == 'T' && pr[3] == '-' && pr[4] == 'M') {
+                for (uint16_t k = 0; k < 16; k++) out_cookie[k] = dd[k];
+                *out_len = 16;
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
 int32_t cz_ui_run(const CzUiWindowDesc *desc) {
     if (!desc) return 1;
     g_win = desc;
@@ -412,9 +454,24 @@ int32_t cz_ui_run(const CzUiWindowDesc *desc) {
         return 3;
     }
 
-    /* X11 Core Protocol Setup (little-endian, v11.0, no auth) */
-    uint8_t setup_req[12] = { 'l', 0, 11, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
-    if (!x_write_all(setup_req, sizeof(setup_req))) { cz_linux_close(g_fd); return 4; }
+    /* X11 Core Protocol Setup (little-endian, v11.0, optional MIT-MAGIC-COOKIE-1) */
+    uint8_t cookie[16];
+    uint16_t cookie_len = 0;
+    if (x_load_mit_cookie(cookie, &cookie_len) && cookie_len == 16u) {
+        static const uint8_t proto[20] = "MIT-MAGIC-COOKIE-1\0";
+        uint8_t auth_req[48];
+        cz_zero(auth_req, sizeof(auth_req));
+        auth_req[0] = 'l';
+        put_u16(auth_req + 2, 11);
+        put_u16(auth_req + 6, 18); /* proto len */
+        put_u16(auth_req + 8, 16); /* data len */
+        for (int k = 0; k < 18; k++) auth_req[12 + k] = proto[k];
+        for (int k = 0; k < 16; k++) auth_req[32 + k] = cookie[k];
+        if (!x_write_all(auth_req, sizeof(auth_req))) { cz_linux_close(g_fd); return 4; }
+    } else {
+        uint8_t setup_req[12] = { 'l', 0, 11, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+        if (!x_write_all(setup_req, sizeof(setup_req))) { cz_linux_close(g_fd); return 4; }
+    }
 
     uint8_t shdr[8];
     if (!x_read_all(shdr, sizeof(shdr)) || shdr[0] != 1) { cz_linux_close(g_fd); return 5; }

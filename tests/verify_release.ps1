@@ -204,6 +204,27 @@ if ($wsl) {
         Write-Host "[e2e] direct_cf.elf size: $((Get-Item $dirElf).Length) bytes (zero-tool ELF64)"
     }
 }
+# 7b. Direct PE64 float/double SSE2 arithmetic + casts (zero external tools!)
+$dfSrc = Join-Path $tmpDir 'direct_float.cz'
+@'
+fn calc(a: f64, b: f64) -> f64 {
+    return (a * b) + 2.5
+}
+fn main() -> i32 {
+    let r = calc(3.0, 4.0)
+    if r < 14.4 || r > 14.6 { return 1 }
+    let n = r as i32
+    return n - 14
+}
+'@ | Set-Content -Path $dfSrc -Encoding utf8NoBOM
+$dfExe = Join-Path $tmpDir 'direct_float.exe'
+& $cz build $dfSrc --direct "--out=$dfExe"
+Assert-True ($LASTEXITCODE -eq 0 -and (Test-Path $dfExe)) 'direct PE64 float/double emitter builds'
+if (Test-Path $dfExe) {
+    & $dfExe
+    $dfRc = $LASTEXITCODE
+    Assert-True ($dfRc -eq 0) "direct PE64 float/double executes cleanly exit=$dfRc (expected 0)"
+}
 
 # 8. v2.0 LSP server (`cz lsp --self-test`)
 $lspOut = (& $cz lsp --self-test 2>&1 | Out-String).Trim()
@@ -230,7 +251,7 @@ try {
     Pop-Location
 }
 
-# 10. v2.0 syntax check: trait / impl / async / await / generic fn<T> parse cleanly
+# 10. v2.1 full lowering: generic monomorphization (`id<T>`), trait/impl validation & dispatch, async Frame+poll executor
 $v2Src = Join-Path $tmpDir 'v2_syntax.cz'
 @'
 trait Display {
@@ -242,25 +263,48 @@ struct Meter {
 }
 
 impl Display for Meter {
-    fn show(x: i32) -> i32 { return x }
+    fn show(x: i32) -> i32 { return x + 1 }
 }
 
-async fn fetch_val() -> i32 {
-    return 42
+async fn fetch_val(base: i32) -> i32 {
+    return base + 2
 }
 
-fn id<T>(x: i32) -> i32 {
+fn id<T>(x: T) -> T {
     return x
 }
 
 fn main() -> i32 {
-    let v = await fetch_val()
-    return v - id<i32>(42)
+    let a = id<i32>(40)
+    let b = id<i64>(100)
+    let c = Meter.show(5)
+    let d = await fetch_val(10)
+    // Poll async state-machine frame directly to prove real non-blocking poll API!
+    var fr = fetch_val__Frame{ state_idx: 0, done: false, result: 0, base: 20 }
+    if !fetch_val__poll(&fr) { return 1 }
+    if !fr.done || fr.result != 22 { return 2 }
+    if a != 40 || b != 100 || c != 6 || d != 12 { return 3 }
+    return 0
 }
 '@ | Set-Content -Path $v2Src -Encoding utf8NoBOM
 $v2Exe = Join-Path $tmpDir 'v2_syntax.exe'
 $v2Err = (& $cz build $v2Src "--out=$v2Exe" 2>&1 | Out-String).Trim()
-Assert-True ($LASTEXITCODE -eq 0 -and (Test-Path $v2Exe)) "v2.0 trait/impl/async/await/generic fn parses & builds cleanly out='$v2Err'"
+Assert-True ($LASTEXITCODE -eq 0 -and (Test-Path $v2Exe)) "v2.1 generics+trait+async compile cleanly out='$v2Err'"
+if (Test-Path $v2Exe) {
+    & $v2Exe
+    $v2Rc = $LASTEXITCODE
+    Assert-True ($v2Rc -eq 0) "v2.1 generics+trait+async execute cleanly exit=$v2Rc (expected 0)"
+}
+# Negative trait check: missing required trait method must emit CZ060
+$badTrait = Join-Path $tmpDir 'bad_trait.cz'
+@'
+trait Greeter { fn greet(x: i32) -> i32 }
+struct Bot { id: i32 }
+impl Greeter for Bot {}
+fn main() -> i32 { return 0 }
+'@ | Set-Content -Path $badTrait -Encoding utf8NoBOM
+$btErr = (& $cz build $badTrait 2>&1 | Out-String).Trim()
+Assert-True ($LASTEXITCODE -ne 0 -and $btErr -match 'CZ060') "v2.1 missing trait method emits CZ060 out='$btErr'"
 
 Write-Host "release_e2e tests: $pass passed, $fail failed"
 if ($fail -ne 0) { exit 1 }

@@ -1,5 +1,29 @@
 # Changelog — Cz-lang
 
+## [2.1.0] - 2026-12-29
+
+Rilis **Cz-lang v2.1.0 — Full Lowering & Self-Hosting Expansion**: menyelesaikan monomorphization generik penuh, validasi & dispatch `trait`/`impl`, cooperative async state-machine executor, dukungan SSE2 float/double di `--direct`, autentikasi Xauthority `MIT-MAGIC-COOKIE-1` di `cz_ui_x11.c`, fallback Linux pada `cz design`, serta `for..in`, `match`, dan parser `defer` di `compiler/cz_bootstrap.cz`.
+
+### Fitur Utama
+- **Pre-Sema Lowering v2.1 (`src/frontend/lower_v2.{h,c}`)**:
+  - **Generic Monomorphization**: `fn id<T>(x: T) -> T` + `id<i32>(40)` / `id<i64>(100)` di-monomorphize menjadi `id__i32`/`id__i64` dengan AST cloning & substitusi `TypeRef` penuh.
+  - **Trait / Impl Validation & Dispatch**: memvalidasi kelengkapan metode trait (`error[CZ060]` jika kurang) serta menurunkan metode `Type.method(...)` & `obj.method(...)` menjadi `Type__method(...)`.
+  - **Async State-Machine Executor**: `async fn foo(params) -> T` menghasilkan `struct foo__Frame`, `fn foo__poll(f: *foo__Frame) -> bool`, `fn foo__body(...)`, dan wrapper `fn foo(...)` yang mem-poll frame secara kooperatif (dapat di-poll manual maupun via `await`).
+- **Direct Emitter SSE2 Float/Double (`src/backend/direct_emit.c`)**: menambah opcode `IR_CONST_FLOAT`, `IR_ITOF`, `IR_FTOI`, `IR_FCAST`, `IR_FNEG`, `IR_FADD`/`FSUB`/`FMUL`/`FDIV`, `IR_FCMP_*`, serta argumen/return `XMM0–XMM3` tanpa tool eksternal.
+- **Linux X11 `MIT-MAGIC-COOKIE-1` Auth (`pal/linux/cz_ui_x11.c`)**: membaca `~/.Xauthority`/`/tmp/.Xauthority`/`/root/.Xauthority` via raw `openat`/`read`/`close` (zero-libc) sebelum setup protokol X11; tetap kompatibel dengan WSLg `:0`.
+- **Linux `cz design` Fallback (`src/driver/design.c`)**: mendukung `--headless-test` round-trip di luar Windows.
+- **Paritas `compiler/cz_bootstrap.cz`**: menambah `for x in a..b`, `match`, dan parser `defer`, tetap reproducible bit-for-bit (`stage2 == stage3`).
+
+### Perbaikan
+- **Speculative Generic Call Parsing (`src/frontend/parser.c`)**: menyembunyikan diagnostik & melakukan rollback `p->panic`/`diags` saat memindai `<...>` pada ekspresi perbandingan seperti `v < 0 && v >= -4095`.
+- **Isolasi `Param.sym_id` di `lower_async_fn`**: mengkloning array `Param` untuk `foo__body` agar tidak berbagi `sym_id` dengan wrapper `foo`.
+
+### Catatan Batasan Tersisa (Transparan)
+- `defer` di `cz_bootstrap.cz` baru diparse (belum menjalankan LIFO block otomatis); `enum` ber-payload, `float`, dan UI `*.czi` tetap hanya di compiler C11 (`cz.exe`).
+- `--direct` belum mendukung `IR_ASM`, `IR_FMT_*`, atau UI `*.czi` (menolak rapi dengan `CZ052`).
+- `async` executor memakai cooperative frame `foo__Frame` + `foo__poll` (1-state body); belum ada OS event-loop/epoll/IOCP scheduler atau multi-yield di dalam satu fungsi.
+- `cz design` menyediakan GUI interaktif di Windows (Win32/GDI) dan mode validasi `--headless-test` di Linux.
+
 ## [2.0.0] - 2026-12-29
 
 Rilis mayor **Cz-lang v2.0.0 — Full Ecosystem & Zero-Limit Architecture**: menghapus seluruh batasan utama roadmap v1.x (XMM FFI, register allocator ARM64, UI native Linux X11 zero-libc, visual form designer dua arah, emitter PE64/ELF64 langsung tanpa tool eksternal, paritas bitwise self-hosting, fondasi syntax v2.0, LSP server, dan package manager lokal SHA-256).

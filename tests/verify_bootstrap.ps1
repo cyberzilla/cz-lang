@@ -101,7 +101,7 @@ try {
         }
     }
 
-    # Verify new bitwise parity in stage3 (&, |, ^, ~, <<, >>)
+    # Verify bitwise + for..in + match parity in stage3
     if (Test-Path $s3Exe) {
         $bwIn = 'build/bootstrap/bw_test.cz'
         @'
@@ -110,14 +110,21 @@ fn main() -> i32 {
     let b: u32 = (a ^ 0xFF) & 0xFF
     let c: u32 = (~(0 as u32)) & 0x0F
     let d: u32 = (a >> 2) + c
-    return (b - 202 + d - 28) as i32
+    var total: i32 = 0
+    for i in 1..6 {
+        match i {
+            3 => { total += 10 }
+            _ => { total += i }
+        }
+    }
+    return ((b - 202 + d - 28) as i32) + (total - 22)
 }
 '@ | Set-Content -Path $bwIn -Encoding utf8NoBOM
         $bwAsm = 'build/bootstrap/bw_test.asm'
         $bwObj = Join-Path $bootDir 'bw_test.obj'
         $bwExe = Join-Path $bootDir 'bw_test.exe'
         $ob = (& $s3Exe $bwIn $bwAsm | Out-String).Trim()
-        Assert-True ($LASTEXITCODE -eq 0 -and $ob -match '^BOOT_OK:') "stage3 compiles bitwise test -> out='$ob'"
+        Assert-True ($LASTEXITCODE -eq 0 -and $ob -match '^BOOT_OK:') "stage3 compiles bitwise+for+match test -> out='$ob'"
         if (Assemble-And-Link (Join-Path $root $bwAsm) $bwObj $bwExe) {
             & $bwExe
             $brc = $LASTEXITCODE

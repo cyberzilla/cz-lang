@@ -16,6 +16,7 @@ $coreSources = @(
     'src/frontend/lexer.c',
     'src/frontend/czi_parser.c',
     'src/frontend/parser.c',
+    'src/frontend/lower_v2.c',
     'src/frontend/sema.c',
     'src/ir/ir_gen.c',
     'src/ir/ir_opt.c',

@@ -108,6 +108,8 @@ struct Expr {
 
         struct {
             StrView name;
+            TypeRef **type_args;
+            size_t type_arg_count;
         } ident;
 
         struct {
@@ -131,6 +133,8 @@ struct Expr {
             CallArg *args;
             size_t arg_count;
             bool is_enum_ctor; /* populated by sema */
+            TypeRef **type_args;   /* generic call site args, e.g. id<i32>(x) */
+            size_t type_arg_count;
         } call;
 
         struct {
