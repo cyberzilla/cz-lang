@@ -16,7 +16,10 @@ typedef enum X32FixKind {
     X32F_CALL_EXT,
     X32F_ABS_STR,
     X32F_ABS_GLOBAL,
-    X32F_ABS_SYM
+    X32F_ABS_SYM,
+    X32F_ABS_CA_RO,
+    X32F_CALL_DLOPEN,
+    X32F_CALL_DLSYM
 } X32FixKind;
 
 typedef enum X32HelperId {
@@ -59,6 +62,9 @@ typedef enum X32SymId {
     X32S_UI_XAUTH,
     X32S_UI_KEYMAP_N,
     X32S_UI_KEYMAP_S,
+    X32S_CA_STATE,
+    X32S_CA_PTRS,
+    X32S_CA_RO,
     X32S_COUNT
 } X32SymId;
 
@@ -78,6 +84,12 @@ typedef struct X32FixList {
 
 void x32_fix_push(X32FixList *fl, X32FixKind kind, size_t off, uint32_t fn_idx, uint32_t target);
 void x32_emit_helpers(DirectBin *c, X32FixList *fl, size_t h_offs[X32H_COUNT], bool needs_fmt_rt);
+void e32_emit_lx_cairo_ui_stubs(
+    DirectBin *c, X32FixList *fl, const DirectUiLayout *ul,
+    const CairoRoLayout *lay, uint32_t ui_mode,
+    size_t wire_run_off, size_t wire_mark_dirty_off,
+    size_t *cairo_run_off_out, size_t *cairo_mark_dirty_off_out
+);
 bool x32_emit_module(
     const IrModule *mod,
     bool is_win_stdcall,

@@ -13,7 +13,10 @@ enum A64FixKind {
     A64F_CBNZ,
     A64F_ADR_STR,
     A64F_ADR_GLOB,
-    A64F_ADR_SYM
+    A64F_ADR_SYM,
+    A64F_ADR_CA_RO,
+    A64F_BL_DLOPEN,
+    A64F_BL_DLSYM
 };
 
 enum A64SymId {
@@ -30,6 +33,9 @@ enum A64SymId {
     A64S_UI_NODES,
     A64S_UI_TEXTS,
     A64S_UI_INIT_STRS,
+    A64S_CA_STATE,
+    A64S_CA_PTRS,
+    A64S_CA_RO,
     A64S_COUNT
 };
 
@@ -62,6 +68,12 @@ void a64_patch_b(DirectBin *c, size_t off, size_t tgt);
 void a64_patch_cb(DirectBin *c, size_t off, size_t tgt);
 void a64_patch_adrp_add(DirectBin *c, size_t off, uint64_t pc_va, uint64_t target_va, uint32_t rd);
 void a64_emit_fmt_stubs(DirectBin *c, A64FixList *fl, A64FmtOffs *out);
+void a64_emit_lx_cairo_ui_stubs(
+    DirectBin *c, A64FixList *fl, const DirectUiLayout *ul,
+    const CairoRoLayout *lay, uint32_t ui_mode,
+    size_t wire_run_off, size_t wire_mark_dirty_off,
+    size_t *cairo_run_off_out, size_t *cairo_mark_dirty_off_out
+);
 bool a64_emit_ir_funcs(
     const IrModule *mod, uint32_t opt_level,
     DirectBin *code, A64FixList *fl,

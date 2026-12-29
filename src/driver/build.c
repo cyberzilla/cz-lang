@@ -790,22 +790,15 @@ static bool compile_internal(
             DirectBin dbin;
             StrBuf map_buf;
             strbuf_init(&map_buf);
-            if (opts->ui_mode == LINUX_UI_CAIRO && is_linux && (is_x86 || is_arm64)) {
-                SourceSpan sp = { file_view, 1, 1, 0, 1 };
-                diag_error(diags_out, 55, sp, src_view,
-                           "--ui=cairo saat ini hanya didukung untuk --target=linux-x64 (gunakan --ui=wire atau --ui=auto)");
-                strbuf_destroy(&map_buf);
-                goto win_cleanup;
-            }
             bool dok = is_wasm  ? direct_emit_wasm32(&ir, &dbin, diags_out)
                      : is_win_arm64 ? direct_emit_pe_arm64(&ir, opts->opt_level,
                                                            opts->mode_explicit ? (opts->subsystem == SUBSYSTEM_WINDOWS ? 2u : 3u) : 0u,
                                                            &dbin, diags_out)
-                     : (is_x86 && is_linux) ? direct_emit_elf32_x86(&ir, opts->opt_level, &dbin, diags_out)
+                     : (is_x86 && is_linux) ? direct_emit_elf32_x86_ui(&ir, opts->opt_level, (uint32_t)opts->ui_mode, &dbin, diags_out)
                      : is_x86   ? direct_emit_pe32(&ir, opts->opt_level,
                                                    opts->mode_explicit ? (opts->subsystem == SUBSYSTEM_WINDOWS ? 2u : 3u) : 0u,
                                                    opts->aslr, &dbin, &map_buf, diags_out)
-                     : is_arm64 ? direct_emit_elf64_arm64(&ir, opts->opt_level, &dbin, diags_out)
+                     : is_arm64 ? direct_emit_elf64_arm64_ui(&ir, opts->opt_level, (uint32_t)opts->ui_mode, &dbin, diags_out)
                      : is_linux ? direct_emit_elf64_x64_ui(&ir, opts->opt_level, (uint32_t)opts->ui_mode, &dbin, diags_out)
                                 : direct_emit_pe64_map(&ir, opts->opt_level,
                                                        opts->mode_explicit ? (opts->subsystem == SUBSYSTEM_WINDOWS ? 2u : 3u) : 0u,

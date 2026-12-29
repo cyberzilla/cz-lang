@@ -1,5 +1,22 @@
 # Changelog — Cz-lang
 
+## [6.1.0] - 2026-12-30
+
+Rilis **Cz-lang v6.1.0 — Full Linux Cairo Anti-Alias UI Parity (`linux-x64` / `linux-x86` / `linux-arm64`)**: melengkapi dukungan `--ui=cairo` dan `--ui=auto` pada seluruh target Linux native dengan verifikasi pixel live di WSLg `X0`, sambil menjaga default `--ui=wire` tetap zero-dependency (`phnum=3`).
+
+### Cairo + X11 Emitter Lintas Arsitektur (`src/backend/direct_cairo_int.h`, `direct_elf_x86_cairo.c`, `direct_elf_arm64_cairo.c`)
+- Menyatukan definisi `enum CaSym` dan `enum CaDbl` di `src/backend/direct_cairo_int.h` untuk dipakai bersama oleh `direct_elf_x64_cairo.c`, `direct_elf_x86_cairo.c`, dan `direct_elf_arm64_cairo.c`.
+- **`linux-x86` (IA-32 cdecl + x87 FPU, 16B stack alignment)**: mengupgrade dynamic ELF32 phdr (`5 → 7` dengan `PT_PHDR` + `PT_LOAD`), menambahkan stub `dlopen`/`dlsym`, dan memperbaiki overlap frame stack pada `emit_ca32_round_rect` (lokal `double` `bx..r` digeser dari `[ebp-16..-48]` ke `[ebp-24..-56]` agar tidak menimpa saved `edi` di `[ebp-12]`).
+- **`linux-arm64` (AAPCS64)**: menambahkan emitter Cairo+X11 dinamis lengkap melalui `dlopen`/`dlsym` dan menghapus penolakan `error[CZ055]` untuk `linux-x86` & `linux-arm64` di `src/driver/build.c`.
+- **Verifikasi live WSLg `X0` (semua widget + teks anti-alias terinspeksi visual, `--ui=wire` tetap `phnum=3`)**:
+  - `linux-x64`: `ui_form` (`21,792 B`, **709 warna**, `wire` `17,504 B` `phnum=3`), `net_diag` (`31,360 B`, **1,406 warna**), `sci_calc` (`99,320 B`, **969 warna**).
+  - `linux-x86` (`qemu-i386` + `libcairo2:i386`): `ui_form` cairo/auto (`21,124 B`, **703 warna**, `wire` `16,932 B` `phnum=3`), `net_diag` (`30,068 B`, **1,392 warna**), `sci_calc` (`82,324 B`, **965 warna**).
+  - `linux-arm64` (`qemu-aarch64` + `libcairo2:arm64`): `ui_form` cairo/auto (`21,792 B`, **709 warna**, `wire` `17,504 B` `phnum=3`), `net_diag` (`35,456 B`, **1,406 warna**), `sci_calc` (`99,288 B`, **969 warna**).
+- Memperketat assertion Cairo di `tests/verify_release.ps1` menjadi `> 500` warna unik di seluruh 3 arsitektur (`native`, `qemu-i386`, `qemu-aarch64`) mencakup mode `cairo` & `auto`.
+
+### Batasan di Luar Lingkungan Lokal
+- Eksekusi live biner `win-arm64`, VM Windows 7 / hardware x86 32-bit / perangkat USB-IoT fisik, endpoint RPC mainnet publik, dan `git push` (remote belum dikonfigurasi) tetap berada di luar lingkungan lokal.
+
 ## [6.0.0] - 2026-12-30
 
 Rilis **Cz-lang v6.0.0 — Direct Linux Cairo Anti-Alias UI (`v5.4.0`), `win-arm64` PE64 Emitter & Cross-Module Generics (`Box<T>`/`Pair<A,B>`)/Traits/Async**: menuntaskan seluruh gelombang roadmap `v5.3.0 → v6.0.0`.

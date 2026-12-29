@@ -520,6 +520,10 @@ static void e32_emit_x11_ui(
 }
 
 bool direct_emit_elf32_x86(const IrModule *mod, uint32_t opt_level, DirectBin *out, DiagList *diags) {
+    return direct_emit_elf32_x86_ui(mod, opt_level, 0u, out, diags);
+}
+
+bool direct_emit_elf32_x86_ui(const IrModule *mod, uint32_t opt_level, uint32_t ui_mode, DirectBin *out, DiagList *diags) {
     (void)opt_level;
     memset(out, 0, sizeof(*out));
     if (!mod || (mod->main_func_index < 0 && mod->ui_doc == NULL)) return false;
@@ -531,9 +535,14 @@ bool direct_emit_elf32_x86(const IrModule *mod, uint32_t opt_level, DirectBin *o
     size_t **lbl_offs = (size_t **)calloc(mod->func_count ? mod->func_count : 1u, sizeof(size_t *));
     DirectUiLayout ul;
     bool has_ui = build_direct_ui_layout(mod, &ul);
+    bool use_cairo = has_ui && (ui_mode == 1u || ui_mode == 2u);
     size_t h_offs[X32H_COUNT]; memset(h_offs, 0, sizeof(h_offs));
+    DirectBin ca_ro; memset(&ca_ro, 0, sizeof(ca_ro));
+    CairoRoLayout ca_lay; memset(&ca_lay, 0, sizeof(ca_lay));
+    size_t dlopen_stub_off = 0, dlsym_stub_off = 0;
 
-    /* _start */
+    /* _start (align stack to 16B for SysV i386 / libcairo2 SSE2 ABI) */
+    db_bytes(&code, "\x31\xED\x83\xE4\xF0", 5);
     if (mod->main_func_index >= 0) {
         db_u8(&code, 0xE8u); x32_fix_push(&fl, X32F_CALL_FN, code.len, 0, (uint32_t)mod->main_func_index); db_u32(&code, 0);
     } else {
@@ -542,7 +551,20 @@ bool direct_emit_elf32_x86(const IrModule *mod, uint32_t opt_level, DirectBin *o
     db_bytes(&code, "\x89\xC3\xB8\x01\x00\x00\x00\xCD\x80\x0F\x0B", 11);
 
     x32_emit_helpers(&code, &fl, h_offs, mod->needs_fmt_rt);
-    if (has_ui) e32_emit_x11_ui(&code, &fl, &ul, h_offs);
+    if (has_ui) {
+        e32_emit_x11_ui(&code, &fl, &ul, h_offs);
+        if (use_cairo) {
+            size_t ca_run_off = 0, ca_mark_off = 0;
+            build_cairo_rodata(&ul, &ca_ro, &ca_lay);
+            e32_emit_lx_cairo_ui_stubs(
+                &code, &fl, &ul, &ca_lay, ui_mode,
+                h_offs[X32H_UI_RUN], h_offs[X32H_UI_MARK_DIRTY],
+                &ca_run_off, &ca_mark_off
+            );
+            h_offs[X32H_UI_RUN] = ca_run_off;
+            h_offs[X32H_UI_MARK_DIRTY] = ca_mark_off;
+        }
+    }
 
     /* Linux i386 int 0x80 syscall stubs */
     size_t s_read  = e32_stub_args(&code, 3u,   3u, false, false);
@@ -588,6 +610,14 @@ bool direct_emit_elf32_x86(const IrModule *mod, uint32_t opt_level, DirectBin *o
         db_u32(&code, 0);
         if (!elf_dyn_push(&dt, i, mod->externs[i].lib_name, stub_off, jmp_off)) { ok = false; break; }
     }
+    if (ok && use_cairo) {
+        dlopen_stub_off = code.len;
+        db_bytes(&code, "\xFF\x25", 2); size_t dl_jmp = code.len; db_u32(&code, 0);
+        dlsym_stub_off = code.len;
+        db_bytes(&code, "\xFF\x25", 2); size_t ds_jmp = code.len; db_u32(&code, 0);
+        if (!elf_dyn_push_raw(&dt, "dlopen", "libc.so.6", dlopen_stub_off, dl_jmp) ||
+            !elf_dyn_push_raw(&dt, "dlsym", "libc.so.6", dlsym_stub_off, ds_jmp)) ok = false;
+    }
     free(used_ext);
     if (!ok) goto cleanup;
 
@@ -596,7 +626,7 @@ bool direct_emit_elf32_x86(const IrModule *mod, uint32_t opt_level, DirectBin *o
     if (!ok) { free(lines.items); goto cleanup; }
 
     bool has_dyn = (dt.dyn_cnt > 0);
-    uint32_t ph_count = has_dyn ? 5u : 3u;
+    uint32_t ph_count = has_dyn ? 7u : 3u;
     size_t hdr_sz = 52u + (size_t)ph_count * 32u;
     size_t text_file_off = align_up(hdr_sz, 0x1000u);
     uint32_t text_va = base_va + (uint32_t)text_file_off;
@@ -629,6 +659,11 @@ bool direct_emit_elf32_x86(const IrModule *mod, uint32_t opt_level, DirectBin *o
         db_bytes(&ro, X11_KEYMAP_NORM, sizeof(X11_KEYMAP_NORM));
         sym_vas[X32S_UI_KEYMAP_S] = ro_va + (uint32_t)ro.len;
         db_bytes(&ro, X11_KEYMAP_SHIFT, sizeof(X11_KEYMAP_SHIFT));
+        if (use_cairo) {
+            db_pad_to(&ro, 8u);
+            sym_vas[X32S_CA_RO] = ro_va + (uint32_t)ro.len;
+            db_bytes(&ro, ca_ro.data, ca_ro.len);
+        }
     }
 
     size_t interp_off = 0, dynstr_off = 0, dynstr_sz = 0, dynsym_off = 0, hash_off = 0, rel_off = 0;
@@ -640,9 +675,14 @@ bool direct_emit_elf32_x86(const IrModule *mod, uint32_t opt_level, DirectBin *o
             db_bytes(&ro, dt.libs[li], strlen(dt.libs[li]) + 1u);
         }
         for (uint32_t k = 0; k < dt.dyn_cnt; k++) {
-            StrView sn = mod->externs[dt.dyn_ext_ids[k]].sym_name;
-            dt.sym_str_offs[k] = (uint32_t)(ro.len - dynstr_off);
-            db_bytes(&ro, sn.data, sn.len); db_u8(&ro, 0);
+            if (dt.dyn_raw_names[k]) {
+                dt.sym_str_offs[k] = (uint32_t)(ro.len - dynstr_off);
+                db_bytes(&ro, dt.dyn_raw_names[k], strlen(dt.dyn_raw_names[k]) + 1u);
+            } else {
+                StrView sn = mod->externs[dt.dyn_ext_ids[k]].sym_name;
+                dt.sym_str_offs[k] = (uint32_t)(ro.len - dynstr_off);
+                db_bytes(&ro, sn.data, sn.len); db_u8(&ro, 0);
+            }
         }
         dynstr_sz = ro.len - dynstr_off;
         db_pad_to(&ro, 4u); dynsym_off = ro.len; db_zeros(&ro, 16u);
@@ -702,9 +742,11 @@ bool direct_emit_elf32_x86(const IrModule *mod, uint32_t opt_level, DirectBin *o
     sym_vas[X32S_FMT_POS]  = rw_va + (uint32_t)bss_off;
     sym_vas[X32S_FMT_BUF]  = sym_vas[X32S_FMT_POS] + 8u;
     sym_vas[X32S_UI_STATE] = sym_vas[X32S_FMT_BUF] + 16384u;
-    sym_vas[X32S_UI_SETUP] = sym_vas[X32S_UI_STATE] + 16u;
+    sym_vas[X32S_CA_STATE] = sym_vas[X32S_UI_STATE] + 16u;
+    sym_vas[X32S_CA_PTRS]  = sym_vas[X32S_CA_STATE] + (use_cairo ? 40u : 0u);
+    sym_vas[X32S_UI_SETUP] = sym_vas[X32S_CA_PTRS] + (use_cairo ? 256u : 0u);
     sym_vas[X32S_UI_TEXTS] = sym_vas[X32S_UI_SETUP] + (has_ui ? 16384u : 0u);
-    size_t rw_memsz = bss_off + 8u + 16384u + 16u + (has_ui ? (16384u + (size_t)ul.count * CZ_UI_TEXT_CAP) : 0u);
+    size_t rw_memsz = bss_off + 8u + 16384u + 16u + (use_cairo ? 296u : 0u) + (has_ui ? (16384u + (size_t)ul.count * CZ_UI_TEXT_CAP) : 0u);
 
     for (size_t i = 0; i < fl.count; i++) {
         const X32Fix *fx = &fl.items[i];
@@ -741,6 +783,9 @@ bool direct_emit_elf32_x86(const IrModule *mod, uint32_t opt_level, DirectBin *o
         } else if (fx->kind == X32F_ABS_STR) patch_u32(&code, fx->off, str_vas[fx->target]);
         else if (fx->kind == X32F_ABS_GLOBAL) patch_u32(&code, fx->off, glob_vas[fx->target]);
         else if (fx->kind == X32F_ABS_SYM) patch_u32(&code, fx->off, sym_vas[fx->target]);
+        else if (fx->kind == X32F_ABS_CA_RO) patch_u32(&code, fx->off, sym_vas[X32S_CA_RO] + fx->target);
+        else if (fx->kind == X32F_CALL_DLOPEN) patch_i32(&code, fx->off, (int32_t)((int64_t)dlopen_stub_off - (int64_t)(fx->off + 4u)));
+        else if (fx->kind == X32F_CALL_DLSYM) patch_i32(&code, fx->off, (int32_t)((int64_t)dlsym_stub_off - (int64_t)(fx->off + 4u)));
     }
 
     db_bytes(out, "\x7F" "ELF\x01\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00", 16);
@@ -749,9 +794,16 @@ bool direct_emit_elf32_x86(const IrModule *mod, uint32_t opt_level, DirectBin *o
     db_u16(out, 52u); db_u16(out, 32u); db_u16(out, (uint16_t)ph_count);
     db_u16(out, 40u); db_u16(out, 0u); db_u16(out, 0u);
     if (has_dyn) {
+        /* PT_PHDR (6) */
+        db_u32(out, 6u); db_u32(out, 52u); db_u32(out, base_va + 52u); db_u32(out, base_va + 52u);
+        db_u32(out, ph_count * 32u); db_u32(out, ph_count * 32u); db_u32(out, 4u); db_u32(out, 4u);
+        /* PT_INTERP (3) */
         db_u32(out, 3u); db_u32(out, (uint32_t)(ro_file_off + interp_off));
         db_u32(out, ro_va + (uint32_t)interp_off); db_u32(out, ro_va + (uint32_t)interp_off);
         db_u32(out, 19u); db_u32(out, 19u); db_u32(out, 4u); db_u32(out, 1u);
+        /* PT_LOAD 0: headers page (PF_R = 4) */
+        db_u32(out, 1u); db_u32(out, 0u); db_u32(out, base_va); db_u32(out, base_va);
+        db_u32(out, 0x1000u); db_u32(out, 0x1000u); db_u32(out, 4u); db_u32(out, 0x1000u);
     }
     db_u32(out, 1u); db_u32(out, (uint32_t)text_file_off); db_u32(out, text_va); db_u32(out, text_va);
     db_u32(out, (uint32_t)code.len); db_u32(out, (uint32_t)code.len); db_u32(out, 5u); db_u32(out, 0x1000u);
@@ -812,6 +864,7 @@ bool direct_emit_elf32_x86(const IrModule *mod, uint32_t opt_level, DirectBin *o
     free(lines.items);
     free(str_vas); free(glob_vas); direct_bin_destroy(&ro); direct_bin_destroy(&rw);
 cleanup:
+    direct_bin_destroy(&ca_ro);
     free(ul.leaves);
     elf_dyn_destroy(&dt);
     for (uint32_t fi = 0; fi < mod->func_count; fi++) free(lbl_offs[fi]);

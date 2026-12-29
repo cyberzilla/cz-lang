@@ -2677,25 +2677,33 @@ sys.exit(0 if ok else 1)
         & $wsl.Source -e bash -c "chmod +x '$wUx86' '$wUx64' '$wUarm' && python3 '$wx' '$wUx86' '$wUx64' '$wUarm'"
         Assert-True ($LASTEXITCODE -eq 0) "v5.2 live WSLg X0 pixel parity (linux-x86 + linux-x64 + linux-arm64)"
 
-        # v5.4 opt-in Cairo anti-alias UI on linux-x64 (ui_form, net_diag, sci_calc) + --ui=wire stays phnum=3
-        $v54Wire = Join-Path $tmpDir 'v54_ui_wire.elf'
-        $v54Cairo = Join-Path $tmpDir 'v54_ui_cairo.elf'
-        $v54Net = Join-Path $tmpDir 'v54_net_cairo.elf'
-        $v54Calc = Join-Path $tmpDir 'v54_calc_cairo.elf'
-        & $cz build 'examples/ui_form/main.cz' --target=linux-x64 --ui=wire "--out=$v54Wire"
-        & $cz build 'examples/ui_form/main.cz' --target=linux-x64 --ui=cairo "--out=$v54Cairo"
-        & $cz build 'examples/net_diag/main.cz' --target=linux-x64 --ui=cairo "--out=$v54Net"
-        & $cz build 'examples/sci_calc/main.cz' --target=linux-x64 --ui=cairo "--out=$v54Calc"
-        $v54X86Err = (& $cz build 'examples/ui_form/main.cz' --target=linux-x86 --ui=cairo "--out=$(Join-Path $tmpDir 'v54_x86_no.elf')" 2>&1 | Out-String)
-        Assert-True ($v54X86Err -match 'CZ055') 'v5.4 --ui=cairo on linux-x86 rejects cleanly with CZ055'
-        $wWire = Convert-ToWslPath $v54Wire; $wC1 = Convert-ToWslPath $v54Cairo; $wC2 = Convert-ToWslPath $v54Net; $wC3 = Convert-ToWslPath $v54Calc
-        $wirePh = (& $wsl.Source -e bash -c "readelf -h '$wWire' | awk '/Number of program headers/{print `$NF}'" | Out-String).Trim()
-        Assert-True ($wirePh -eq '3') "v5.4 --ui=wire stays zero-dep phnum=3 (got $wirePh)"
-        & $wsl.Source -e bash -c "chmod +x '$wC1' '$wC2' '$wC3' && python3 '$wx' '$wC1' '$wC2' '$wC3'" 2>$null | Out-Null
-        # Dedicated x64 Cairo pixel check (non-qemu, distinct colors > 100 proves anti-aliasing)
-        $caChk = Join-Path $tmpDir 'v54_cairo_chk.py'
+        # v6.1 opt-in Cairo anti-alias UI on linux-x64, linux-x86 (qemu-i386), linux-arm64 (qemu-aarch64) + --ui=wire stays phnum=3
+        $caBins = @{}
+        foreach ($arch in @('x64','x86','arm64')) {
+            $tgt = "linux-$arch"
+            $wPath = Join-Path $tmpDir "v61_ui_wire_$arch.elf"
+            $cPath = Join-Path $tmpDir "v61_ui_cairo_$arch.elf"
+            $aPath = Join-Path $tmpDir "v61_ui_auto_$arch.elf"
+            $nPath = Join-Path $tmpDir "v61_net_cairo_$arch.elf"
+            $kPath = Join-Path $tmpDir "v61_calc_cairo_$arch.elf"
+            & $cz build 'examples/ui_form/main.cz'  "--target=$tgt" --ui=wire  "--out=$wPath"
+            & $cz build 'examples/ui_form/main.cz'  "--target=$tgt" --ui=cairo "--out=$cPath"
+            & $cz build 'examples/ui_form/main.cz'  "--target=$tgt" --ui=auto  "--out=$aPath"
+            & $cz build 'examples/net_diag/main.cz' "--target=$tgt" --ui=cairo "--out=$nPath"
+            & $cz build 'examples/sci_calc/main.cz' "--target=$tgt" --ui=cairo "--out=$kPath"
+            $ww = Convert-ToWslPath $wPath
+            $wirePh = (& $wsl.Source -e bash -c "readelf -h '$ww' | awk '/Number of program headers/{print `$NF}'" | Out-String).Trim()
+            Assert-True ($wirePh -eq '3') "v6.1 $tgt --ui=wire stays zero-dep phnum=3 (got $wirePh)"
+            $caBins[$arch] = @(
+                (Convert-ToWslPath $cPath),
+                (Convert-ToWslPath $aPath),
+                (Convert-ToWslPath $nPath),
+                (Convert-ToWslPath $kPath)
+            )
+        }
+        $caChk = Join-Path $tmpDir 'v61_cairo_chk.py'
         @'
-import socket, struct, subprocess, sys, time
+import os, socket, struct, subprocess, sys, time
 def find_win(s, ra, parent, ww, wh, depth=0):
     s.sendall(struct.pack("<BBHI", 15, 0, 2, parent)); rep = ra(32)
     if rep[0] != 1: return None
@@ -2709,13 +2717,15 @@ def find_win(s, ra, parent, ww, wh, depth=0):
             sub = find_win(s, ra, wid, ww, wh, depth + 1)
             if sub: return sub
     return None
-def chk(path, ww, wh):
-    p = subprocess.Popen([path])
-    ok = False
+def chk(runner, path, ww, wh):
+    cmd = ([runner, path] if runner else [path])
+    env = os.environ.copy(); env.setdefault("DISPLAY", ":0")
+    p = subprocess.Popen(cmd, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    ok = False; cols_n = 0
     try:
-        for _ in range(12):
+        for _ in range(20):
             time.sleep(0.25)
-            if p.poll() is not None: return False
+            if p.poll() is not None: return False, 0
             s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); s.settimeout(2.0)
             s.connect("/tmp/.X11-unix/X0")
             s.sendall(struct.pack("<BBHHHHH", 0x6c, 0, 11, 0, 0, 0, 0))
@@ -2731,24 +2741,41 @@ def chk(path, ww, wh):
             root = struct.unpack_from("<I", body, 32 + ((vlen + 3) & ~3) + nfmt * 8)[0]
             found = find_win(s, ra, root, ww, wh)
             if found:
+                time.sleep(0.5)
                 s.sendall(struct.pack("<BBHIhhHHI", 73, 2, 5, found, 0, 0, ww, wh, 0xFFFFFFFF))
                 ir = ra(32)
                 if ir[0] == 1:
                     px = ra(struct.unpack_from("<I", ir, 4)[0] * 4)
-                    cols = {px[o:o+3] for o in range(0, min(len(px) - 3, ww * wh * 4), 16)}
-                    if len(cols) > 100: ok = True
+                    cols = {px[o:o+3] for o in range(0, min(len(px) - 3, ww * wh * 4), 4)}
+                    cols_n = len(cols)
+                    if cols_n > 500: ok = True
             s.close()
             if ok: break
     finally:
-        p.terminate()
-        try: p.wait(timeout=2)
-        except subprocess.TimeoutExpired: p.kill()
-    return ok
-sys.exit(0 if (chk(sys.argv[1], 400, 290) and chk(sys.argv[2], 580, 470) and chk(sys.argv[3], 580, 705)) else 1)
+        if p.poll() is None:
+            p.terminate()
+            try: p.wait(timeout=2)
+            except subprocess.TimeoutExpired: p.kill()
+    return ok, cols_n
+runner = sys.argv[1]
+if runner == "native": runner = ""
+specs = [(sys.argv[2], 400, 290), (sys.argv[3], 400, 290), (sys.argv[4], 580, 470), (sys.argv[5], 580, 705)]
+all_ok = True
+counts = []
+for path, ww, wh in specs:
+    os.chmod(path, 0o755)
+    ok, n = chk(runner, path, ww, wh)
+    counts.append(str(n))
+    if not ok: all_ok = False
+print(",".join(counts))
+sys.exit(0 if all_ok else 1)
 '@ | Set-Content -Path $caChk -Encoding utf8NoBOM
         $wCa = Convert-ToWslPath $caChk
-        & $wsl.Source -e bash -c "python3 '$wCa' '$wC1' '$wC2' '$wC3'"
-        Assert-True ($LASTEXITCODE -eq 0) 'v5.4 live WSLg X0 anti-aliased Cairo UI (ui_form + net_diag + sci_calc, >100 colors)'
+        foreach ($pair in @(@('x64','native'), @('x86','qemu-i386'), @('arm64','qemu-aarch64'))) {
+            $a = $pair[0]; $rn = $pair[1]; $b = $caBins[$a]
+            $caOut = (& $wsl.Source -e bash -c "python3 '$wCa' '$rn' '$($b[0])' '$($b[1])' '$($b[2])' '$($b[3])'" | Out-String).Trim()
+            Assert-True ($LASTEXITCODE -eq 0) "v6.1 linux-$a live WSLg X0 Cairo+auto UI (>500 colors: $caOut)"
+        }
     }
 }
 
