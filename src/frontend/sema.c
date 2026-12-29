@@ -47,12 +47,21 @@ static Type *make_type(Arena *arena, TypeKind kind, uint32_t size, uint32_t alig
     return t;
 }
 
+static uint32_t target_ptr_size(const SemaCtx *ctx) {
+    if (ctx && ctx->res && ctx->res->target_arch && strcmp(ctx->res->target_arch, "wasm32") == 0) {
+        return 4u;
+    }
+    return 8u;
+}
+
 static Type *make_ptr_type(SemaCtx *ctx, Type *elem) {
-    return make_type(ctx->res->arena, TY_TYPED_PTR, 8u, 8u, false, elem);
+    uint32_t psz = target_ptr_size(ctx);
+    return make_type(ctx->res->arena, TY_TYPED_PTR, psz, psz, false, elem);
 }
 
 static Type *make_slice_type(SemaCtx *ctx, Type *elem) {
-    return make_type(ctx->res->arena, TY_SLICE, 16u, 8u, false, elem);
+    uint32_t psz = target_ptr_size(ctx);
+    return make_type(ctx->res->arena, TY_SLICE, psz * 2u, psz, false, elem);
 }
 
 static Type *make_array_type(SemaCtx *ctx, Type *elem, uint32_t len) {
@@ -1831,9 +1840,12 @@ static bool check_stmt(SemaCtx *ctx, Stmt *s) {
 }
 
 bool sema_analyze_with_ui(Program *program, const CziDoc *ui_doc, StrView source_text, DiagList *diags, SemaResult *out) {
+    const char *tarch = out->target_arch;
     memset(out, 0, sizeof(*out));
+    out->target_arch = tarch;
     out->arena = program->arena;
     out->main_sym_id = -1;
+    uint32_t psz = (tarch && strcmp(tarch, "wasm32") == 0) ? 4u : 8u;
 
     out->ty_error = make_type(program->arena, TY_ERROR, 0, 1, false, NULL);
     out->ty_void  = make_type(program->arena, TY_VOID,  0, 1, false, NULL);
@@ -1846,13 +1858,13 @@ bool sema_analyze_with_ui(Program *program, const CziDoc *ui_doc, StrView source
     out->ty_u32   = make_type(program->arena, TY_U32,   4, 4, false, NULL);
     out->ty_i64   = make_type(program->arena, TY_I64,   8, 8, true,  NULL);
     out->ty_u64   = make_type(program->arena, TY_U64,   8, 8, false, NULL);
-    out->ty_isize = make_type(program->arena, TY_ISIZE, 8, 8, true,  NULL);
-    out->ty_usize = make_type(program->arena, TY_USIZE, 8, 8, false, NULL);
+    out->ty_isize = make_type(program->arena, TY_ISIZE, psz, psz, true,  NULL);
+    out->ty_usize = make_type(program->arena, TY_USIZE, psz, psz, false, NULL);
     out->ty_f32   = make_type(program->arena, TY_F32,   4, 4, true,  NULL);
     out->ty_f64   = make_type(program->arena, TY_F64,   8, 8, true,  NULL);
-    out->ty_str   = make_type(program->arena, TY_STR,  16, 8, false, NULL);
-    out->ty_ptr   = make_type(program->arena, TY_PTR,   8, 8, false, NULL);
-    out->ty_null  = make_type(program->arena, TY_NULL,  8, 8, false, NULL);
+    out->ty_str   = make_type(program->arena, TY_STR,   psz * 2u, psz, false, NULL);
+    out->ty_ptr   = make_type(program->arena, TY_PTR,   psz, psz, false, NULL);
+    out->ty_null  = make_type(program->arena, TY_NULL,  psz, psz, false, NULL);
 
     SemaCtx ctx;
     memset(&ctx, 0, sizeof(ctx));

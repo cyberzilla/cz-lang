@@ -2334,6 +2334,146 @@ with tempfile.TemporaryDirectory() as td:
     Assert-True $cbWinOk "v4.6 modern crypto + PQC + 1D/2D barcodes + ESC/P/ZPL/TSPL (win-x64)"
     Assert-True $cbX64Ok "v4.6 modern crypto + PQC + 1D/2D barcodes + ESC/P/ZPL/TSPL (linux-x64)"
     Assert-True $cbArmOk "v4.6 modern crypto + PQC + 1D/2D barcodes + ESC/P/ZPL/TSPL (linux-arm64 QEMU)"
+
+    # v5.0: FIPS 203 ML-KEM-768 bit-exact SHA-256, NIST SP 800-38D AES-256-GCM TC13/14, 1D/2D RS decoders (QR V1-V6, DM 10-24, Aztec L1-L4), wasm32 native ptr ABI
+    $v5Src = Join-Path $tmpDir 'v50_audit.cz'
+    @'
+use std.sys
+use std.crypto
+use std.aead
+use std.encoding
+use std.pqc
+use std.barcode
+use std.matrix2d
+
+fn phex(lbl: str, p: *u8, n: usize) -> void {
+    var b: [130]u8 = [0; 130]
+    let hn = hex_encode(p, n, &b[0], 129)
+    if hn >= 0 { sys.println("{lbl}{str{ ptr: &b[0] as ptr, len: hn as usize }}") }
+}
+
+fn main() -> i32 {
+    // 1. NIST SP 800-38D AES-256-GCM TC13 & TC14
+    var k: [32]u8 = [0; 32]; var iv: [12]u8 = [0; 12]
+    var pt: [16]u8 = [0; 16]; var ct: [16]u8 = [0; 16]; var tag: [16]u8 = [0; 16]
+    aes256_gcm_encrypt(&k[0], &iv[0], &pt[0], 0, &pt[0], 0, &ct[0], &tag[0])
+    phex("GCM_TC13_TAG:", &tag[0], 16)
+    aes256_gcm_encrypt(&k[0], &iv[0], &pt[0], 0, &pt[0], 16, &ct[0], &tag[0])
+    phex("GCM_TC14_CT:", &ct[0], 16)
+    phex("GCM_TC14_TAG:", &tag[0], 16)
+
+    // 2. FIPS 203 ML-KEM-768 bit-exact KAT (d=0x11*32, z=0x22*32, m=0x33*32)
+    var d32: [32]u8 = [0x11; 32]; var z32: [32]u8 = [0x22; 32]; var m32: [32]u8 = [0x33; 32]
+    var ek: [1184]u8 = [0; 1184]; var dk: [2400]u8 = [0; 2400]; var kct: [1088]u8 = [0; 1088]
+    var ss: [32]u8 = [0; 32]; var h: [32]u8 = [0; 32]
+    mlkem768_keygen(&d32[0], &z32[0], &ek[0], &dk[0])
+    mlkem768_encaps(&ek[0], &m32[0], &kct[0], &ss[0])
+    sha256_hash(&ek[0], 1184, &h[0]); phex("EK_SHA256:", &h[0], 32)
+    sha256_hash(&dk[0], 2400, &h[0]); phex("DK_SHA256:", &h[0], 32)
+    sha256_hash(&kct[0], 1088, &h[0]); phex("CT_SHA256:", &h[0], 32)
+    phex("SS_HEX:", &ss[0], 32)
+
+    // 3. 1D Barcode decoders (Code 128B, EAN-13)
+    var b1 = Barcode1D{}
+    var out: [256]u8 = [0; 256]
+    if !barcode_code128b("CZ-LANG-5", &b1) || barcode_decode_code128b(&b1, &out[0], 255) != 9 { return 1 }
+    if !ct_eq("CZ-LANG-5".ptr as *u8, &out[0], 9) { return 2 }
+    var e13: [14]u8 = [0; 14]
+    if !barcode_ean13("4006381333931", &b1) || !barcode_decode_ean13(&b1, &e13[0]) { return 3 }
+    if !ct_eq("4006381333931".ptr as *u8, &e13[0], 13) { return 4 }
+
+    // 4. QR Code V1..V6 multi-block RS decode roundtrip
+    var mq = Matrix2D{}
+    let q_strs = [
+        "HELLO",
+        "https://cz-lang.dev/v5",
+        "Cz-lang QR V3 test payload 1234567",
+        "Cz-lang zero-CRT multi-block QR V4 Reed-Solomon check!",
+        "Cz-lang zero-CRT multi-block QR V5 payload verification string 0123456789ABCDEF",
+        "Cz-lang zero-CRT multi-block QR V6 payload verification string for release v5.0.0 audit complete 012345678"
+    ]
+    var i: usize = 0
+    while i < 6 {
+        if !qr_encode_m(q_strs[i], &mq) { return 10 + (i as i32) }
+        if qr_decode_m(&mq, &out[0], 255) != (q_strs[i].len as isize) { return 20 + (i as i32) }
+        if !ct_eq(q_strs[i].ptr as *u8, &out[0], q_strs[i].len) { return 30 + (i as i32) }
+        i += 1
+    }
+
+    // 5. Data Matrix ECC 200 (10x10..24x24) decode roundtrip
+    var md = Matrix2D{}
+    let d_strs = ["CZ", "CZ123", "CZ-DM-14", "CZ-DM-200-TEST-99", "CZ-DM-20X20-PAYLOAD-OK", "CZ-DM-22X22-PAYLOAD-VERIFY-1", "CZ-DM-24X24-FULL-VERIFY-ABCDEFGH-XYZ"]
+    i = 0
+    while i < 7 {
+        if !datamatrix_encode(d_strs[i], &md) { return 40 + (i as i32) }
+        if datamatrix_decode(&md, &out[0], 255) != (d_strs[i].len as isize) { return 50 + (i as i32) }
+        if !ct_eq(d_strs[i].ptr as *u8, &out[0], d_strs[i].len) { return 60 + (i as i32) }
+        i += 1
+    }
+
+    // 6. Aztec Compact L1..L4 (incl. ISO/IEC 24778 11-bit extended Byte Shift length)
+    var ma = Matrix2D{}
+    let a_strs = ["A1", "CZ-AZTEC-L2-CHECK", "CZ-AZTEC-COMPACT-L3-12345678901", "CZ-AZTEC-COMPACT-L4-EXT-LENGTH-CHECK-0123456789"]
+    i = 0
+    while i < 4 {
+        if !aztec_compact_encode(a_strs[i], &ma) { return 70 + (i as i32) }
+        if aztec_compact_decode(&ma, &out[0], 255) != (a_strs[i].len as isize) { return 80 + (i as i32) }
+        if !ct_eq(a_strs[i].ptr as *u8, &out[0], a_strs[i].len) { return 90 + (i as i32) }
+        i += 1
+    }
+    sys.println("V50_AUDIT_ALL_OK")
+    return 0
+}
+'@ | Set-Content -Path $v5Src -Encoding utf8NoBOM
+    $v5Win = Join-Path $tmpDir 'v50_audit.exe'
+    $v5X64 = Join-Path $tmpDir 'v50_audit_x64'
+    $v5Arm = Join-Path $tmpDir 'v50_audit_arm64'
+    & $cz build $v5Src "--out=$v5Win"
+    & $cz build $v5Src --target=linux-x64 "--out=$v5X64"
+    & $cz build $v5Src --target=linux-arm64 "--out=$v5Arm"
+    $v5WOut = if (Test-Path $v5Win) { (& $v5Win | Out-String).Trim() } else { '' }
+    $wV5X = Convert-ToWslPath $v5X64; $wV5A = Convert-ToWslPath $v5Arm
+    $v5XOut = (& $wsl.Source -e bash -c "chmod +x '$wV5X' && timeout 20 '$wV5X'" 2>&1 | Out-String).Trim()
+    $v5AOut = (& $wsl.Source -e bash -c "chmod +x '$wV5A' && timeout 40 qemu-aarch64 '$wV5A'" 2>&1 | Out-String).Trim()
+    $v5Checks = @(
+        'GCM_TC13_TAG:530f8afbc74536b9a963b4f1c4cb738b',
+        'GCM_TC14_CT:cea7403d4d606b6e074ec5d3baf39d18',
+        'GCM_TC14_TAG:d0d1c8a799996bf0265b98b5d48ab919',
+        'EK_SHA256:27ee97675ef5c87eab6f25d7348c278ff46ed744eb5ffd7076edc87a00bffa3b',
+        'DK_SHA256:6b2f3d247111e62631c012de65d05090011c7ff3830752cb00bea35ab5b976c2',
+        'CT_SHA256:880a7378ab0824e20ea40f5dc9bb4c75e5c7ab4735facbf9c963688f279899be',
+        'SS_HEX:dea5fdd2340a17c7507d1fe5c0609bcba4190e08007d5f7f98c8fecab10bc8fa',
+        'V50_AUDIT_ALL_OK'
+    )
+    $v5WOk = $true; $v5XOk = $true; $v5AOk = $true
+    foreach ($ln in $v5Checks) {
+        if (-not $v5WOut.Contains($ln)) { $v5WOk = $false }
+        if (-not $v5XOut.Contains($ln)) { $v5XOk = $false }
+        if (-not $v5AOut.Contains($ln)) { $v5AOk = $false }
+    }
+    Assert-True $v5WOk "v5.0 FIPS203 + AES-GCM TC13/14 + 1D/2D decoders QR V1-6/DM/Aztec L1-4 (win-x64)"
+    Assert-True $v5XOk "v5.0 FIPS203 + AES-GCM TC13/14 + 1D/2D decoders QR V1-6/DM/Aztec L1-4 (linux-x64)"
+    Assert-True $v5AOk "v5.0 FIPS203 + AES-GCM TC13/14 + 1D/2D decoders QR V1-6/DM/Aztec L1-4 (linux-arm64 QEMU)"
+
+    $wAbiSrc = Join-Path $tmpDir 'v50_wasm_abi.cz'
+    @'
+struct Pair { p: ptr, n: usize }
+fn check_abi() -> i32 {
+    return (sizeof(ptr) as i32) * 10000 + (sizeof(usize) as i32) * 1000 + (sizeof(isize) as i32) * 100 + (sizeof(str) as i32) * 10 + (sizeof(Pair) as i32)
+}
+fn check_str() -> i32 {
+    let base = "HELLO_WASM"
+    let s = str{ ptr: base.ptr as ptr, len: 5 }
+    return s.len as i32
+}
+fn main() -> i32 { return check_abi() }
+'@ | Set-Content -Path $wAbiSrc -Encoding utf8NoBOM
+    $wAbiOut = Join-Path $tmpDir 'v50_wasm_abi.wasm'
+    & $cz build $wAbiSrc --target=wasm32 "--out=$wAbiOut"
+    $wAbiRes = if ((Get-Command node -ErrorAction SilentlyContinue) -and (Test-Path $wAbiOut)) {
+        (& node -e "const fs=require('fs'); const e=new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync(process.argv[1]))).exports; console.log(e.check_abi()+'|'+e.check_str()+'|'+(e.memory.buffer.byteLength/65536));" $wAbiOut 2>&1 | Out-String).Trim()
+    } else { '' }
+    Assert-True ($wAbiRes -eq '44488|5|5') "v5.0 wasm32 native 4B ptr/isize/usize & 8B str/Pair ABI ('$wAbiRes')"
 }
 
 Write-Host "release_e2e tests: $pass passed, $fail failed"

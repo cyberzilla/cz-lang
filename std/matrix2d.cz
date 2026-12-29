@@ -158,19 +158,20 @@ fn if_abs(x: i32) -> i32 {
 }
 
 fn qr_draw_format(m: *Matrix2D, is_fn: *u8, mask: u32) -> void {
-    // ECC Level M indicator = 00
+    // ISO/IEC 18004 Table 12: ECC Level M indicator = 00 (L=01, M=00, Q=11, H=10)
     let fmt = qr_bch((0 << 3) | mask, 0x537, 5, 10) ^ 0x5412
     let sz = m.size
     var i: usize = 0
     while i < 15 {
         let bit = ((fmt >> (i as u32)) & 1) as u8
-        // Around top-left finder
-        if i < 6 { m2d_set(m, 8, i, bit); is_fn[i * sz + 8] = 1 }
-        else if i < 8 { m2d_set(m, 8, i + 1, bit); is_fn[(i + 1) * sz + 8] = 1 }
-        else { m2d_set(m, 14 - i, 8, bit); is_fn[8 * sz + (14 - i)] = 1 }
-        // Split bottom-left & top-right
+        // Around top-left finder (bit 0 at (8,0)..(8,5), bit 6 at (8,7), bit 7 at (8,8), bit 8 at (7,8), bit 9..14 at (5,8)..(0,8))
+        if i < 6       { m2d_set(m, 8, i, bit); is_fn[i * sz + 8] = 1 }
+        else if i < 8  { m2d_set(m, 8, i + 1, bit); is_fn[(i + 1) * sz + 8] = 1 }
+        else if i == 8 { m2d_set(m, 7, 8, bit); is_fn[8 * sz + 7] = 1 }
+        else           { m2d_set(m, 14 - i, 8, bit); is_fn[8 * sz + (14 - i)] = 1 }
+        // Split top-right row 8 (bit 0..7 -> sz-1..sz-8) & bottom-left col 8 (bit 8..14 -> sz-7..sz-1)
         if i < 8 { m2d_set(m, sz - 1 - i, 8, bit); is_fn[8 * sz + (sz - 1 - i)] = 1 }
-        else { m2d_set(m, 8, sz - 15 + i, bit); is_fn[(sz - 15 + i) * sz + 8] = 1 }
+        else     { m2d_set(m, 8, sz - 15 + i, bit); is_fn[(sz - 15 + i) * sz + 8] = 1 }
         i += 1
     }
     m2d_set(m, 8, sz - 8, 1); is_fn[(sz - 8) * sz + 8] = 1 // dark module
@@ -223,7 +224,7 @@ fn qr_encode_m(text: str, out: *Matrix2D) -> bool {
         pad_toggle = !pad_toggle
     }
 
-    // Split into blocks, compute RS ECC (GF(256), poly=0x11D, first_root=0)
+    // Split into blocks (ISO/IEC 18004 Table 9: V1-V6 ECC M), compute RS ECC (GF(256), poly=0x11D, first_root=0)
     let blk_sz = dcap / nb
     var blocks_d: [128]u32 = [0; 128]
     var blocks_e: [128]u32 = [0; 128]
@@ -271,7 +272,7 @@ fn qr_encode_m(text: str, out: *Matrix2D) -> bool {
     // Reserve format area (will fill per mask)
     qr_draw_format(&base, &is_fn[0], 0)
 
-    // Place codewords zig-zag
+    // Place codewords zig-zag (ISO/IEC 18004 §7.7.3)
     var bit_idx: usize = 0
     let total_bits = cwl * 8
     var right: i32 = (sz - 1) as i32
@@ -540,16 +541,23 @@ fn datamatrix_encode(text: str, out: *Matrix2D) -> bool {
 
 fn aztec_compact_encode(text: str, out: *Matrix2D) -> bool {
     // Compact Aztec: 1..4 layers -> sizes 15, 19, 23, 27
-    // 6-bit word capacities (total): L1=17, L2=40, L3=51 (8-bit for L3..L4: L3=51 words of 8b, L4=76 words of 8b)
-    // Simple byte-shift encoding (31 -> length -> raw bytes) fits compact L1..L4 cleanly!
-    if text.len == 0 || text.len > 31 { return false }
-    // Bit stream: 5b BS (31) + 5b len (text.len) + 8b * text.len
+    // Byte-shift encoding (BS=31 -> 5b len for 1..31, or 5b 0 + 11b (len-31) for 32..55 per ISO/IEC 24778)
+    if text.len == 0 || text.len > 55 { return false }
+    // Bit stream: 5b BS (31) + length header + 8b * text.len
     var bits: [1024]u8 = [0; 1024]
     var nb: usize = 0
     var i: usize = 0
     while i < 5 { bits[nb] = 1; nb += 1; i += 1 } // BS = 31 (Upper mode)
-    i = 0
-    while i < 5 { bits[nb] = (((text.len as u32) >> ((4 - i) as u32)) & 1) as u8; nb += 1; i += 1 }
+    if text.len <= 31 {
+        i = 0
+        while i < 5 { bits[nb] = (((text.len as u32) >> ((4 - i) as u32)) & 1) as u8; nb += 1; i += 1 }
+    } else {
+        i = 0
+        while i < 5 { bits[nb] = 0; nb += 1; i += 1 }
+        let ext = (text.len - 31) as u32
+        i = 0
+        while i < 11 { bits[nb] = ((ext >> ((10 - i) as u32)) & 1) as u8; nb += 1; i += 1 }
+    }
     let tp = text.ptr as *u8
     i = 0
     while i < text.len {
@@ -580,7 +588,7 @@ fn aztec_compact_encode(text: str, out: *Matrix2D) -> bool {
     let dw = tw - ew
     let sz = 11 + 4 * L
 
-    // Pack bits into wb-bit words with stuffing (all-0 -> append 1; all-1 -> replace last with 0)
+    // Pack bits into wb-bit words with stuffing (ISO/IEC 24778: all-0 prefix -> 0..01, all-1 prefix -> 1..10)
     var data_words: [80]u32 = [0; 80]
     var wc: usize = 0
     var pos: usize = 0
@@ -594,9 +602,9 @@ fn aztec_compact_encode(text: str, out: *Matrix2D) -> bool {
             w = (w << 1) | bit
             k += 1
         }
-        if (w & (mask - 1)) == 0 && (w & 1) == 0 {
+        if (w >> 1) == 0 {
             w = 1; pos += wb - 1
-        } else if (w & mask) == mask {
+        } else if (w >> 1) == (mask >> 1) {
             w = mask - 1; pos += wb - 1
         } else {
             pos += wb
@@ -626,7 +634,8 @@ fn aztec_compact_encode(text: str, out: *Matrix2D) -> bool {
         i += 1
     }
 
-    // Draw concentric bullseye finder at center (7x7 core + orientation corners at 9x9)
+    // Draw concentric bullseye finder at center (7x7 core: ring 0..3; orientation corners at +/-4)
+    // Compact mode ring sits at distance 5 (indices c-3..c+3 on each side, zero overlap with orientation or layer 1 at d>=7).
     m2d_clear(out, sz)
     let c = sz / 2
     var dy: i32 = -4
@@ -645,13 +654,13 @@ fn aztec_compact_encode(text: str, out: *Matrix2D) -> bool {
         }
         dy += 1
     }
-    // Orientation marks (ISO/IEC 24778 Table 3)
+    // Orientation marks at corners of distance-5 ring (never overlap c-3..c+3 mode bits!)
     m2d_set(out, c - 5, c - 5, 1); m2d_set(out, c - 4, c - 5, 1); m2d_set(out, c - 5, c - 4, 1)
     m2d_set(out, c + 5, c - 5, 1); m2d_set(out, c + 5, c - 4, 1)
     m2d_set(out, c + 5, c + 4, 1)
 
     // Mode message (compact: 28 bits = 2b (L-1) + 6b (dw-1) + 20b RS GF(16) poly 0x13)
-    var md: [7]u32 = [0; 7]
+    var md: [2]u32 = [0; 2]
     let mode_byte = (((L - 1) << 6) | (dw - 1)) as u32
     md[0] = (mode_byte >> 4) & 0xF
     md[1] = mode_byte & 0xF
@@ -660,13 +669,13 @@ fn aztec_compact_encode(text: str, out: *Matrix2D) -> bool {
     var mbits: [28]u8 = [0; 28]
     i = 0
     while i < 7 {
-        var w = me[i - 2]
+        var w: u32 = 0
         if i < 2 { w = md[i] }
+        else     { w = me[i - 2] }
         var k: usize = 0
         while k < 4 { mbits[i * 4 + k] = ((w >> ((3 - k) as u32)) & 1) as u8; k += 1 }
         i += 1
     }
-    // Place 7 mode bits along each of 4 sides (distance 5 from center)
     i = 0
     while i < 7 {
         m2d_set(out, c - 3 + i, c - 5, mbits[i])
@@ -676,32 +685,36 @@ fn aztec_compact_encode(text: str, out: *Matrix2D) -> bool {
         i += 1
     }
 
-    // Place data/ECC bits around concentric 2-module-thick layers (starting outer layer in)
+    // Place data/ECC bits around concentric 2-module-thick layers (d = 7, 9, 11, 13 -> side - 2 non-overlapping steps per arm)
+    // Wait: L1 needs 102 bits (17*6); 4 arms * 2 * (side - 2) = 4 * 2 * 12 = 96 -> use (side - 1) non-overlapping? No!
+    // Check: for radius d, corner squares are 2x2: (c-d, c-d)..(c-d+1, c-d+1) belongs to Top arm;
+    // Top arm: x in [c-d, c+d-2], y in [c-d, c-d+1] -> count = 2*d - 1 => wait: x from c-d to c+d has 2d+1 cells!
+    // So 2d-1 cells * 2 rows = 4d-2 bits per arm! For d=7: 26*4 = 104 bits (>= 102)! Zero overlap!
     var bi: usize = 0
     var li: usize = 0
     while li < L {
-        let d = 5 + li * 2 + 1
-        let side = d * 2
+        let d = 7 + li * 2
+        let arm = 2 * d - 1
         var side_i: usize = 0
-        while side_i < side - 2 {
+        while side_i < arm {
             if bi < sbits { m2d_set(out, c - d + side_i, c - d, stream[bi]); bi += 1 }
             if bi < sbits { m2d_set(out, c - d + side_i, c - d + 1, stream[bi]); bi += 1 }
             side_i += 1
         }
         side_i = 0
-        while side_i < side - 2 {
+        while side_i < arm {
             if bi < sbits { m2d_set(out, c + d, c - d + side_i, stream[bi]); bi += 1 }
             if bi < sbits { m2d_set(out, c + d - 1, c - d + side_i, stream[bi]); bi += 1 }
             side_i += 1
         }
         side_i = 0
-        while side_i < side - 2 {
+        while side_i < arm {
             if bi < sbits { m2d_set(out, c + d - side_i, c + d, stream[bi]); bi += 1 }
             if bi < sbits { m2d_set(out, c + d - side_i, c + d - 1, stream[bi]); bi += 1 }
             side_i += 1
         }
         side_i = 0
-        while side_i < side - 2 {
+        while side_i < arm {
             if bi < sbits { m2d_set(out, c - d, c + d - side_i, stream[bi]); bi += 1 }
             if bi < sbits { m2d_set(out, c - d + 1, c + d - side_i, stream[bi]); bi += 1 }
             side_i += 1
@@ -709,6 +722,401 @@ fn aztec_compact_encode(text: str, out: *Matrix2D) -> bool {
         li += 1
     }
     return true
+}
+
+// ======================= PURE CZ-LANG DECODERS (1D / QR / DATA MATRIX / AZTEC) =======================
+
+fn qr_decode_m(m: *Matrix2D, out: *u8, out_cap: usize) -> isize {
+    let sz = m.size
+    if sz < 21 || sz > 41 || ((sz - 17) % 4) != 0 { return -1 }
+    let ver = ((sz - 17) / 4) - 1
+    var data_caps: [6]usize = [16, 28, 44, 64, 86, 108]
+    var ec_per_blk: [6]usize = [10, 16, 26, 18, 24, 16]
+    var nblocks: [6]usize = [1, 1, 1, 2, 2, 4]
+    var align_pos: [6]usize = [0, 18, 22, 26, 30, 34]
+    let dcap = data_caps[ver]
+    let ec_b = ec_per_blk[ver]
+    let nb = nblocks[ver]
+    let blk_sz = dcap / nb
+
+    // Extract format info around top-left finder
+    var fmt: u32 = 0
+    var i: usize = 0
+    while i < 15 {
+        var bit: u8 = 0
+        if i < 6       { bit = m2d_get(m, 8, i) }
+        else if i < 8  { bit = m2d_get(m, 8, i + 1) }
+        else if i == 8 { bit = m2d_get(m, 7, 8) }
+        else           { bit = m2d_get(m, 14 - i, 8) }
+        fmt = fmt | ((bit as u32) << (i as u32))
+        i += 1
+    }
+    let unmasked = fmt ^ 0x5412
+    let ecc_ind = (unmasked >> 13) & 3
+    if ecc_ind != 0 { return -2 } // M = 00
+    let mask = (unmasked >> 10) & 7
+
+    var bits: [2048]u8 = [0; 2048]
+    var bn: usize = 0
+    var right: i32 = (sz - 1) as i32
+    var upward = true
+    while right >= 1 {
+        if right == 6 { right = 5 }
+        var step: usize = 0
+        while step < sz {
+            var y = step
+            if upward { y = sz - 1 - step }
+            var dx: usize = 0
+            while dx < 2 {
+                let x = (right as usize) - dx
+                var is_f = (x < 9 && y < 9) || (x >= sz - 8 && y < 9) || (x < 9 && y >= sz - 8) || x == 6 || y == 6
+                if ver >= 1 {
+                    let ap = align_pos[ver]
+                    if x + 2 >= ap && x <= ap + 2 && y + 2 >= ap && y <= ap + 2 { is_f = true }
+                }
+                if !is_f && bn < 2048 {
+                    var b = m2d_get(m, x, y)
+                    if qr_mask_bit(mask, x, y) { b = (b ^ 1) as u8 }
+                    bits[bn] = b; bn += 1
+                }
+                dx += 1
+            }
+            step += 1
+        }
+        upward = !upward; right -= 2
+    }
+
+    let cwl = dcap + ec_b * nb
+    if bn < cwl * 8 { return -3 }
+    var cw: [200]u8 = [0; 200]
+    i = 0
+    while i < cwl {
+        var v: u8 = 0
+        var k: usize = 0
+        while k < 8 { v = ((v << 1) | bits[i * 8 + k]) as u8; k += 1 }
+        cw[i] = v; i += 1
+    }
+
+    // De-interleave & verify RS ECC per block
+    var data_bytes: [128]u8 = [0; 128]
+    var bi: usize = 0
+    while bi < nb {
+        var blk_d: [64]u32 = [0; 64]
+        var blk_ec: [64]u32 = [0; 64]
+        i = 0
+        while i < blk_sz { blk_d[i] = cw[i * nb + bi] as u32; data_bytes[bi * blk_sz + i] = cw[i * nb + bi]; i += 1 }
+        rs_compute_ecc(&blk_d[0], blk_sz, ec_b, 8, 0x11D, 0, &blk_ec[0])
+        i = 0
+        while i < ec_b {
+            if (cw[dcap + i * nb + bi] as u32) != blk_ec[i] { return -4 }
+            i += 1
+        }
+        bi += 1
+    }
+
+    let mode = (data_bytes[0] >> 4) & 0xF
+    if mode != 4 { return -5 }
+    let dlen = (((data_bytes[0] & 0xF) as usize) << 4) | ((data_bytes[1] >> 4) as usize)
+    if dlen + 2 > dcap || dlen > out_cap { return -6 }
+    i = 0
+    while i < dlen {
+        out[i] = (((data_bytes[1 + i] & 0xF) << 4) | (data_bytes[2 + i] >> 4)) as u8
+        i += 1
+    }
+    if dlen < out_cap { out[dlen] = 0 }
+    return dlen as isize
+}
+
+fn datamatrix_decode(m: *Matrix2D, out: *u8, out_cap: usize) -> isize {
+    let sz = m.size
+    var sizes: [8]usize = [10, 12, 14, 16, 18, 20, 22, 24]
+    var dcaps: [8]usize = [3, 5, 8, 12, 18, 22, 30, 36]
+    var ecaps: [8]usize = [5, 7, 10, 12, 14, 18, 20, 24]
+    var idx: usize = 0
+    while idx < 8 && sizes[idx] != sz { idx += 1 }
+    if idx >= 8 { return -1 }
+    let dcap = dcaps[idx]; let ecap = ecaps[idx]
+    let nr = sz - 2; let nc = sz - 2
+
+    // Verify L-finder & alternating timing borders
+    var i: usize = 0
+    while i < sz {
+        if m2d_get(m, 0, i) != 1 || m2d_get(m, i, sz - 1) != 1 { return -2 }
+        var exp: u8 = 0; if (i & 1) == 0 { exp = 1 }
+        if m2d_get(m, i, 0) != exp || m2d_get(m, sz - 1, sz - 1 - i) != exp { return -2 }
+        i += 1
+    }
+
+    var seen: [1024]u8 = [0; 1024]
+    var cw: [64]u8 = [0; 64]
+    var pos: usize = 0
+    let tot = dcap + ecap
+    var row: i32 = 4; var col: i32 = 0
+    var guard: usize = 0
+    while (row < (nr as i32) || col < (nc as i32)) && pos < tot && guard < 256 {
+        guard += 1
+        if row == (nr as i32) && col == 0 {
+            var v: u8 = 0
+            v = dm_rd_c1(m, nr, nc, &seen[0]); cw[pos] = v; pos += 1
+        }
+        if row == (nr as i32) - 2 && col == 0 && (nc % 4) != 0 && pos < tot {
+            cw[pos] = dm_rd_c2(m, nr, nc, &seen[0]); pos += 1
+        }
+        if row == (nr as i32) - 2 && col == 0 && (nc % 8) == 4 && pos < tot {
+            cw[pos] = dm_rd_c3(m, nr, nc, &seen[0]); pos += 1
+        }
+        if row == (nr as i32) + 4 && col == 2 && (nc % 8) == 0 && pos < tot {
+            cw[pos] = dm_rd_c4(m, nr, nc, &seen[0]); pos += 1
+        }
+        while row >= 0 && col < (nc as i32) {
+            if row < (nr as i32) && col >= 0 && seen[(row as usize) * nc + (col as usize)] == 0 && pos < tot {
+                cw[pos] = dm_rd_utah(m, nr, nc, row, col, &seen[0]); pos += 1
+            }
+            row -= 2; col += 2
+        }
+        row += 1; col += 3
+        while row < (nr as i32) && col >= 0 {
+            if row >= 0 && col < (nc as i32) && seen[(row as usize) * nc + (col as usize)] == 0 && pos < tot {
+                cw[pos] = dm_rd_utah(m, nr, nc, row, col, &seen[0]); pos += 1
+            }
+            row += 2; col -= 2
+        }
+        row += 3; col += 1
+    }
+    if pos != tot { return -3 }
+
+    // Verify RS ECC (GF(256), poly 0x12D, first_root=1)
+    var dv: [64]u32 = [0; 64]; var ec: [32]u32 = [0; 32]
+    i = 0; while i < dcap { dv[i] = cw[i] as u32; i += 1 }
+    rs_compute_ecc(&dv[0], dcap, ecap, 8, 0x12D, 1, &ec[0])
+    i = 0; while i < ecap { if (cw[dcap + i] as u32) != ec[i] { return -4 }; i += 1 }
+
+    var olen: usize = 0
+    i = 0
+    while i < dcap {
+        let v = cw[i]
+        if v == 129 { break }
+        if v >= 1 && v <= 128 {
+            if olen >= out_cap { return -5 }
+            out[olen] = (v - 1) as u8; olen += 1
+        } else if v >= 130 && v <= 229 {
+            if olen + 2 > out_cap { return -5 }
+            let pair = v - 130
+            out[olen] = (48 + (pair / 10)) as u8
+            out[olen + 1] = (48 + (pair % 10)) as u8
+            olen += 2
+        }
+        i += 1
+    }
+    if olen < out_cap { out[olen] = 0 }
+    return olen as isize
+}
+
+fn dm_rd_bit(m: *Matrix2D, nr: usize, nc: usize, row: i32, col: i32, seen: *u8) -> u8 {
+    var r = row; var c = col
+    let ri = nr as i32; let ci = nc as i32
+    if r < 0 { r += ri; c += 4 - ((ri + 4) % 8) }
+    if c < 0 { c += ci; r += 4 - ((ci + 4) % 8) }
+    seen[(r as usize) * nc + (c as usize)] = 1
+    return m2d_get(m, 1 + (c as usize), 1 + (r as usize))
+}
+
+fn dm_rd_utah(m: *Matrix2D, nr: usize, nc: usize, r: i32, c: i32, seen: *u8) -> u8 {
+    var v: u8 = 0
+    v = ((v << 1) | dm_rd_bit(m, nr, nc, r - 2, c - 2, seen)) as u8
+    v = ((v << 1) | dm_rd_bit(m, nr, nc, r - 2, c - 1, seen)) as u8
+    v = ((v << 1) | dm_rd_bit(m, nr, nc, r - 1, c - 2, seen)) as u8
+    v = ((v << 1) | dm_rd_bit(m, nr, nc, r - 1, c - 1, seen)) as u8
+    v = ((v << 1) | dm_rd_bit(m, nr, nc, r - 1, c, seen)) as u8
+    v = ((v << 1) | dm_rd_bit(m, nr, nc, r, c - 2, seen)) as u8
+    v = ((v << 1) | dm_rd_bit(m, nr, nc, r, c - 1, seen)) as u8
+    v = ((v << 1) | dm_rd_bit(m, nr, nc, r, c, seen)) as u8
+    return v
+}
+
+fn dm_rd_c1(m: *Matrix2D, nr: usize, nc: usize, seen: *u8) -> u8 {
+    let r = (nr - 1) as i32; let c = (nc - 1) as i32
+    var v: u8 = 0
+    v = ((v << 1) | dm_rd_bit(m, nr, nc, r, 0, seen)) as u8
+    v = ((v << 1) | dm_rd_bit(m, nr, nc, r, 1, seen)) as u8
+    v = ((v << 1) | dm_rd_bit(m, nr, nc, r, 2, seen)) as u8
+    v = ((v << 1) | dm_rd_bit(m, nr, nc, 0, c - 1, seen)) as u8
+    v = ((v << 1) | dm_rd_bit(m, nr, nc, 0, c, seen)) as u8
+    v = ((v << 1) | dm_rd_bit(m, nr, nc, 1, c, seen)) as u8
+    v = ((v << 1) | dm_rd_bit(m, nr, nc, 2, c, seen)) as u8
+    v = ((v << 1) | dm_rd_bit(m, nr, nc, 3, c, seen)) as u8
+    return v
+}
+
+fn dm_rd_c2(m: *Matrix2D, nr: usize, nc: usize, seen: *u8) -> u8 {
+    let r = (nr - 1) as i32; let c = (nc - 1) as i32
+    var v: u8 = 0
+    v = ((v << 1) | dm_rd_bit(m, nr, nc, r - 2, 0, seen)) as u8
+    v = ((v << 1) | dm_rd_bit(m, nr, nc, r - 1, 0, seen)) as u8
+    v = ((v << 1) | dm_rd_bit(m, nr, nc, r, 0, seen)) as u8
+    v = ((v << 1) | dm_rd_bit(m, nr, nc, 0, c - 3, seen)) as u8
+    v = ((v << 1) | dm_rd_bit(m, nr, nc, 0, c - 2, seen)) as u8
+    v = ((v << 1) | dm_rd_bit(m, nr, nc, 0, c - 1, seen)) as u8
+    v = ((v << 1) | dm_rd_bit(m, nr, nc, 0, c, seen)) as u8
+    v = ((v << 1) | dm_rd_bit(m, nr, nc, 1, c, seen)) as u8
+    return v
+}
+
+fn dm_rd_c3(m: *Matrix2D, nr: usize, nc: usize, seen: *u8) -> u8 {
+    let r = (nr - 1) as i32; let c = (nc - 1) as i32
+    var v: u8 = 0
+    v = ((v << 1) | dm_rd_bit(m, nr, nc, r - 2, 0, seen)) as u8
+    v = ((v << 1) | dm_rd_bit(m, nr, nc, r - 1, 0, seen)) as u8
+    v = ((v << 1) | dm_rd_bit(m, nr, nc, r, 0, seen)) as u8
+    v = ((v << 1) | dm_rd_bit(m, nr, nc, 0, c - 1, seen)) as u8
+    v = ((v << 1) | dm_rd_bit(m, nr, nc, 0, c, seen)) as u8
+    v = ((v << 1) | dm_rd_bit(m, nr, nc, 1, c, seen)) as u8
+    v = ((v << 1) | dm_rd_bit(m, nr, nc, 2, c, seen)) as u8
+    v = ((v << 1) | dm_rd_bit(m, nr, nc, 3, c, seen)) as u8
+    return v
+}
+
+fn dm_rd_c4(m: *Matrix2D, nr: usize, nc: usize, seen: *u8) -> u8 {
+    let r = (nr - 1) as i32; let c = (nc - 1) as i32
+    var v: u8 = 0
+    v = ((v << 1) | dm_rd_bit(m, nr, nc, r, 0, seen)) as u8
+    v = ((v << 1) | dm_rd_bit(m, nr, nc, r, c, seen)) as u8
+    v = ((v << 1) | dm_rd_bit(m, nr, nc, 0, c - 2, seen)) as u8
+    v = ((v << 1) | dm_rd_bit(m, nr, nc, 0, c - 1, seen)) as u8
+    v = ((v << 1) | dm_rd_bit(m, nr, nc, 0, c, seen)) as u8
+    v = ((v << 1) | dm_rd_bit(m, nr, nc, 1, c - 2, seen)) as u8
+    v = ((v << 1) | dm_rd_bit(m, nr, nc, 1, c - 1, seen)) as u8
+    v = ((v << 1) | dm_rd_bit(m, nr, nc, 1, c, seen)) as u8
+    return v
+}
+
+fn aztec_compact_decode(m: *Matrix2D, out: *u8, out_cap: usize) -> isize {
+    let sz = m.size
+    if sz != 15 && sz != 19 && sz != 23 && sz != 27 { return -1 }
+    let c = sz / 2
+    // Verify mode message RS GF(16) poly 0x13
+    var mbits: [28]u8 = [0; 28]
+    var i: usize = 0
+    while i < 7 {
+        mbits[i]      = m2d_get(m, c - 3 + i, c - 5)
+        mbits[7 + i]  = m2d_get(m, c + 5, c - 3 + i)
+        mbits[14 + i] = m2d_get(m, c + 3 - i, c + 5)
+        mbits[21 + i] = m2d_get(m, c - 5, c + 3 - i)
+        i += 1
+    }
+    var md: [2]u32 = [0; 2]; var me: [5]u32 = [0; 5]
+    i = 0
+    while i < 2 {
+        md[i] = ((mbits[i*4] as u32) << 3) | ((mbits[i*4+1] as u32) << 2) | ((mbits[i*4+2] as u32) << 1) | (mbits[i*4+3] as u32)
+        i += 1
+    }
+    rs_compute_ecc(&md[0], 2, 5, 4, 0x13, 1, &me[0])
+    i = 0
+    while i < 5 {
+        let got = ((mbits[(2+i)*4] as u32) << 3) | ((mbits[(2+i)*4+1] as u32) << 2) | ((mbits[(2+i)*4+2] as u32) << 1) | (mbits[(2+i)*4+3] as u32)
+        if got != me[i] { return -2 }
+        i += 1
+    }
+    let mode_byte = (md[0] << 4) | md[1]
+    let L = (((mode_byte >> 6) & 3) as usize) + 1
+    let dw = ((mode_byte & 0x3F) as usize) + 1
+    var wbits_t: [4]usize = [6, 6, 8, 8]
+    var tot_w_t: [4]usize = [17, 40, 51, 76]
+    let wb = wbits_t[L - 1]
+    let tw = tot_w_t[L - 1]
+    let ew = tw - dw
+    let sbits = tw * wb
+
+    var stream: [1024]u8 = [0; 1024]
+    var bi: usize = 0
+    var li: usize = 0
+    while li < L {
+        let d = 7 + li * 2
+        let arm = 2 * d - 1
+        var side_i: usize = 0
+        while side_i < arm {
+            if bi < sbits { stream[bi] = m2d_get(m, c - d + side_i, c - d); bi += 1 }
+            if bi < sbits { stream[bi] = m2d_get(m, c - d + side_i, c - d + 1); bi += 1 }
+            side_i += 1
+        }
+        side_i = 0
+        while side_i < arm {
+            if bi < sbits { stream[bi] = m2d_get(m, c + d, c - d + side_i); bi += 1 }
+            if bi < sbits { stream[bi] = m2d_get(m, c + d - 1, c - d + side_i); bi += 1 }
+            side_i += 1
+        }
+        side_i = 0
+        while side_i < arm {
+            if bi < sbits { stream[bi] = m2d_get(m, c + d - side_i, c + d); bi += 1 }
+            if bi < sbits { stream[bi] = m2d_get(m, c + d - side_i, c + d - 1); bi += 1 }
+            side_i += 1
+        }
+        side_i = 0
+        while side_i < arm {
+            if bi < sbits { stream[bi] = m2d_get(m, c - d, c + d - side_i); bi += 1 }
+            if bi < sbits { stream[bi] = m2d_get(m, c - d + 1, c + d - side_i); bi += 1 }
+            side_i += 1
+        }
+        li += 1
+    }
+
+    // Unpack words & verify data RS ECC
+    var dwords: [80]u32 = [0; 80]; var ec: [32]u32 = [0; 32]
+    i = 0
+    while i < dw {
+        var w: u32 = 0
+        var k: usize = 0
+        while k < wb { w = (w << 1) | (stream[i * wb + k] as u32); k += 1 }
+        dwords[i] = w; i += 1
+    }
+    var poly: u32 = 0x12D; if wb == 6 { poly = 0x43 }
+    rs_compute_ecc(&dwords[0], dw, ew, wb as u32, poly, 1, &ec[0])
+    i = 0
+    while i < ew {
+        var w: u32 = 0
+        var k: usize = 0
+        while k < wb { w = (w << 1) | (stream[(dw + i) * wb + k] as u32); k += 1 }
+        if w != ec[i] { return -3 }
+        i += 1
+    }
+
+    // Unstuff wb-bit words back to bitstream
+    var bits: [1024]u8 = [0; 1024]; var nb: usize = 0
+    let mask = ((1 as u32) << (wb as u32)) - 1
+    i = 0
+    while i < dw {
+        let w = dwords[i]
+        var take = wb
+        if (w >> 1) == 0 || (w >> 1) == (mask >> 1) { take = wb - 1 }
+        var k: usize = 0
+        while k < take && nb < 1024 {
+            bits[nb] = ((w >> ((wb - 1 - k) as u32)) & 1) as u8
+            nb += 1; k += 1
+        }
+        i += 1
+    }
+    // Parse BS(31) + 5b length (or 0 + 11b extended length-31) + bytes
+    if nb < 10 { return -4 }
+    var bs: u32 = 0; i = 0; while i < 5 { bs = (bs << 1) | (bits[i] as u32); i += 1 }
+    if bs != 31 { return -4 }
+    var dlen: usize = 0; i = 0; while i < 5 { dlen = (dlen << 1) | (bits[5 + i] as usize); i += 1 }
+    var hdr_bits: usize = 10
+    if dlen == 0 {
+        if nb < 21 { return -4 }
+        var ext: usize = 0; i = 0; while i < 11 { ext = (ext << 1) | (bits[10 + i] as usize); i += 1 }
+        dlen = ext + 31
+        hdr_bits = 21
+    }
+    if hdr_bits + dlen * 8 > nb || dlen > out_cap { return -5 }
+    i = 0
+    while i < dlen {
+        var ch: u8 = 0
+        var k: usize = 0
+        while k < 8 { ch = ((ch << 1) | bits[hdr_bits + i * 8 + k]) as u8; k += 1 }
+        out[i] = ch; i += 1
+    }
+    if dlen < out_cap { out[dlen] = 0 }
+    return dlen as isize
 }
 
 // ======================= EXPORTS: SVG / PBM / ESC/POS RASTER =======================

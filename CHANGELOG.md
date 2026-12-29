@@ -1,5 +1,29 @@
 # Changelog — Cz-lang
 
+## [5.0.0] - 2026-12-29
+
+Rilis **Cz-lang v5.0.0 — Audit & Perfection**: menutup seluruh temuan audit `v4.3`–`v4.6` dengan verifikasi bit-exact NIST/FIPS/ISO, decoder 1D/2D murni Cz-lang, perbaikan 2 bug spec 2D, serta ABI pointer/slice 32-bit native pada `wasm32`.
+
+### Audit & Perbaikan Bug Kritis
+- **`std/matrix2d.cz` (QR Code, ISO/IEC 18004)**: memperbaiki bug `qr_draw_format` untuk bit `i == 8` yang sebelumnya jatuh ke cabang `14 - i = 6` dan menimpa kolom timing pattern 6 (`RS_syns_zero=True` terverifikasi terhadap verifier Python independen).
+- **`std/matrix2d.cz` (Aztec Code Compact, ISO/IEC 24778)**: memperbaiki geometri layer data yang sebelumnya tumpang tindih dengan mode ring (`d = 5 + li*2 + 1` → `d = 7 + li*2`), panjang lengan non-overlap (`side - 2` → `arm = 2*d - 1`, kapasitas L1 `104 >= 102` bit), kondisi bit-stuffing (`(w >> 1) == 0` / `(mask >> 1)`), serta menambahkan panjang diperluas 11-bit Byte Shift (`len = 32..55`) sehingga **Layer 4 (`27×27`)** aktif penuh.
+- **`std/matrix2d.cz` & `std/barcode.cz` (Decoder Murni Cz-lang)**: menambah decoder terverifikasi Reed-Solomon `qr_decode_m` (V1–V6 multi-block), `datamatrix_decode` (10×10–24×24), `aztec_compact_decode` (L1–L4), `barcode_decode_code128b`, dan `barcode_decode_ean13`.
+- **Native `wasm32` 32-bit Pointer/Slice ABI & Auto-Sized Memory (`src/frontend/sema.h`, `src/frontend/sema.c`, `src/ir/ir_gen.c`, `src/backend/direct_wasm32.c`, `src/driver/build.c`)**:
+  - `sema` kini memahami `target_arch = "wasm32"` (`sizeof(ptr) == sizeof(isize) == sizeof(usize) == 4`, `sizeof(str) == sizeof([]T) == 8`, alignment 4B); `ir_gen` memakai `ty_ptr->size` untuk offset field `str.len`; `direct_wasm32` memetakan `TY_ISIZE`/`TY_USIZE` ke `i32` dan menghitung jumlah halaman linear memory secara otomatis (minimal 4 halaman + ≥ 256 KiB ruang stack/heap).
+  - [wasm_wasi.cz](examples/wasm_wasi.cz) kini memakai field `buf: ptr` native tanpa workaround `u32`.
+
+### Verifikasi Standar Independen (Bit-Exact)
+- **ML-KEM-768 (`std/pqc.cz`, FIPS 203)** cocok bit-per-bit terhadap referensi Python FIPS 203 independen (`d=0x11×32, z=0x22×32, m=0x33×32`):
+  - `EK_SHA256`: `27ee97675ef5c87eab6f25d7348c278ff46ed744eb5ffd7076edc87a00bffa3b`
+  - `DK_SHA256`: `6b2f3d247111e62631c012de65d05090011c7ff3830752cb00bea35ab5b976c2`
+  - `CT_SHA256`: `880a7378ab0824e20ea40f5dc9bb4c75e5c7ab4735facbf9c963688f279899be`
+  - `SS_HEX   `: `dea5fdd2340a17c7507d1fe5c0609bcba4190e08007d5f7f98c8fecab10bc8fa`
+- **AES-256-GCM (`std/aead.cz`, NIST SP 800-38D)**: lulus TC13 (`tag=530f8afbc74536b9a963b4f1c4cb738b`) dan TC14 (`ct=cea7403d4d606b6e074ec5d3baf39d18`, `tag=d0d1c8a799996bf0265b98b5d48ab919`).
+- **ISO/IEC 18004 / 16022 / 24778**: sindrom Reed-Solomon nol (`RS_syns_zero=True`) diverifikasi dengan skrip Python independen dan roundtrip encode→decode murni Cz-lang lulus untuk QR V1–V6 (`21×21..41×41`), Data Matrix (`10×10..24×24`), Aztec Compact (`L1..L4`, `15×15..27×27`), Code 128B, dan EAN-13 di `win-x64`, `linux-x64`, dan `linux-arm64` QEMU.
+
+### Batasan di Luar Lingkungan Lokal
+- Pengujian VM Windows 7 fisik, audit *side-channel* perangkat keras HSM FIPS 140-3, printer/scanner USB fisik, endpoint RPC mainnet publik, deployment on-chain (Stylus/CosmWasm), serta *hardware wallet* fisik berada di luar cakupan pengujian lokal.
+
 ## [4.6.0] - 2026-12-29
 
 Rilis **Cz-lang v4.6.0 — Modern Cryptography, Post-Quantum ML-KEM-768 (FIPS 203), 1D/2D Barcodes & Dot-Matrix/Label Printer Languages**: memperluas stdlib menjadi **40 modul embedded** (`2,318,900+ B`) murni Cz-lang zero-CRT.

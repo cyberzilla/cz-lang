@@ -357,3 +357,96 @@ fn barcode1d_to_svg(b: *Barcode1D, scale: usize, height: usize, sb: *StrBuf) -> 
     }
     return strbuf_push_str(sb, "\"/></svg>") > 0
 }
+
+// Pure Cz-lang Code 128 Set B decoder (scans module bitmap back to ASCII text)
+fn barcode_decode_code128b(b: *Barcode1D, out: *u8, out_cap: usize) -> isize {
+    if b.width < 35 { return -1 }
+    var pos: usize = 0
+    while pos < b.width && b.modules[pos] == 0 { pos += 1 }
+    if pos + 35 > b.width { return -2 }
+    var syms: [64]u32 = [0; 64]
+    var nsym: usize = 0
+    while pos + 11 <= b.width && nsym < 64 {
+        var pat: u32 = 0
+        var k: usize = 0
+        while k < 11 { pat = (pat << 1) | (b.modules[pos + k] as u32); k += 1 }
+        if pat == 0x18D7 || (pos + 13 <= b.width && ((pat << 2) | ((b.modules[pos + 11] as u32) << 1) | (b.modules[pos + 12] as u32)) == 0x18EB) {
+            break
+        }
+        var found: i32 = -1
+        var s: usize = 0
+        while s < 106 {
+            if c128_pattern(s) == pat { found = s as i32; break }
+            s += 1
+        }
+        if found < 0 { return -3 }
+        syms[nsym] = found as u32; nsym += 1
+        pos += 11
+    }
+    if nsym < 3 || syms[0] != 104 { return -4 }
+    var csum: u32 = 104
+    let data_n = nsym - 2
+    if data_n > out_cap { return -5 }
+    var i: usize = 0
+    while i < data_n {
+        csum += syms[1 + i] * ((i + 1) as u32)
+        out[i] = (syms[1 + i] + 32) as u8
+        i += 1
+    }
+    if (csum % 103) != syms[nsym - 1] { return -6 }
+    if data_n < out_cap { out[data_n] = 0 }
+    return data_n as isize
+}
+
+// Pure Cz-lang EAN-13 decoder (verifies guards, L/G parity first digit, and mod-10 check digit)
+fn barcode_decode_ean13(b: *Barcode1D, out13: *u8) -> bool {
+    var pos: usize = 0
+    while pos < b.width && b.modules[pos] == 0 { pos += 1 }
+    if pos + 95 > b.width { return false }
+    if b.modules[pos] != 1 || b.modules[pos + 1] != 0 || b.modules[pos + 2] != 1 { return false }
+    if b.modules[pos + 45] != 0 || b.modules[pos + 46] != 1 || b.modules[pos + 47] != 0 || b.modules[pos + 48] != 1 || b.modules[pos + 49] != 0 { return false }
+    if b.modules[pos + 92] != 1 || b.modules[pos + 93] != 0 || b.modules[pos + 94] != 1 { return false }
+    var digits: [13]u8 = [0; 13]
+    var pmask: u8 = 0
+    var i: usize = 0
+    while i < 6 {
+        var pat: u32 = 0
+        var k: usize = 0
+        while k < 7 { pat = (pat << 1) | (b.modules[pos + 3 + i * 7 + k] as u32); k += 1 }
+        var ok = false
+        var d: usize = 0
+        while d < 10 {
+            if ean_l_code(d) == pat { digits[1 + i] = d as u8; ok = true; break }
+            if ean_g_code(d) == pat { digits[1 + i] = d as u8; pmask = (pmask | ((1 as u32) << ((5 - i) as u32)) as u8) as u8; ok = true; break }
+            d += 1
+        }
+        if !ok { return false }
+        i += 1
+    }
+    var parity: [10]u8 = [0x00, 0x0B, 0x0D, 0x0E, 0x13, 0x19, 0x1C, 0x15, 0x16, 0x1A]
+    var first_ok = false
+    i = 0
+    while i < 10 {
+        if parity[i] == pmask { digits[0] = i as u8; first_ok = true; break }
+        i += 1
+    }
+    if !first_ok { return false }
+    i = 0
+    while i < 6 {
+        var pat: u32 = 0
+        var k: usize = 0
+        while k < 7 { pat = (pat << 1) | (b.modules[pos + 50 + i * 7 + k] as u32); k += 1 }
+        var ok = false
+        var d: usize = 0
+        while d < 10 {
+            if ean_r_code(d) == pat { digits[7 + i] = d as u8; ok = true; break }
+            d += 1
+        }
+        if !ok { return false }
+        i += 1
+    }
+    if ean13_check_digit(&digits[0]) != digits[12] { return false }
+    i = 0
+    while i < 13 { out13[i] = (48 + digits[i]) as u8; i += 1 }
+    return true
+}

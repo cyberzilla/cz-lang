@@ -587,7 +587,7 @@ static int32_t lower_expr(IrGenCtx *ctx, const Expr *e) {
                 uint32_t foff = 0;
                 if (st->kind == TY_STR) {
                     if (str_eq_cstr(it->name, "ptr")) { ft = ctx->sema->ty_ptr; foff = 0u; }
-                    else if (str_eq_cstr(it->name, "len")) { ft = ctx->sema->ty_usize; foff = 8u; }
+                    else if (str_eq_cstr(it->name, "len")) { ft = ctx->sema->ty_usize; foff = ctx->sema->ty_ptr->size; }
                 } else {
                     for (uint32_t f = 0; f < st->field_count; f++) {
                         if (str_eq(st->fields[f].name, it->name)) { ft = st->fields[f].type; foff = st->fields[f].offset; break; }

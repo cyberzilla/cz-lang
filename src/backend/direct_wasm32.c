@@ -50,12 +50,13 @@ static uint8_t w_valtype(const Type *t) {
     if (t->kind == TY_F64) return 0x7Cu;
     if (t->kind == TY_BOOL || t->kind == TY_I8 || t->kind == TY_U8 ||
         t->kind == TY_I16 || t->kind == TY_U16 || t->kind == TY_I32 ||
-        t->kind == TY_U32 || t->kind == TY_PTR || t->kind == TY_TYPED_PTR ||
+        t->kind == TY_U32 || t->kind == TY_ISIZE || t->kind == TY_USIZE ||
+        t->kind == TY_PTR || t->kind == TY_TYPED_PTR ||
         t->kind == TY_STR || t->kind == TY_SLICE || t->kind == TY_ARRAY ||
         t->kind == TY_STRUCT || t->kind == TY_ENUM) {
-        return 0x7Fu; /* i32 (addresses in wasm32 linear memory are i32) */
+        return 0x7Fu; /* i32 (addresses and isize/usize in wasm32 linear memory are i32) */
     }
-    return 0x7Eu; /* i64 / u64 / isize / usize */
+    return 0x7Eu; /* i64 / u64 */
 }
 
 static uint32_t w_type_size(const Type *t) {
@@ -705,8 +706,11 @@ bool direct_emit_wasm32(const IrModule *mod, DirectBin *out, DiagList *diags) {
         w_uleb(&sec_func, imp_count + fi);
     }
 
-    /* Memory section (id=5): 4 pages (256 KiB) */
-    w_uleb(&sec_mem, 1); db_u8(&sec_mem, 0x00u); w_uleb(&sec_mem, 4);
+    /* Memory section (id=5): auto-sized to cover static data + >= 256 KiB stack/heap */
+    uint32_t min_bytes = sp_init + 262144u;
+    uint32_t init_pages = (min_bytes + 65535u) / 65536u;
+    if (init_pages < 4u) init_pages = 4u;
+    w_uleb(&sec_mem, 1); db_u8(&sec_mem, 0x00u); w_uleb(&sec_mem, init_pages);
 
     /* Global section (id=6): global[0] = mutable i32 stack pointer */
     w_uleb(&sec_glob, 1); db_u8(&sec_glob, 0x7Fu); db_u8(&sec_glob, 0x01u);

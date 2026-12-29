@@ -725,6 +725,7 @@ static bool compile_internal(
         memcpy(prog.decls, all_decls.items, all_decls.count * sizeof(Decl *));
     }
 
+    sema.target_arch = tinfo.arch;
     if (!sema_analyze_with_ui(&prog, ui_doc_ptr, src_view, diags_out, &sema)) goto cleanup;
     if (!ir_generate_with_ui(&prog, &sema, ui_doc_ptr, src_view, diags_out, &ir)) goto cleanup;
     if (opts->opt_level > 0) ir_optimize(&ir);

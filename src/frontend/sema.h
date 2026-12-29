@@ -133,6 +133,7 @@ typedef struct SemaResult {
     Type *ty_null;
 
     int32_t main_sym_id; /* -1 if no fn main */
+    const char *target_arch; /* optional target arch override (e.g. "wasm32" for 4B ptr/usize) */
 } SemaResult;
 
 bool sema_analyze_with_ui(Program *program, const CziDoc *ui_doc, StrView source_text, DiagList *diags, SemaResult *out);
