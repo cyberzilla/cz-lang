@@ -967,6 +967,17 @@ static bool emit_function(
                 break;
             }
 
+            case IR_UI_GET_TEXT: {
+                size_t dst_off = offsets[ins->dst];
+                strbuf_push_fmt(out, "    mov ecx, %llu\n", (unsigned long long)ins->imm_u64);
+                strbuf_push_cstr(out, "    call cz_ui_get_text\n");
+                strbuf_push_fmt(out, "    mov %s [rbp - %zu], rax\n", d->qword_ptr, dst_off);
+                strbuf_push_fmt(out, "    mov ecx, %llu\n", (unsigned long long)ins->imm_u64);
+                strbuf_push_cstr(out, "    call cz_ui_get_text_len\n");
+                strbuf_push_fmt(out, "    mov %s [rbp - %zu], rax\n", d->qword_ptr, dst_off - 8u);
+                break;
+            }
+
             case IR_UI_SET_VALUE:
                 emit_load_slot(out, d, "rdx", fn, offsets, ra, ins->a);
                 strbuf_push_fmt(out, "    mov ecx, %llu\n", (unsigned long long)ins->imm_u64);
@@ -1187,6 +1198,8 @@ bool emit_x64_win(const IrModule *mod, const BackendOpts *opts, StrBuf *out_asm,
         if (d.is_masm) {
             strbuf_push_cstr(out_asm, "extern cz_ui_run:proc\n");
             strbuf_push_cstr(out_asm, "extern cz_ui_set_text:proc\n");
+            strbuf_push_cstr(out_asm, "extern cz_ui_get_text:proc\n");
+            strbuf_push_cstr(out_asm, "extern cz_ui_get_text_len:proc\n");
             strbuf_push_cstr(out_asm, "extern cz_ui_set_value:proc\n");
             strbuf_push_cstr(out_asm, "extern cz_ui_get_value:proc\n");
             strbuf_push_cstr(out_asm, "extern cz_ui_set_timer:proc\n");
@@ -1194,6 +1207,8 @@ bool emit_x64_win(const IrModule *mod, const BackendOpts *opts, StrBuf *out_asm,
         } else {
             strbuf_push_cstr(out_asm, "extern cz_ui_run\n");
             strbuf_push_cstr(out_asm, "extern cz_ui_set_text\n");
+            strbuf_push_cstr(out_asm, "extern cz_ui_get_text\n");
+            strbuf_push_cstr(out_asm, "extern cz_ui_get_text_len\n");
             strbuf_push_cstr(out_asm, "extern cz_ui_set_value\n");
             strbuf_push_cstr(out_asm, "extern cz_ui_get_value\n");
             strbuf_push_cstr(out_asm, "extern cz_ui_set_timer\n");

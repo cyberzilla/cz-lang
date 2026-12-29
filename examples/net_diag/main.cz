@@ -3,12 +3,14 @@ use ui "main.czi"
 use std.net
 use std.time
 use std.math
+use std.fmt
 
 state tick_count: i64 = 0
 state ping_ok: i64 = 0
 state ping_fail: i64 = 0
 state last_rtt_us: i64 = 0
 state last_csum: i64 = 0
+state last_port: i64 = 4545
 
 fn xor_checksum(buf: *u8, len: usize) -> i64 {
     var acc: u8 = 0
@@ -20,11 +22,11 @@ fn xor_checksum(buf: *u8, len: usize) -> i64 {
     return acc as i64
 }
 
-fn tcp_probe_localhost() -> bool {
+fn tcp_probe_localhost(port: u16) -> bool {
     if !net_init() { return false }
     let s = net_tcp_open()
     if s < 0 { return false }
-    if !net_tcp_connect(s, 127, 0, 0, 1, 4545) {
+    if !net_tcp_connect(s, 127, 0, 0, 1, port) {
         net_tcp_close(s)
         return false
     }
@@ -89,16 +91,18 @@ on NetDiag.lstLog.change {
 }
 
 on NetDiag.btnPing.click {
-    if tcp_probe_localhost() {
+    let raw_port = parse_i64(NetDiag.inpPort.text)
+    if raw_port > 0 && raw_port <= 65535 { last_port = raw_port } else { last_port = 4545 }
+    if tcp_probe_localhost(last_port as u16) {
         ping_ok += 1
         NetDiag.prgLoad.value = 100
-        NetDiag.lstLog.text = "TCP ECHO OK rtt={last_rtt_us}us|Checksum XOR={last_csum}|Payload: CZPING (6B)"
-        NetDiag.taHex.text = "OK 127.0.0.1:4545\nTX: 43 5A 50 49 4E 47\nRX: 43 5A 50 49 4E 47 (csum={last_csum})"
+        NetDiag.lstLog.text = "TCP ECHO OK 127.0.0.1:{last_port} rtt={last_rtt_us}us|Checksum XOR={last_csum}|Payload: CZPING (6B)"
+        NetDiag.taHex.text = "OK 127.0.0.1:{last_port}\nTX: 43 5A 50 49 4E 47\nRX: 43 5A 50 49 4E 47 (csum={last_csum})"
     } else {
         ping_fail += 1
         NetDiag.prgLoad.value = 15
-        NetDiag.lstLog.text = "OFFLINE 127.0.0.1:4545|Jalankan examples/net_diag/echo_srv.cz|Checksum lokal: 67"
-        NetDiag.taHex.text = "OFFLINE: tidak ada listener di 127.0.0.1:4545\nTX: 43 5A 50 49 4E 47 (CZPING)"
+        NetDiag.lstLog.text = "OFFLINE 127.0.0.1:{last_port}|Jalankan examples/net_diag/echo_srv.cz|Checksum lokal: 67"
+        NetDiag.taHex.text = "OFFLINE: tidak ada listener di 127.0.0.1:{last_port}\nTX: 43 5A 50 49 4E 47 (CZPING)"
     }
     refresh_status()
 }

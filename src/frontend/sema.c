@@ -1294,18 +1294,24 @@ static Type *check_expr(SemaCtx *ctx, Expr *e, Type *expected) {
                     break;
                 }
             }
-            /* Check Window.widget_id.value (runtime integer read) */
+            /* Check Window.widget_id.value / Window.widget_id.text (runtime read) */
             if (ctx->ui_doc && e->as.field.object && e->as.field.object->kind == EXPR_FIELD &&
                 e->as.field.object->as.field.object &&
                 e->as.field.object->as.field.object->kind == EXPR_IDENT &&
-                str_eq_cstr(e->as.field.field, "value")) {
+                (str_eq_cstr(e->as.field.field, "value") || str_eq_cstr(e->as.field.field, "text"))) {
                 StrView win_name = e->as.field.object->as.field.object->as.ident.name;
                 StrView wid_name = e->as.field.object->as.field.field;
                 const CziNode *wn = czi_find_widget(ctx->ui_doc, win_name, wid_name);
                 if (wn) {
-                    e->as.field.is_ui_value = true;
-                    e->as.field.ui_widget_id = wn->widget_id;
-                    t = ctx->res->ty_i64;
+                    if (str_eq_cstr(e->as.field.field, "text")) {
+                        e->as.field.is_ui_text = true;
+                        e->as.field.ui_widget_id = wn->widget_id;
+                        t = ctx->res->ty_str;
+                    } else {
+                        e->as.field.is_ui_value = true;
+                        e->as.field.ui_widget_id = wn->widget_id;
+                        t = ctx->res->ty_i64;
+                    }
                     break;
                 }
             }

@@ -159,6 +159,18 @@ void cz_ui_set_text(int32_t widget_id, const char *utf8_ptr, uint64_t utf8_len) 
     cz_copy_text(g_texts[idx], utf8_ptr, (size_t)utf8_len);
 }
 
+const char *cz_ui_get_text(int32_t widget_id) {
+    int32_t idx = find_node_by_widget_id(widget_id);
+    if (idx < 0) return "";
+    return g_texts[idx];
+}
+
+uint64_t cz_ui_get_text_len(int32_t widget_id) {
+    int32_t idx = find_node_by_widget_id(widget_id);
+    if (idx < 0) return 0;
+    return (uint64_t)cz_cstr_len(g_texts[idx]);
+}
+
 void cz_ui_set_value(int32_t widget_id, int64_t val) {
     int32_t idx = find_node_by_widget_id(widget_id);
     if (idx < 0) return;

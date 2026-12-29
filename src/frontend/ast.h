@@ -144,7 +144,8 @@ struct Expr {
             uint32_t field_offset; /* populated by sema for TY_STRUCT */
             bool is_enum_unit;     /* populated by sema for Enum.UnitVariant */
             bool is_ui_value;      /* populated by sema for Window.id.value */
-            int32_t ui_widget_id;  /* valid when is_ui_value == true */
+            bool is_ui_text;       /* populated by sema for Window.id.text */
+            int32_t ui_widget_id;  /* valid when is_ui_value or is_ui_text */
         } field;
 
         struct {

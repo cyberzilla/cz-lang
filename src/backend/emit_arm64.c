@@ -743,6 +743,16 @@ static bool emit_arm64_function(StrBuf *out, const IrModule *mod, uint32_t fn_id
                 strbuf_push_cstr(out, "    bl cz_ui_set_text\n");
                 break;
             }
+            case IR_UI_GET_TEXT: {
+                size_t dst_off = offsets[ins->dst];
+                emit_mov_imm64(out, "x0", ins->imm_u64);
+                strbuf_push_cstr(out, "    bl cz_ui_get_text\n");
+                emit_store_slot(out, "x0", "w0", NULL, dst_off);
+                emit_mov_imm64(out, "x0", ins->imm_u64);
+                strbuf_push_cstr(out, "    bl cz_ui_get_text_len\n");
+                emit_store_slot(out, "x0", "w0", NULL, dst_off - 8u);
+                break;
+            }
             case IR_UI_SET_VALUE:
                 emit_mov_imm64(out, "x0", ins->imm_u64);
                 emit_load_slot_ra(out, &ra, offsets, ins->a, NULL, "x1", "w1");
@@ -913,7 +923,7 @@ bool emit_arm64(const IrModule *mod, const BackendOpts *opts, StrBuf *out_asm, D
         strbuf_push_fmt(out_asm, ".extern %.*s\n", (int)ex->sym_name.len, ex->sym_name.data);
     }
     if (mod->ui_doc != NULL) {
-        strbuf_push_cstr(out_asm, ".extern cz_ui_run\n.extern cz_ui_set_text\n.extern cz_ui_set_value\n.extern cz_ui_get_value\n.extern cz_ui_set_timer\n.extern cz_ui_mark_dirty\n");
+        strbuf_push_cstr(out_asm, ".extern cz_ui_run\n.extern cz_ui_set_text\n.extern cz_ui_get_text\n.extern cz_ui_get_text_len\n.extern cz_ui_set_value\n.extern cz_ui_get_value\n.extern cz_ui_set_timer\n.extern cz_ui_mark_dirty\n");
     }
     strbuf_push_char(out_asm, '\n');
 

@@ -1,0 +1,97 @@
+// std/json.cz — Reader JSON flat zero-allocation (cari field string/i64/bool di payload JSON)
+
+fn json_byte(s: str, idx: usize) -> u8 {
+    return *(((s.ptr as usize) + idx) as *u8)
+}
+
+fn json_is_ws(c: u8) -> bool {
+    return c == 32 || c == 9 || c == 10 || c == 13
+}
+
+fn json_find_key_val_pos(doc: str, key: str) -> isize {
+    var i: usize = 0
+    while i + key.len + 2 < doc.len {
+        if json_byte(doc, i) == 34 {
+            let kstart = i + 1
+            var matched = true
+            var k: usize = 0
+            while k < key.len {
+                if kstart + k >= doc.len || json_byte(doc, kstart + k) != json_byte(key, k) {
+                    matched = false
+                    break
+                }
+                k += 1
+            }
+            if matched && kstart + key.len < doc.len && json_byte(doc, kstart + key.len) == 34 {
+                var p = kstart + key.len + 1
+                while p < doc.len && json_is_ws(json_byte(doc, p)) { p += 1 }
+                if p < doc.len && json_byte(doc, p) == 58 {
+                    p += 1
+                    while p < doc.len && json_is_ws(json_byte(doc, p)) { p += 1 }
+                    return p as isize
+                }
+            }
+        }
+        i += 1
+    }
+    return -1
+}
+
+fn json_get_i64(doc: str, key: str, fallback: i64) -> i64 {
+    let vp = json_find_key_val_pos(doc, key)
+    if vp < 0 { return fallback }
+    var i = vp as usize
+    var neg = false
+    if i < doc.len && json_byte(doc, i) == 45 { neg = true; i += 1 }
+    var acc: i64 = 0
+    var seen = false
+    while i < doc.len {
+        let c = json_byte(doc, i)
+        if c < 48 || c > 57 { break }
+        acc = acc * 10 + ((c - 48) as i64)
+        seen = true
+        i += 1
+    }
+    if !seen { return fallback }
+    if neg { return -acc }
+    return acc
+}
+
+fn json_get_bool(doc: str, key: str, fallback: bool) -> bool {
+    let vp = json_find_key_val_pos(doc, key)
+    if vp < 0 { return fallback }
+    let i = vp as usize
+    if i + 4 <= doc.len && json_byte(doc, i) == 116 && json_byte(doc, i + 1) == 114 &&
+       json_byte(doc, i + 2) == 117 && json_byte(doc, i + 3) == 101 {
+        return true
+    }
+    if i + 5 <= doc.len && json_byte(doc, i) == 102 && json_byte(doc, i + 1) == 97 &&
+       json_byte(doc, i + 2) == 108 && json_byte(doc, i + 3) == 115 && json_byte(doc, i + 4) == 101 {
+        return false
+    }
+    return fallback
+}
+
+fn json_copy_str(doc: str, key: str, dst: *u8, cap: usize) -> isize {
+    let vp = json_find_key_val_pos(doc, key)
+    if vp < 0 { return -1 }
+    var i = vp as usize
+    if i >= doc.len || json_byte(doc, i) != 34 { return -1 }
+    i += 1
+    var n: usize = 0
+    while i < doc.len && json_byte(doc, i) != 34 && n < cap {
+        var c = json_byte(doc, i)
+        if c == 92 && i + 1 < doc.len {
+            i += 1
+            let e = json_byte(doc, i)
+            if e == 110 { c = 10 }
+            else if e == 114 { c = 13 }
+            else if e == 116 { c = 9 }
+            else { c = e }
+        }
+        dst[n] = c
+        n += 1
+        i += 1
+    }
+    return n as isize
+}

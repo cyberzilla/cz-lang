@@ -144,6 +144,7 @@ typedef enum FixKind {
     FIX_CALL_FMT_INT,
     FIX_CALL_FMT_FINISH,
     FIX_CALL_UI_SET_TEXT,
+    FIX_CALL_UI_GET_TEXT,
     FIX_CALL_UI_SET_VALUE,
     FIX_CALL_UI_GET_VALUE,
     FIX_CALL_UI_MARK_DIRTY,
@@ -1378,6 +1379,14 @@ static bool emit_direct_code(
                     fix_push(fixes, FIX_CALL_UI_SET_TEXT, code->len, code->len + 4u, fi, 0);
                     db_u32(code, 0);
                     break;
+                case IR_UI_GET_TEXT:
+                    db_u8(code, 0xB9); db_u32(code, (uint32_t)ins->imm_u64); /* mov ecx, widget_id */
+                    db_u8(code, 0xE8);
+                    fix_push(fixes, FIX_CALL_UI_GET_TEXT, code->len, code->len + 4u, fi, 0);
+                    db_u32(code, 0); /* returns rax=ptr, rdx=len */
+                    db_bytes(code, "\x48\x89\x85", 3); db_u32(code, (uint32_t)(-(int32_t)offs[ins->dst]));
+                    db_bytes(code, "\x48\x89\x95", 3); db_u32(code, (uint32_t)(-(int32_t)(offs[ins->dst] - 8u)));
+                    break;
                 case IR_UI_SET_VALUE:
                     em_load_rax_rbp(code, fn->slots[ins->a].type, offs[ins->a]);
                     db_bytes(code, "\x48\x89\xC2", 3); /* mov rdx, rax */
@@ -1663,6 +1672,7 @@ static bool build_direct_ui_layout(const IrModule *mod, DirectUiLayout *ul) {
 
 typedef struct UiStubOffs {
     size_t set_text_off;
+    size_t get_text_off;
     size_t set_value_off;
     size_t get_value_off;
     size_t mark_dirty_off;
@@ -1707,6 +1717,34 @@ static void emit_direct_ui_stubs(DirectBin *c, FixList *fixes, const DirectUiLay
     db_bytes(c, "\x41\xC6\x04\x02\x00", 5); /* mov byte [r10+rax], 0 */
     db_patch_here(c, st_done);
     db_u8(c, 0xC3);
+
+    /* cz_ui_get_text(ecx=wid) -> rax=ptr, rdx=len */
+    out->get_text_off = c->len;
+    db_bytes(c, "\x4C\x8D\x0D", 3); fix_push(fixes, FIX_LEA_UI_NODES, c->len, c->len + 4u, 0, 0); db_u32(c, 0);
+    db_bytes(c, "\x4C\x8D\x15", 3); fix_push(fixes, FIX_LEA_UI_TEXTS, c->len, c->len + 4u, 0, 0); db_u32(c, 0);
+    db_bytes(c, "\x31\xC0", 2);
+    size_t gt_l = c->len;
+    db_u8(c, 0x3D); db_u32(c, ul->count);
+    size_t gt_miss = db_jcc_rel32(c, 0x83);
+    db_bytes(c, "\x41\x39\x49\x04", 4);
+    size_t gt_hit = db_jcc_rel32(c, 0x84);
+    db_bytes(c, "\x49\x83\xC1\x20", 4);
+    db_bytes(c, "\x49\x81\xC2\x00\x01\x00\x00", 7);
+    db_bytes(c, "\xFF\xC0", 2);
+    db_jmp_to(c, gt_l);
+    db_patch_here(c, gt_hit);
+    db_bytes(c, "\x4C\x89\xD0\x31\xD2", 5);
+    size_t gt_ll = c->len;
+    db_bytes(c, "\x80\x3C\x10\x00", 4);
+    size_t gt_le = db_jcc_rel32(c, 0x84);
+    db_bytes(c, "\x48\xFF\xC2\x48\x81\xFA\xFF\x00\x00\x00", 10);
+    size_t gt_lc = db_jcc_rel32(c, 0x83);
+    db_jmp_to(c, gt_ll);
+    db_patch_here(c, gt_le); db_patch_here(c, gt_lc);
+    db_u8(c, 0xC3);
+    db_patch_here(c, gt_miss);
+    db_bytes(c, "\x4C\x8D\x05", 3); fix_push(fixes, FIX_LEA_RT_FALSE, c->len, c->len + 4u, 0, 0); db_u32(c, 0);
+    db_bytes(c, "\x31\xD2\xC3", 3);
 
     /* cz_ui_set_value(ecx=wid, rdx=val) */
     out->set_value_off = c->len;
@@ -1833,13 +1871,27 @@ static void emit_direct_ui_stubs(DirectBin *c, FixList *fixes, const DirectUiLay
     db_call_iat_fix(c, fixes, SIAT_FILL_RECT);
     db_bytes(c, "\x48\x8B\x8D", 3); db_u32(c, (uint32_t)-144);
     db_call_iat_fix(c, fixes, SIAT_DELETE_OBJECT);
-    /* Active indicator for TAB (10: 2px bottom accent bar on active segment) & LIST (11: 20px left bar on active row) */
+    /* Active indicator for TAB (10: 3px bottom bar) & LIST (11: 4x18px left bar) with dynamic seg count */
     db_bytes(c, "\x41\x83\x3E\x0A", 4);
     size_t pe_not_tab = db_jcc_rel32(c, 0x85);
-    db_bytes(c, "\x41\x8B\x46\x10\x31\xD2\xB9\x03\x00\x00\x00\xF7\xF1\x89\xC2", 15); /* edx=seg=w/3 */
-    db_bytes(c, "\x41\x8B\x4E\x1C\x83\xE1\x03\x0F\xAF\xCA\x41\x03\x4E\x08", 14); /* ecx=x+sel*seg */
-    db_bytes(c, "\x89\x8D", 2); db_u32(c, (uint32_t)-160);
-    db_bytes(c, "\x01\xD1\x89\x8D", 4); db_u32(c, (uint32_t)-152);
+    /* Count '|' or '\n' in text (r15) -> ecx = segs (>= 1) */
+    db_bytes(c, "\x31\xC0\xB9\x01\x00\x00\x00", 7);
+    size_t pt_cnt = c->len;
+    db_bytes(c, "\x41\x0F\xB6\x14\x07\x84\xD2", 7);
+    size_t pt_ce = db_jcc_rel32(c, 0x84);
+    db_bytes(c, "\x80\xFA\x7C", 3); size_t pt_p1 = db_jcc_rel32(c, 0x84);
+    db_bytes(c, "\x80\xFA\x0A", 3); size_t pt_p2 = db_jcc_rel32(c, 0x85);
+    db_patch_here(c, pt_p1); db_bytes(c, "\xFF\xC1", 2);
+    db_patch_here(c, pt_p2); db_bytes(c, "\xFF\xC0\x3D\xFF\x00\x00\x00", 7);
+    db_bytes(c, "\x0F\x82", 2);
+    db_u32(c, (uint32_t)((int32_t)pt_cnt - (int32_t)(c->len + 4u)));
+    db_patch_here(c, pt_ce);
+    db_bytes(c, "\x41\x8B\x46\x10\x31\xD2\xF7\xF1\x89\xC2", 10); /* edx=seg=w/segs */
+    db_bytes(c, "\x41\x8B\x46\x1C\x85\xC0", 6); size_t pt_g0 = db_jcc_rel32(c, 0x89); db_bytes(c, "\x31\xC0", 2);
+    db_patch_here(c, pt_g0); db_bytes(c, "\x39\xC8", 2); size_t pt_lt = db_jcc_rel32(c, 0x8C); db_bytes(c, "\x8D\x41\xFF", 3);
+    db_patch_here(c, pt_lt); db_bytes(c, "\x0F\xAF\xC2\x41\x03\x46\x08", 7); /* eax=x+sel*seg */
+    db_bytes(c, "\x89\x85", 2); db_u32(c, (uint32_t)-160);
+    db_bytes(c, "\x01\xD0\x89\x85", 4); db_u32(c, (uint32_t)-152);
     db_bytes(c, "\x41\x8B\x46\x0C\x41\x03\x46\x14\x89\x85", 10); db_u32(c, (uint32_t)-148);
     db_bytes(c, "\x83\xE8\x03\x89\x85", 5); db_u32(c, (uint32_t)-156);
     db_u8(c, 0xB9); db_u32(c, acc_col);
@@ -1855,7 +1907,13 @@ static void emit_direct_ui_stubs(DirectBin *c, FixList *fixes, const DirectUiLay
     size_t pe_not_lst = db_jcc_rel32(c, 0x85);
     db_bytes(c, "\x41\x8B\x46\x08\x89\x85", 6); db_u32(c, (uint32_t)-160);
     db_bytes(c, "\x83\xC0\x04\x89\x85", 5); db_u32(c, (uint32_t)-152);
-    db_bytes(c, "\x41\x8B\x46\x1C\x83\xE0\x03\x6B\xC0\x14\x41\x03\x46\x0C\x83\xC0\x02", 17);
+    /* Clamp sel to [0, (h-4)/20 - 1] */
+    db_bytes(c, "\x41\x8B\x46\x1C\x85\xC0", 6); size_t pl_g0 = db_jcc_rel32(c, 0x89); db_bytes(c, "\x31\xC0", 2);
+    db_patch_here(c, pl_g0);
+    db_bytes(c, "\x6B\xC0\x14\x41\x8B\x4E\x14\x83\xE9\x14\x39\xC8", 12);
+    size_t pl_ok = db_jcc_rel32(c, 0x8E); db_bytes(c, "\x89\xC8", 2);
+    db_patch_here(c, pl_ok);
+    db_bytes(c, "\x41\x03\x46\x0C\x83\xC0\x02", 7);
     db_bytes(c, "\x89\x85", 2); db_u32(c, (uint32_t)-156);
     db_bytes(c, "\x83\xC0\x12\x89\x85", 5); db_u32(c, (uint32_t)-148);
     db_u8(c, 0xB9); db_u32(c, acc_col);
@@ -2349,6 +2407,7 @@ bool direct_emit_pe64(const IrModule *mod, uint32_t opt_level, uint32_t subsyste
             case FIX_CALL_FMT_INT:    target_rva = (int64_t)(text_rva + fmt_offs.int_off); break;
             case FIX_CALL_FMT_FINISH: target_rva = (int64_t)(text_rva + fmt_offs.fin_off); break;
             case FIX_CALL_UI_SET_TEXT:   target_rva = (int64_t)(text_rva + ui_offs.set_text_off); break;
+            case FIX_CALL_UI_GET_TEXT:   target_rva = (int64_t)(text_rva + ui_offs.get_text_off); break;
             case FIX_CALL_UI_SET_VALUE:  target_rva = (int64_t)(text_rva + ui_offs.set_value_off); break;
             case FIX_CALL_UI_GET_VALUE:  target_rva = (int64_t)(text_rva + ui_offs.get_value_off); break;
             case FIX_CALL_UI_MARK_DIRTY: target_rva = (int64_t)(text_rva + ui_offs.mark_dirty_off); break;
@@ -2602,6 +2661,34 @@ static void emit_direct_lx_ui_stubs(
     db_patch_here(c, st_done);
     db_u8(c, 0xC3);
 
+    /* cz_ui_get_text(ecx=wid) -> rax=ptr, rdx=len */
+    out->get_text_off = c->len;
+    db_bytes(c, "\x4C\x8D\x0D", 3); fix_push(fixes, FIX_LEA_UI_NODES, c->len, c->len + 4u, 0, 0); db_u32(c, 0);
+    db_bytes(c, "\x4C\x8D\x15", 3); fix_push(fixes, FIX_LEA_UI_TEXTS, c->len, c->len + 4u, 0, 0); db_u32(c, 0);
+    db_bytes(c, "\x31\xC0", 2);
+    size_t lgt_l = c->len;
+    db_u8(c, 0x3D); db_u32(c, ul->count);
+    size_t lgt_miss = db_jcc_rel32(c, 0x83);
+    db_bytes(c, "\x41\x39\x49\x04", 4);
+    size_t lgt_hit = db_jcc_rel32(c, 0x84);
+    db_bytes(c, "\x49\x83\xC1\x20", 4);
+    db_bytes(c, "\x49\x81\xC2\x00\x01\x00\x00", 7);
+    db_bytes(c, "\xFF\xC0", 2);
+    db_jmp_to(c, lgt_l);
+    db_patch_here(c, lgt_hit);
+    db_bytes(c, "\x4C\x89\xD0\x31\xD2", 5);
+    size_t lgt_ll = c->len;
+    db_bytes(c, "\x80\x3C\x10\x00", 4);
+    size_t lgt_le = db_jcc_rel32(c, 0x84);
+    db_bytes(c, "\x48\xFF\xC2\x48\x81\xFA\xFF\x00\x00\x00", 10);
+    size_t lgt_lc = db_jcc_rel32(c, 0x83);
+    db_jmp_to(c, lgt_ll);
+    db_patch_here(c, lgt_le); db_patch_here(c, lgt_lc);
+    db_u8(c, 0xC3);
+    db_patch_here(c, lgt_miss);
+    db_bytes(c, "\x4C\x8D\x05", 3); fix_push(fixes, FIX_LEA_RT_FALSE, c->len, c->len + 4u, 0, 0); db_u32(c, 0);
+    db_bytes(c, "\x31\xD2\xC3", 3);
+
     /* cz_ui_set_value(ecx=wid, rdx=val) */
     out->set_value_off = c->len;
     db_bytes(c, "\x4C\x8D\x0D", 3); fix_push(fixes, FIX_LEA_UI_NODES, c->len, c->len + 4u, 0, 0); db_u32(c, 0);
@@ -2703,11 +2790,24 @@ static void emit_direct_lx_ui_stubs(
     db_bytes(c, "\x41\xB8", 2); db_u32(c, brd_rgb);
     db_bytes(c, "\x41\xB9\x43\x00\x00\x00", 6); /* PolyRectangle */
     db_call_to(c, box_off);
-    /* Active indicator for TAB (10) & LIST (11) in Linux x64 direct X11 */
+    /* Active indicator for TAB (10) & LIST (11) in Linux x64 direct X11 (dynamic seg count from r13) */
     db_bytes(c, "\x41\x83\x3C\x24\x0A", 5);
     size_t lx_not_tab = db_jcc_rel32(c, 0x85);
-    db_bytes(c, "\x41\x8B\x44\x24\x10\x31\xD2\xB9\x03\x00\x00\x00\xF7\xF1\x89\xC2", 16);
-    db_bytes(c, "\x41\x8B\x7C\x24\x1C\x83\xE7\x03\x0F\xAF\xFA\x41\x03\x7C\x24\x08", 16);
+    db_bytes(c, "\x31\xC0\xB9\x01\x00\x00\x00", 7);
+    size_t lt_cnt = c->len;
+    db_bytes(c, "\x41\x0F\xB6\x74\x05\x00\x40\x84\xF6", 9);
+    size_t lt_ce = db_jcc_rel32(c, 0x84);
+    db_bytes(c, "\x40\x80\xFE\x7C", 4); size_t lt_p1 = db_jcc_rel32(c, 0x84);
+    db_bytes(c, "\x40\x80\xFE\x0A", 4); size_t lt_p2 = db_jcc_rel32(c, 0x85);
+    db_patch_here(c, lt_p1); db_bytes(c, "\xFF\xC1", 2);
+    db_patch_here(c, lt_p2); db_bytes(c, "\xFF\xC0\x3D\xFF\x00\x00\x00", 7);
+    db_bytes(c, "\x0F\x82", 2);
+    db_u32(c, (uint32_t)((int32_t)lt_cnt - (int32_t)(c->len + 4u)));
+    db_patch_here(c, lt_ce);
+    db_bytes(c, "\x41\x8B\x44\x24\x10\x31\xD2\xF7\xF1\x89\xC2", 11); /* edx=seg=w/segs */
+    db_bytes(c, "\x41\x8B\x44\x24\x1C\x85\xC0", 7); size_t lt_g0 = db_jcc_rel32(c, 0x89); db_bytes(c, "\x31\xC0", 2);
+    db_patch_here(c, lt_g0); db_bytes(c, "\x39\xC8", 2); size_t lt_lt = db_jcc_rel32(c, 0x8C); db_bytes(c, "\x8D\x41\xFF", 3);
+    db_patch_here(c, lt_lt); db_bytes(c, "\x0F\xAF\xC2\x41\x03\x44\x24\x08\x89\xC7", 10);
     db_bytes(c, "\x41\x8B\x74\x24\x0C\x41\x03\x74\x24\x14\x83\xEE\x03\xB9\x03\x00\x00\x00", 18);
     db_bytes(c, "\x41\xB8", 2); db_u32(c, acc_rgb);
     db_bytes(c, "\x41\xB9\x46\x00\x00\x00", 6);
@@ -2715,7 +2815,12 @@ static void emit_direct_lx_ui_stubs(
     db_patch_here(c, lx_not_tab);
     db_bytes(c, "\x41\x83\x3C\x24\x0B", 5);
     size_t lx_not_lst = db_jcc_rel32(c, 0x85);
-    db_bytes(c, "\x41\x8B\x7C\x24\x08\x41\x8B\x74\x24\x1C\x83\xE6\x03\x6B\xF6\x14\x41\x03\x74\x24\x0C\x83\xC6\x02", 24);
+    db_bytes(c, "\x41\x8B\x44\x24\x1C\x85\xC0", 7); size_t ll_g0 = db_jcc_rel32(c, 0x89); db_bytes(c, "\x31\xC0", 2);
+    db_patch_here(c, ll_g0);
+    db_bytes(c, "\x6B\xC0\x14\x41\x8B\x4C\x24\x14\x83\xE9\x14\x39\xC8", 13);
+    size_t ll_ok = db_jcc_rel32(c, 0x8E); db_bytes(c, "\x89\xC8", 2);
+    db_patch_here(c, ll_ok);
+    db_bytes(c, "\x41\x8B\x7C\x24\x08\x41\x03\x44\x24\x0C\x83\xC0\x02\x89\xC6", 15);
     db_bytes(c, "\xBA\x04\x00\x00\x00\xB9\x12\x00\x00\x00", 10);
     db_bytes(c, "\x41\xB8", 2); db_u32(c, acc_rgb);
     db_bytes(c, "\x41\xB9\x46\x00\x00\x00", 6);
@@ -2901,14 +3006,6 @@ static void emit_direct_lx_ui_stubs(
         db_u8(c, 0xE8);
         fix_push(fixes, FIX_CALL_FN, c->len, c->len + 4u, 0, (uint32_t)ul->load_fn_idx);
         db_u32(c, 0);
-    }
-    if (ul->timer_fn_idx >= 0) {
-        db_bytes(c, "\x48\x8D\x05", 3); fix_push(fixes, FIX_LEA_UI_HWND, c->len, c->len + 4u, 0, 0); db_u32(c, 0);
-        db_bytes(c, "\x48\x8B\x08", 3); /* rcx = hwnd */
-        db_u8(c, 0xBA); db_u32(c, 42u); /* rdx = 42 */
-        db_bytes(c, "\x41\xB8", 2); db_u32(c, (uint32_t)ul->tick_ms); /* r8d = tick_ms */
-        db_bytes(c, "\x45\x31\xC9", 3); /* r9 = NULL */
-        db_call_iat_fix(c, fixes, SIAT_SET_TIMER);
     }
     /* MapWindow(8B) */
     db_bytes(c, "\x4C\x8D\x15", 3); fix_push(fixes, FIX_LEA_LX_STATE, c->len, c->len + 4u, 0, 0); db_u32(c, 0);
@@ -3362,6 +3459,7 @@ bool direct_emit_elf64_x64(const IrModule *mod, uint32_t opt_level, DirectBin *o
         else if (fx->kind == FIX_CALL_FMT_INT)    target_va = (int64_t)(text_va + fmt_offs.int_off);
         else if (fx->kind == FIX_CALL_FMT_FINISH) target_va = (int64_t)(text_va + fmt_offs.fin_off);
         else if (fx->kind == FIX_CALL_UI_SET_TEXT)   target_va = (int64_t)(text_va + ui_offs.set_text_off);
+        else if (fx->kind == FIX_CALL_UI_GET_TEXT)   target_va = (int64_t)(text_va + ui_offs.get_text_off);
         else if (fx->kind == FIX_CALL_UI_SET_VALUE)  target_va = (int64_t)(text_va + ui_offs.set_value_off);
         else if (fx->kind == FIX_CALL_UI_GET_VALUE)  target_va = (int64_t)(text_va + ui_offs.get_value_off);
         else if (fx->kind == FIX_CALL_UI_MARK_DIRTY) target_va = (int64_t)(text_va + ui_offs.mark_dirty_off);
@@ -3963,6 +4061,34 @@ static void a64_emit_lx_ui_stubs(
     a64_patch_cb(c, stdone, c->len);
     a64_i(c, 0xD65F03C0u);
 
+    /* cz_ui_get_text(x0=wid) -> x0=ptr, x1=len */
+    out->get_text_off = c->len;
+    a64_adr_sym(c, fl, 9, A64S_UI_NODES);
+    a64_adr_sym(c, fl, 10, A64S_UI_TEXTS);
+    a64_movz(c, 11, 0, 0);
+    size_t agtl = c->len;
+    a64_movz(c, 12, (uint16_t)ul->count, 0);
+    a64_i(c, 0xEB0C017Fu);
+    size_t agtm = a64_bcond_ph(c, 2u);
+    a64_i(c, 0xB940052Du);
+    a64_i(c, 0x6B0001BFu);
+    size_t agth = a64_bcond_ph(c, 0u);
+    a64_add_imm(c, 9, 9, 32); a64_add_imm(c, 10, 10, 256); a64_add_imm(c, 11, 11, 1);
+    a64_b_to(c, agtl);
+    a64_patch_cb(c, agth, c->len);
+    a64_mov_reg(c, 0, 10); a64_movz(c, 1, 0, 0);
+    size_t agtll = c->len;
+    a64_i(c, 0x3861680Du);
+    size_t agtle = a64_cbz_ph(c, 13);
+    a64_add_imm(c, 1, 1, 1); a64_i(c, 0xF103FC3Fu);
+    size_t agtlc = a64_bcond_ph(c, 2u);
+    a64_b_to(c, agtll);
+    a64_patch_cb(c, agtle, c->len); a64_patch_cb(c, agtlc, c->len);
+    a64_i(c, 0xD65F03C0u);
+    a64_patch_cb(c, agtm, c->len);
+    a64_adr_sym(c, fl, 0, A64S_RT_FALSE); a64_movz(c, 1, 0, 0);
+    a64_i(c, 0xD65F03C0u);
+
     /* cz_ui_set_value(x0=wid, x1=val) */
     out->set_value_off = c->len;
     a64_adr_sym(c, fl, 9, A64S_UI_NODES);
@@ -4054,11 +4180,25 @@ static void a64_emit_lx_ui_stubs(
     a64_sub_imm(c, 2, 2, 1); a64_sub_imm(c, 3, 3, 1);
     a64_mov_imm64(c, 4, brd_rgb); a64_movz(c, 5, 67, 0);
     a64_bl_to(c, box_off);
-    /* Active indicator for TAB (10) & LIST (11) in Linux ARM64 direct X11 */
+    /* Active indicator for TAB (10) & LIST (11) in Linux ARM64 direct X11 (dynamic seg count from x20) */
     a64_i(c, 0xB9400269u); a64_i(c, 0x7100293Fu);
     size_t a_ntab = a64_bcond_ph(c, 1u);
-    a64_i(c, 0xB9401269u); a64_movz(c, 10, 3, 0); a64_i(c, 0x9ACA0922u); /* x2 = w/3 */
-    a64_i(c, 0xB9401E6Bu); a64_i(c, 0x9240056Bu); /* x11 = flags & 3 */
+    a64_movz(c, 9, 0, 0); a64_movz(c, 10, 1, 0);
+    size_t at_cl = c->len;
+    a64_i(c, 0x38696A8Bu); size_t at_ce = a64_cbz_ph(c, 11);
+    a64_i(c, 0x7101F17Fu); size_t at_p1 = a64_bcond_ph(c, 0u);
+    a64_i(c, 0x7100297Fu); size_t at_p2 = a64_bcond_ph(c, 1u);
+    a64_patch_cb(c, at_p1, c->len); a64_add_imm(c, 10, 10, 1);
+    a64_patch_cb(c, at_p2, c->len); a64_add_imm(c, 9, 9, 1);
+    a64_i(c, 0xF103FD3Fu); size_t at_cc = a64_bcond_ph(c, 3u); /* b.lo */
+    a64_patch_cb(c, at_cc, at_cl);
+    a64_patch_cb(c, at_ce, c->len);
+    a64_i(c, 0xB9401269u); a64_i(c, 0x9ACA0922u); /* x2 = w / segs */
+    a64_i(c, 0xB9801E6Bu); a64_i(c, 0xF100017Fu); size_t at_g0 = a64_bcond_ph(c, 10u);
+    a64_movz(c, 11, 0, 0);
+    a64_patch_cb(c, at_g0, c->len); a64_i(c, 0xEB0A017Fu); size_t at_lt = a64_bcond_ph(c, 11u);
+    a64_sub_imm(c, 11, 10, 1);
+    a64_patch_cb(c, at_lt, c->len);
     a64_i(c, 0x9B027D6Cu); a64_i(c, 0xB9400A6Du); a64_add_reg(c, 0, 12, 13);
     a64_i(c, 0xB9400E6Eu); a64_i(c, 0xB940166Fu); a64_add_reg(c, 1, 14, 15); a64_sub_imm(c, 1, 1, 3);
     a64_movz(c, 3, 3, 0); a64_mov_imm64(c, 4, acc_rgb); a64_movz(c, 5, 70, 0);
@@ -4067,7 +4207,14 @@ static void a64_emit_lx_ui_stubs(
     a64_i(c, 0xB9400269u); a64_i(c, 0x71002D3Fu);
     size_t a_nlst = a64_bcond_ph(c, 1u);
     a64_i(c, 0xB9400A60u);
-    a64_i(c, 0xB9401E6Bu); a64_i(c, 0x9240056Bu); a64_movz(c, 12, 20, 0); a64_i(c, 0x9B0C7D6Cu);
+    a64_i(c, 0xB9801E6Bu); a64_i(c, 0xF100017Fu); size_t al_g0 = a64_bcond_ph(c, 10u);
+    a64_movz(c, 11, 0, 0);
+    a64_patch_cb(c, al_g0, c->len);
+    a64_movz(c, 12, 20, 0); a64_i(c, 0x9B0C7D6Cu);
+    a64_i(c, 0xB940166Eu); a64_sub_imm(c, 14, 14, 20);
+    a64_i(c, 0xEB0E019Fu); size_t al_ok = a64_bcond_ph(c, 13u);
+    a64_mov_reg(c, 12, 14);
+    a64_patch_cb(c, al_ok, c->len);
     a64_i(c, 0xB9400E6Du); a64_add_reg(c, 1, 12, 13); a64_add_imm(c, 1, 1, 2);
     a64_movz(c, 2, 4, 0); a64_movz(c, 3, 18, 0); a64_mov_imm64(c, 4, acc_rgb); a64_movz(c, 5, 70, 0);
     a64_bl_to(c, box_off);
@@ -4852,6 +4999,11 @@ bool direct_emit_elf64_arm64(const IrModule *mod, uint32_t opt_level, DirectBin 
                     a64_ld_slot(&code, 1, NULL, offs[ins->a]);
                     a64_ld_slot(&code, 2, NULL, offs[ins->a] - 8u);
                     a64_bl_to(&code, ui_offs.set_text_off); break;
+                case IR_UI_GET_TEXT:
+                    a64_mov_imm64(&code, 0, ins->imm_u64);
+                    a64_bl_to(&code, ui_offs.get_text_off);
+                    a64_st_slot(&code, 0, NULL, offs[ins->dst]);
+                    a64_st_slot(&code, 1, NULL, offs[ins->dst] - 8u); break;
                 case IR_UI_SET_VALUE:
                     a64_mov_imm64(&code, 0, ins->imm_u64);
                     a64_ld_slot(&code, 1, NULL, offs[ins->a]);

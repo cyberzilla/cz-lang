@@ -835,6 +835,104 @@ fn main() -> i32 {
     }
     $stA64Ph = (& $wsl.Source -e bash -c "readelf -h /tmp/cz_v29_arr_a64 | grep -i 'program headers:'" 2>&1 | Out-String).Trim()
     Assert-True ($LASTEXITCODE -eq 0 -and $stA64Ph -match ':\s*3$') "v3.0 static zero-libc ARM64 ELF64 keeps phnum=3 ('$stA64Ph')"
+
+    # 27. v3.1.0: std/{arena,strbuf,json}, readable Window.widget.text, dynamic tab/list & net_diag X11/Win32/--asm=ml64
+    $std31 = Join-Path $tmpDir 'std_v31.cz'
+    @'
+use std.arena
+use std.strbuf
+use std.json
+
+fn main() -> i64 {
+    var backing: [128]u8 = [0; 128]
+    var a = arena_init(&backing[0], 128)
+    let p1 = arena_alloc(&a, 5, 8)
+    if p1 == null || a.pos != 5 { return 1 }
+    let p2 = arena_alloc(&a, 10, 8)
+    if p2 == null || ((p2 as usize) - (p1 as usize)) != 8 { return 2 }
+    if arena_remaining(&a) != 110 || arena_alloc(&a, 200, 8) != null { return 3 }
+    arena_reset(&a)
+    if arena_remaining(&a) != 128 { return 4 }
+
+    var sbuf_mem: [64]u8 = [0; 64]
+    var sb = strbuf_init(&sbuf_mem[0], 64)
+    let _w1 = strbuf_push_str(&sb, "n=")
+    let _w2 = strbuf_push_i64(&sb, -42)
+    let _w3 = strbuf_push_str(&sb, ",0x")
+    let _w4 = strbuf_push_hex_u8(&sb, 0xAF)
+    let _w5 = strbuf_push_str(&sb, ",u=")
+    let _w6 = strbuf_push_u64(&sb, 1234)
+    if !strbuf_eq(&sb, "n=-42,0xAF,u=1234") { return 10 }
+    strbuf_clear(&sb)
+    let _w7 = strbuf_push_u64(&sb, 0)
+    if !strbuf_eq(&sb, "0") { return 11 }
+
+    let doc: str = "{{\"host\": \"127.0.0.1\", \"port\": 4545, \"offset\": -7, \"ok\": true, \"dbg\": false, \"esc\": \"a\\nb\"}}"
+    if json_get_i64(doc, "port", -1) != 4545 || json_get_i64(doc, "offset", 0) != -7 || json_get_i64(doc, "missing", 99) != 99 { return 20 }
+    if !json_get_bool(doc, "ok", false) || json_get_bool(doc, "dbg", true) || !json_get_bool(doc, "missing", true) { return 21 }
+    var out: [32]u8 = [0; 32]
+    if json_copy_str(doc, "host", &out[0], 32) != 9 || out[0] != 49 || out[8] != 49 { return 22 }
+    if json_copy_str(doc, "esc", &out[0], 32) != 3 || out[0] != 97 || out[1] != 10 || out[2] != 98 { return 23 }
+    if json_copy_str(doc, "missing", &out[0], 32) != -1 { return 24 }
+    return 42
+}
+'@ | Set-Content -Path $std31 -Encoding utf8NoBOM
+    $s31Win = Join-Path $tmpDir 'std_v31.exe'
+    & $cz build $std31 "--out=$s31Win"
+    if (Test-Path $s31Win) { & $s31Win; $s31wr = $LASTEXITCODE } else { $s31wr = -1 }
+    Assert-True ($s31wr -eq 42) "v3.1 std arena/strbuf/json win-x64 rc=$s31wr"
+    $s31Lnx = Join-Path $tmpDir 'std_v31_x64.elf'
+    & $cz build $std31 --target=linux-x64 "--out=$s31Lnx"
+    $ws31 = Convert-ToWslPath $s31Lnx
+    $null = & $wsl.Source -e bash -c "cp '$ws31' /tmp/cz_v31_std && chmod +x /tmp/cz_v31_std && /tmp/cz_v31_std"
+    $s31lr = $LASTEXITCODE
+    Assert-True ($s31lr -eq 42) "v3.1 std arena/strbuf/json linux-x64 rc=$s31lr"
+    $s31A64 = Join-Path $tmpDir 'std_v31_a64.elf'
+    & $cz build $std31 --target=linux-arm64 "--out=$s31A64"
+    $ws31a = Convert-ToWslPath $s31A64
+    $null = & $wsl.Source -e bash -c "cp '$ws31a' /tmp/cz_v31_std_a64 && chmod +x /tmp/cz_v31_std_a64 && qemu-aarch64 /tmp/cz_v31_std_a64"
+    $s31ar = $LASTEXITCODE
+    Assert-True ($s31ar -eq 42) "v3.1 std arena/strbuf/json linux-arm64 qemu rc=$s31ar"
+
+    $ui31Czi = Join-Path $tmpDir 'text_read_v31.czi'
+    $ui31Cz  = Join-Path $tmpDir 'text_read_v31.cz'
+    @'
+window TstWin(title: "Text Readback Test", width: 320, height: 160) {
+    column(padding: 12, gap: 8) {
+        input(id: inpPort, text: "4545")
+        button(id: btnRead, text: "Read")
+        label(id: lblOut, text: "IDLE")
+    }
+}
+'@ | Set-Content -Path $ui31Czi -Encoding utf8NoBOM
+    @'
+use ui "text_read_v31.czi"
+use std.fmt
+
+fn main() -> i64 { return 0 }
+
+on TstWin.btnRead.click {
+    let p = parse_i64(TstWin.inpPort.text)
+    let orig = TstWin.inpPort.text
+    TstWin.lblOut.text = "PORT={p}|RAW={orig}"
+}
+'@ | Set-Content -Path $ui31Cz -Encoding utf8NoBOM
+    $ui31PvW = (& $cz preview $ui31Cz --headless-test | Out-String).Trim()
+    Assert-True ($LASTEXITCODE -eq 0 -and $ui31PvW -match 'PREVIEW_WIDGET:lblOut=PORT=4545\|RAW=4545') "v3.1 Windows preview reads Window.inpPort.text out='$ui31PvW'"
+    $wui31 = Convert-ToWslPath $ui31Cz
+    $ui31PvL = (& $wsl.Source -e bash -c "/tmp/cz_linux preview '$wui31' --headless-test" 2>&1 | Out-String).Trim()
+    Assert-True ($LASTEXITCODE -eq 0 -and $ui31PvL -match 'PREVIEW_WIDGET:lblOut=PORT=4545\|RAW=4545') "v3.1 Linux preview reads Window.inpPort.text out='$ui31PvL'"
+
+    $ndMl64 = Join-Path $tmpDir 'nd_gui_ml64.exe'
+    & $cz build (Join-Path $root 'examples/net_diag/main.cz') --asm=ml64 "--out=$ndMl64"
+    Assert-True ($LASTEXITCODE -eq 0 -and (Test-Path $ndMl64)) 'v3.1 net_diag --asm=ml64 builds cleanly'
+    $wndX64 = Convert-ToWslPath $ndGuiX64
+    $null = & $wsl.Source -e bash -c "cp '$wndX64' /tmp/cz_v31_nd_x64 && chmod +x /tmp/cz_v31_nd_x64 && timeout 0.7 /tmp/cz_v31_nd_x64"
+    $ndLiveX = $LASTEXITCODE
+    Assert-True ($ndLiveX -eq 124) "v3.1 net_diag direct ELF64 x64 X11 runs live without SIGSEGV rc=$ndLiveX"
+    $wndA64 = Convert-ToWslPath $ndGuiA64
+    $ndA64Wr = (& $wsl.Source -e bash -c "cp '$wndA64' /tmp/cz_v31_nd_a64 && chmod +x /tmp/cz_v31_nd_a64 && timeout 0.7 qemu-aarch64 -strace /tmp/cz_v31_nd_a64 2>&1 | grep -c 'write(3,' || true" 2>&1 | Out-String).Trim()
+    Assert-True ([int]$ndA64Wr -ge 10) "v3.1 net_diag direct ELF64 ARM64 X11 paints live write_calls=$ndA64Wr"
 }
 
 Write-Host "release_e2e tests: $pass passed, $fail failed"

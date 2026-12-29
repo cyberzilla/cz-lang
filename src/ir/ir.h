@@ -88,6 +88,7 @@ typedef enum IrOp {
 
     /* Declarative UI lowering (Fase 4 + v2.9 interactive widgets/timer) */
     IR_UI_SET_TEXT,    /* cz_ui_set_text(imm_u64 = widget_id, a = str slot) */
+    IR_UI_GET_TEXT,    /* dst: str = { ptr = cz_ui_get_text(wid), len = cz_ui_get_text_len(wid) } */
     IR_UI_SET_VALUE,   /* cz_ui_set_value(imm_u64 = widget_id, a = int slot) */
     IR_UI_GET_VALUE,   /* dst = cz_ui_get_value(imm_u64 = widget_id) */
     IR_UI_MARK_DIRTY,  /* cz_ui_mark_dirty(imm_u64 = widget_id) */

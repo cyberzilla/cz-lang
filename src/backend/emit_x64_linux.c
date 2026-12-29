@@ -802,6 +802,17 @@ static bool emit_linux_function(
                 break;
             }
 
+            case IR_UI_GET_TEXT: {
+                size_t dst_off = offsets[ins->dst];
+                strbuf_push_fmt(out, "    mov edi, %llu\n", (unsigned long long)ins->imm_u64);
+                strbuf_push_cstr(out, "    call cz_ui_get_text\n");
+                strbuf_push_fmt(out, "    mov %s [rbp - %zu], rax\n", d->qword_ptr, dst_off);
+                strbuf_push_fmt(out, "    mov edi, %llu\n", (unsigned long long)ins->imm_u64);
+                strbuf_push_cstr(out, "    call cz_ui_get_text_len\n");
+                strbuf_push_fmt(out, "    mov %s [rbp - %zu], rax\n", d->qword_ptr, dst_off - 8u);
+                break;
+            }
+
             case IR_UI_SET_VALUE:
                 emit_load_slot_lnx(out, d, "rsi", fn, offsets, ra, ins->a);
                 strbuf_push_fmt(out, "    mov edi, %llu\n", (unsigned long long)ins->imm_u64);
@@ -992,8 +1003,8 @@ bool emit_x64_linux(const IrModule *mod, const BackendOpts *opts, StrBuf *out_as
     }
     if (mod->ui_doc != NULL) {
         const char *ext_kw = d.is_gas ? ".extern" : "extern";
-        strbuf_push_fmt(out_asm, "%s cz_ui_run\n%s cz_ui_set_text\n%s cz_ui_set_value\n%s cz_ui_get_value\n%s cz_ui_set_timer\n%s cz_ui_mark_dirty\n",
-                        ext_kw, ext_kw, ext_kw, ext_kw, ext_kw, ext_kw);
+        strbuf_push_fmt(out_asm, "%s cz_ui_run\n%s cz_ui_set_text\n%s cz_ui_get_text\n%s cz_ui_get_text_len\n%s cz_ui_set_value\n%s cz_ui_get_value\n%s cz_ui_set_timer\n%s cz_ui_mark_dirty\n",
+                        ext_kw, ext_kw, ext_kw, ext_kw, ext_kw, ext_kw, ext_kw, ext_kw);
     }
     strbuf_push_char(out_asm, '\n');
 

@@ -1,0 +1,33 @@
+// std/arena.cz — Linear bump allocator berbasis buffer caller (zero-malloc, zero-CRT)
+
+struct Arena {
+    base: *u8,
+    cap: usize,
+    pos: usize
+}
+
+fn arena_init(base: *u8, cap: usize) -> Arena {
+    return Arena{ base: base, cap: cap, pos: 0 }
+}
+
+fn arena_align_up(val: usize, align: usize) -> usize {
+    if align <= 1 { return val }
+    let mask = align - 1
+    return (val + mask) & (0 - align)
+}
+
+fn arena_alloc(a: *Arena, size: usize, align: usize) -> ptr {
+    let off = arena_align_up(a.pos, align)
+    if off + size > a.cap { return null }
+    a.pos = off + size
+    return ((a.base as usize) + off) as ptr
+}
+
+fn arena_reset(a: *Arena) -> void {
+    a.pos = 0
+}
+
+fn arena_remaining(a: *Arena) -> usize {
+    if a.pos >= a.cap { return 0 }
+    return a.cap - a.pos
+}

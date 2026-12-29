@@ -95,6 +95,7 @@ const char *ir_op_name(IrOp op) {
         case IR_STORE_GLOBAL:   return "STORE_GLOBAL";
         case IR_ADDR_GLOBAL:    return "ADDR_GLOBAL";
         case IR_UI_SET_TEXT:    return "UI_SET_TEXT";
+        case IR_UI_GET_TEXT:    return "UI_GET_TEXT";
         case IR_UI_SET_VALUE:   return "UI_SET_VALUE";
         case IR_UI_GET_VALUE:   return "UI_GET_VALUE";
         case IR_UI_MARK_DIRTY:  return "UI_MARK_DIRTY";
@@ -703,6 +704,14 @@ static int32_t lower_expr(IrGenCtx *ctx, const Expr *e) {
                 gv->dst = dst;
                 gv->type = ctx->sema->ty_i64;
                 gv->imm_u64 = (uint64_t)e->as.field.ui_widget_id;
+                return dst;
+            }
+            if (e->as.field.is_ui_text) {
+                int32_t dst = new_slot(fn, ctx->sema->ty_str, false, 0);
+                IrInstr *gt = emit(fn, IR_UI_GET_TEXT);
+                gt->dst = dst;
+                gt->type = ctx->sema->ty_str;
+                gt->imm_u64 = (uint64_t)e->as.field.ui_widget_id;
                 return dst;
             }
             const Type *obj_t = e->as.field.object->resolved_type;

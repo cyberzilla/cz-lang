@@ -1073,6 +1073,15 @@ static uint64_t vm_exec_func(
                 }
                 break;
             }
+            case IR_UI_GET_TEXT: {
+                int32_t idx = pv_find_widget(p, (int32_t)ins->imm_u64);
+                const char *sp = (idx >= 0) ? p->nodes[idx].text : "";
+                uint64_t sp_u = (uint64_t)(uintptr_t)sp;
+                uint64_t sl = (uint64_t)strlen(sp);
+                memcpy(mem + offs[ins->dst], &sp_u, 8);
+                memcpy(mem + offs[ins->dst] + 8, &sl, 8);
+                break;
+            }
             case IR_UI_SET_VALUE: {
                 int32_t idx = pv_find_widget(p, (int32_t)ins->imm_u64);
                 if (idx >= 0) {
@@ -2259,6 +2268,15 @@ static uint64_t lvm_exec(LpCtx *ctx, uint32_t fn_idx, const uint8_t **args, uint
                 const char *sp = (const char *)(uintptr_t)lvm_rd(mem + offs[ins->a], NULL);
                 uint64_t sl = 0; memcpy(&sl, mem + offs[ins->a] + 8, 8);
                 for (int32_t i = 0; i < p->node_count; i++) if (p->nodes[i].widget_id == wid) { lp_copy(p->nodes[i].text, LP_TEXT_CAP, sp, (size_t)sl); break; }
+                break;
+            }
+            case IR_UI_GET_TEXT: {
+                int32_t wid = (int32_t)ins->imm_u64;
+                const char *sp = "";
+                for (int32_t i = 0; i < p->node_count; i++) if (p->nodes[i].widget_id == wid) { sp = p->nodes[i].text; break; }
+                uint64_t sp_u = (uint64_t)(uintptr_t)sp, sl = (uint64_t)strlen(sp);
+                memcpy(mem + offs[ins->dst], &sp_u, 8);
+                memcpy(mem + offs[ins->dst] + 8, &sl, 8);
                 break;
             }
             case IR_UI_SET_VALUE: {

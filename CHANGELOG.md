@@ -1,5 +1,26 @@
 # Changelog — Cz-lang
 
+## [3.1.0] - 2026-12-29
+
+Rilis **Cz-lang v3.1.0 — Readable `.text`, Zero-Alloc `std/{arena,strbuf,json}`, Dynamic `tab`/`list` Direct-Emit & Linux X11 Timer Fix**: melengkapi pembacaan teks widget langsung dari logika Cz, memperkaya pustaka standar embedded tanpa alokasi heap, menghapus konstanta jumlah segmen `/3` & `&3` pada emitter direct UI, serta memperbaiki crash `SIGSEGV` pada GUI timer `linux-x64 --direct`.
+
+### Fitur Utama
+- **Readable `Window.widget.text` (`IR_UI_GET_TEXT`)**:
+  - Frontend (`src/frontend/{ast.h,sema.c}`), IR (`src/ir/{ir.h,ir_gen.c}`), `pal/win/cz_ui_win.c`, `pal/linux/cz_ui_x11.c`, `src/driver/preview.c` (VM Windows & Linux), serta backend `emit_x64_win.c`, `emit_x64_linux.c`, `emit_arm64.c`, dan `direct_emit.c` (PE64, ELF64 x86-64, ELF64 AArch64) kini mendukung pembacaan `Window.widget.text` sebagai `str`.
+- **Pustaka Standar Zero-Allocation Baru (12 modul embedded)**:
+  - `std/arena.cz`: bump allocator linier (`Arena`, `arena_init`, `arena_align_up`, `arena_alloc`, `arena_reset`, `arena_remaining`).
+  - `std/strbuf.cz`: string builder & formatter desimal/hex (`StrBuf`, `strbuf_init`, `strbuf_clear`, `strbuf_push_byte`, `strbuf_push_str`, `strbuf_push_u64`, `strbuf_push_i64`, `strbuf_push_hex_u8`, `strbuf_eq`).
+  - `std/json.cz`: pembaca JSON flat zero-alloc (`json_find_key_val_pos`, `json_get_i64`, `json_get_bool`, `json_copy_str`).
+  - Di-embed ke `src/driver/embedded_std.h` via `scripts/gen_embedded_std.ps1` (12 modul, 159.318 byte).
+- **Dynamic `tab`/`list` Segment Count & Row Clamping (`src/backend/direct_emit.c`)**:
+  - Menghapus hardcode `/3` & `&3` di PE64 Win32, ELF64 x86-64 X11, dan ELF64 AArch64 X11 dengan penghitungan pemisah `|`/`\n` dan clamp baris saat runtime.
+- **Port Dinamis pada `examples/net_diag/main.cz`**:
+  - Membaca port target langsung dari `parse_i64(NetDiag.inpPort.text)` (lulus loopback live Windows & Linux WSL).
+
+### Perbaikan Bug
+- **Fix `SIGSEGV` pada GUI timer `linux-x64 --direct` (`src/backend/direct_emit.c`)**: menghapus blok nyasar Win32 `SetTimer` / `FIX_LEA_UI_HWND` di emitter ELF64 x86-64 X11 (timer Linux sudah ditangani `SYS_poll`).
+- **Fix loop count segmen `tab` pada `direct_emit.c`**: memperbaiki urutan branch `jb`→`pt_cnt`/`lt_cnt` agar menghitung seluruh karakter `|`/`\n` dengan benar tanpa loop berlebih.
+
 ## [3.0.0] - 2026-12-29
 
 Rilis **Cz-lang v3.0.0 — Full Dynamic `.so` FFI Parity (x86-64 & AArch64) & Direct-Emit UI Highlighting**: menyamakan kemampuan dynamic linking `.so` tanpa linker eksternal ke target `linux-arm64 --direct` serta merapikan indikator visual aktif `tab` & `list` langsung di ketiga emitter machine-code (`win-x64`, `linux-x64`, `linux-arm64`).
