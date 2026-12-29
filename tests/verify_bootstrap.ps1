@@ -101,10 +101,23 @@ try {
         }
     }
 
-    # Verify bitwise + for..in + match parity in stage3
+    # Verify bitwise + for..in + enum + match + LIFO defer parity in stage3
     if (Test-Path $s3Exe) {
         $bwIn = 'build/bootstrap/bw_test.cz'
         @'
+enum Mode {
+    Idle,
+    Run,
+    Stop
+}
+
+fn check_defer(out: *i32) -> i32 {
+    defer { *out = (*out * 10) + 2 }
+    defer { *out = (*out * 10) + 1 }
+    *out = 3
+    return 7
+}
+
 fn main() -> i32 {
     let a: u32 = (3 << 4) | 0x05
     let b: u32 = (a ^ 0xFF) & 0xFF
@@ -117,14 +130,23 @@ fn main() -> i32 {
             _ => { total += i }
         }
     }
-    return ((b - 202 + d - 28) as i32) + (total - 22)
+    var mval: i32 = 0
+    match Mode.Run {
+        Mode.Idle => { mval = 1 }
+        Mode.Run => { mval = 2 }
+        Mode.Stop => { mval = 3 }
+    }
+    var order: i32 = 0
+    let rv = check_defer(&order)
+    // Expect: *out=3 -> defer#2 => 31 -> defer#1 => 312, rv=7, mval=2
+    return ((b - 202 + d - 28) as i32) + (total - 22) + (mval - 2) + (order - 312) + (rv - 7)
 }
 '@ | Set-Content -Path $bwIn -Encoding utf8NoBOM
         $bwAsm = 'build/bootstrap/bw_test.asm'
         $bwObj = Join-Path $bootDir 'bw_test.obj'
         $bwExe = Join-Path $bootDir 'bw_test.exe'
         $ob = (& $s3Exe $bwIn $bwAsm | Out-String).Trim()
-        Assert-True ($LASTEXITCODE -eq 0 -and $ob -match '^BOOT_OK:') "stage3 compiles bitwise+for+match test -> out='$ob'"
+        Assert-True ($LASTEXITCODE -eq 0 -and $ob -match '^BOOT_OK:') "stage3 compiles bitwise+for+enum+match+defer test -> out='$ob'"
         if (Assemble-And-Link (Join-Path $root $bwAsm) $bwObj $bwExe) {
             & $bwExe
             $brc = $LASTEXITCODE

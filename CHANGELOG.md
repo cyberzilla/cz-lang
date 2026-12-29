@@ -1,5 +1,31 @@
 # Changelog — Cz-lang
 
+## [2.2.0] - 2026-12-29
+
+Rilis **Cz-lang v2.2.0 — Zero Major Gaps**: menutup seluruh 4 keterbatasan yang tersisa dari v2.1.0 (LIFO `defer` + `enum` di compiler mandiri, `--direct` `IR_FMT_*`/`IR_ASM`/global/Win32 GUI `*.czi`, multi-yield `async`/`await` state machine dengan round-robin interleaving, serta GUI X11 interaktif zero-`libX11` untuk `cz design` di Linux).
+
+### Fitur Utama
+- **Self-Hosting LIFO `defer` & `enum` (`compiler/cz_bootstrap.cz`, `tests/verify_bootstrap.ps1`)**:
+  - Eksekusi `defer` LIFO penuh saat keluar blok, `return` (setelah evaluasi nilai balik), `break`, dan `continue`.
+  - Deklarasi `enum` dan ekspresi `Enum.Variant` di frontend, sema, dan lowering IR.
+  - Perbaikan *sign/zero-extension* di `em_ld`/`em_ld_rcx` agar load slot sub-64-bit (`i32` negatif, `i8`/`i16`/`u8`/`u16`/`u32`) tidak korup ketika `IR_STORE_PTR` menulis tepat 4 byte.
+  - Reproducible 3-stage bootstrap tetap identik bit-for-bit (`stage2 == stage3`).
+- **Direct Machine-Code Emitter v2.2 (`src/backend/direct_emit.c`)**:
+  - **String Interpolation & Globals (`IR_FMT_*`, `IR_LOAD_GLOBAL`/`STORE_GLOBAL`/`ADDR_GLOBAL`)**: stub x86-64 internal `cz_rt_fmt_*` (signed, unsigned, bool, ring buffer 16 KB) dan segmen RW/BSS untuk PE64 (`.bss` 0 byte di disk) serta ELF64 (`PT_LOAD 3`).
+  - **Mini-Assembler x86-64 (`IR_ASM`)**: mendukung instruksi inti (`nop`, `ret`, `syscall`, `cpuid`, `rdtsc`, `pause`, `cli`/`sti`/`hlt`, fence, `int3`, `ud2`, `clc`/`stc`/`cld`/`std`, `push`/`pop`/`xor`/`mov`/`add`/`sub` rax/eax/rcx/ecx/rdx/edx, serta `db`) langsung tanpa assembler eksternal.
+  - **Direct PE64 Win32 GUI (`*.czi`, `SUBSYSTEM_WINDOWS = 2`)**: import table `user32.dll` + `gdi32.dll` + `kernel32.dll`, layout `column`/`row`/`label`/`button`/`input`/`checkbox`, render `WM_PAINT`, hit-test `WM_LBUTTONUP`, `on_load`, `IR_UI_SET_TEXT`, dan `IR_UI_MARK_DIRTY` tanpa `ml64`/`link`/`zig`/`cz_ui_win.obj` (`ui_counter`: `6,656 B`, `main.czi` saja: `5,632 B`, ASLR-safe tanpa `.reloc`).
+- **Multi-Yield `async`/`await` State Machine (`src/frontend/lower_v2.c`)**:
+  - Memecah body `async fn` pada setiap statement `await` (`let`, assignment, expression, `return`) menjadi state bernomor (`state_idx = 0, 1, ..., M`).
+  - Mengangkat (*hoist*) parameter, local `let`/`var`, dan frame inner task (`__sub_k`) ke `foo__Frame`; mengembalikan `false` pada setiap tick suspensi dan `true` hanya saat selesai. Teruji round-robin cooperative interleaving (`ticks=3 log=121212 r1=32 r2=34`).
+  - Menghilangkan warning `CZ101` (unreachable) palsu saat segmen akhir sudah diakhiri `return`.
+- **Interactive Linux X11 `cz design` (`src/driver/design.c`)**:
+  - Implementasi penuh protokol inti X11 v11 zero-`libX11` di Linux (`AF_UNIX /tmp/.X11-unix/X0` + `MIT-MAGIC-COOKIE-1` Xauthority), toolbar (`+Label`/`+Btn`/`+Input`/`+Check`/`Up`/`Down`/`Del`/`Theme`/`Undo`/`Save`), canvas interaktif, drag reorder, property inspector inline, shortcut `Ctrl+S`, dan round-trip `--headless-test`. Teruji kompilasi `gcc -std=c11 -Wall -Wextra -Wpedantic -Werror` dan window live di WSLg `:0`.
+
+### Catatan Cakupan Jujur (Scope)
+- `compiler/cz_bootstrap.cz` tetap compiler native minimal untuk integer/struct/enum/match/for-range/LIFO-`defer`/bitwise; `f64`, enum ber-payload, dan kompilasi UI `*.czi` tetap berada di compiler C11 utama (`cz.exe`).
+- `--direct` mini-assembler mendukung instruksi x86-64 inti + `db` (menolak instruksi arbitrer lain dengan `CZ052`); UI `*.czi` pada `--direct` tersedia untuk Win32 PE64 (UI Linux X11 memakai runtime zero-libc `pal/linux/cz_ui_x11.c`).
+- `async`/`await` menggunakan cooperative multi-yield state machine (`foo__Frame` + `foo__poll`) yang dapat dijadwalkan oleh executor round-robin userland (tanpa kernel epoll/IOCP threadpool bawaan).
+
 ## [2.1.0] - 2026-12-29
 
 Rilis **Cz-lang v2.1.0 — Full Lowering & Self-Hosting Expansion**: menyelesaikan monomorphization generik penuh, validasi & dispatch `trait`/`impl`, cooperative async state-machine executor, dukungan SSE2 float/double di `--direct`, autentikasi Xauthority `MIT-MAGIC-COOKIE-1` di `cz_ui_x11.c`, fallback Linux pada `cz design`, serta `for..in`, `match`, dan parser `defer` di `compiler/cz_bootstrap.cz`.

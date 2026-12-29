@@ -246,6 +246,7 @@ const TK_KW_TRUE: i32 = 72
 const TK_KW_FALSE: i32 = 73
 const TK_KW_STRUCT: i32 = 74
 const TK_KW_EXTERN: i32 = 77
+const TK_KW_ENUM: i32 = 78
 const TK_KW_AS: i32 = 79
 const TK_KW_NULL: i32 = 81
 const TK_KW_SIZEOF: i32 = 82
@@ -304,6 +305,7 @@ fn tk_kw(src: *u8, start: usize, len: usize) -> i32 {
     if bt_span_eq(src, start, len, "true") { return TK_KW_TRUE }
     if bt_span_eq(src, start, len, "false") { return TK_KW_FALSE }
     if bt_span_eq(src, start, len, "struct") { return TK_KW_STRUCT }
+    if bt_span_eq(src, start, len, "enum") { return TK_KW_ENUM }
     if bt_span_eq(src, start, len, "extern") { return TK_KW_EXTERN }
     if bt_span_eq(src, start, len, "as") { return TK_KW_AS }
     if bt_span_eq(src, start, len, "null") { return TK_KW_NULL }
@@ -459,6 +461,8 @@ const ND_FOR_RANGE: i32 = 32
 const ND_DEFER: i32 = 33
 const ND_MATCH: i32 = 34
 const ND_MATCH_ARM: i32 = 35
+const ND_ENUM: i32 = 36
+const ND_ENUM_VAR: i32 = 37
 
 struct AstNode {
     kind: i32,
@@ -952,6 +956,27 @@ fn par_program(tokens: *TokList, pool: *AstPool, src: *u8, out_err_line: *i32) -
                 nc.str_start = nm.start; nc.str_len = nm.len; nc.first = init
                 if has_ty { par_set_type(pool, decl, &tr) }
             }
+        } else if pk.kind == TK_KW_ENUM {
+            ctx.pos += 1
+            let nm = par_expect(&ctx, TK_IDENT)
+            par_expect(&ctx, TK_LBRACE)
+            var vh: i32 = -1
+            while par_peek(&ctx).kind != TK_RBRACE && par_peek(&ctx).kind != TK_EOF && !ctx.failed {
+                let vn = par_expect(&ctx, TK_IDENT)
+                let vd = ast_new(pool, ND_ENUM_VAR, vn.line, vn.col)
+                if vd >= 0 {
+                    let nv = ast_at(pool, vd)
+                    nv.str_start = vn.start; nv.str_len = vn.len
+                }
+                vh = ast_append(pool, vh, vd)
+                if par_peek(&ctx).kind == TK_COMMA { ctx.pos += 1 }
+            }
+            par_expect(&ctx, TK_RBRACE)
+            decl = ast_new(pool, ND_ENUM, pk.line, pk.col)
+            if decl >= 0 {
+                let ne = ast_at(pool, decl)
+                ne.str_start = nm.start; ne.str_len = nm.len; ne.first = vh
+            }
         } else if pk.kind == TK_KW_STRUCT {
             ctx.pos += 1
             let nm = par_expect(&ctx, TK_IDENT)
@@ -1039,6 +1064,7 @@ const TY_STR: i32 = 14
 const TYK_PRIM: i32 = 0
 const TYK_PTR: i32 = 1
 const TYK_STRUCT: i32 = 2
+const TYK_ENUM: i32 = 3
 
 const SYM_VAR: i32 = 1
 const SYM_CONST: i32 = 2
@@ -1186,7 +1212,7 @@ fn sm_find_type(s: *SemaState, start: usize, len: usize) -> i32 {
     var i: usize = 15
     while i < s.type_count {
         let t = sm_ty_at(s, i as i32)
-        if t.kind == TYK_STRUCT && bt_span_eq2(s.src, t.name_start, t.name_len, start, len) { return i as i32 }
+        if (t.kind == TYK_STRUCT || t.kind == TYK_ENUM) && bt_span_eq2(s.src, t.name_start, t.name_len, start, len) { return i as i32 }
         i += 1
     }
     return -1
@@ -1332,6 +1358,28 @@ fn sm_check_expr(s: *SemaState, idx: i32) -> i32 {
             ty = fi.ret_ty
         }
     } else if n.kind == ND_FIELD {
+        let fn_node = ast_at(s.pool, n.first)
+        if fn_node.kind == ND_IDENT {
+            let etid = sm_find_type(s, fn_node.str_start, fn_node.str_len)
+            if etid >= 0 && sm_ty_at(s, etid).kind == TYK_ENUM {
+                let et = sm_ty_at(s, etid)
+                var vidx: i32 = -1
+                var vi: i32 = 0
+                while vi < et.field_count {
+                    let vf = sm_fld_at(s, et.field_start + vi)
+                    if bt_span_eq2(s.src, vf.name_start, vf.name_len, n.str_start, n.str_len) {
+                        vidx = vi; break
+                    }
+                    vi += 1
+                }
+                if vidx < 0 { ty = sm_err(s, 20, n.line) }
+                else {
+                    ann.is_const_ref = 1; ann.const_val = vidx as i64; ann.ty_id = etid
+                    ty = etid
+                }
+                return ty
+            }
+        }
         let ot = sm_check_expr(s, n.first)
         if ot == TY_STR {
             if bt_span_eq(s.src, n.str_start, n.str_len, "ptr") { ann.field_offset = 0; ty = sm_make_ptr(s, TY_U8) }
@@ -1488,7 +1536,28 @@ fn sm_analyze(s: *SemaState, prog_idx: i32) -> bool {
     var cur = head
     while cur >= 0 {
         let d = ast_at(s.pool, cur)
-        if d.kind == ND_STRUCT {
+        if d.kind == ND_ENUM {
+            if sm_find_type(s, d.str_start, d.str_len) >= 0 { sm_err(s, 22, d.line) }
+            else {
+                let tid = s.type_count as i32
+                let et = sm_ty_at(s, tid)
+                et.kind = TYK_ENUM; et.size = 4; et.align = 4; et.elem_ty = -1
+                et.name_start = d.str_start; et.name_len = d.str_len
+                et.field_start = s.field_count as i32
+                var vc: i32 = 0
+                var vcur = d.first
+                while vcur >= 0 {
+                    let vn = ast_at(s.pool, vcur)
+                    let vf = sm_fld_at(s, s.field_count as i32)
+                    vf.name_start = vn.str_start; vf.name_len = vn.str_len
+                    vf.ty_id = TY_I32; vf.offset = vc
+                    s.field_count += 1; vc += 1
+                    vcur = vn.next
+                }
+                et.field_count = vc
+                s.type_count += 1
+            }
+        } else if d.kind == ND_STRUCT {
             if sm_find_type(s, d.str_start, d.str_len) >= 0 { sm_err(s, 22, d.line) }
             else {
                 let tid = s.type_count as i32
@@ -1677,6 +1746,11 @@ struct IrMod {
     sym_to_slot: ptr,
     loop_starts: ptr,
     loop_ends: ptr,
+    loop_defers: ptr,
+    defer_stmts: ptr,
+    defer_depths: ptr,
+    defer_count: i32,
+    scope_depth: i32,
     call_tmp: ptr,
     call_depth: i32,
     label_seq: i32,
@@ -1834,6 +1908,12 @@ fn ir_lower_expr(m: *IrMod, idx: i32) -> i32 {
         return dst
     }
     if n.kind == ND_FIELD {
+        if ann.is_const_ref != 0 {
+            let dst = ir_new_slot(m, ann.ty_id)
+            let ins = ir_emit(m, IR_CONST_INT)
+            ins.dst = dst; ins.ty_id = ann.ty_id; ins.imm_val = ann.const_val
+            return dst
+        }
         let obj_ty = sm_ann_at(m.sema, n.first).ty_id
         if obj_ty == TY_STR {
             let ss = ir_lower_expr(m, n.first)
@@ -1947,13 +2027,32 @@ fn ir_lower_expr(m: *IrMod, idx: i32) -> i32 {
     return 0
 }
 
+fn ir_emit_defers_from(m: *IrMod, min_depth: i32, pop_it: bool) -> void {
+    var i = m.defer_count - 1
+    while i >= 0 {
+        let dp = *ir_i32_at(m.defer_depths, i)
+        if dp < min_depth { break }
+        let body_idx = *ir_i32_at(m.defer_stmts, i)
+        let saved_cnt = m.defer_count
+        m.defer_count = i
+        ir_lower_stmt(m, body_idx)
+        m.defer_count = saved_cnt
+        i -= 1
+    }
+    if pop_it { m.defer_count = i + 1 }
+}
+
 fn ir_lower_stmt(m: *IrMod, idx: i32) -> void {
     if idx < 0 || m.failed { return }
     let n = ast_at(m.pool, idx)
     let ann = sm_ann_at(m.sema, idx)
     if n.kind == ND_BLOCK {
+        m.scope_depth += 1
+        let my_depth = m.scope_depth
         var cur = n.first
         while cur >= 0 && !m.failed { ir_lower_stmt(m, cur); cur = ast_at(m.pool, cur).next }
+        ir_emit_defers_from(m, my_depth, true)
+        m.scope_depth -= 1
         return
     }
     if n.kind == ND_LET || n.kind == ND_VAR {
@@ -1995,6 +2094,7 @@ fn ir_lower_stmt(m: *IrMod, idx: i32) -> void {
     if n.kind == ND_RETURN {
         var rs: i32 = -1
         if n.first >= 0 { rs = ir_lower_expr(m, n.first) }
+        ir_emit_defers_from(m, 1, false)
         let ret = ir_emit(m, IR_RET)
         ret.a = rs; ret.imm_val = m.cur_epilogue as i64
         return
@@ -2020,6 +2120,7 @@ fn ir_lower_stmt(m: *IrMod, idx: i32) -> void {
         let lend = ir_new_label(m)
         *ir_i32_at(m.loop_starts, m.loop_depth) = ls
         *ir_i32_at(m.loop_ends, m.loop_depth) = lend
+        *ir_i32_at(m.loop_defers, m.loop_depth) = m.scope_depth + 1
         m.loop_depth += 1
         let l1 = ir_emit(m, IR_LABEL); l1.imm_val = ls as i64
         let cv = ir_lower_expr(m, n.first)
@@ -2042,6 +2143,7 @@ fn ir_lower_stmt(m: *IrMod, idx: i32) -> void {
         let lend = ir_new_label(m)
         *ir_i32_at(m.loop_starts, m.loop_depth) = lstep
         *ir_i32_at(m.loop_ends, m.loop_depth) = lend
+        *ir_i32_at(m.loop_defers, m.loop_depth) = m.scope_depth + 1
         m.loop_depth += 1
         let l1 = ir_emit(m, IR_LABEL); l1.imm_val = ls as i64
         let cslot = ir_new_slot(m, TY_BOOL)
@@ -2058,7 +2160,10 @@ fn ir_lower_stmt(m: *IrMod, idx: i32) -> void {
         return
     }
     if n.kind == ND_DEFER {
-        // Note: simplified inline execution before end-of-block / return works for single-exit scopes.
+        if m.defer_count >= 64 { m.failed = true; return }
+        *ir_i32_at(m.defer_stmts, m.defer_count) = n.first
+        *ir_i32_at(m.defer_depths, m.defer_count) = m.scope_depth
+        m.defer_count += 1
         return
     }
     if n.kind == ND_MATCH {
@@ -2084,10 +2189,12 @@ fn ir_lower_stmt(m: *IrMod, idx: i32) -> void {
         return
     }
     if n.kind == ND_BREAK {
+        ir_emit_defers_from(m, *ir_i32_at(m.loop_defers, m.loop_depth - 1), false)
         let j = ir_emit(m, IR_JMP); j.imm_val = *ir_i32_at(m.loop_ends, m.loop_depth - 1) as i64
         return
     }
     if n.kind == ND_CONTINUE {
+        ir_emit_defers_from(m, *ir_i32_at(m.loop_defers, m.loop_depth - 1), false)
         let j = ir_emit(m, IR_JMP); j.imm_val = *ir_i32_at(m.loop_starts, m.loop_depth - 1) as i64
         return
     }
@@ -2133,6 +2240,8 @@ fn ir_lower(m: *IrMod, prog_idx: i32) -> bool {
             m.cur_slot_base = m.slot_count
             m.cur_epilogue = ir_new_label(m)
             m.loop_depth = 0
+            m.defer_count = 0
+            m.scope_depth = 0
             let istart = m.inst_count
             var pc: i32 = 0
             var pcur = d.first
@@ -2219,13 +2328,27 @@ fn em_off(ctx: *EmCtx, slot: i32) -> i32 { return *ir_i32_at(ctx.slot_offs, slot
 fn em_tsz(m: *IrMod, ty_id: i32) -> i32 { return sm_ty_at(m.sema, ty_id).size }
 
 fn em_ld(ctx: *EmCtx, slot: i32) -> void {
-    em_s(ctx.buf, "    mov rax, qword ptr [rbp - ")
+    let tid = ir_slot_at(ctx.mod, ctx.cur_slot_start + slot).ty_id
+    if tid == TY_I32 { em_s(ctx.buf, "    movsxd rax, dword ptr [rbp - ") }
+    else if tid == TY_U32 { em_s(ctx.buf, "    mov eax, dword ptr [rbp - ") }
+    else if tid == TY_I16 { em_s(ctx.buf, "    movsx rax, word ptr [rbp - ") }
+    else if tid == TY_U16 { em_s(ctx.buf, "    movzx rax, word ptr [rbp - ") }
+    else if tid == TY_I8 { em_s(ctx.buf, "    movsx rax, byte ptr [rbp - ") }
+    else if tid == TY_U8 || tid == TY_BOOL { em_s(ctx.buf, "    movzx rax, byte ptr [rbp - ") }
+    else { em_s(ctx.buf, "    mov rax, qword ptr [rbp - ") }
     em_i(ctx.buf, em_off(ctx, slot) as i64, ctx.digits as *u8)
     em_s(ctx.buf, "]\n")
 }
 
 fn em_ld_rcx(ctx: *EmCtx, slot: i32) -> void {
-    em_s(ctx.buf, "    mov rcx, qword ptr [rbp - ")
+    let tid = ir_slot_at(ctx.mod, ctx.cur_slot_start + slot).ty_id
+    if tid == TY_I32 { em_s(ctx.buf, "    movsxd rcx, dword ptr [rbp - ") }
+    else if tid == TY_U32 { em_s(ctx.buf, "    mov ecx, dword ptr [rbp - ") }
+    else if tid == TY_I16 { em_s(ctx.buf, "    movsx rcx, word ptr [rbp - ") }
+    else if tid == TY_U16 { em_s(ctx.buf, "    movzx rcx, word ptr [rbp - ") }
+    else if tid == TY_I8 { em_s(ctx.buf, "    movsx rcx, byte ptr [rbp - ") }
+    else if tid == TY_U8 || tid == TY_BOOL { em_s(ctx.buf, "    movzx rcx, byte ptr [rbp - ") }
+    else { em_s(ctx.buf, "    mov rcx, qword ptr [rbp - ") }
     em_i(ctx.buf, em_off(ctx, slot) as i64, ctx.digits as *u8)
     em_s(ctx.buf, "]\n")
 }
@@ -2600,6 +2723,9 @@ fn main() -> i32 {
     let s2s_mem = VirtualAlloc(null, SYM_CAP * sizeof(i32), MEM_COMMIT_RESERVE, PAGE_READWRITE)
     let ls_mem = VirtualAlloc(null, 64 * sizeof(i32), MEM_COMMIT_RESERVE, PAGE_READWRITE)
     let le_mem = VirtualAlloc(null, 64 * sizeof(i32), MEM_COMMIT_RESERVE, PAGE_READWRITE)
+    let ldd_mem = VirtualAlloc(null, 64 * sizeof(i32), MEM_COMMIT_RESERVE, PAGE_READWRITE)
+    let dfs_mem = VirtualAlloc(null, 64 * sizeof(i32), MEM_COMMIT_RESERVE, PAGE_READWRITE)
+    let dfd_mem = VirtualAlloc(null, 64 * sizeof(i32), MEM_COMMIT_RESERVE, PAGE_READWRITE)
     let ctmp_mem = VirtualAlloc(null, 4096 * 8 * sizeof(i32), MEM_COMMIT_RESERVE, PAGE_READWRITE)
     let offs_mem = VirtualAlloc(null, (IR_SLOT_CAP as usize) * sizeof(i32), MEM_COMMIT_RESERVE, PAGE_READWRITE)
     let out_mem = VirtualAlloc(null, OUT_CAP, MEM_COMMIT_RESERVE, PAGE_READWRITE)
@@ -2670,7 +2796,9 @@ fn main() -> i32 {
         funcs: irf_mem, func_count: 0, func_cap: IR_FN_CAP,
         externs: ire_mem, extern_count: 0, extern_cap: IR_EXT_CAP,
         strs: irstr_mem, str_count: 0, str_cap: IR_STR_CAP,
-        sym_to_slot: s2s_mem, loop_starts: ls_mem, loop_ends: le_mem, call_tmp: ctmp_mem,
+        sym_to_slot: s2s_mem, loop_starts: ls_mem, loop_ends: le_mem,
+        loop_defers: ldd_mem, defer_stmts: dfs_mem, defer_depths: dfd_mem,
+        defer_count: 0, scope_depth: 0, call_tmp: ctmp_mem,
         call_depth: 0, label_seq: 0, cur_slot_base: 0, cur_epilogue: 0, loop_depth: 0, fold_count: 0, failed: false
     }
     if !ir_lower(&ir, prog) {

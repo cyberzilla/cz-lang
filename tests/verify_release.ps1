@@ -306,6 +306,112 @@ fn main() -> i32 { return 0 }
 $btErr = (& $cz build $badTrait 2>&1 | Out-String).Trim()
 Assert-True ($LASTEXITCODE -ne 0 -and $btErr -match 'CZ060') "v2.1 missing trait method emits CZ060 out='$btErr'"
 
+# 11. v2.2.0: --direct IR_FMT_* + IR_ASM (Win64 PE64 & Linux-x64 ELF64)
+$dFmtSrc = Join-Path $tmpDir 'direct_fmt_asm.cz'
+@'
+use std.sys
+
+fn main() -> i32 {
+    let n: i64 = -42
+    let u: u64 = 12345
+    let ok: bool = true
+    sys.println("n={n} u={u} ok={ok}")
+    asm {
+        nop
+        pause
+        xor eax, eax
+    }
+    return 0
+}
+'@ | Set-Content -Path $dFmtSrc -Encoding utf8NoBOM
+$dFmtExe = Join-Path $tmpDir 'direct_fmt_asm.exe'
+& $cz build $dFmtSrc --direct "--out=$dFmtExe"
+Assert-True ($LASTEXITCODE -eq 0 -and (Test-Path $dFmtExe)) 'v2.2 direct PE64 IR_FMT+IR_ASM builds'
+if (Test-Path $dFmtExe) {
+    $dfOut = (& $dFmtExe | Out-String).Trim()
+    Assert-True ($LASTEXITCODE -eq 0 -and $dfOut -eq 'n=-42 u=12345 ok=true') "v2.2 direct PE64 IR_FMT+IR_ASM out='$dfOut'"
+}
+if ($wsl) {
+    $dFmtElf = Join-Path $tmpDir 'direct_fmt_asm.elf'
+    & $cz build $dFmtSrc --target=linux-x64 --direct "--out=$dFmtElf"
+    Assert-True ($LASTEXITCODE -eq 0 -and (Test-Path $dFmtElf)) 'v2.2 direct ELF64 IR_FMT+IR_ASM builds'
+    if (Test-Path $dFmtElf) {
+        $wlf = Convert-ToWslPath $dFmtElf
+        $lfOut = (& $wsl.Source -e bash -c "cp '$wlf' /tmp/cz_v22_fmt.elf && chmod +x /tmp/cz_v22_fmt.elf && /tmp/cz_v22_fmt.elf" | Out-String).Trim()
+        Assert-True ($LASTEXITCODE -eq 0 -and $lfOut -eq 'n=-42 u=12345 ok=true') "v2.2 direct ELF64 IR_FMT+IR_ASM out='$lfOut'"
+    }
+}
+
+# 12. v2.2.0: --direct Win32 PE64 GUI (*.czi + *.cz, subsystem=2, zero external tools)
+$dGuiExe = Join-Path $tmpDir 'direct_counter.exe'
+& $cz build (Join-Path $root 'examples/ui_counter/main.cz') --direct "--out=$dGuiExe"
+Assert-True ($LASTEXITCODE -eq 0 -and (Test-Path $dGuiExe)) 'v2.2 direct PE64 GUI ui_counter builds'
+if (Test-Path $dGuiExe) {
+    $gb = [System.IO.File]::ReadAllBytes($dGuiExe)
+    $peOff = [BitConverter]::ToInt32($gb, 0x3C)
+    $subsys = [BitConverter]::ToUInt16($gb, $peOff + 24 + 68)
+    Assert-True ($subsys -eq 2 -and $gb.Length -lt 16384) "v2.2 direct PE64 GUI subsystem=$subsys size=$($gb.Length)"
+}
+
+# 13. v2.2.0: Multi-yield async/await cooperative round-robin interleaving
+$mySrc = Join-Path $tmpDir 'async_multiyield.cz'
+@'
+use std.sys
+
+async fn step(v: i32) -> i32 {
+    return v + 10
+}
+
+async fn worker(id: i32, log: *i32) -> i32 {
+    *log = *log * 10 + id
+    let a: i32 = await step(id)
+    *log = *log * 10 + id
+    let b: i32 = await step(a)
+    *log = *log * 10 + id
+    return a + b
+}
+
+fn main() -> i32 {
+    var log: i32 = 0
+    var t1 = worker__Frame { id: 1, log: &log }
+    var t2 = worker__Frame { id: 2, log: &log }
+    var ticks: i32 = 0
+    var d1: bool = false
+    var d2: bool = false
+    while !d1 || !d2 {
+        if !d1 { d1 = worker__poll(&t1) }
+        if !d2 { d2 = worker__poll(&t2) }
+        ticks += 1
+    }
+    sys.println("ticks={ticks} log={log} r1={t1.result} r2={t2.result}")
+    if ticks != 3 || log != 121212 || t1.result != 32 || t2.result != 34 { return 1 }
+    var log2: i32 = 0
+    if worker(5, &log2) != 40 || log2 != 555 { return 2 }
+    return 0
+}
+'@ | Set-Content -Path $mySrc -Encoding utf8NoBOM
+$myExe = Join-Path $tmpDir 'async_multiyield.exe'
+$myErr = (& $cz build $mySrc --direct "--out=$myExe" 2>&1 | Out-String).Trim()
+Assert-True ($LASTEXITCODE -eq 0 -and (Test-Path $myExe) -and $myErr -notmatch 'CZ101') "v2.2 multi-yield async builds cleanly out='$myErr'"
+if (Test-Path $myExe) {
+    $myOut = (& $myExe | Out-String).Trim()
+    Assert-True ($LASTEXITCODE -eq 0 -and $myOut -eq 'ticks=3 log=121212 r1=32 r2=34') "v2.2 multi-yield async interleaves out='$myOut'"
+}
+
+# 14. v2.2.0: Linux X11 interactive designer compiles warning-free & passes --headless-test in WSL
+if ($wsl) {
+    $dzHarness = Join-Path $tmpDir 'cz_dz_harness.c'
+    @(
+        '#include "driver/build.h"'
+        '#include "driver/design.h"'
+        'int main(int a, char **v) { (void)a; BuildOptions o = {0}; o.headless_test = 1; return driver_design(&o, v[1]); }'
+    ) | Set-Content -Path $dzHarness -Encoding ascii
+    $wRoot = Convert-ToWslPath $root
+    $wHar  = Convert-ToWslPath $dzHarness
+    $dzOut = (& $wsl.Source -e bash -c "cd '$wRoot' && gcc -std=c11 -Wall -Wextra -Wpedantic -Werror -O2 -Isrc src/common/*.c src/frontend/lexer.c src/frontend/czi_parser.c src/driver/design.c '$wHar' -o /tmp/cz_dz_t && /tmp/cz_dz_t examples/ui_counter/main.czi" 2>&1 | Out-String).Trim()
+    Assert-True ($LASTEXITCODE -eq 0 -and $dzOut -eq 'DESIGN_OK:platform=linux,nodes=9,roundtrip=pass') "v2.2 Linux X11 designer builds & headless-tests out='$dzOut'"
+}
+
 Write-Host "release_e2e tests: $pass passed, $fail failed"
 if ($fail -ne 0) { exit 1 }
 exit 0

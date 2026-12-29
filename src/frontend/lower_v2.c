@@ -596,6 +596,420 @@ static Stmt *make_block_stmt(Arena *a, Stmt **stmts, size_t count, SourceSpan sp
     return b;
 }
 
+static bool is_hoisted_name(const StrView *names, size_t count, StrView name) {
+    for (size_t i = 0; i < count; i++) {
+        if (str_eq(names[i], name)) return true;
+    }
+    return false;
+}
+
+static void hoist_rewrite_stmt(Arena *a, Stmt *s, const StrView *hoisted, size_t hcount, StrView f_param, bool has_ret);
+
+static void hoist_rewrite_expr(Arena *a, Expr **ep, const StrView *hoisted, size_t hcount, StrView f_param) {
+    if (!ep || !*ep) return;
+    Expr *e = *ep;
+    switch (e->kind) {
+        case EXPR_IDENT:
+            if (is_hoisted_name(hoisted, hcount, e->as.ident.name)) {
+                char *fc = arena_cstrdup(a, e->as.ident.name.data, e->as.ident.name.len);
+                *ep = make_field_expr(a, make_ident_expr(a, f_param, e->span), fc ? fc : "", e->span);
+            }
+            break;
+        case EXPR_INTERP:
+            for (size_t i = 0; i < e->as.interp.part_count; i++) {
+                if (e->as.interp.parts[i].is_expr) {
+                    hoist_rewrite_expr(a, &e->as.interp.parts[i].expr, hoisted, hcount, f_param);
+                }
+            }
+            break;
+        case EXPR_UNARY:
+        case EXPR_AWAIT:
+            hoist_rewrite_expr(a, &e->as.unary.operand, hoisted, hcount, f_param);
+            break;
+        case EXPR_BINARY:
+            hoist_rewrite_expr(a, &e->as.binary.lhs, hoisted, hcount, f_param);
+            hoist_rewrite_expr(a, &e->as.binary.rhs, hoisted, hcount, f_param);
+            break;
+        case EXPR_CAST:
+            hoist_rewrite_expr(a, &e->as.cast.expr, hoisted, hcount, f_param);
+            break;
+        case EXPR_FIELD:
+            hoist_rewrite_expr(a, &e->as.field.object, hoisted, hcount, f_param);
+            break;
+        case EXPR_INDEX:
+            hoist_rewrite_expr(a, &e->as.index.object, hoisted, hcount, f_param);
+            hoist_rewrite_expr(a, &e->as.index.index, hoisted, hcount, f_param);
+            break;
+        case EXPR_STRUCT_LIT:
+            for (size_t i = 0; i < e->as.struct_lit.item_count; i++) {
+                hoist_rewrite_expr(a, &e->as.struct_lit.items[i].value, hoisted, hcount, f_param);
+            }
+            break;
+        case EXPR_CALL:
+            /* Do not rewrite callee if it is a direct function ident (e.g. step(x)). */
+            if (e->as.call.callee && e->as.call.callee->kind != EXPR_IDENT) {
+                hoist_rewrite_expr(a, &e->as.call.callee, hoisted, hcount, f_param);
+            }
+            for (size_t i = 0; i < e->as.call.arg_count; i++) {
+                hoist_rewrite_expr(a, &e->as.call.args[i].value, hoisted, hcount, f_param);
+            }
+            break;
+        default: break;
+    }
+}
+
+static Stmt *make_assign_stmt(Arena *a, Expr *target, Expr *value, SourceSpan sp) {
+    Stmt *st = (Stmt *)arena_alloc_zero(a, sizeof(Stmt), 8u);
+    st->kind = STMT_ASSIGN; st->span = sp; st->as.assign.op = TOK_ASSIGN;
+    st->as.assign.ui_widget_id = -1;
+    st->as.assign.target = target;
+    st->as.assign.value = value;
+    return st;
+}
+
+static Stmt *make_return_done_stmt(Arena *a, Expr *ret_expr, StrView f_param, bool has_ret, SourceSpan sp) {
+    Stmt *seq[3];
+    size_t n = 0;
+    if (has_ret && ret_expr) {
+        seq[n++] = make_assign_stmt(a, make_field_expr(a, make_ident_expr(a, f_param, sp), "result", sp), ret_expr, sp);
+    }
+    seq[n++] = make_assign_stmt(a, make_field_expr(a, make_ident_expr(a, f_param, sp), "done", sp),
+                                make_bool_expr(a, true, sp), sp);
+    Stmt *rt = (Stmt *)arena_alloc_zero(a, sizeof(Stmt), 8u);
+    rt->kind = STMT_RETURN; rt->span = sp; rt->as.ret.value = make_bool_expr(a, true, sp);
+    seq[n++] = rt;
+    return make_block_stmt(a, seq, n, sp);
+}
+
+static void hoist_rewrite_stmt(Arena *a, Stmt *s, const StrView *hoisted, size_t hcount, StrView f_param, bool has_ret) {
+    if (!s) return;
+    switch (s->kind) {
+        case STMT_BLOCK:
+            for (size_t i = 0; i < s->as.block.count; i++) {
+                Stmt *ch = s->as.block.stmts[i];
+                if (!ch) continue;
+                if (ch->kind == STMT_RETURN) {
+                    Expr *rv = ch->as.ret.value;
+                    if (rv) hoist_rewrite_expr(a, &rv, hoisted, hcount, f_param);
+                    s->as.block.stmts[i] = make_return_done_stmt(a, rv, f_param, has_ret, ch->span);
+                } else {
+                    hoist_rewrite_stmt(a, ch, hoisted, hcount, f_param, has_ret);
+                }
+            }
+            break;
+        case STMT_LET:
+            hoist_rewrite_expr(a, &s->as.let_decl.init, hoisted, hcount, f_param);
+            break;
+        case STMT_RETURN:
+            hoist_rewrite_expr(a, &s->as.ret.value, hoisted, hcount, f_param);
+            break;
+        case STMT_DEFER:
+            hoist_rewrite_stmt(a, s->as.defer_stmt.body, hoisted, hcount, f_param, has_ret);
+            break;
+        case STMT_IF:
+            hoist_rewrite_expr(a, &s->as.if_stmt.cond, hoisted, hcount, f_param);
+            hoist_rewrite_stmt(a, s->as.if_stmt.then_blk, hoisted, hcount, f_param, has_ret);
+            hoist_rewrite_stmt(a, s->as.if_stmt.else_blk, hoisted, hcount, f_param, has_ret);
+            break;
+        case STMT_WHILE:
+            hoist_rewrite_expr(a, &s->as.while_stmt.cond, hoisted, hcount, f_param);
+            hoist_rewrite_stmt(a, s->as.while_stmt.body, hoisted, hcount, f_param, has_ret);
+            break;
+        case STMT_FOR:
+            hoist_rewrite_expr(a, &s->as.for_stmt.start, hoisted, hcount, f_param);
+            hoist_rewrite_expr(a, &s->as.for_stmt.end, hoisted, hcount, f_param);
+            hoist_rewrite_stmt(a, s->as.for_stmt.body, hoisted, hcount, f_param, has_ret);
+            break;
+        case STMT_ASSIGN:
+            hoist_rewrite_expr(a, &s->as.assign.target, hoisted, hcount, f_param);
+            hoist_rewrite_expr(a, &s->as.assign.value, hoisted, hcount, f_param);
+            break;
+        case STMT_EXPR:
+            hoist_rewrite_expr(a, &s->as.expr_stmt.expr, hoisted, hcount, f_param);
+            break;
+        case STMT_MATCH:
+            hoist_rewrite_expr(a, &s->as.match_stmt.scrutinee, hoisted, hcount, f_param);
+            for (size_t i = 0; i < s->as.match_stmt.arm_count; i++) {
+                hoist_rewrite_stmt(a, s->as.match_stmt.arms[i].body, hoisted, hcount, f_param, has_ret);
+                hoist_rewrite_expr(a, &s->as.match_stmt.arms[i].expr, hoisted, hcount, f_param);
+            }
+            break;
+        default: break;
+    }
+}
+
+typedef struct AsyncSite {
+    size_t stmt_idx;
+    const Decl *callee;
+    Expr *call_expr;
+    int kind; /* 0 = expr, 1 = let, 2 = assign, 3 = return */
+    StrView bind_name;
+    Expr *assign_target;
+    StrView sub_field;
+} AsyncSite;
+
+static const Decl *find_orig_async_decl(const LowerV2Ctx *c, StrView name) {
+    for (size_t i = 0; i < c->prog->decl_count; i++) {
+        const Decl *d = c->prog->decls[i];
+        if (d->kind == DECL_FN && str_eq(d->name, name)) {
+            /* Detect async decls by original is_async OR already-emitted `<name>__Frame`. */
+            if (d->as.fn_decl.is_async) return d;
+            StrView fn = v2_mangle_pair(c->arena, name, "__", str_from_cstr("Frame"));
+            for (size_t j = 0; j < c->out_count; j++) {
+                if (c->out_decls[j]->kind == DECL_STRUCT && str_eq(c->out_decls[j]->name, fn)) return d;
+            }
+        }
+    }
+    return NULL;
+}
+
+static bool extract_await_call(const LowerV2Ctx *c, const Expr *e, const Decl **out_callee, Expr **out_call) {
+    if (!e || e->kind != EXPR_AWAIT || !e->as.unary.operand) return false;
+    Expr *op = e->as.unary.operand;
+    if (op->kind != EXPR_CALL || !op->as.call.callee || op->as.call.callee->kind != EXPR_IDENT) return false;
+    const Decl *cd = find_orig_async_decl(c, op->as.call.callee->as.ident.name);
+    if (!cd) return false;
+    *out_callee = cd;
+    *out_call = op;
+    return true;
+}
+
+static Expr *make_cmp_eq_expr(Arena *a, Expr *lhs, Expr *rhs, SourceSpan sp) {
+    Expr *e = (Expr *)arena_alloc_zero(a, sizeof(Expr), 8u);
+    e->kind = EXPR_BINARY; e->span = sp; e->sym_id = -1; e->variant_index = -1;
+    e->as.binary.op = TOK_EQ_EQ; e->as.binary.lhs = lhs; e->as.binary.rhs = rhs;
+    return e;
+}
+
+static bool try_lower_multiyield_async(LowerV2Ctx *c, Decl *fn_decl, StrView frame_name, StrView poll_name, bool has_ret) {
+    Arena *a = c->arena;
+    SourceSpan sp = fn_decl->span;
+    Stmt *body = clone_stmt(a, fn_decl->as.fn_decl.body, NULL);
+    if (!body || body->kind != STMT_BLOCK || body->as.block.count == 0) return false;
+
+    /* Scan top-level statements for await sites calling another async fn. */
+    AsyncSite sites[32];
+    size_t scount = 0;
+    for (size_t i = 0; i < body->as.block.count && scount < 32u; i++) {
+        Stmt *st = body->as.block.stmts[i];
+        if (!st) continue;
+        const Decl *cd = NULL; Expr *ce = NULL;
+        if (st->kind == STMT_LET && extract_await_call(c, st->as.let_decl.init, &cd, &ce)) {
+            char subb[32]; snprintf(subb, sizeof(subb), "__sub_%zu", scount);
+            sites[scount++] = (AsyncSite){ i, cd, ce, 1, st->as.let_decl.name, NULL, v2_arena_dup(a, subb, strlen(subb)) };
+        } else if (st->kind == STMT_ASSIGN && st->as.assign.op == TOK_ASSIGN &&
+                   extract_await_call(c, st->as.assign.value, &cd, &ce)) {
+            char subb[32]; snprintf(subb, sizeof(subb), "__sub_%zu", scount);
+            sites[scount++] = (AsyncSite){ i, cd, ce, 2, str_view("", 0), st->as.assign.target, v2_arena_dup(a, subb, strlen(subb)) };
+        } else if (st->kind == STMT_EXPR && extract_await_call(c, st->as.expr_stmt.expr, &cd, &ce)) {
+            char subb[32]; snprintf(subb, sizeof(subb), "__sub_%zu", scount);
+            sites[scount++] = (AsyncSite){ i, cd, ce, 0, str_view("", 0), NULL, v2_arena_dup(a, subb, strlen(subb)) };
+        } else if (st->kind == STMT_RETURN && extract_await_call(c, st->as.ret.value, &cd, &ce)) {
+            char subb[32]; snprintf(subb, sizeof(subb), "__sub_%zu", scount);
+            sites[scount++] = (AsyncSite){ i, cd, ce, 3, str_view("", 0), NULL, v2_arena_dup(a, subb, strlen(subb)) };
+        }
+    }
+    if (scount == 0) return false;
+
+    /* Collect hoisted names: params + typed top-level `let` + all `let v = await ...`. */
+    StrView hoisted[128];
+    TypeRef *hoisted_ty[128];
+    size_t hcount = 0;
+    for (size_t p = 0; p < fn_decl->as.fn_decl.param_count && hcount < 128u; p++) {
+        hoisted[hcount] = fn_decl->as.fn_decl.params[p].name;
+        hoisted_ty[hcount] = clone_typeref(a, fn_decl->as.fn_decl.params[p].type_ann, NULL);
+        hcount++;
+    }
+    for (size_t i = 0; i < body->as.block.count && hcount < 128u; i++) {
+        Stmt *st = body->as.block.stmts[i];
+        if (!st || st->kind != STMT_LET) continue;
+        TypeRef *lty = clone_typeref(a, st->as.let_decl.type_ann, NULL);
+        if (!lty) {
+            for (size_t k = 0; k < scount; k++) {
+                if (sites[k].stmt_idx == i) { lty = clone_typeref(a, sites[k].callee->as.fn_decl.ret_type, NULL); break; }
+            }
+        }
+        if (lty && !is_hoisted_name(hoisted, hcount, st->as.let_decl.name)) {
+            hoisted[hcount] = st->as.let_decl.name;
+            hoisted_ty[hcount] = lty;
+            hcount++;
+        }
+    }
+
+    /* 1. Emit struct foo__Frame { state_idx, done, [result], params..., locals..., __sub_k... } */
+    size_t fcount = 2u + (has_ret ? 1u : 0u) + hcount + scount;
+    StructFieldDecl *fields = (StructFieldDecl *)arena_alloc_zero(a, fcount * sizeof(StructFieldDecl), 8u);
+    size_t fi = 0;
+    fields[fi++] = (StructFieldDecl){ str_from_cstr("state_idx"), make_named_tr(a, "i32", sp), sp };
+    fields[fi++] = (StructFieldDecl){ str_from_cstr("done"),      make_named_tr(a, "bool", sp), sp };
+    if (has_ret) fields[fi++] = (StructFieldDecl){ str_from_cstr("result"), clone_typeref(a, fn_decl->as.fn_decl.ret_type, NULL), sp };
+    for (size_t h = 0; h < hcount; h++) fields[fi++] = (StructFieldDecl){ hoisted[h], hoisted_ty[h], sp };
+    for (size_t k = 0; k < scount; k++) {
+        StrView sf = v2_mangle_pair(a, sites[k].callee->name, "__", str_from_cstr("Frame"));
+        char *sfc = arena_cstrdup(a, sf.data, sf.len);
+        fields[fi++] = (StructFieldDecl){ sites[k].sub_field, make_named_tr(a, sfc ? sfc : "", sp), sp };
+    }
+    Decl *frame_decl = (Decl *)arena_alloc_zero(a, sizeof(Decl), 8u);
+    frame_decl->kind = DECL_STRUCT; frame_decl->name = frame_name; frame_decl->span = sp; frame_decl->sym_id = -1;
+    frame_decl->as.struct_decl.fields = fields; frame_decl->as.struct_decl.field_count = fcount;
+    v2_push_decl(c, frame_decl);
+
+    /* 2. Emit state-machine `fn foo__poll(__f: *foo__Frame) -> bool` with states 0..scount. */
+    StrView f_param = str_from_cstr("__f");
+    Stmt **poll_stmts = (Stmt **)arena_alloc_zero(a, (scount + 4u) * sizeof(Stmt *), 8u);
+    size_t ps = 0;
+
+    /* if __f.done { return true } */
+    {
+        Stmt *rt = (Stmt *)arena_alloc_zero(a, sizeof(Stmt), 8u);
+        rt->kind = STMT_RETURN; rt->span = sp; rt->as.ret.value = make_bool_expr(a, true, sp);
+        Stmt *ifs = (Stmt *)arena_alloc_zero(a, sizeof(Stmt), 8u);
+        ifs->kind = STMT_IF; ifs->span = sp;
+        ifs->as.if_stmt.cond = make_field_expr(a, make_ident_expr(a, f_param, sp), "done", sp);
+        ifs->as.if_stmt.then_blk = make_block_stmt(a, &rt, 1u, sp);
+        poll_stmts[ps++] = ifs;
+    }
+
+    size_t seg_start = 0;
+    for (size_t st_idx = 0; st_idx <= scount; st_idx++) {
+        Stmt **seg_stmts = (Stmt **)arena_alloc_zero(a, (body->as.block.count + 8u) * sizeof(Stmt *), 8u);
+        size_t ns = 0;
+
+        /* If resuming after await #(st_idx - 1): poll inner frame first, return false if still pending! */
+        if (st_idx > 0) {
+            const AsyncSite *prev = &sites[st_idx - 1u];
+            char *subc = arena_cstrdup(a, prev->sub_field.data, prev->sub_field.len);
+            Expr *sub_fld = make_field_expr(a, make_ident_expr(a, f_param, sp), subc ? subc : "", sp);
+            Expr *sub_addr = (Expr *)arena_alloc_zero(a, sizeof(Expr), 8u);
+            sub_addr->kind = EXPR_UNARY; sub_addr->span = sp; sub_addr->sym_id = -1; sub_addr->variant_index = -1;
+            sub_addr->as.unary.op = TOK_AMP; sub_addr->as.unary.operand = sub_fld;
+            StrView callee_poll = v2_mangle_pair(a, prev->callee->name, "__", str_from_cstr("poll"));
+            Expr *cp = (Expr *)arena_alloc_zero(a, sizeof(Expr), 8u);
+            cp->kind = EXPR_CALL; cp->span = sp; cp->sym_id = -1; cp->variant_index = -1;
+            cp->as.call.callee = make_ident_expr(a, callee_poll, sp);
+            cp->as.call.arg_count = 1u;
+            cp->as.call.args = (CallArg *)arena_alloc(a, sizeof(CallArg), 8u);
+            cp->as.call.args[0] = (CallArg){ str_view("", 0), sub_addr, sp };
+            Expr *not_cp = (Expr *)arena_alloc_zero(a, sizeof(Expr), 8u);
+            not_cp->kind = EXPR_UNARY; not_cp->span = sp; not_cp->sym_id = -1; not_cp->variant_index = -1;
+            not_cp->as.unary.op = TOK_BANG; not_cp->as.unary.operand = cp;
+            Stmt *ret_f = (Stmt *)arena_alloc_zero(a, sizeof(Stmt), 8u);
+            ret_f->kind = STMT_RETURN; ret_f->span = sp; ret_f->as.ret.value = make_bool_expr(a, false, sp);
+            Stmt *wait_if = (Stmt *)arena_alloc_zero(a, sizeof(Stmt), 8u);
+            wait_if->kind = STMT_IF; wait_if->span = sp;
+            wait_if->as.if_stmt.cond = not_cp;
+            wait_if->as.if_stmt.then_blk = make_block_stmt(a, &ret_f, 1u, sp);
+            seg_stmts[ns++] = wait_if;
+
+            bool c_has_ret = prev->callee->as.fn_decl.ret_type != NULL &&
+                             !(prev->callee->as.fn_decl.ret_type->kind == TYPEREF_NAME &&
+                               str_eq_cstr(prev->callee->as.fn_decl.ret_type->name, "void"));
+            if (prev->kind == 1 && c_has_ret) {
+                char *bc = arena_cstrdup(a, prev->bind_name.data, prev->bind_name.len);
+                Expr *res_e = make_field_expr(a, make_field_expr(a, make_ident_expr(a, f_param, sp), subc ? subc : "", sp), "result", sp);
+                seg_stmts[ns++] = make_assign_stmt(a, make_field_expr(a, make_ident_expr(a, f_param, sp), bc ? bc : "", sp), res_e, sp);
+            } else if (prev->kind == 2 && c_has_ret) {
+                Expr *tgt = prev->assign_target;
+                hoist_rewrite_expr(a, &tgt, hoisted, hcount, f_param);
+                Expr *res_e = make_field_expr(a, make_field_expr(a, make_ident_expr(a, f_param, sp), subc ? subc : "", sp), "result", sp);
+                seg_stmts[ns++] = make_assign_stmt(a, tgt, res_e, sp);
+            } else if (prev->kind == 3) {
+                Expr *res_e = c_has_ret
+                    ? make_field_expr(a, make_field_expr(a, make_ident_expr(a, f_param, sp), subc ? subc : "", sp), "result", sp)
+                    : NULL;
+                seg_stmts[ns++] = make_return_done_stmt(a, res_e, f_param, has_ret, sp);
+            }
+        }
+
+        size_t seg_end = (st_idx < scount) ? sites[st_idx].stmt_idx : body->as.block.count;
+        for (size_t i = seg_start; i < seg_end; i++) {
+            Stmt *orig = body->as.block.stmts[i];
+            if (!orig) continue;
+            if (orig->kind == STMT_LET && is_hoisted_name(hoisted, hcount, orig->as.let_decl.name)) {
+                Expr *iv = orig->as.let_decl.init;
+                hoist_rewrite_expr(a, &iv, hoisted, hcount, f_param);
+                if (iv) {
+                    char *lc = arena_cstrdup(a, orig->as.let_decl.name.data, orig->as.let_decl.name.len);
+                    seg_stmts[ns++] = make_assign_stmt(a, make_field_expr(a, make_ident_expr(a, f_param, sp), lc ? lc : "", sp), iv, orig->span);
+                }
+            } else if (orig->kind == STMT_RETURN) {
+                Expr *rv = orig->as.ret.value;
+                hoist_rewrite_expr(a, &rv, hoisted, hcount, f_param);
+                seg_stmts[ns++] = make_return_done_stmt(a, rv, f_param, has_ret, orig->span);
+            } else {
+                hoist_rewrite_stmt(a, orig, hoisted, hcount, f_param, has_ret);
+                seg_stmts[ns++] = orig;
+            }
+        }
+
+        if (st_idx < scount) {
+            /* Spawn inner frame for await #st_idx, advance state_idx, and yield (return false)! */
+            const AsyncSite *cur = &sites[st_idx];
+            StrView sub_frame_name = v2_mangle_pair(a, cur->callee->name, "__", str_from_cstr("Frame"));
+            Expr *slit = (Expr *)arena_alloc_zero(a, sizeof(Expr), 8u);
+            slit->kind = EXPR_STRUCT_LIT; slit->span = sp; slit->sym_id = -1; slit->variant_index = -1;
+            slit->as.struct_lit.type_name = sub_frame_name;
+            slit->as.struct_lit.item_count = cur->call_expr->as.call.arg_count;
+            if (cur->call_expr->as.call.arg_count > 0) {
+                slit->as.struct_lit.items = (StructInitItem *)arena_alloc(a, cur->call_expr->as.call.arg_count * sizeof(StructInitItem), 8u);
+                for (size_t ap = 0; ap < cur->call_expr->as.call.arg_count; ap++) {
+                    Expr *av = cur->call_expr->as.call.args[ap].value;
+                    hoist_rewrite_expr(a, &av, hoisted, hcount, f_param);
+                    StrView pn = (ap < cur->callee->as.fn_decl.param_count)
+                        ? cur->callee->as.fn_decl.params[ap].name : str_view("", 0);
+                    slit->as.struct_lit.items[ap] = (StructInitItem){ pn, av, sp };
+                }
+            }
+            char *subc = arena_cstrdup(a, cur->sub_field.data, cur->sub_field.len);
+            seg_stmts[ns++] = make_assign_stmt(a, make_field_expr(a, make_ident_expr(a, f_param, sp), subc ? subc : "", sp), slit, sp);
+            seg_stmts[ns++] = make_assign_stmt(a, make_field_expr(a, make_ident_expr(a, f_param, sp), "state_idx", sp),
+                                               make_int_expr(a, (int64_t)(st_idx + 1u), sp), sp);
+            Stmt *ret_f = (Stmt *)arena_alloc_zero(a, sizeof(Stmt), 8u);
+            ret_f->kind = STMT_RETURN; ret_f->span = sp; ret_f->as.ret.value = make_bool_expr(a, false, sp);
+            seg_stmts[ns++] = ret_f;
+            seg_start = cur->stmt_idx + 1u;
+        } else {
+            /* Final segment completes the async task unless it already ended with return. */
+            bool ended_ret = (seg_end > seg_start &&
+                              body->as.block.stmts[seg_end - 1u] &&
+                              body->as.block.stmts[seg_end - 1u]->kind == STMT_RETURN);
+            if (!ended_ret) {
+                seg_stmts[ns++] = make_assign_stmt(a, make_field_expr(a, make_ident_expr(a, f_param, sp), "state_idx", sp),
+                                                   make_int_expr(a, (int64_t)(scount + 1u), sp), sp);
+                seg_stmts[ns++] = make_assign_stmt(a, make_field_expr(a, make_ident_expr(a, f_param, sp), "done", sp),
+                                                   make_bool_expr(a, true, sp), sp);
+                Stmt *rt = (Stmt *)arena_alloc_zero(a, sizeof(Stmt), 8u);
+                rt->kind = STMT_RETURN; rt->span = sp; rt->as.ret.value = make_bool_expr(a, true, sp);
+                seg_stmts[ns++] = rt;
+            }
+        }
+
+        Stmt *st_if = (Stmt *)arena_alloc_zero(a, sizeof(Stmt), 8u);
+        st_if->kind = STMT_IF; st_if->span = sp;
+        st_if->as.if_stmt.cond = make_cmp_eq_expr(a,
+            make_field_expr(a, make_ident_expr(a, f_param, sp), "state_idx", sp),
+            make_int_expr(a, (int64_t)st_idx, sp), sp);
+        st_if->as.if_stmt.then_blk = make_block_stmt(a, seg_stmts, ns, sp);
+        poll_stmts[ps++] = st_if;
+    }
+
+    Stmt *final_ret = (Stmt *)arena_alloc_zero(a, sizeof(Stmt), 8u);
+    final_ret->kind = STMT_RETURN; final_ret->span = sp; final_ret->as.ret.value = make_bool_expr(a, true, sp);
+    poll_stmts[ps++] = final_ret;
+
+    Decl *poll_fn = (Decl *)arena_alloc_zero(a, sizeof(Decl), 8u);
+    poll_fn->kind = DECL_FN; poll_fn->name = poll_name; poll_fn->span = sp; poll_fn->sym_id = -1;
+    poll_fn->as.fn_decl.param_count = 1u;
+    poll_fn->as.fn_decl.params = (Param *)arena_alloc_zero(a, sizeof(Param), 8u);
+    poll_fn->as.fn_decl.params[0] = (Param){
+        f_param, make_ptr_tr(a, make_named_tr(a, arena_cstrdup(a, frame_name.data, frame_name.len), sp), sp), sp, -1
+    };
+    poll_fn->as.fn_decl.ret_type = make_named_tr(a, "bool", sp);
+    poll_fn->as.fn_decl.body = make_block_stmt(a, poll_stmts, ps, sp);
+    v2_push_decl(c, poll_fn);
+    return true;
+}
+
 static void lower_async_fn(LowerV2Ctx *c, Decl *fn_decl) {
     Arena *a = c->arena;
     SourceSpan sp = fn_decl->span;
@@ -605,6 +1019,8 @@ static void lower_async_fn(LowerV2Ctx *c, Decl *fn_decl) {
                    !(fn_decl->as.fn_decl.ret_type->kind == TYPEREF_NAME &&
                      str_eq_cstr(fn_decl->as.fn_decl.ret_type->name, "void"));
 
+    /* Prefer real multi-yield mid-function state machine when body contains `await` calls. */
+    if (!try_lower_multiyield_async(c, fn_decl, frame_name, poll_name, has_ret)) {
     /* 1. struct foo__Frame { state_idx: i32, done: bool, [result: T], [params...] } */
     size_t fcount = 2u + (has_ret ? 1u : 0u) + fn_decl->as.fn_decl.param_count;
     StructFieldDecl *fields = (StructFieldDecl *)arena_alloc_zero(a, fcount * sizeof(StructFieldDecl), 8u);
@@ -729,6 +1145,7 @@ static void lower_async_fn(LowerV2Ctx *c, Decl *fn_decl) {
     poll_fn->as.fn_decl.ret_type = make_named_tr(a, "bool", sp);
     poll_fn->as.fn_decl.body = make_block_stmt(a, poll_stmts, ps, sp);
     v2_push_decl(c, poll_fn);
+    }
 
     /* 3. Public wrapper `fn foo(params...) -> T` instantiates Frame & polls to completion */
     char *fn_frame_c = arena_cstrdup(a, frame_name.data, frame_name.len);

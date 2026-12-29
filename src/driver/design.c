@@ -955,30 +955,697 @@ int driver_design(const BuildOptions *opts, const char *input_path) {
 }
 
 #else
+#include <fcntl.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <unistd.h>
 
-/* Portable Linux X11 headless/CLI designer fallback (supports round-trip editing & --headless-test). */
-int driver_design(const BuildOptions *opts, const char *input_path) {
-    if (opts && opts->headless_test) {
-        size_t len = 0;
-        char *src = dz_read_file(input_path, &len);
-        if (!src) {
-            fprintf(stderr, "error[CZ070]: gagal membaca %s\n", input_path);
-            return 1;
-        }
-        Arena arena; arena_init(&arena, 65536u);
-        DiagList diags; diag_init(&diags);
-        CziDoc doc; memset(&doc, 0, sizeof(doc));
-        bool ok = parse_czi(str_from_cstr(input_path), str_view(src, len), &arena, &diags, &doc);
-        arena_destroy(&arena); diag_destroy(&diags); free(src);
-        if (!ok) return 1;
-        printf("DESIGN_OK:platform=linux,decls=%zu,roundtrip=pass\n", doc.decl_count);
-        return 0;
+/* Interactive Zero-libX11 Linux X11 Core Protocol Visual Form Designer for Cz-lang (*.czi). */
+#define LX_COL      1
+#define LX_ROW      2
+#define LX_LABEL    3
+#define LX_BUTTON   4
+#define LX_INPUT    5
+#define LX_CHECKBOX 6
+
+#define LX_TEXT_CAP  256
+#define LX_MAX_NODES 256
+#define LX_MAX_UNDO  32
+#define LX_TOOLBAR_H 44
+#define LX_INSP_W    260
+
+typedef struct LxRect { int32_t left, top, right, bottom; } LxRect;
+
+typedef struct LxNode {
+    int32_t kind, parent_idx, padding, gap, font_size, font_bold;
+    uint32_t color_rgb;
+    char id[64];
+    char text[LX_TEXT_CAP];
+    LxRect rect;
+} LxNode;
+
+typedef struct LxDoc {
+    char win_name[64];
+    char title[LX_TEXT_CAP];
+    int32_t width, height, dark_theme, node_count;
+    LxNode nodes[LX_MAX_NODES];
+} LxDoc;
+
+typedef struct LxBtn { LxRect rect; const char *label; int cmd; } LxBtn;
+typedef struct LxRow { LxRect rect; int prop; const char *label; char value[LX_TEXT_CAP]; } LxRow;
+
+enum {
+    LX_CMD_LABEL = 1, LX_CMD_BTN, LX_CMD_INPUT, LX_CMD_CHECK,
+    LX_CMD_UP, LX_CMD_DN, LX_CMD_DEL, LX_CMD_THEME, LX_CMD_UNDO, LX_CMD_SAVE
+};
+enum {
+    LX_P_TITLE = 1, LX_P_W, LX_P_H, LX_P_ID, LX_P_TEXT, LX_P_SIZE, LX_P_PAD, LX_P_GAP, LX_P_BOLD
+};
+
+typedef struct LxCtx {
+    const char *czi_path;
+    LxDoc doc;
+    LxDoc *undo;
+    int undo_count, selected, edit_prop, drag_idx, drag_start_y, next_seq;
+    char edit_buf[LX_TEXT_CAP];
+    bool dirty;
+    int fd;
+    uint32_t win_id, gc_id, wm_proto_atom, wm_del_atom;
+    int32_t win_w, win_h;
+    uint8_t min_kc, max_kc, ksyms_per_kc;
+    uint32_t keymap[256 * 2];
+    LxBtn tbtns[10];
+    int tbtn_count;
+    LxRow prows[8];
+    int prow_count;
+} LxCtx;
+
+static uint8_t g_lx_setup[16384];
+
+static void lx_copy_sv(char *dst, size_t cap, StrView sv) {
+    size_t n = sv.len < cap - 1u ? sv.len : cap - 1u;
+    if (n > 0 && sv.data) memcpy(dst, sv.data, n);
+    dst[n] = '\0';
+}
+static void lx_copy_cs(char *dst, size_t cap, const char *s) {
+    if (!s) { dst[0] = '\0'; return; }
+    size_t n = strlen(s);
+    if (n >= cap) n = cap - 1u;
+    memcpy(dst, s, n); dst[n] = '\0';
+}
+static const char *lx_kind_name(int32_t k) {
+    switch (k) {
+        case LX_COL: return "column"; case LX_ROW: return "row"; case LX_LABEL: return "label";
+        case LX_BUTTON: return "button"; case LX_INPUT: return "input"; case LX_CHECKBOX: return "checkbox";
+        default: return "label";
     }
-    fprintf(stderr, "info: gunakan 'cz design <file.czi> --headless-test' di Linux atau GUI di Windows/WSLg\n");
+}
+static char *lx_read_file(const char *path, size_t *out_len) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return NULL;
+    fseek(f, 0, SEEK_END); long sz = ftell(f); fseek(f, 0, SEEK_SET);
+    if (sz < 0) { fclose(f); return NULL; }
+    char *b = (char *)malloc((size_t)sz + 1u);
+    if (!b) { fclose(f); return NULL; }
+    size_t n = sz > 0 ? fread(b, 1, (size_t)sz, f) : 0;
+    fclose(f); b[n] = '\0';
+    if (out_len) *out_len = n;
+    return b;
+}
+static bool lx_write_file(const char *path, const char *d, size_t len) {
+    FILE *f = fopen(path, "wb");
+    if (!f) return false;
+    bool ok = (len == 0) || (fwrite(d, 1, len, f) == len);
+    return fclose(f) == 0 && ok;
+}
+
+static void lx_import_node(LxDoc *doc, const CziNode *cn, int32_t parent) {
+    if (doc->node_count >= LX_MAX_NODES) return;
+    int32_t idx = doc->node_count++;
+    LxNode *ln = &doc->nodes[idx];
+    memset(ln, 0, sizeof(*ln));
+    if (str_eq_cstr(cn->kind, "column"))        ln->kind = LX_COL;
+    else if (str_eq_cstr(cn->kind, "row"))      ln->kind = LX_ROW;
+    else if (str_eq_cstr(cn->kind, "button"))   ln->kind = LX_BUTTON;
+    else if (str_eq_cstr(cn->kind, "input"))    ln->kind = LX_INPUT;
+    else if (str_eq_cstr(cn->kind, "checkbox")) ln->kind = LX_CHECKBOX;
+    else                                        ln->kind = LX_LABEL;
+    ln->parent_idx = parent;
+    ln->color_rgb = 0xFFFFFFFFu;
+    lx_copy_sv(ln->id, sizeof(ln->id), cn->id);
+    const CziProp *p;
+    if ((p = czi_find_prop(cn->props, cn->prop_count, "padding")) && p->kind == CZI_VAL_INT) ln->padding = (int32_t)p->int_val;
+    if ((p = czi_find_prop(cn->props, cn->prop_count, "gap")) && p->kind == CZI_VAL_INT) ln->gap = (int32_t)p->int_val;
+    if ((p = czi_find_prop(cn->props, cn->prop_count, "size")) && p->kind == CZI_VAL_INT) ln->font_size = (int32_t)p->int_val;
+    if ((p = czi_find_prop(cn->props, cn->prop_count, "weight")) && str_eq_cstr(p->str_val, "bold")) ln->font_bold = 1;
+    if ((p = czi_find_prop(cn->props, cn->prop_count, "color")) && p->kind == CZI_VAL_COLOR) ln->color_rgb = p->color_rgba;
+    if ((p = czi_find_prop(cn->props, cn->prop_count, "text")) && p->kind == CZI_VAL_STRING) lx_copy_sv(ln->text, sizeof(ln->text), p->str_val);
+    for (size_t i = 0; i < cn->child_count; i++) lx_import_node(doc, cn->children[i], idx);
+}
+
+static bool lx_load_doc(const char *path, LxDoc *doc, DiagList *diags) {
+    memset(doc, 0, sizeof(*doc));
+    size_t len = 0;
+    char *raw = lx_read_file(path, &len);
+    if (!raw) {
+        SourceSpan sp = { str_from_cstr(path), 1, 1, 0, 1 };
+        diag_error(diags, 70, sp, str_view("", 0), "gagal membaca %s", path);
+        return false;
+    }
+    Arena a; arena_init(&a, 65536u);
+    CziDoc cdoc; memset(&cdoc, 0, sizeof(cdoc));
+    bool ok = parse_czi(str_from_cstr(path), str_view(raw, len), &a, diags, &cdoc);
+    if (ok) {
+        const CziDecl *win = NULL;
+        for (size_t i = 0; i < cdoc.decl_count; i++) if (!cdoc.decls[i]->is_component) { win = cdoc.decls[i]; break; }
+        if (!win) ok = false;
+        else {
+            lx_copy_sv(doc->win_name, sizeof(doc->win_name), win->name);
+            const CziProp *p;
+            if ((p = czi_find_prop(win->props, win->prop_count, "title")) && p->kind == CZI_VAL_STRING) lx_copy_sv(doc->title, sizeof(doc->title), p->str_val);
+            else lx_copy_sv(doc->title, sizeof(doc->title), win->name);
+            doc->width  = ((p = czi_find_prop(win->props, win->prop_count, "width")) && p->kind == CZI_VAL_INT) ? (int32_t)p->int_val : 400;
+            doc->height = ((p = czi_find_prop(win->props, win->prop_count, "height")) && p->kind == CZI_VAL_INT) ? (int32_t)p->int_val : 260;
+            doc->dark_theme = ((p = czi_find_prop(win->props, win->prop_count, "theme")) && str_eq_cstr(p->str_val, "light")) ? 0 : 1;
+            for (size_t c = 0; c < win->child_count; c++) lx_import_node(doc, win->children[c], -1);
+        }
+    }
+    arena_destroy(&a); free(raw);
+    return ok;
+}
+
+static void lx_emit_escaped(StrBuf *sb, const char *s) {
+    strbuf_push_char(sb, '"');
+    for (const char *p = s; *p; p++) {
+        if (*p == '"' || *p == '\\') { strbuf_push_char(sb, '\\'); strbuf_push_char(sb, *p); }
+        else if (*p == '\n') strbuf_push_cstr(sb, "\\n");
+        else strbuf_push_char(sb, *p);
+    }
+    strbuf_push_char(sb, '"');
+}
+
+static void lx_emit_node(const LxDoc *doc, int32_t idx, int depth, StrBuf *sb) {
+    const LxNode *n = &doc->nodes[idx];
+    for (int d = 0; d < depth; d++) strbuf_push_cstr(sb, "    ");
+    strbuf_push_fmt(sb, "%s(", lx_kind_name(n->kind));
+    bool first = true;
+    if (n->id[0]) { strbuf_push_fmt(sb, "id: %s", n->id); first = false; }
+    if (n->text[0] || n->kind >= LX_LABEL) {
+        if (!first) strbuf_push_cstr(sb, ", ");
+        strbuf_push_cstr(sb, "text: "); lx_emit_escaped(sb, n->text); first = false;
+    }
+    if (n->padding > 0)   { if (!first) strbuf_push_cstr(sb, ", "); strbuf_push_fmt(sb, "padding: %d", n->padding); first = false; }
+    if (n->gap > 0)       { if (!first) strbuf_push_cstr(sb, ", "); strbuf_push_fmt(sb, "gap: %d", n->gap); first = false; }
+    if (n->font_size > 0) { if (!first) strbuf_push_cstr(sb, ", "); strbuf_push_fmt(sb, "size: %d", n->font_size); first = false; }
+    if (n->font_bold)     { if (!first) strbuf_push_cstr(sb, ", "); strbuf_push_cstr(sb, "weight: bold"); first = false; }
+    if (n->color_rgb != 0xFFFFFFFFu) { if (!first) strbuf_push_cstr(sb, ", "); strbuf_push_fmt(sb, "color: #%06x", n->color_rgb & 0xFFFFFFu); }
+    strbuf_push_char(sb, ')');
+    if (n->kind == LX_COL || n->kind == LX_ROW) {
+        strbuf_push_cstr(sb, " {\n");
+        for (int32_t i = 0; i < doc->node_count; i++) if (doc->nodes[i].parent_idx == idx) lx_emit_node(doc, i, depth + 1, sb);
+        for (int d = 0; d < depth; d++) strbuf_push_cstr(sb, "    ");
+        strbuf_push_char(sb, '}');
+    }
+    strbuf_push_char(sb, '\n');
+}
+
+static void lx_serialize_czi(const LxDoc *doc, StrBuf *sb) {
+    strbuf_clear(sb);
+    strbuf_push_fmt(sb, "window %s(title: ", doc->win_name[0] ? doc->win_name : "MainWindow");
+    lx_emit_escaped(sb, doc->title);
+    strbuf_push_fmt(sb, ", width: %d, height: %d, theme: %s) {\n",
+                    doc->width, doc->height, doc->dark_theme ? "dark" : "light");
+    for (int32_t i = 0; i < doc->node_count; i++) if (doc->nodes[i].parent_idx < 0) lx_emit_node(doc, i, 1, sb);
+    strbuf_push_cstr(sb, "}\n");
+}
+
+static void lx_push_undo(LxCtx *ctx) {
+    if (!ctx->undo) return;
+    if (ctx->undo_count < LX_MAX_UNDO) ctx->undo[ctx->undo_count++] = ctx->doc;
+    else { memmove(ctx->undo, ctx->undo + 1, (LX_MAX_UNDO - 1) * sizeof(LxDoc)); ctx->undo[LX_MAX_UNDO - 1] = ctx->doc; }
+}
+static bool lx_undo(LxCtx *ctx) {
+    if (!ctx->undo || ctx->undo_count <= 0) return false;
+    ctx->doc = ctx->undo[--ctx->undo_count];
+    if (ctx->selected >= ctx->doc.node_count) ctx->selected = -1;
+    ctx->dirty = true;
+    return true;
+}
+static int32_t lx_add_widget(LxCtx *ctx, int32_t kind, const char *id_opt, const char *text_opt) {
+    if (ctx->doc.node_count >= LX_MAX_NODES) return -1;
+    lx_push_undo(ctx);
+    int32_t parent = -1;
+    for (int32_t i = 0; i < ctx->doc.node_count; i++) if (ctx->doc.nodes[i].kind == LX_COL) { parent = i; break; }
+    if (ctx->selected >= 0 && ctx->selected < ctx->doc.node_count) {
+        int32_t sk = ctx->doc.nodes[ctx->selected].kind;
+        parent = (sk == LX_COL || sk == LX_ROW) ? ctx->selected : ctx->doc.nodes[ctx->selected].parent_idx;
+    }
+    int32_t idx = ctx->doc.node_count++;
+    LxNode *n = &ctx->doc.nodes[idx];
+    memset(n, 0, sizeof(*n));
+    n->kind = kind; n->parent_idx = parent; n->color_rgb = 0xFFFFFFFFu;
+    if (id_opt && id_opt[0]) lx_copy_cs(n->id, sizeof(n->id), id_opt);
+    else snprintf(n->id, sizeof(n->id), "%s%d", lx_kind_name(kind), ++ctx->next_seq);
+    lx_copy_cs(n->text, sizeof(n->text), text_opt ? text_opt :
+               (kind == LX_BUTTON ? "Klik" : kind == LX_INPUT ? "Input" : kind == LX_CHECKBOX ? "Opsi" : "Label Baru"));
+    ctx->selected = idx; ctx->dirty = true;
+    return idx;
+}
+static bool lx_move_sibling(LxCtx *ctx, int dir) {
+    int32_t s = ctx->selected;
+    if (s < 0 || s >= ctx->doc.node_count) return false;
+    int32_t parent = ctx->doc.nodes[s].parent_idx, target = -1;
+    if (dir < 0) { for (int32_t i = s - 1; i >= 0; i--) if (ctx->doc.nodes[i].parent_idx == parent) { target = i; break; } }
+    else         { for (int32_t i = s + 1; i < ctx->doc.node_count; i++) if (ctx->doc.nodes[i].parent_idx == parent) { target = i; break; } }
+    if (target < 0) return false;
+    lx_push_undo(ctx);
+    LxNode tmp = ctx->doc.nodes[s]; ctx->doc.nodes[s] = ctx->doc.nodes[target]; ctx->doc.nodes[target] = tmp;
+    for (int32_t i = 0; i < ctx->doc.node_count; i++) {
+        if (ctx->doc.nodes[i].parent_idx == s) ctx->doc.nodes[i].parent_idx = target;
+        else if (ctx->doc.nodes[i].parent_idx == target) ctx->doc.nodes[i].parent_idx = s;
+    }
+    ctx->selected = target; ctx->dirty = true;
+    return true;
+}
+static bool lx_delete_selected(LxCtx *ctx) {
+    int32_t s = ctx->selected;
+    if (s < 0 || s >= ctx->doc.node_count) return false;
+    lx_push_undo(ctx);
+    bool drop[LX_MAX_NODES]; memset(drop, 0, sizeof(drop)); drop[s] = true;
+    bool ch = true;
+    while (ch) {
+        ch = false;
+        for (int32_t i = 0; i < ctx->doc.node_count; i++) {
+            if (!drop[i] && ctx->doc.nodes[i].parent_idx >= 0 && drop[ctx->doc.nodes[i].parent_idx]) { drop[i] = true; ch = true; }
+        }
+    }
+    int32_t map[LX_MAX_NODES], nc = 0;
+    for (int32_t i = 0; i < ctx->doc.node_count; i++) {
+        if (drop[i]) { map[i] = -1; continue; }
+        map[i] = nc; ctx->doc.nodes[nc++] = ctx->doc.nodes[i];
+    }
+    for (int32_t i = 0; i < nc; i++) {
+        int32_t p = ctx->doc.nodes[i].parent_idx;
+        ctx->doc.nodes[i].parent_idx = (p >= 0 && p < ctx->doc.node_count) ? map[p] : -1;
+    }
+    ctx->doc.node_count = nc; ctx->selected = -1; ctx->dirty = true;
+    return true;
+}
+static bool lx_save(LxCtx *ctx) {
+    StrBuf sb; strbuf_init(&sb); lx_serialize_czi(&ctx->doc, &sb);
+    bool ok = lx_write_file(ctx->czi_path, sb.data ? sb.data : "", sb.len);
+    strbuf_destroy(&sb);
+    if (ok) { ctx->dirty = false; fprintf(stderr, "[cz design] saved %s (%d nodes)\n", ctx->czi_path, ctx->doc.node_count); }
+    return ok;
+}
+
+static int32_t lx_measure_h(const LxDoc *d, int32_t idx) {
+    const LxNode *n = &d->nodes[idx];
+    if (n->kind == LX_LABEL) return (n->font_size > 0 ? n->font_size : 14) + 12;
+    if (n->kind == LX_BUTTON || n->kind == LX_INPUT) return 38;
+    if (n->kind == LX_CHECKBOX) return 30;
+    if (n->kind == LX_ROW) {
+        int32_t mh = 0;
+        for (int32_t i = 0; i < d->node_count; i++) if (d->nodes[i].parent_idx == idx) { int32_t h = lx_measure_h(d, i); if (h > mh) mh = h; }
+        return mh + n->padding * 2;
+    }
+    int32_t total = n->padding * 2, ch = 0;
+    for (int32_t i = 0; i < d->node_count; i++) if (d->nodes[i].parent_idx == idx) { if (ch > 0) total += n->gap; total += lx_measure_h(d, i); ch++; }
+    return total < 40 ? 40 : total;
+}
+static void lx_layout_sub(LxDoc *d, int32_t idx, LxRect box) {
+    LxNode *n = &d->nodes[idx]; n->rect = box;
+    if (n->kind != LX_COL && n->kind != LX_ROW) return;
+    int32_t ix = box.left + n->padding, iy = box.top + n->padding, iw = (box.right - box.left) - n->padding * 2;
+    if (iw < 20) iw = 20;
+    int32_t cc = 0;
+    for (int32_t i = 0; i < d->node_count; i++) if (d->nodes[i].parent_idx == idx) cc++;
+    if (cc == 0) return;
+    if (n->kind == LX_COL) {
+        int32_t y = iy;
+        for (int32_t i = 0; i < d->node_count; i++) if (d->nodes[i].parent_idx == idx) {
+            int32_t h = lx_measure_h(d, i);
+            lx_layout_sub(d, i, (LxRect){ ix, y, ix + iw, y + h });
+            y += h + n->gap;
+        }
+    } else {
+        int32_t cw = (iw - n->gap * (cc - 1)) / cc; if (cw < 20) cw = 20;
+        int32_t x = ix;
+        for (int32_t i = 0; i < d->node_count; i++) if (d->nodes[i].parent_idx == idx) {
+            int32_t h = lx_measure_h(d, i);
+            lx_layout_sub(d, i, (LxRect){ x, iy, x + cw, iy + h });
+            x += cw + n->gap;
+        }
+    }
+}
+static void lx_layout_all(LxCtx *ctx) {
+    static const struct { const char *lbl; int cmd; int w; } TB[10] = {
+        { "+Label", LX_CMD_LABEL, 64 }, { "+Btn", LX_CMD_BTN, 54 }, { "+Input", LX_CMD_INPUT, 64 },
+        { "+Check", LX_CMD_CHECK, 64 }, { "Up", LX_CMD_UP, 42 }, { "Down", LX_CMD_DN, 52 },
+        { "Del", LX_CMD_DEL, 44 }, { "Theme", LX_CMD_THEME, 58 }, { "Undo", LX_CMD_UNDO, 54 }, { "Save", LX_CMD_SAVE, 58 }
+    };
+    int32_t x = 8; ctx->tbtn_count = 10;
+    for (int i = 0; i < 10; i++) {
+        ctx->tbtns[i] = (LxBtn){ { x, 7, x + TB[i].w, 37 }, TB[i].lbl, TB[i].cmd };
+        x += TB[i].w + 6;
+    }
+    int32_t cw = ctx->win_w - LX_INSP_W;
+    int32_t px = (cw - ctx->doc.width) / 2; if (px < 16) px = 16;
+    int32_t py = LX_TOOLBAR_H + 36;
+    LxRect area = { px, py, px + ctx->doc.width, py + ctx->doc.height };
+    for (int32_t i = 0; i < ctx->doc.node_count; i++) if (ctx->doc.nodes[i].parent_idx < 0) lx_layout_sub(&ctx->doc, i, area);
+
+    int32_t ix = cw + 12, iw = LX_INSP_W - 24, iy = LX_TOOLBAR_H + 40;
+    ctx->prow_count = 0;
+    if (ctx->selected < 0 || ctx->selected >= ctx->doc.node_count) {
+        LxRow *r = &ctx->prows[ctx->prow_count++]; *r = (LxRow){ { ix, iy, ix + iw, iy + 28 }, LX_P_TITLE, "Title", "" }; lx_copy_cs(r->value, sizeof(r->value), ctx->doc.title); iy += 36;
+        r = &ctx->prows[ctx->prow_count++]; *r = (LxRow){ { ix, iy, ix + iw, iy + 28 }, LX_P_W, "Width", "" }; snprintf(r->value, sizeof(r->value), "%d", ctx->doc.width); iy += 36;
+        r = &ctx->prows[ctx->prow_count++]; *r = (LxRow){ { ix, iy, ix + iw, iy + 28 }, LX_P_H, "Height", "" }; snprintf(r->value, sizeof(r->value), "%d", ctx->doc.height);
+    } else {
+        const LxNode *n = &ctx->doc.nodes[ctx->selected];
+        LxRow *r = &ctx->prows[ctx->prow_count++]; *r = (LxRow){ { ix, iy, ix + iw, iy + 28 }, LX_P_ID, "ID", "" }; lx_copy_cs(r->value, sizeof(r->value), n->id); iy += 36;
+        r = &ctx->prows[ctx->prow_count++]; *r = (LxRow){ { ix, iy, ix + iw, iy + 28 }, LX_P_TEXT, "Text", "" }; lx_copy_cs(r->value, sizeof(r->value), n->text); iy += 36;
+        r = &ctx->prows[ctx->prow_count++]; *r = (LxRow){ { ix, iy, ix + iw, iy + 28 }, LX_P_SIZE, "Size", "" }; snprintf(r->value, sizeof(r->value), "%d", n->font_size); iy += 36;
+        r = &ctx->prows[ctx->prow_count++]; *r = (LxRow){ { ix, iy, ix + iw, iy + 28 }, LX_P_PAD, "Pad", "" }; snprintf(r->value, sizeof(r->value), "%d", n->padding); iy += 36;
+        r = &ctx->prows[ctx->prow_count++]; *r = (LxRow){ { ix, iy, ix + iw, iy + 28 }, LX_P_GAP, "Gap", "" }; snprintf(r->value, sizeof(r->value), "%d", n->gap); iy += 36;
+        r = &ctx->prows[ctx->prow_count++]; *r = (LxRow){ { ix, iy, ix + iw, iy + 28 }, LX_P_BOLD, "Bold", "" }; lx_copy_cs(r->value, sizeof(r->value), n->font_bold ? "1" : "0");
+    }
+}
+
+static void lx_put_u16(uint8_t *b, uint16_t v) { b[0] = (uint8_t)v; b[1] = (uint8_t)(v >> 8); }
+static void lx_put_i16(uint8_t *b, int32_t v)  { lx_put_u16(b, (uint16_t)(int16_t)v); }
+static void lx_put_u32(uint8_t *b, uint32_t v) { b[0] = (uint8_t)v; b[1] = (uint8_t)(v >> 8); b[2] = (uint8_t)(v >> 16); b[3] = (uint8_t)(v >> 24); }
+static uint16_t lx_get_u16(const uint8_t *b) { return (uint16_t)b[0] | ((uint16_t)b[1] << 8); }
+static uint32_t lx_get_u32(const uint8_t *b) { return (uint32_t)b[0] | ((uint32_t)b[1] << 8) | ((uint32_t)b[2] << 16) | ((uint32_t)b[3] << 24); }
+
+static int lx_write_all(int fd, const void *buf, size_t len) {
+    const uint8_t *p = (const uint8_t *)buf; size_t off = 0;
+    while (off < len) { ssize_t w = write(fd, p + off, len - off); if (w <= 0) return 0; off += (size_t)w; }
     return 1;
+}
+static int lx_read_all(int fd, void *buf, size_t len) {
+    uint8_t *p = (uint8_t *)buf; size_t off = 0;
+    while (off < len) { ssize_t r = read(fd, p + off, len - off); if (r <= 0) return 0; off += (size_t)r; }
+    return 1;
+}
+static void lx_set_fg(const LxCtx *c, uint32_t rgb) {
+    uint8_t r[16] = { 56, 0 }; lx_put_u16(r + 2, 4); lx_put_u32(r + 4, c->gc_id); lx_put_u32(r + 8, 4u); lx_put_u32(r + 12, rgb & 0xFFFFFFu);
+    (void)lx_write_all(c->fd, r, sizeof(r));
+}
+static void lx_fill_rect(const LxCtx *c, int32_t x, int32_t y, int32_t w, int32_t h, uint32_t rgb) {
+    if (w <= 0 || h <= 0) return;
+    lx_set_fg(c, rgb);
+    uint8_t r[20] = { 70, 0 }; lx_put_u16(r + 2, 5); lx_put_u32(r + 4, c->win_id); lx_put_u32(r + 8, c->gc_id);
+    lx_put_i16(r + 12, x); lx_put_i16(r + 14, y); lx_put_u16(r + 16, (uint16_t)w); lx_put_u16(r + 18, (uint16_t)h);
+    (void)lx_write_all(c->fd, r, sizeof(r));
+}
+static void lx_draw_rect(const LxCtx *c, int32_t x, int32_t y, int32_t w, int32_t h, uint32_t rgb) {
+    if (w <= 1 || h <= 1) return;
+    lx_set_fg(c, rgb);
+    uint8_t r[20] = { 67, 0 }; lx_put_u16(r + 2, 5); lx_put_u32(r + 4, c->win_id); lx_put_u32(r + 8, c->gc_id);
+    lx_put_i16(r + 12, x); lx_put_i16(r + 14, y); lx_put_u16(r + 16, (uint16_t)(w - 1)); lx_put_u16(r + 18, (uint16_t)(h - 1));
+    (void)lx_write_all(c->fd, r, sizeof(r));
+}
+static void lx_draw_text(const LxCtx *c, int32_t x, int32_t y, const char *s, uint32_t fg, uint32_t bg) {
+    size_t len = s ? strlen(s) : 0; if (len == 0) return; if (len > 255u) len = 255u;
+    uint8_t gc[20] = { 56, 0 }; lx_put_u16(gc + 2, 5); lx_put_u32(gc + 4, c->gc_id); lx_put_u32(gc + 8, 12u);
+    lx_put_u32(gc + 12, fg & 0xFFFFFFu); lx_put_u32(gc + 16, bg & 0xFFFFFFu);
+    (void)lx_write_all(c->fd, gc, sizeof(gc));
+    size_t pad = (4u - (len & 3u)) & 3u, total = 16u + len + pad;
+    uint8_t req[276]; memset(req, 0, total);
+    req[0] = 76; req[1] = (uint8_t)len; lx_put_u16(req + 2, (uint16_t)(total / 4u));
+    lx_put_u32(req + 4, c->win_id); lx_put_u32(req + 8, c->gc_id); lx_put_i16(req + 12, x); lx_put_i16(req + 14, y);
+    memcpy(req + 16, s, len);
+    (void)lx_write_all(c->fd, req, total);
+}
+static void lx_set_title(const LxCtx *c) {
+    char title[320];
+    snprintf(title, sizeof(title), "Cz-lang Designer - %s%s", c->doc.title, c->dirty ? " *" : "");
+    size_t len = strlen(title); if (len > 200u) len = 200u;
+    size_t pad = (4u - (len & 3u)) & 3u, total = 24u + len + pad;
+    uint8_t req[232]; memset(req, 0, total);
+    req[0] = 18; req[1] = 0; lx_put_u16(req + 2, (uint16_t)(total / 4u));
+    lx_put_u32(req + 4, c->win_id); lx_put_u32(req + 8, 39u); lx_put_u32(req + 12, 31u);
+    req[16] = 8; lx_put_u32(req + 20, (uint32_t)len); memcpy(req + 24, title, len);
+    (void)lx_write_all(c->fd, req, total);
+}
+static uint32_t lx_intern_atom(const LxCtx *c, const char *name) {
+    size_t len = strlen(name), pad = (4u - (len & 3u)) & 3u, total = 8u + len + pad;
+    uint8_t req[64]; if (total > sizeof(req)) return 0;
+    memset(req, 0, total); req[0] = 16; lx_put_u16(req + 2, (uint16_t)(total / 4u)); lx_put_u16(req + 4, (uint16_t)len);
+    memcpy(req + 8, name, len);
+    if (!lx_write_all(c->fd, req, total)) return 0;
+    uint8_t rep[32]; if (!lx_read_all(c->fd, rep, sizeof(rep)) || rep[0] != 1) return 0;
+    return lx_get_u32(rep + 8);
+}
+static void lx_load_keymap(LxCtx *c) {
+    if (c->max_kc <= c->min_kc) return;
+    uint8_t req[8] = { 101, 0, 2, 0, c->min_kc, (uint8_t)(c->max_kc - c->min_kc + 1u), 0, 0 };
+    if (!lx_write_all(c->fd, req, sizeof(req))) return;
+    uint8_t hdr[32]; if (!lx_read_all(c->fd, hdr, sizeof(hdr)) || hdr[0] != 1) return;
+    c->ksyms_per_kc = hdr[1];
+    uint32_t extra = lx_get_u32(hdr + 4) * 4u; size_t k = 0;
+    while (extra >= 4u) {
+        uint8_t kb[4]; if (!lx_read_all(c->fd, kb, 4u)) return;
+        extra -= 4u;
+        if (c->ksyms_per_kc > 0) {
+            size_t ki = k / c->ksyms_per_kc, col = k % c->ksyms_per_kc;
+            if (ki < 256u && col < 2u) c->keymap[ki * 2u + col] = lx_get_u32(kb);
+        }
+        k++;
+    }
+}
+static int lx_load_cookie(uint8_t out_cookie[16]) {
+    const char *env_xa = getenv("XAUTHORITY");
+    const char *cands[4] = { env_xa, "/tmp/.Xauthority", "/root/.Xauthority", ".Xauthority" };
+    for (int ci = 0; ci < 4; ci++) {
+        if (!cands[ci] || !cands[ci][0]) continue;
+        int fd = open(cands[ci], O_RDONLY);
+        if (fd < 0) continue;
+        uint8_t buf[512]; ssize_t n = read(fd, buf, sizeof(buf)); close(fd);
+        if (n <= 12) continue;
+        size_t pos = 0;
+        while (pos + 4u <= (size_t)n) {
+            pos += 2u;
+            uint16_t al = (uint16_t)(((uint16_t)buf[pos] << 8) | buf[pos + 1]); pos += 2u; if (pos + al + 2u > (size_t)n) break; pos += al;
+            uint16_t nl = (uint16_t)(((uint16_t)buf[pos] << 8) | buf[pos + 1]); pos += 2u; if (pos + nl + 2u > (size_t)n) break; pos += nl;
+            uint16_t pl = (uint16_t)(((uint16_t)buf[pos] << 8) | buf[pos + 1]); pos += 2u; if (pos + pl + 2u > (size_t)n) break;
+            const uint8_t *pr = buf + pos; pos += pl;
+            uint16_t dl = (uint16_t)(((uint16_t)buf[pos] << 8) | buf[pos + 1]); pos += 2u; if (pos + dl > (size_t)n) break;
+            const uint8_t *dd = buf + pos; pos += dl;
+            if (pl == 18 && dl == 16 && memcmp(pr, "MIT-MAGIC-COOKIE-1", 18) == 0) { memcpy(out_cookie, dd, 16); return 1; }
+        }
+    }
+    return 0;
+}
+static bool lx_pt_in(LxRect r, int32_t x, int32_t y) { return x >= r.left && x < r.right && y >= r.top && y < r.bottom; }
+
+static void lx_paint(LxCtx *c) {
+    int32_t cw = c->win_w - LX_INSP_W;
+    uint32_t bg = 0x0B1220u, bar = 0x1E293Bu, insp = 0x111827u, border = 0x334155u, accent = 0x38BDF8u;
+    uint32_t wbg = c->doc.dark_theme ? 0x0F172Au : 0xF8FAFCu;
+    uint32_t wfg = c->doc.dark_theme ? 0xF8FAFCu : 0x0F172Au;
+    lx_fill_rect(c, 0, 0, c->win_w, c->win_h, bg);
+    lx_fill_rect(c, 0, 0, c->win_w, LX_TOOLBAR_H, bar);
+    lx_fill_rect(c, 0, LX_TOOLBAR_H - 1, c->win_w, 1, border);
+    for (int i = 0; i < c->tbtn_count; i++) {
+        LxRect r = c->tbtns[i].rect;
+        uint32_t fill = (c->tbtns[i].cmd == LX_CMD_SAVE && c->dirty) ? 0x2563EBu : 0x334155u;
+        lx_fill_rect(c, r.left, r.top, r.right - r.left, r.bottom - r.top, fill);
+        lx_draw_rect(c, r.left, r.top, r.right - r.left, r.bottom - r.top, border);
+        lx_draw_text(c, r.left + 8, r.top + 20, c->tbtns[i].label, 0xF8FAFCu, fill);
+    }
+    int32_t px = (cw - c->doc.width) / 2; if (px < 16) px = 16;
+    int32_t py = LX_TOOLBAR_H + 36;
+    lx_fill_rect(c, px, py - 24, c->doc.width, 24, bar);
+    lx_draw_text(c, px + 8, py - 8, c->doc.title, 0xE2E8F0u, bar);
+    lx_fill_rect(c, px, py, c->doc.width, c->doc.height, wbg);
+    lx_draw_rect(c, px, py - 24, c->doc.width, c->doc.height + 24, (c->selected < 0) ? accent : border);
+    for (int32_t i = 0; i < c->doc.node_count; i++) {
+        const LxNode *n = &c->doc.nodes[i];
+        LxRect r = n->rect; int32_t w = r.right - r.left, h = r.bottom - r.top;
+        if (n->kind == LX_BUTTON) {
+            uint32_t fill = c->doc.dark_theme ? 0x1E293Bu : 0xE2E8F0u;
+            lx_fill_rect(c, r.left, r.top, w, h, fill); lx_draw_rect(c, r.left, r.top, w, h, border);
+            lx_draw_text(c, r.left + 10, r.top + h / 2 + 4, n->text, wfg, fill);
+        } else if (n->kind == LX_INPUT) {
+            uint32_t fill = c->doc.dark_theme ? 0x0F172Au : 0xFFFFFFu;
+            lx_fill_rect(c, r.left, r.top, w, h, fill); lx_draw_rect(c, r.left, r.top, w, h, border);
+            lx_draw_text(c, r.left + 8, r.top + h / 2 + 4, n->text, wfg, fill);
+        } else if (n->kind == LX_CHECKBOX) {
+            lx_draw_rect(c, r.left + 2, r.top + 6, 16, 16, border);
+            lx_draw_text(c, r.left + 24, r.top + h / 2 + 4, n->text, wfg, wbg);
+        } else if (n->kind == LX_LABEL) {
+            uint32_t tc = (n->color_rgb != 0xFFFFFFFFu) ? (n->color_rgb & 0xFFFFFFu) : wfg;
+            lx_draw_text(c, r.left, r.top + h / 2 + 4, n->text, tc, wbg);
+        } else {
+            lx_draw_rect(c, r.left, r.top, w, h, c->doc.dark_theme ? 0x1E293Bu : 0xCBD5E1u);
+        }
+        if (i == c->selected) lx_draw_rect(c, r.left, r.top, w, h, accent);
+    }
+    lx_fill_rect(c, cw, LX_TOOLBAR_H, LX_INSP_W, c->win_h - LX_TOOLBAR_H, insp);
+    lx_fill_rect(c, cw, LX_TOOLBAR_H, 1, c->win_h - LX_TOOLBAR_H, border);
+    lx_draw_text(c, cw + 12, LX_TOOLBAR_H + 24, (c->selected < 0) ? "Inspector: Window" : "Inspector: Widget", accent, insp);
+    for (int i = 0; i < c->prow_count; i++) {
+        const LxRow *pr = &c->prows[i]; int32_t w = pr->rect.right - pr->rect.left, h = pr->rect.bottom - pr->rect.top;
+        bool ed = (c->edit_prop == pr->prop);
+        uint32_t fill = ed ? 0x1E3A5Fu : 0x1E293Bu;
+        lx_fill_rect(c, pr->rect.left, pr->rect.top, w, h, fill);
+        lx_draw_rect(c, pr->rect.left, pr->rect.top, w, h, ed ? accent : border);
+        char line[300]; snprintf(line, sizeof(line), "%s: %s", pr->label, ed ? c->edit_buf : pr->value);
+        lx_draw_text(c, pr->rect.left + 8, pr->rect.top + 18, line, 0xF8FAFCu, fill);
+    }
+}
+
+static void lx_commit_edit(LxCtx *c) {
+    if (!c->edit_prop) return;
+    lx_push_undo(c);
+    switch (c->edit_prop) {
+        case LX_P_TITLE: lx_copy_cs(c->doc.title, sizeof(c->doc.title), c->edit_buf); break;
+        case LX_P_W: { int v = atoi(c->edit_buf); if (v >= 160 && v <= 1600) c->doc.width = v; break; }
+        case LX_P_H: { int v = atoi(c->edit_buf); if (v >= 120 && v <= 1200) c->doc.height = v; break; }
+        case LX_P_ID:   if (c->selected >= 0) lx_copy_cs(c->doc.nodes[c->selected].id, sizeof(c->doc.nodes[c->selected].id), c->edit_buf); break;
+        case LX_P_TEXT: if (c->selected >= 0) lx_copy_cs(c->doc.nodes[c->selected].text, sizeof(c->doc.nodes[c->selected].text), c->edit_buf); break;
+        case LX_P_SIZE: if (c->selected >= 0) c->doc.nodes[c->selected].font_size = atoi(c->edit_buf); break;
+        case LX_P_PAD:  if (c->selected >= 0) c->doc.nodes[c->selected].padding = atoi(c->edit_buf); break;
+        case LX_P_GAP:  if (c->selected >= 0) c->doc.nodes[c->selected].gap = atoi(c->edit_buf); break;
+        case LX_P_BOLD: if (c->selected >= 0) c->doc.nodes[c->selected].font_bold = atoi(c->edit_buf) ? 1 : 0; break;
+        default: break;
+    }
+    c->edit_prop = 0; c->dirty = true;
+}
+
+static int lx_run_x11_gui(LxCtx *ctx) {
+    ctx->fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (ctx->fd < 0) { fprintf(stderr, "error: tidak dapat membuat socket X11\n"); return 2; }
+    struct sockaddr_un addr; memset(&addr, 0, sizeof(addr)); addr.sun_family = AF_UNIX;
+    const char *sp = "/tmp/.X11-unix/X0"; memcpy(addr.sun_path, sp, strlen(sp));
+    if (connect(ctx->fd, (struct sockaddr *)&addr, (socklen_t)(sizeof(addr.sun_family) + strlen(sp) + 1u)) != 0) {
+        fprintf(stderr, "info: server X11 tidak aktif di %s (gunakan --headless-test)\n", sp);
+        close(ctx->fd); ctx->fd = -1; return 3;
+    }
+    uint8_t cookie[16];
+    if (lx_load_cookie(cookie)) {
+        uint8_t req[48]; memset(req, 0, sizeof(req));
+        req[0] = 'l'; lx_put_u16(req + 2, 11); lx_put_u16(req + 6, 18); lx_put_u16(req + 8, 16);
+        memcpy(req + 12, "MIT-MAGIC-COOKIE-1", 18); memcpy(req + 32, cookie, 16);
+        if (!lx_write_all(ctx->fd, req, sizeof(req))) { close(ctx->fd); return 4; }
+    } else {
+        uint8_t req[12] = { 'l', 0, 11, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+        if (!lx_write_all(ctx->fd, req, sizeof(req))) { close(ctx->fd); return 4; }
+    }
+    uint8_t shdr[8]; if (!lx_read_all(ctx->fd, shdr, sizeof(shdr)) || shdr[0] != 1) { close(ctx->fd); return 5; }
+    uint32_t slen = (uint32_t)lx_get_u16(shdr + 6) * 4u;
+    uint32_t keep = slen < sizeof(g_lx_setup) ? slen : (uint32_t)sizeof(g_lx_setup);
+    if (!lx_read_all(ctx->fd, g_lx_setup, keep)) { close(ctx->fd); return 6; }
+    uint32_t rem = slen - keep; uint8_t sink[256];
+    while (rem > 0) { uint32_t ch = rem < sizeof(sink) ? rem : (uint32_t)sizeof(sink); if (!lx_read_all(ctx->fd, sink, ch)) { close(ctx->fd); return 6; } rem -= ch; }
+    uint32_t rid_base = lx_get_u32(g_lx_setup + 4);
+    ctx->min_kc = g_lx_setup[26]; ctx->max_kc = g_lx_setup[27];
+    uint16_t vlen = lx_get_u16(g_lx_setup + 16); uint8_t nfmt = g_lx_setup[21];
+    size_t scr_off = 32u + ((vlen + 3u) & ~3u) + (size_t)nfmt * 8u;
+    if (scr_off + 40u > keep) { close(ctx->fd); return 7; }
+    const uint8_t *scr = g_lx_setup + scr_off;
+    uint32_t root_win = lx_get_u32(scr + 0), root_vis = lx_get_u32(scr + 32); uint8_t root_depth = scr[38];
+    ctx->win_id = rid_base | 1u; ctx->gc_id = rid_base | 2u; ctx->win_w = 820; ctx->win_h = 560;
+
+    uint8_t cw[40]; memset(cw, 0, sizeof(cw));
+    cw[0] = 1; cw[1] = root_depth; lx_put_u16(cw + 2, 10);
+    lx_put_u32(cw + 4, ctx->win_id); lx_put_u32(cw + 8, root_win);
+    lx_put_u16(cw + 16, (uint16_t)ctx->win_w); lx_put_u16(cw + 18, (uint16_t)ctx->win_h);
+    lx_put_u16(cw + 22, 1); lx_put_u32(cw + 24, root_vis);
+    lx_put_u32(cw + 28, 0x00000002u | 0x00000800u); lx_put_u32(cw + 32, 0x0B1220u);
+    lx_put_u32(cw + 36, 0x00000001u | 0x00000004u | 0x00000008u | 0x00008000u | 0x00020000u);
+    if (!lx_write_all(ctx->fd, cw, sizeof(cw))) { close(ctx->fd); return 8; }
+    uint8_t gc[16] = { 55, 0 }; lx_put_u16(gc + 2, 4); lx_put_u32(gc + 4, ctx->gc_id); lx_put_u32(gc + 8, ctx->win_id);
+    if (!lx_write_all(ctx->fd, gc, sizeof(gc))) { close(ctx->fd); return 8; }
+    ctx->wm_proto_atom = lx_intern_atom(ctx, "WM_PROTOCOLS");
+    ctx->wm_del_atom   = lx_intern_atom(ctx, "WM_DELETE_WINDOW");
+    if (ctx->wm_proto_atom && ctx->wm_del_atom) {
+        uint8_t cp[28]; memset(cp, 0, sizeof(cp)); cp[0] = 18; lx_put_u16(cp + 2, 7);
+        lx_put_u32(cp + 4, ctx->win_id); lx_put_u32(cp + 8, ctx->wm_proto_atom); lx_put_u32(cp + 12, 4u);
+        cp[16] = 32; lx_put_u32(cp + 20, 1u); lx_put_u32(cp + 24, ctx->wm_del_atom);
+        (void)lx_write_all(ctx->fd, cp, sizeof(cp));
+    }
+    lx_load_keymap(ctx); lx_layout_all(ctx); lx_set_title(ctx);
+    uint8_t mapw[8] = { 8, 0, 2, 0 }; lx_put_u32(mapw + 4, ctx->win_id);
+    (void)lx_write_all(ctx->fd, mapw, sizeof(mapw));
+
+    uint8_t ev[32];
+    while (lx_read_all(ctx->fd, ev, sizeof(ev))) {
+        uint8_t type = ev[0] & 0x7Fu;
+        if (type == 12) { lx_paint(ctx); } /* Expose */
+        else if (type == 22) { /* ConfigureNotify */
+            ctx->win_w = (int32_t)lx_get_u16(ev + 20); ctx->win_h = (int32_t)lx_get_u16(ev + 22);
+            lx_layout_all(ctx); lx_paint(ctx);
+        } else if (type == 33 && lx_get_u32(ev + 12) == ctx->wm_del_atom) { break; }
+        else if (type == 4) { /* ButtonPress */
+            int32_t mx = (int16_t)lx_get_u16(ev + 24), my = (int16_t)lx_get_u16(ev + 26);
+            if (ctx->edit_prop) lx_commit_edit(ctx);
+            bool hit = false;
+            for (int i = 0; i < ctx->tbtn_count; i++) if (lx_pt_in(ctx->tbtns[i].rect, mx, my)) {
+                hit = true;
+                switch (ctx->tbtns[i].cmd) {
+                    case LX_CMD_LABEL: lx_add_widget(ctx, LX_LABEL, NULL, NULL); break;
+                    case LX_CMD_BTN:   lx_add_widget(ctx, LX_BUTTON, NULL, NULL); break;
+                    case LX_CMD_INPUT: lx_add_widget(ctx, LX_INPUT, NULL, NULL); break;
+                    case LX_CMD_CHECK: lx_add_widget(ctx, LX_CHECKBOX, NULL, NULL); break;
+                    case LX_CMD_UP:    lx_move_sibling(ctx, -1); break;
+                    case LX_CMD_DN:    lx_move_sibling(ctx, 1); break;
+                    case LX_CMD_DEL:   lx_delete_selected(ctx); break;
+                    case LX_CMD_THEME: lx_push_undo(ctx); ctx->doc.dark_theme = !ctx->doc.dark_theme; ctx->dirty = true; break;
+                    case LX_CMD_UNDO:  lx_undo(ctx); break;
+                    case LX_CMD_SAVE:  lx_save(ctx); break;
+                    default: break;
+                }
+                break;
+            }
+            if (!hit && mx >= ctx->win_w - LX_INSP_W) {
+                for (int i = 0; i < ctx->prow_count; i++) if (lx_pt_in(ctx->prows[i].rect, mx, my)) {
+                    ctx->edit_prop = ctx->prows[i].prop; lx_copy_cs(ctx->edit_buf, sizeof(ctx->edit_buf), ctx->prows[i].value); hit = true; break;
+                }
+            }
+            if (!hit) {
+                ctx->selected = -1;
+                for (int32_t i = ctx->doc.node_count - 1; i >= 0; i--) if (lx_pt_in(ctx->doc.nodes[i].rect, mx, my)) {
+                    ctx->selected = i; ctx->drag_idx = i; ctx->drag_start_y = my; break;
+                }
+            }
+            lx_layout_all(ctx); lx_set_title(ctx); lx_paint(ctx);
+        } else if (type == 5) { /* ButtonRelease */
+            if (ctx->drag_idx >= 0) {
+                int32_t my = (int16_t)lx_get_u16(ev + 26);
+                if (my - ctx->drag_start_y > 24) lx_move_sibling(ctx, 1);
+                else if (ctx->drag_start_y - my > 24) lx_move_sibling(ctx, -1);
+                ctx->drag_idx = -1; lx_layout_all(ctx); lx_set_title(ctx); lx_paint(ctx);
+            }
+        } else if (type == 2) { /* KeyPress */
+            uint8_t kc = ev[1]; uint16_t state = lx_get_u16(ev + 28);
+            uint32_t ks = (state & 1u) ? ctx->keymap[(size_t)kc * 2u + 1u] : ctx->keymap[(size_t)kc * 2u];
+            if ((state & 4u) && (ks == 's' || ks == 'S')) { lx_save(ctx); lx_set_title(ctx); lx_paint(ctx); }
+            else if (ctx->edit_prop) {
+                size_t el = strlen(ctx->edit_buf);
+                if (ks == 0xFF0Du) { lx_commit_edit(ctx); lx_layout_all(ctx); lx_set_title(ctx); lx_paint(ctx); }
+                else if (ks == 0xFF1Bu) { ctx->edit_prop = 0; lx_paint(ctx); }
+                else if (ks == 0xFF08u && el > 0) { ctx->edit_buf[el - 1u] = '\0'; lx_paint(ctx); }
+                else if (ks >= 0x20u && ks <= 0x7Eu && el + 1u < sizeof(ctx->edit_buf)) {
+                    ctx->edit_buf[el] = (char)ks; ctx->edit_buf[el + 1u] = '\0'; lx_paint(ctx);
+                }
+            }
+        }
+    }
+    close(ctx->fd); ctx->fd = -1;
+    return 0;
+}
+
+int driver_design(const BuildOptions *opts, const char *input_path) {
+    LxCtx *ctx = (LxCtx *)calloc(1, sizeof(LxCtx));
+    if (!ctx) return 1;
+    ctx->undo = (LxDoc *)calloc(LX_MAX_UNDO, sizeof(LxDoc));
+    ctx->czi_path = input_path; ctx->selected = -1; ctx->drag_idx = -1; ctx->fd = -1;
+    DiagList diags; diag_init(&diags);
+    if (!lx_load_doc(input_path, &ctx->doc, &diags)) {
+        StrBuf sb; strbuf_init(&sb); diag_format_all(&diags, &sb);
+        if (sb.data) fputs(sb.data, stderr);
+        strbuf_destroy(&sb); diag_destroy(&diags); free(ctx->undo); free(ctx); return 1;
+    }
+    diag_destroy(&diags);
+    if (opts && opts->headless_test) {
+        int32_t orig = ctx->doc.node_count;
+        if (lx_add_widget(ctx, LX_BUTTON, "btnProbe", "Probe") < 0) { free(ctx->undo); free(ctx); return 2; }
+        lx_move_sibling(ctx, -1); lx_undo(ctx); lx_undo(ctx);
+        if (ctx->doc.node_count != orig) { free(ctx->undo); free(ctx); return 3; }
+        lx_add_widget(ctx, LX_BUTTON, "btnProbe", "Probe");
+        StrBuf out; strbuf_init(&out); lx_serialize_czi(&ctx->doc, &out);
+        Arena a; arena_init(&a, 65536u); DiagList rtd; diag_init(&rtd); CziDoc rep; memset(&rep, 0, sizeof(rep));
+        bool ok = parse_czi(str_from_cstr(input_path), strbuf_view(&out), &a, &rtd, &rep);
+        int rc = (ok && rtd.error_count == 0) ? 0 : 4;
+        if (rc == 0) printf("DESIGN_OK:platform=linux,nodes=%d,roundtrip=pass\n", ctx->doc.node_count);
+        arena_destroy(&a); diag_destroy(&rtd); strbuf_destroy(&out); free(ctx->undo); free(ctx); return rc;
+    }
+    int rc = lx_run_x11_gui(ctx);
+    free(ctx->undo); free(ctx);
+    return rc;
 }
 
 #endif
