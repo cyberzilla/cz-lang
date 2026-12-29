@@ -87,17 +87,74 @@ static void json_push_str(StrBuf *sb, const char *s, size_t len) {
     strbuf_push_char(sb, '"');
 }
 
-static bool json_extract_string_after(const char *json, const char *key, char **out, size_t *out_len) {
-    char pat[128];
-    snprintf(pat, sizeof(pat), "\"%s\"", key);
-    const char *p = strstr(json, pat);
-    if (!p) return false;
-    p += strlen(pat);
+static const char *json_skip_ws(const char *p) {
     while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
-    if (*p != ':') return false;
+    return p;
+}
+
+static const char *json_skip_str(const char *p) {
+    if (*p != '"') return p;
     p++;
-    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
-    if (*p != '"') return false;
+    while (*p) {
+        if (*p == '\\' && p[1]) { p += 2; continue; }
+        if (*p == '"') return p + 1;
+        p++;
+    }
+    return p;
+}
+
+/* Depth-aware JSON key lookup: finds exact key (not substring inside string values) at matching object scope. */
+static const char *json_find_key_val(const char *json, const char *key, bool allow_nested) {
+    if (!json || !key) return NULL;
+    size_t klen = strlen(key);
+    int depth = 0;
+    bool expect_key = false;
+    const char *p = json;
+    while (*p) {
+        p = json_skip_ws(p);
+        if (!*p) break;
+        if (*p == '{') {
+            depth++;
+            expect_key = true;
+            p++;
+            continue;
+        }
+        if (*p == '}') {
+            if (depth > 0) depth--;
+            expect_key = false;
+            p++;
+            continue;
+        }
+        if (*p == '[') { depth++; expect_key = false; p++; continue; }
+        if (*p == ']') { if (depth > 0) depth--; expect_key = false; p++; continue; }
+        if (*p == ',') { expect_key = (depth > 0); p++; continue; }
+        if (*p == '"') {
+            bool is_target_scope = allow_nested ? (depth >= 1) : (depth == 1);
+            if (expect_key && is_target_scope) {
+                const char *ks = p + 1;
+                const char *ke = json_skip_str(p);
+                if (ke > ks + 1 && (size_t)(ke - ks - 1) == klen && memcmp(ks, key, klen) == 0) {
+                    const char *after = json_skip_ws(ke);
+                    if (*after == ':') return json_skip_ws(after + 1);
+                }
+                expect_key = false;
+                p = ke;
+                continue;
+            }
+            p = json_skip_str(p);
+            expect_key = false;
+            continue;
+        }
+        if (*p == ':') { expect_key = false; p++; continue; }
+        p++;
+    }
+    return NULL;
+}
+
+static bool json_extract_string_after(const char *json, const char *key, char **out, size_t *out_len) {
+    bool allow_nested = (strcmp(key, "uri") == 0 || strcmp(key, "text") == 0);
+    const char *p = json_find_key_val(json, key, allow_nested);
+    if (!p || *p != '"') return false;
     p++;
 
     StrBuf sb;
@@ -108,6 +165,25 @@ static bool json_extract_string_after(const char *json, const char *key, char **
             if (*p == 'n')      strbuf_push_char(&sb, '\n');
             else if (*p == 'r') strbuf_push_char(&sb, '\r');
             else if (*p == 't') strbuf_push_char(&sb, '\t');
+            else if (*p == 'u' && p[1] && p[2] && p[3] && p[4]) {
+                unsigned int cp = 0;
+                bool ok = true;
+                for (int hi = 1; hi <= 4; hi++) {
+                    char hc = p[hi];
+                    unsigned int nib = 0;
+                    if (hc >= '0' && hc <= '9') nib = (unsigned int)(hc - '0');
+                    else if (hc >= 'a' && hc <= 'f') nib = (unsigned int)(hc - 'a' + 10);
+                    else if (hc >= 'A' && hc <= 'F') nib = (unsigned int)(hc - 'A' + 10);
+                    else { ok = false; break; }
+                    cp = (cp << 4) | nib;
+                }
+                if (ok) {
+                    strbuf_push_char(&sb, cp < 128u ? (char)cp : '?');
+                    p += 4;
+                } else {
+                    strbuf_push_char(&sb, *p);
+                }
+            }
             else if (*p == '"' || *p == '\\' || *p == '/') strbuf_push_char(&sb, *p);
             else                strbuf_push_char(&sb, *p);
             p++;
@@ -126,20 +202,9 @@ static bool json_extract_string_after(const char *json, const char *key, char **
 }
 
 static bool json_extract_int_after(const char *json, const char *key, int *out) {
-    char pat[128];
-    snprintf(pat, sizeof(pat), "\"%s\"", key);
-    const char *p = strstr(json, pat);
+    const char *p = json_find_key_val(json, key, false);
     if (!p) return false;
-    p += strlen(pat);
-    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
-    if (*p != ':') return false;
-    p++;
-    while (*p == ' ' || *p == '\t') p++;
-    if ((*p >= '0' && *p <= '9') || *p == '-') {
-        *out = atoi(p);
-        return true;
-    }
-    return false;
+    return cz_parse_int_checked(p, out);
 }
 
 static void lsp_send(const char *body, size_t len) {

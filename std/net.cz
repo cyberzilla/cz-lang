@@ -118,6 +118,13 @@ fn net_tcp_close(s: isize) -> i32 {
     return closesocket(s)
 }
 
+fn net_set_timeout_ms(s: isize, ms: u32) -> bool {
+    var tv: u32 = ms
+    let r1 = setsockopt(s, 0xFFFF, 0x1006, &tv as ptr, 4) // SO_RCVTIMEO
+    let r2 = setsockopt(s, 0xFFFF, 0x1005, &tv as ptr, 4) // SO_SNDTIMEO
+    return r1 == 0 && r2 == 0
+}
+
 fn net_udp_open() -> isize {
     return socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
 }
@@ -198,6 +205,21 @@ fn net_tcp_close(s: isize) -> i32 {
     return cz_linux_close(s as i32)
 }
 
+struct NetTimeVal {
+    tv_sec: i64,
+    tv_usec: i64
+}
+
+fn net_set_timeout_ms(s: isize, ms: u32) -> bool {
+    var tv = NetTimeVal{
+        tv_sec: (ms / 1000) as i64,
+        tv_usec: ((ms % 1000) * 1000) as i64
+    }
+    let r1 = cz_linux_setsockopt(s as i32, 1, 20, &tv as ptr, 16) // SOL_SOCKET, SO_RCVTIMEO
+    let r2 = cz_linux_setsockopt(s as i32, 1, 21, &tv as ptr, 16) // SOL_SOCKET, SO_SNDTIMEO
+    return r1 == 0 && r2 == 0
+}
+
 fn net_udp_open() -> isize {
     return cz_linux_socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP) as isize
 }
@@ -253,8 +275,13 @@ fn net_dns_build_query(host: str, tx_id: u16, out: *u8, cap: usize) -> isize {
     return (pos + 5) as isize
 }
 
-fn net_dns_parse_a(pkt: *u8, len: usize, out_ip: *u8) -> bool {
+fn net_dns_parse_a_checked(pkt: *u8, len: usize, expect_tx_id: u16, check_tx: bool, out_ip: *u8) -> bool {
     if len < 12 { return false }
+    let tx = (((pkt[0] as u32) << 8) | (pkt[1] as u32)) as u16
+    if check_tx && tx != expect_tx_id { return false }
+    let flags = ((pkt[2] as u32) << 8) | (pkt[3] as u32)
+    if (flags & 0x8000) == 0 { return false } // QR must be 1 (response)
+    if (flags & 0x000F) != 0 { return false } // RCODE must be 0 (NOERROR)
     let qd = (((pkt[4] as u32) << 8) | (pkt[5] as u32)) as usize
     let an = (((pkt[6] as u32) << 8) | (pkt[7] as u32)) as usize
     if an == 0 { return false }
@@ -294,13 +321,18 @@ fn net_dns_parse_a(pkt: *u8, len: usize, out_ip: *u8) -> bool {
     return false
 }
 
-fn net_dns_resolve_via(host: str, dns_a: u8, dns_b: u8, dns_c: u8, dns_d: u8, dns_port: u16, out_ip: *u8) -> bool {
+fn net_dns_parse_a(pkt: *u8, len: usize, out_ip: *u8) -> bool {
+    return net_dns_parse_a_checked(pkt, len, 0, false, out_ip)
+}
+
+fn net_dns_resolve_tx(host: str, dns_a: u8, dns_b: u8, dns_c: u8, dns_d: u8, dns_port: u16, tx_id: u16, out_ip: *u8) -> bool {
     if net_parse_ipv4(host, out_ip) { return true }
     if !net_init() { return false }
     let s = net_udp_open()
     if s < 0 { return false }
+    let _to = net_set_timeout_ms(s, 5000)
     var qbuf: [320]u8 = [0; 320]
-    let qlen = net_dns_build_query(host, 0x435A, &qbuf[0], 320)
+    let qlen = net_dns_build_query(host, tx_id, &qbuf[0], 320)
     if qlen <= 0 { net_tcp_close(s); return false }
     let sent = net_udp_sendto(s, &qbuf[0] as ptr, qlen as usize, dns_a, dns_b, dns_c, dns_d, dns_port)
     if sent != qlen { net_tcp_close(s); return false }
@@ -308,5 +340,9 @@ fn net_dns_resolve_via(host: str, dns_a: u8, dns_b: u8, dns_c: u8, dns_d: u8, dn
     let got = net_udp_recvfrom(s, &rbuf[0] as ptr, 512)
     net_tcp_close(s)
     if got <= 0 { return false }
-    return net_dns_parse_a(&rbuf[0], got as usize, out_ip)
+    return net_dns_parse_a_checked(&rbuf[0], got as usize, tx_id, true, out_ip)
+}
+
+fn net_dns_resolve_via(host: str, dns_a: u8, dns_b: u8, dns_c: u8, dns_d: u8, dns_port: u16, out_ip: *u8) -> bool {
+    return net_dns_resolve_tx(host, dns_a, dns_b, dns_c, dns_d, dns_port, 0x435A, out_ip)
 }

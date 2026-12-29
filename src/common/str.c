@@ -1,5 +1,7 @@
 #include "str.h"
 
+#include <errno.h>
+#include <limits.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -180,4 +182,16 @@ bool strbuf_push_fmt(StrBuf *sb, const char *fmt, ...) {
 StrView strbuf_view(const StrBuf *sb) {
     StrView v = { sb->data ? sb->data : "", sb->len };
     return v;
+}
+
+bool cz_parse_int_checked(const char *s, int *out) {
+    if (!s || !out) return false;
+    while (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n') s++;
+    if (*s == '\0') return false;
+    errno = 0;
+    char *end = NULL;
+    long v = strtol(s, &end, 10);
+    if (end == s || errno == ERANGE || v < INT_MIN || v > INT_MAX) return false;
+    *out = (int)v;
+    return true;
 }

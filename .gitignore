@@ -12,4 +12,5 @@ dist/
 *.asm
 *.s
 *.out
+*.cz.map
 !pal/**/*.S

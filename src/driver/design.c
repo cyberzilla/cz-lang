@@ -2,6 +2,7 @@
 
 #include "../common/arena.h"
 #include "../common/diag.h"
+#include "../common/limits.h"
 #include "../common/str.h"
 #include "../frontend/czi_parser.h"
 
@@ -27,8 +28,8 @@
 #define DZ_TAB      10
 #define DZ_LIST     11
 
-#define DZ_TEXT_CAP  256
-#define DZ_MAX_NODES 256
+#define DZ_TEXT_CAP  CZ_UI_TEXT_CAP
+#define DZ_MAX_NODES CZ_UI_MAX_NODES
 #define DZ_MAX_UNDO  32
 #define DZ_TOOLBAR_H 44
 #define DZ_INSP_W    270
@@ -642,7 +643,8 @@ static void dz_update_title(DzCtx *ctx) {
 static void dz_commit_prop(DzCtx *ctx) {
     if (ctx->edit_prop == 0) return;
     dz_push_undo(ctx);
-    int v = atoi(ctx->edit_buf);
+    int v = 0;
+    (void)cz_parse_int_checked(ctx->edit_buf, &v);
     if (ctx->selected_idx < 0 || ctx->selected_idx >= ctx->doc.node_count) {
         if (ctx->edit_prop == DZ_PROP_WIN_TITLE) dz_copy_cstr(ctx->doc.title, sizeof(ctx->doc.title), ctx->edit_buf);
         else if (ctx->edit_prop == DZ_PROP_WIN_W && v >= 160) ctx->doc.width = v;
@@ -1037,8 +1039,8 @@ int driver_design(const BuildOptions *opts, const char *input_path) {
 #define LX_TAB      10
 #define LX_LIST     11
 
-#define LX_TEXT_CAP  256
-#define LX_MAX_NODES 256
+#define LX_TEXT_CAP  CZ_UI_TEXT_CAP
+#define LX_MAX_NODES CZ_UI_MAX_NODES
 #define LX_MAX_UNDO  32
 #define LX_TOOLBAR_H 44
 #define LX_INSP_W    260
@@ -1446,7 +1448,7 @@ static void lx_draw_text(const LxCtx *c, int32_t x, int32_t y, const char *s, ui
     (void)lx_write_all(c->fd, req, total);
 }
 static void lx_set_title(const LxCtx *c) {
-    char title[320];
+    char title[LX_TEXT_CAP + 40];
     snprintf(title, sizeof(title), "Cz-lang Designer - %s%s", c->doc.title, c->dirty ? " *" : "");
     size_t len = strlen(title); if (len > 200u) len = 200u;
     size_t pad = (4u - (len & 3u)) & 3u, total = 24u + len + pad;
@@ -1586,7 +1588,7 @@ static void lx_paint(LxCtx *c) {
         uint32_t fill = ed ? 0x1E3A5Fu : 0x1E293Bu;
         lx_fill_rect(c, pr->rect.left, pr->rect.top, w, h, fill);
         lx_draw_rect(c, pr->rect.left, pr->rect.top, w, h, ed ? accent : border);
-        char line[300]; snprintf(line, sizeof(line), "%s: %s", pr->label, ed ? c->edit_buf : pr->value);
+        char line[LX_TEXT_CAP + 40]; snprintf(line, sizeof(line), "%s: %s", pr->label, ed ? c->edit_buf : pr->value);
         lx_draw_text(c, pr->rect.left + 8, pr->rect.top + 18, line, 0xF8FAFCu, fill);
     }
 }
@@ -1596,14 +1598,14 @@ static void lx_commit_edit(LxCtx *c) {
     lx_push_undo(c);
     switch (c->edit_prop) {
         case LX_P_TITLE: lx_copy_cs(c->doc.title, sizeof(c->doc.title), c->edit_buf); break;
-        case LX_P_W: { int v = atoi(c->edit_buf); if (v >= 160 && v <= 1600) c->doc.width = v; break; }
-        case LX_P_H: { int v = atoi(c->edit_buf); if (v >= 120 && v <= 1200) c->doc.height = v; break; }
+        case LX_P_W: { int v = 0; if (cz_parse_int_checked(c->edit_buf, &v) && v >= 160 && v <= 1600) c->doc.width = v; break; }
+        case LX_P_H: { int v = 0; if (cz_parse_int_checked(c->edit_buf, &v) && v >= 120 && v <= 1200) c->doc.height = v; break; }
         case LX_P_ID:   if (c->selected >= 0) lx_copy_cs(c->doc.nodes[c->selected].id, sizeof(c->doc.nodes[c->selected].id), c->edit_buf); break;
         case LX_P_TEXT: if (c->selected >= 0) lx_copy_cs(c->doc.nodes[c->selected].text, sizeof(c->doc.nodes[c->selected].text), c->edit_buf); break;
-        case LX_P_SIZE: if (c->selected >= 0) c->doc.nodes[c->selected].font_size = atoi(c->edit_buf); break;
-        case LX_P_PAD:  if (c->selected >= 0) c->doc.nodes[c->selected].padding = atoi(c->edit_buf); break;
-        case LX_P_GAP:  if (c->selected >= 0) c->doc.nodes[c->selected].gap = atoi(c->edit_buf); break;
-        case LX_P_BOLD: if (c->selected >= 0) c->doc.nodes[c->selected].font_bold = atoi(c->edit_buf) ? 1 : 0; break;
+        case LX_P_SIZE: if (c->selected >= 0) { int v = 0; if (cz_parse_int_checked(c->edit_buf, &v)) c->doc.nodes[c->selected].font_size = v; } break;
+        case LX_P_PAD:  if (c->selected >= 0) { int v = 0; if (cz_parse_int_checked(c->edit_buf, &v)) c->doc.nodes[c->selected].padding = v; } break;
+        case LX_P_GAP:  if (c->selected >= 0) { int v = 0; if (cz_parse_int_checked(c->edit_buf, &v)) c->doc.nodes[c->selected].gap = v; } break;
+        case LX_P_BOLD: if (c->selected >= 0) { int v = 0; c->doc.nodes[c->selected].font_bold = (cz_parse_int_checked(c->edit_buf, &v) && v) ? 1 : 0; } break;
         default: break;
     }
     c->edit_prop = 0; c->dirty = true;

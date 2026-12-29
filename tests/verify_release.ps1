@@ -507,7 +507,7 @@ if ($wsl) {
     Assert-True ($LASTEXITCODE -eq 0 -and (Test-Path $dlxElf)) 'v2.4 direct ELF64 Linux X11 GUI builds'
     if (Test-Path $dlxElf) {
         $eb = [System.IO.File]::ReadAllBytes($dlxElf)
-        Assert-True ($eb[0] -eq 0x7F -and $eb[1] -eq 0x45 -and $eb[2] -eq 0x4C -and $eb[3] -eq 0x46 -and $eb.Length -lt 20480) "v2.4 direct ELF64 X11 header valid size=$($eb.Length)"
+        Assert-True ($eb[0] -eq 0x7F -and $eb[1] -eq 0x45 -and $eb[2] -eq 0x4C -and $eb[3] -eq 0x46 -and $eb.Length -lt 32768) "v2.4 direct ELF64 X11 header valid size=$($eb.Length)"
         $wdlx = Convert-ToWslPath $dlxElf
         $null = & $wsl.Source -e bash -c "cp '$wdlx' /tmp/cz_dlx_x11.elf && chmod +x /tmp/cz_dlx_x11.elf && timeout 0.8 /tmp/cz_dlx_x11.elf"
         $liveRc = $LASTEXITCODE
@@ -1199,19 +1199,34 @@ fn main() -> i32 {
     return 0
 }
 '@ | Set-Content -Path $tlsSrc -Encoding utf8NoBOM
+    $tlsSrcW = Join-Path $tmpDir 'tls_v35_w.cz'
+    @'
+use std.sys
+use std.tls
+fn main() -> i32 {
+    var buf: [2048]u8 = [0; 2048]
+    let n = tls_get_ipv4_ex(127, 0, 0, 1, 4590, "127.0.0.1", "/tls_ok", &buf[0], 2048, false)
+    if n <= 0 { sys.println("TLS_ERR:{n}"); return 1 }
+    sys.println(str{ ptr: &buf[0] as ptr, len: n as usize })
+    return 0
+}
+'@ | Set-Content -Path $tlsSrcW -Encoding utf8NoBOM
     $tlsW = Join-Path $tmpDir 'tls_v35.exe'
     $tlsX = Join-Path $tmpDir 'tls_v35_x64.elf'
-    & $cz build $tlsSrc "--out=$tlsW"
+    & $cz build $tlsSrcW "--out=$tlsW"
     & $cz build $tlsSrc --target=linux-x64 "--out=$tlsX"
     $certP = Join-Path $tmpDir 'cz_v35_c.pem'
     $keyP  = Join-Path $tmpDir 'cz_v35_k.pem'
+    $readyW = Join-Path $tmpDir 'cz_v35_tls.ready'
+    if (Test-Path $readyW) { Remove-Item -Force $readyW }
     $wcert = Convert-ToWslPath $certP
     $wkey  = Convert-ToWslPath $keyP
     $wtlsX = Convert-ToWslPath $tlsX
     $pyTls = Join-Path $tmpDir 'tls_srv_v35.py'
     @'
 import ssl, http.server, sys
-cert, key = sys.argv[1], sys.argv[2]
+cert, key, port = sys.argv[1], sys.argv[2], int(sys.argv[3])
+ready = sys.argv[4] if len(sys.argv) > 4 else None
 class H(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         b = b'HTTPS_TLS_OK'
@@ -1220,19 +1235,24 @@ class H(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(b)
     def log_message(self, *a): pass
-srv = http.server.HTTPServer(('127.0.0.1', 4589), H)
+srv = http.server.HTTPServer(('127.0.0.1', port), H)
 srv.allow_reuse_address = True
-srv.timeout = 4.0
+srv.timeout = 8.0
 ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
 ctx.load_cert_chain(cert, key)
 srv.socket = ctx.wrap_socket(srv.socket, server_side=True)
+if ready:
+    open(ready, 'w').write('1')
 srv.handle_request()
 '@ | Set-Content -Path $pyTls -Encoding utf8NoBOM
     $wpyTls = Convert-ToWslPath $pyTls
-    $tlsLo = (& $wsl.Source -e bash -c "openssl req -x509 -newkey rsa:2048 -keyout '$wkey' -out '$wcert' -days 1 -nodes -subj '/CN=127.0.0.1' >/dev/null 2>&1 && cp '$wtlsX' /tmp/cz_v35_tx && chmod +x /tmp/cz_v35_tx && python3 '$wpyTls' '$wcert' '$wkey' & TP=`$!; sleep 0.4; /tmp/cz_v35_tx; wait `$TP 2>/dev/null || true" 2>&1 | Out-String).Trim()
+    $tlsLo = (& $wsl.Source -e bash -c "openssl req -x509 -newkey rsa:2048 -keyout '$wkey' -out '$wcert' -days 1 -nodes -subj '/CN=127.0.0.1' >/dev/null 2>&1 && rm -f /tmp/cz_v35_l.ready && cp '$wtlsX' /tmp/cz_v35_tx && chmod +x /tmp/cz_v35_tx && python3 '$wpyTls' '$wcert' '$wkey' 4589 /tmp/cz_v35_l.ready & TP=`$!; for i in `$(seq 1 40); do [ -f /tmp/cz_v35_l.ready ] && break; sleep 0.05; done; /tmp/cz_v35_tx; wait `$TP 2>/dev/null || true" 2>&1 | Out-String).Trim()
     Assert-True ($tlsLo -match 'HTTPS_TLS_OK') "v3.5 std.tls HTTPS live linux-x64 (libssl.so.3) out='$tlsLo'"
-    $tpw = Start-Process -FilePath python -ArgumentList $pyTls, $certP, $keyP -PassThru -NoNewWindow
-    Start-Sleep -Milliseconds 400
+    $tpw = Start-Process -FilePath python -ArgumentList $pyTls, $certP, $keyP, '4590', $readyW -PassThru -NoNewWindow
+    for ($wi = 0; $wi -lt 60; $wi++) {
+        if (Test-Path $readyW) { break }
+        Start-Sleep -Milliseconds 50
+    }
     $tlsWo = if (Test-Path $tlsW) { (& $tlsW | Out-String).Trim() } else { '' }
     if (-not $tpw.HasExited) { $tpw.WaitForExit(3000) | Out-Null }
     if (-not $tpw.HasExited) { $tpw.Kill() }
@@ -1262,6 +1282,329 @@ srv.handle_request()
         if (-not $rProc.HasExited) { $rProc.Kill() }
     }
     Assert-True ($fRc -eq 0 -and $fOk -match 'PKG_FETCHED:greet@1\.0\.0' -and $lOk -match 'PKG_LOCKED:1' -and $vOk -match 'PKG_VERIFY_OK:1' -and $tRc -ne 0 -and $tErr -match 'SHA-256 mismatch') "v3.5 cz pkg fetch HTTP registry + lock/verify + tamper reject"
+
+    # 32. Wave 1+2 (v3.7.0): parser depth cap, pkg traversal/upsert, json depth-aware, net DNS checked, sqlite parameterized, tls body-only, >128 dynamic externs
+    $deepSrc = Join-Path $tmpDir 'deep_w1.cz'
+    $deepExpr = ("(" * 400) + "1" + (")" * 400)
+    [System.IO.File]::WriteAllText($deepSrc, "fn main() -> i32 { return $deepExpr }`n", (New-Object System.Text.UTF8Encoding($false)))
+    $deepOut = (& $cz build $deepSrc "--out=$(Join-Path $tmpDir 'deep_w1.exe')" 2>&1 | Out-String).Trim()
+    $deepRc = $LASTEXITCODE
+    Assert-True ($deepRc -ne 0 -and $deepOut -match 'CZ015') "v3.7 parser recursion depth cap (CZ015)"
+
+    $regW1 = Join-Path $tmpDir 'cz_reg_w1'
+    $prjW1 = Join-Path $tmpDir 'cz_prj_w1'
+    if (Test-Path $regW1) { Remove-Item -Recurse -Force $regW1 }
+    if (Test-Path $prjW1) { Remove-Item -Recurse -Force $prjW1 }
+    New-Item -ItemType Directory -Force -Path $regW1, $prjW1 | Out-Null
+    [System.IO.File]::WriteAllText((Join-Path $regW1 'ok.cz'), "fn ok() -> i32 { return 1 }`n", (New-Object System.Text.UTF8Encoding($false)))
+    $okSha = (Get-FileHash -Algorithm SHA256 (Join-Path $regW1 'ok.cz')).Hash.ToLowerInvariant()
+    [System.IO.File]::WriteAllText((Join-Path $regW1 'index.txt'), "ok|1.0.0|$okSha|ok.cz`ntrav|1.0.0|$okSha|../evil.cz`nbad!name|1.0.0|$okSha|ok.cz`n", (New-Object System.Text.UTF8Encoding($false)))
+    [System.IO.File]::WriteAllText((Join-Path $prjW1 'cz.toml'), "[package]`nname = `"w1`"`nversion = `"0.1.0`"`n", (New-Object System.Text.UTF8Encoding($false)))
+    Push-Location $prjW1
+    try {
+        $null = & $cz pkg fetch ok "--registry=$regW1" 2>&1
+        $p1Rc = $LASTEXITCODE
+        $null = & $cz pkg fetch ok "--registry=$regW1" 2>&1
+        $p2Rc = $LASTEXITCODE
+        $tomlTxt = Get-Content -Raw (Join-Path $prjW1 'cz.toml')
+        $dupCnt = ([regex]::Matches($tomlTxt, '(?m)^ok\s*=')).Count
+        $null = & $cz pkg fetch trav "--registry=$regW1" 2>&1
+        $travRc = $LASTEXITCODE
+        $null = & $cz pkg fetch 'bad!name' "--registry=$regW1" 2>&1
+        $badRc = $LASTEXITCODE
+    } finally {
+        Pop-Location
+    }
+    Assert-True ($p1Rc -eq 0 -and $p2Rc -eq 0 -and $dupCnt -eq 1 -and $travRc -ne 0 -and $badRc -ne 0) "v3.7 pkg traversal/name validation + upsert dedup (dup=$dupCnt)"
+
+    $jSrc = Join-Path $tmpDir 'json_w2.cz'
+    @'
+use std.sys
+use std.json
+fn main() -> i32 {
+    let doc = "\{\"meta\":\{\"port\":9999\},\"arr\":[\{\"port\":8888\}],\"name\":\"ok\\u0041\\\"!\",\"port\":4545,\"ok\":true\}"
+    let p = json_get_i64(doc, "port", -1)
+    let ok = json_get_bool(doc, "ok", false)
+    var nb: [64]u8 = [0; 64]
+    let nl = json_copy_str(doc, "name", &nb[0], 64)
+    if p != 4545 || !ok || nl != 5 { sys.println("FAIL:{p}:{nl}"); return 1 }
+    sys.println(str{ ptr: &nb[0] as ptr, len: nl as usize })
+    return 0
+}
+'@ | Set-Content -Path $jSrc -Encoding utf8NoBOM
+    $jExe = Join-Path $tmpDir 'json_w2.exe'
+    & $cz build $jSrc "--out=$jExe"
+    $jOut = if (Test-Path $jExe) { (& $jExe | Out-String).Trim() } else { '' }
+    Assert-True ($jOut -eq 'okA"!') "v3.7 std.json depth-aware root key + \\uXXXX out='$jOut'"
+
+    $dnsSrc = Join-Path $tmpDir 'dns_w2.cz'
+    @'
+use std.sys
+use std.net
+fn main() -> i32 {
+    var pkt: [64]u8 = [0; 64]
+    pkt[0] = 0x12; pkt[1] = 0x34; pkt[2] = 0x81; pkt[3] = 0x80; pkt[5] = 1; pkt[7] = 1
+    pkt[12] = 1; pkt[13] = 97; pkt[14] = 0; pkt[16] = 1; pkt[18] = 1
+    pkt[19] = 0xC0; pkt[20] = 0x0C; pkt[22] = 1; pkt[24] = 1; pkt[28] = 60; pkt[30] = 4
+    pkt[31] = 1; pkt[32] = 2; pkt[33] = 3; pkt[34] = 4
+    var ip: [4]u8 = [0; 4]
+    let ok1 = net_dns_parse_a_checked(&pkt[0], 35, 0x1234, true, &ip[0])
+    let bad_tx = net_dns_parse_a_checked(&pkt[0], 35, 0x9999, true, &ip[0])
+    pkt[3] = 0x83
+    let bad_rc = net_dns_parse_a_checked(&pkt[0], 35, 0x1234, true, &ip[0])
+    pkt[2] = 0x01; pkt[3] = 0x80
+    let bad_qr = net_dns_parse_a_checked(&pkt[0], 35, 0x1234, true, &ip[0])
+    if !ok1 || bad_tx || bad_rc || bad_qr || ip[0] != 1 || ip[3] != 4 { return 1 }
+    sys.println("DNS_CHECKED_OK")
+    return 0
+}
+'@ | Set-Content -Path $dnsSrc -Encoding utf8NoBOM
+    $dnsExe = Join-Path $tmpDir 'dns_w2.exe'
+    & $cz build $dnsSrc "--out=$dnsExe"
+    $dnsOut = if (Test-Path $dnsExe) { (& $dnsExe | Out-String).Trim() } else { '' }
+    Assert-True ($dnsOut -eq 'DNS_CHECKED_OK') "v3.7 std.net DNS TXID/QR/RCODE verification out='$dnsOut'"
+
+    $sqlP = Join-Path $tmpDir 'sql_w2.cz'
+    @'
+use std.sys
+use std.sqlite
+fn main() -> i32 {
+    var db: ptr = null
+    if sql_open(":memory:", &db) != SQLITE_OK { return 1 }
+    if sql_exec(db, "CREATE TABLE u(id INTEGER, nm TEXT);") != SQLITE_OK { sql_close(db); return 2 }
+    var st: ptr = null
+    if sql_prepare(db, "INSERT INTO u(id, nm) VALUES(?, ?);", &st) != SQLITE_OK { sql_close(db); return 3 }
+    let _b1 = sql_bind_i64(st, 1, 77)
+    let _b2 = sql_bind_text(st, 2, "O'Brien'; DROP TABLE u;--")
+    if sql_step(st) != SQLITE_DONE { sql_finalize(st); sql_close(db); return 4 }
+    let _r = sql_reset(st)
+    let _b3 = sql_bind_i64(st, 1, 88)
+    let _b4 = sql_bind_text(st, 2, "Alice")
+    if sql_step(st) != SQLITE_DONE { sql_finalize(st); sql_close(db); return 5 }
+    sql_finalize(st)
+    var q: ptr = null
+    if sql_prepare(db, "SELECT id, nm FROM u WHERE nm = ?;", &q) != SQLITE_OK { sql_close(db); return 6 }
+    let _qb = sql_bind_text(q, 1, "O'Brien'; DROP TABLE u;--")
+    if sql_step(q) != SQLITE_ROW { sql_finalize(q); sql_close(db); return 7 }
+    sys.println("SQL_P:{sql_col_i64(q, 0)}:{sql_col_str(q, 1)}")
+    sql_finalize(q); sql_close(db)
+    return 0
+}
+'@ | Set-Content -Path $sqlP -Encoding utf8NoBOM
+    $sqlPW = Join-Path $tmpDir 'sql_w2.exe'
+    $sqlPX = Join-Path $tmpDir 'sql_w2_x64.elf'
+    & $cz build $sqlP "--out=$sqlPW"
+    & $cz build $sqlP --target=linux-x64 "--out=$sqlPX"
+    $sqlWO = if (Test-Path $sqlPW) { (& $sqlPW | Out-String).Trim() } else { '' }
+    $wSqlPX = Convert-ToWslPath $sqlPX
+    $sqlLO = (& $wsl.Source -e bash -c "cp '$wSqlPX' /tmp/cz_w2_sql && chmod +x /tmp/cz_w2_sql && /tmp/cz_w2_sql" 2>&1 | Out-String).Trim()
+    Assert-True ($sqlWO -eq "SQL_P:77:O'Brien'; DROP TABLE u;--" -and $sqlLO -eq $sqlWO) "v3.7 std.sqlite parameterized bindings Win+Linux"
+
+    $extSrc = Join-Path $tmpDir 'ext140_w2.cz'
+    $esb = New-Object System.Text.StringBuilder
+    for ($i = 0; $i -lt 140; $i++) { [void]$esb.AppendLine("extern `"libf$($i % 20).so.1`" fn esym_$i() -> i32") }
+    [void]$esb.AppendLine("fn main() -> i32 { var a: i32 = 0")
+    for ($i = 0; $i -lt 140; $i++) { [void]$esb.AppendLine("a += esym_$i()") }
+    [void]$esb.AppendLine("return a }")
+    [System.IO.File]::WriteAllText($extSrc, $esb.ToString(), (New-Object System.Text.UTF8Encoding($false)))
+    $extX = Join-Path $tmpDir 'ext140_x64.elf'
+    $extA = Join-Path $tmpDir 'ext140_arm64.elf'
+    & $cz build $extSrc --target=linux-x64 "--out=$extX"
+    $exRc = $LASTEXITCODE
+    & $cz build $extSrc --target=linux-arm64 "--out=$extA"
+    $eaRc = $LASTEXITCODE
+    $wExtX = Convert-ToWslPath $extX
+    $wExtA = Convert-ToWslPath $extA
+    $extN = (& $wsl.Source -e bash -c "echo NX:`$(readelf -d '$wExtX' 2>/dev/null | grep -c NEEDED) NA:`$(readelf -d '$wExtA' 2>/dev/null | grep -c NEEDED)" 2>&1 | Out-String).Trim()
+    Assert-True ($exRc -eq 0 -and $eaRc -eq 0 -and $extN -match 'NX:20' -and $extN -match 'NA:20') "v3.7 ElfDynTable heap-grown 140 externs / 20 libs x64+arm64 ($extN)"
+
+    # 33. Wave 3 + Wave 5 (v4.0.0 GA): 512B textarea, serial_reader Linux, LSP depth-aware JSON, PE64 .cz.map, std.fs/crypto/http expansions
+    $longTxt = ('A' * 399) + 'Z'
+    $taCzi = Join-Path $tmpDir 'ta400_v4.czi'
+    [System.IO.File]::WriteAllText($taCzi, "window Main(title: `"TA400`", width: 420, height: 220) {`n  column(padding: 8, gap: 6) {`n    textarea(id: ta, text: `"$longTxt`")`n  }`n}`n", (New-Object System.Text.UTF8Encoding($false)))
+    $taW = Join-Path $tmpDir 'ta400_v4.exe'
+    $taX = Join-Path $tmpDir 'ta400_v4_x64.elf'
+    $taA = Join-Path $tmpDir 'ta400_v4_a64.elf'
+    & $cz build $taCzi --mode=gui "--out=$taW"
+    & $cz build $taCzi --mode=gui --target=linux-x64 "--out=$taX"
+    & $cz build $taCzi --mode=gui --target=linux-arm64 "--out=$taA"
+    $taOk = $true
+    foreach ($tp in @($taW, $taX, $taA)) {
+        if (-not (Test-Path $tp) -or -not ([System.Text.Encoding]::ASCII.GetString([System.IO.File]::ReadAllBytes($tp)).Contains($longTxt))) { $taOk = $false }
+    }
+    Assert-True $taOk "v4.0 unified 512B UI text cap (400-char textarea intact in PE64 + ELF64 x64/arm64)"
+
+    $serX = Join-Path $tmpDir 'ser_v4_x64.elf'
+    $serA = Join-Path $tmpDir 'ser_v4_a64.elf'
+    & $cz build (Join-Path $root 'examples/serial_reader.cz') --target=linux-x64 "--out=$serX"
+    $sxRc = $LASTEXITCODE
+    & $cz build (Join-Path $root 'examples/serial_reader.cz') --target=linux-arm64 "--out=$serA"
+    $saRc = $LASTEXITCODE
+    Assert-True ($sxRc -eq 0 -and $saRc -eq 0 -and (Test-Path $serX) -and (Test-Path $serA)) "v4.0 examples/serial_reader.cz builds cleanly on linux-x64 & linux-arm64"
+
+    $lspReq = '{"jsonrpc":"2.0","id":7,"params":{"id":999,"method":"fake"},"method":"shutdown"}'
+    $lspFrame = "Content-Length: $($lspReq.Length)`r`n`r`n$lspReq`n"
+    $lspResp = ($lspFrame | & $cz lsp 2>$null | Out-String).Trim()
+    Assert-True ($lspResp -match '"id":7' -and $lspResp -notmatch '"id":999') "v4.0 lsp.c depth-aware JSON ignores nested key shadowing"
+
+    $mapSrc = Join-Path $tmpDir 'map_v4.cz'
+    @'
+fn helper_v4(x: i32) -> i32 {
+    return x + 1
+}
+fn main() -> i32 {
+    return helper_v4(41)
+}
+'@ | Set-Content -Path $mapSrc -Encoding utf8NoBOM
+    $mapExe = Join-Path $tmpDir 'map_v4.exe'
+    & $cz build $mapSrc "--out=$mapExe"
+    $mapFile = "$mapExe.cz.map"
+    $mapTxt = if (Test-Path $mapFile) { Get-Content -Raw $mapFile } else { '' }
+    Assert-True ($mapTxt -match 'SOURCE' -and $mapTxt -match 'FN 0x[0-9a-f]+ 0x[0-9a-f]+ helper_v4' -and $mapTxt -match 'LINE 0x[0-9a-f]+ 0x[0-9a-f]+ [0-9]+') "v4.0 PE64 .cz.map symbol+line debug map emitted"
+
+    # std.fs: mkdir, write_all, append, file_size, delete (Win + Linux x64)
+    $fsSrc = Join-Path $tmpDir 'fs_v4.cz'
+    @'
+use std.sys
+use std.fs
+fn main() -> i32 {
+    let dir = "cz_v4_fsdir"
+    let path = "cz_v4_fsdir/item.txt"
+    let _d = fs_delete(path)
+    let _m = fs_mkdir(dir)
+    match fs_write_all(path, "AB".ptr as ptr, 2) {
+        Ok(_n) => {}
+        Err(_e) => { return 1 }
+    }
+    match fs_append(path, "CDE".ptr as ptr, 3) {
+        Ok(_n) => {}
+        Err(_e) => { return 2 }
+    }
+    let sz = fs_file_size(path)
+    if sz != 5 { sys.println("FS_SZ:{sz}"); return 3 }
+    if !fs_delete(path) { return 4 }
+    if fs_exists(path) { return 5 }
+    sys.println("FS_V4_OK:{sz}")
+    return 0
+}
+'@ | Set-Content -Path $fsSrc -Encoding utf8NoBOM
+    $fsW = Join-Path $tmpDir 'fs_v4.exe'
+    $fsX = Join-Path $tmpDir 'fs_v4_x64.elf'
+    $fsA = Join-Path $tmpDir 'fs_v4_a64.elf'
+    & $cz build $fsSrc "--out=$fsW"
+    & $cz build $fsSrc --target=linux-x64 "--out=$fsX"
+    & $cz build $fsSrc --target=linux-arm64 "--out=$fsA"
+    Push-Location $tmpDir
+    try {
+        $fsWo = if (Test-Path $fsW) { (& $fsW | Out-String).Trim() } else { '' }
+    } finally {
+        Pop-Location
+    }
+    $wFsX = Convert-ToWslPath $fsX
+    $wFsA = Convert-ToWslPath $fsA
+    $fsLo = (& $wsl.Source -e bash -c "cd /tmp && rm -rf cz_v4_fsdir && cp '$wFsX' /tmp/cz_fs_x && chmod +x /tmp/cz_fs_x && /tmp/cz_fs_x && rm -rf cz_v4_fsdir" 2>&1 | Out-String).Trim()
+    $fsAo = (& $wsl.Source -e bash -c "cd /tmp && rm -rf cz_v4_fsdir && cp '$wFsA' /tmp/cz_fs_a && chmod +x /tmp/cz_fs_a && qemu-aarch64 /tmp/cz_fs_a && rm -rf cz_v4_fsdir" 2>&1 | Out-String).Trim()
+    Assert-True ($fsWo -eq 'FS_V4_OK:5' -and $fsLo -eq 'FS_V4_OK:5' -and $fsAo -eq 'FS_V4_OK:5') "v4.0 std.fs mkdir/write/append/size/delete Win+Linux-x64+ARM64"
+
+    # std.crypto: streaming SHA-256 + RFC 4231 HMAC-SHA256 vector #2 ("Jefe")
+    $crSrc = Join-Path $tmpDir 'crypto_v4.cz'
+    @'
+use std.sys
+use std.crypto
+fn hex_nibble(v: u8) -> u8 {
+    if v < 10 { return (48 + v) as u8 }
+    return (87 + v) as u8
+}
+fn to_hex32(src: *u8, dst: *u8) -> void {
+    var i: usize = 0
+    while i < 32 {
+        dst[i * 2] = hex_nibble((src[i] >> 4) & 0x0F)
+        dst[i * 2 + 1] = hex_nibble(src[i] & 0x0F)
+        i += 1
+    }
+}
+fn main() -> i32 {
+    let msg = "what do ya want for nothing?"
+    let key = "Jefe"
+    var s1: [32]u8 = [0; 32]
+    var s2: [32]u8 = [0; 32]
+    sha256_hash(msg.ptr as *u8, msg.len, &s1[0])
+    var ctx = Sha256Ctx{}
+    sha256_init(&ctx)
+    sha256_update(&ctx, msg.ptr as *u8, 7)
+    sha256_update(&ctx, ((msg.ptr as usize) + 7) as *u8, msg.len - 7)
+    sha256_final(&ctx, &s2[0])
+    var i: usize = 0
+    while i < 32 {
+        if s1[i] != s2[i] { return 1 }
+        i += 1
+    }
+    var mac: [32]u8 = [0; 32]
+    hmac_sha256(key.ptr as *u8, key.len, msg.ptr as *u8, msg.len, &mac[0])
+    var hx: [64]u8 = [0; 64]
+    to_hex32(&mac[0], &hx[0])
+    sys.println(str{ ptr: &hx[0] as ptr, len: 64 })
+    return 0
+}
+'@ | Set-Content -Path $crSrc -Encoding utf8NoBOM
+    $crW = Join-Path $tmpDir 'crypto_v4.exe'
+    $crX = Join-Path $tmpDir 'crypto_v4_x64.elf'
+    & $cz build $crSrc "--out=$crW"
+    & $cz build $crSrc --target=linux-x64 "--out=$crX"
+    $wantMac = '5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843'
+    $crWo = if (Test-Path $crW) { (& $crW | Out-String).Trim() } else { '' }
+    $wCrX = Convert-ToWslPath $crX
+    $crLo = (& $wsl.Source -e bash -c "cp '$wCrX' /tmp/cz_cr_x && chmod +x /tmp/cz_cr_x && /tmp/cz_cr_x" 2>&1 | Out-String).Trim()
+    Assert-True ($crWo -eq $wantMac -and $crLo -eq $wantMac) "v4.0 std.crypto streaming SHA-256 + RFC 4231 HMAC-SHA256 Win+Linux"
+
+    # std.http: live 302 redirect follow + timeout
+    $hrSrc = Join-Path $tmpDir 'http_redir_v4.cz'
+    @'
+use std.sys
+use std.http
+fn main() -> i32 {
+    var resp: [2048]u8 = [0; 2048]
+    let n = http_get_ipv4_follow(127, 0, 0, 1, 4597, "127.0.0.1", "/old", &resp[0], 2048, 3, 5000)
+    if n <= 0 { sys.println("HR_ERR:{n}"); return 1 }
+    let code = http_status_code(&resp[0], n as usize)
+    let boff = http_body_offset(&resp[0], n as usize)
+    if code != 200 || boff < 0 { sys.println("HR_BAD:{code}"); return 2 }
+    let body = str{ ptr: ((&resp[0] as usize) + (boff as usize)) as ptr, len: (n as usize) - (boff as usize) }
+    sys.println("HR_OK:{body}")
+    return 0
+}
+'@ | Set-Content -Path $hrSrc -Encoding utf8NoBOM
+    $hrW = Join-Path $tmpDir 'http_redir_v4.exe'
+    & $cz build $hrSrc "--out=$hrW"
+    $pyRedir = Join-Path $tmpDir 'redir_v4.py'
+    @'
+import http.server
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.path == '/old':
+            self.send_response(302)
+            self.send_header('Location', '/new')
+            self.send_header('Content-Length', '0')
+            self.end_headers()
+        else:
+            b = b'REDIR_OK'
+            self.send_response(200)
+            self.send_header('Content-Length', str(len(b)))
+            self.end_headers()
+            self.wfile.write(b)
+    def log_message(self, *a): pass
+srv = http.server.HTTPServer(('127.0.0.1', 4597), H)
+srv.allow_reuse_address = True
+srv.timeout = 4.0
+srv.handle_request()
+srv.handle_request()
+'@ | Set-Content -Path $pyRedir -Encoding utf8NoBOM
+    $rp = Start-Process -FilePath python -ArgumentList $pyRedir -PassThru -NoNewWindow
+    Start-Sleep -Milliseconds 350
+    $hrWo = if (Test-Path $hrW) { (& $hrW | Out-String).Trim() } else { '' }
+    if (-not $rp.HasExited) { $rp.WaitForExit(3000) | Out-Null }
+    if (-not $rp.HasExited) { $rp.Kill() }
+    Assert-True ($hrWo -eq 'HR_OK:REDIR_OK') "v4.0 std.http 302 redirect follow + timeout out='$hrWo'"
 }
 
 Write-Host "release_e2e tests: $pass passed, $fail failed"

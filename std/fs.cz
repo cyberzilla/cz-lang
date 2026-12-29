@@ -10,7 +10,11 @@ const FS_INVALID_HANDLE: isize = -1
 
 const LINUX_O_RDONLY: i32 = 0
 const LINUX_O_WRONLY_CREAT_TRUNC: i32 = 577
+const FS_FILE_APPEND_DATA: u32 = 4
+const FS_OPEN_ALWAYS: u32 = 4
+const LINUX_O_WRONLY_CREAT_APPEND: i32 = 1089
 const LINUX_MODE_0644: i32 = 420
+const LINUX_MODE_0755: u32 = 493
 
 #if target.os == "windows"
 extern "kernel32.dll" fn MultiByteToWideChar(
@@ -35,6 +39,9 @@ extern "kernel32.dll" fn CreateFileW(
 extern "kernel32.dll" fn ReadFile(h: ptr, buf: ptr, n: u32, read: *u32, ov: ptr) -> bool
 extern "kernel32.dll" fn WriteFile(h: ptr, buf: ptr, n: u32, written: *u32, ov: ptr) -> bool
 extern "kernel32.dll" fn CloseHandle(h: ptr) -> bool
+extern "kernel32.dll" fn DeleteFileW(path: ptr) -> bool
+extern "kernel32.dll" fn CreateDirectoryW(path: ptr, sec: ptr) -> bool
+extern "kernel32.dll" fn GetFileSizeEx(h: ptr, sz_out: *i64) -> bool
 
 struct WidePathBuf {
     data: [260]u16
@@ -99,11 +106,55 @@ fn fs_exists(path: str) -> bool {
     CloseHandle(h)
     return true
 }
+
+fn fs_append(path: str, data: ptr, len: u32) -> Result<u32, str> {
+    var wbuf = WidePathBuf{}
+    if !utf8_to_utf16_path(path, &wbuf) {
+        return Err("Konversi path UTF-8 ke UTF-16 gagal")
+    }
+    let h = CreateFileW(&wbuf as ptr, FS_FILE_APPEND_DATA, FS_FILE_SHARE_READ, null, FS_OPEN_ALWAYS, 0, null)
+    if h == (FS_INVALID_HANDLE as ptr) {
+        return Err("Gagal membuka file untuk append")
+    }
+    defer CloseHandle(h)
+    var written: u32 = 0
+    let ok = WriteFile(h, data, len, &written, null)
+    if !ok || written != len {
+        return Err("Gagal menambah byte ke file")
+    }
+    return Ok(written)
+}
+
+fn fs_delete(path: str) -> bool {
+    var wbuf = WidePathBuf{}
+    if !utf8_to_utf16_path(path, &wbuf) { return false }
+    return DeleteFileW(&wbuf as ptr)
+}
+
+fn fs_mkdir(path: str) -> bool {
+    var wbuf = WidePathBuf{}
+    if !utf8_to_utf16_path(path, &wbuf) { return false }
+    return CreateDirectoryW(&wbuf as ptr, null)
+}
+
+fn fs_file_size(path: str) -> i64 {
+    var wbuf = WidePathBuf{}
+    if !utf8_to_utf16_path(path, &wbuf) { return -1 }
+    let h = CreateFileW(&wbuf as ptr, FS_GENERIC_READ, FS_FILE_SHARE_READ, null, FS_OPEN_EXISTING, 0, null)
+    if h == (FS_INVALID_HANDLE as ptr) { return -1 }
+    defer CloseHandle(h)
+    var sz: i64 = -1
+    if !GetFileSizeEx(h, &sz) { return -1 }
+    return sz
+}
 #elif target.os == "linux"
 extern "linux" fn cz_linux_open(path: ptr, flags: i32, mode: i32) -> i32
 extern "linux" fn cz_linux_read(fd: i32, buf: ptr, len: usize) -> isize
 extern "linux" fn cz_linux_write(fd: i32, buf: ptr, len: usize) -> isize
 extern "linux" fn cz_linux_close(fd: i32) -> i32
+extern "linux" fn cz_linux_unlink(path: ptr) -> i32
+extern "linux" fn cz_linux_mkdir(path: ptr, mode: u32) -> i32
+extern "linux" fn cz_linux_lseek(fd: i32, off: i64, whence: i32) -> i64
 
 struct CPathBuf {
     data: [512]u8
@@ -183,5 +234,49 @@ fn fs_exists(path: str) -> bool {
     if fd < 0 { return false }
     cz_linux_close(fd)
     return true
+}
+
+fn fs_append(path: str, data: ptr, len: u32) -> Result<u32, str> {
+    var cbuf = CPathBuf{}
+    if !utf8_to_cstr_path(path, &cbuf) {
+        return Err("Path Linux tidak valid atau terlalu panjang")
+    }
+    let fd = cz_linux_open(&cbuf as ptr, LINUX_O_WRONLY_CREAT_APPEND, LINUX_MODE_0644)
+    if fd < 0 {
+        return Err("Gagal membuka file untuk append")
+    }
+    defer cz_linux_close(fd)
+    var total: usize = 0
+    let want = len as usize
+    while total < want {
+        let chunk = ((data as usize) + total) as ptr
+        let n = cz_linux_write(fd, chunk, want - total)
+        if n <= 0 {
+            return Err("Gagal menambah byte ke file")
+        }
+        total += n as usize
+    }
+    return Ok(total as u32)
+}
+
+fn fs_delete(path: str) -> bool {
+    var cbuf = CPathBuf{}
+    if !utf8_to_cstr_path(path, &cbuf) { return false }
+    return cz_linux_unlink(&cbuf as ptr) == 0
+}
+
+fn fs_mkdir(path: str) -> bool {
+    var cbuf = CPathBuf{}
+    if !utf8_to_cstr_path(path, &cbuf) { return false }
+    return cz_linux_mkdir(&cbuf as ptr, LINUX_MODE_0755) == 0
+}
+
+fn fs_file_size(path: str) -> i64 {
+    var cbuf = CPathBuf{}
+    if !utf8_to_cstr_path(path, &cbuf) { return -1 }
+    let fd = cz_linux_open(&cbuf as ptr, LINUX_O_RDONLY, 0)
+    if fd < 0 { return -1 }
+    defer cz_linux_close(fd)
+    return cz_linux_lseek(fd, 0, 2)
 }
 #endif

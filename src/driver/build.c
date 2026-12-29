@@ -32,6 +32,7 @@
 #include <windows.h>
 #else
 #include <dirent.h>
+#include <errno.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -250,16 +251,45 @@ static bool file_exists(const char *path) {
     return stat(path, &st) == 0 && S_ISREG(st.st_mode);
 }
 
-static int run_process_capture_posix(const char *cmd, StrBuf *out_stdout) {
-    FILE *fp = popen(cmd, "r");
-    if (!fp) return -1;
-    char chunk[512];
-    size_t got = 0;
-    while ((got = fread(chunk, 1, sizeof(chunk), fp)) > 0) {
-        strbuf_push_bytes(out_stdout, chunk, got);
+static int run_process_capture_posix(const char *bin_path, StrBuf *out_stdout) {
+    int pfd[2];
+    if (pipe(pfd) != 0) return -1;
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(pfd[0]);
+        close(pfd[1]);
+        return -1;
     }
-    int status = pclose(fp);
+    if (pid == 0) {
+        dup2(pfd[1], STDOUT_FILENO);
+        dup2(pfd[1], STDERR_FILENO);
+        close(pfd[0]);
+        close(pfd[1]);
+        char *args[2];
+        args[0] = (char *)bin_path;
+        args[1] = NULL;
+        execv(bin_path, args);
+        _exit(127);
+    }
+    close(pfd[1]);
+    char chunk[512];
+    for (;;) {
+        ssize_t got = read(pfd[0], chunk, sizeof(chunk));
+        if (got > 0) {
+            strbuf_push_bytes(out_stdout, chunk, (size_t)got);
+        } else if (got < 0 && errno == EINTR) {
+            continue;
+        } else {
+            break;
+        }
+    }
+    close(pfd[0]);
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0) {
+        if (errno != EINTR) return -1;
+    }
     if (WIFEXITED(status)) return WEXITSTATUS(status);
+    if (WIFSIGNALED(status)) return 128 + WTERMSIG(status);
     return -1;
 }
 #endif
@@ -302,9 +332,20 @@ static bool lm_has(const LoadedModules *lm, const char *path) {
 static void lm_add(LoadedModules *lm, const char *path, char *src_owned) {
     if (lm->count == lm->cap) {
         size_t nc = lm->cap ? lm->cap * 2u : 8u;
-        char **np = (char **)realloc(lm->paths, nc * sizeof(char *));
-        char **ns = (char **)realloc(lm->sources, nc * sizeof(char *));
-        if (!np || !ns) return;
+        char **np = (char **)malloc(nc * sizeof(char *));
+        char **ns = (char **)malloc(nc * sizeof(char *));
+        if (!np || !ns) {
+            free(np);
+            free(ns);
+            free(src_owned);
+            return;
+        }
+        if (lm->count > 0) {
+            memcpy(np, lm->paths, lm->count * sizeof(char *));
+            memcpy(ns, lm->sources, lm->count * sizeof(char *));
+        }
+        free(lm->paths);
+        free(lm->sources);
         lm->paths = np;
         lm->sources = ns;
         lm->cap = nc;
@@ -722,18 +763,29 @@ static bool compile_internal(
             else derive_path(input_path, is_linux ? ".elf" : ".exe", out_exe_path);
 
             DirectBin dbin;
+            StrBuf map_buf;
+            strbuf_init(&map_buf);
             bool dok = is_arm64 ? direct_emit_elf64_arm64(&ir, opts->opt_level, &dbin, diags_out)
                      : is_linux ? direct_emit_elf64_x64(&ir, opts->opt_level, &dbin, diags_out)
-                                : direct_emit_pe64(&ir, opts->opt_level,
-                                                   opts->mode_explicit ? (opts->subsystem == SUBSYSTEM_WINDOWS ? 2u : 3u) : 0u,
-                                                   &dbin, diags_out);
-            if (!dok) { direct_bin_destroy(&dbin); goto win_cleanup; }
+                                : direct_emit_pe64_map(&ir, opts->opt_level,
+                                                       opts->mode_explicit ? (opts->subsystem == SUBSYSTEM_WINDOWS ? 2u : 3u) : 0u,
+                                                       &dbin, &map_buf, diags_out);
+            if (!dok) { strbuf_destroy(&map_buf); direct_bin_destroy(&dbin); goto win_cleanup; }
             if (!write_entire_file(out_exe_path->data, (const char *)dbin.data, dbin.len)) {
                 SourceSpan sp = { file_view, 1, 1, 0, 1 };
                 diag_error(diags_out, 76, sp, src_view, "gagal menulis binary langsung: %s", out_exe_path->data);
+                strbuf_destroy(&map_buf);
                 direct_bin_destroy(&dbin);
                 goto win_cleanup;
             }
+            if (!is_linux && map_buf.len > 0) {
+                StrBuf map_path;
+                strbuf_init(&map_path);
+                strbuf_push_fmt(&map_path, "%s.cz.map", out_exe_path->data);
+                (void)write_entire_file(map_path.data, map_buf.data, map_buf.len);
+                strbuf_destroy(&map_path);
+            }
+            strbuf_destroy(&map_buf);
             direct_bin_destroy(&dbin);
             ok = true;
             goto win_cleanup;
@@ -968,7 +1020,8 @@ static int run_golden_tests(const BuildOptions *base_opts) {
             if (eraw) {
                 const char *body = eraw;
                 if (strncmp(eraw, "exit=", 5) == 0) {
-                    want_exit = atoi(eraw + 5);
+                    int parsed_exit = 0;
+                    if (cz_parse_int_checked(eraw + 5, &parsed_exit)) want_exit = parsed_exit;
                     const char *nl = strchr(eraw, '\n');
                     body = nl ? (nl + 1) : "";
                 }
@@ -978,10 +1031,7 @@ static int run_golden_tests(const BuildOptions *base_opts) {
                 printf("FAIL [build] %s\n", de->d_name); print_diags(&diags); fail++;
             } else {
                 chmod(built_bin.data, 0755);
-                StrBuf run_cmd; strbuf_init(&run_cmd);
-                strbuf_push_fmt(&run_cmd, "'%s'", built_bin.data);
-                int rc = run_process_capture_posix(run_cmd.data, &got_raw);
-                strbuf_destroy(&run_cmd);
+                int rc = run_process_capture_posix(built_bin.data, &got_raw);
                 normalize_lf(got_raw.data ? got_raw.data : "", got_raw.len, &got_norm);
                 const char *wn = want_out.data ? want_out.data : "";
                 const char *gn = got_norm.data ? got_norm.data : "";
@@ -1051,6 +1101,7 @@ static int run_golden_tests(const BuildOptions *base_opts) {
                 fail++;
             }
             remove(tmp_exe.data);
+            { StrBuf mp; strbuf_init(&mp); strbuf_push_fmt(&mp, "%s.cz.map", tmp_exe.data); remove(mp.data); strbuf_destroy(&mp); }
             strbuf_destroy(&want); strbuf_destroy(&got_fmt); free(eraw);
         } else if (file_exists(exp_path.data)) {
             size_t elen = 0;
@@ -1061,7 +1112,8 @@ static int run_golden_tests(const BuildOptions *base_opts) {
             if (eraw) {
                 const char *body = eraw;
                 if (strncmp(eraw, "exit=", 5) == 0) {
-                    want_exit = atoi(eraw + 5);
+                    int parsed_exit = 0;
+                    if (cz_parse_int_checked(eraw + 5, &parsed_exit)) want_exit = parsed_exit;
                     const char *nl = strchr(eraw, '\n');
                     body = nl ? (nl + 1) : "";
                 }
@@ -1090,6 +1142,7 @@ static int run_golden_tests(const BuildOptions *base_opts) {
                 }
             }
             remove(tmp_exe.data);
+            { StrBuf mp; strbuf_init(&mp); strbuf_push_fmt(&mp, "%s.cz.map", tmp_exe.data); remove(mp.data); strbuf_destroy(&mp); }
             strbuf_destroy(&want_out); strbuf_destroy(&got_raw); strbuf_destroy(&got_norm); free(eraw);
         }
 
@@ -1181,7 +1234,8 @@ static bool load_manifest_opts(
             if (strcmp(val.data, "gui") == 0) { eff->subsystem = SUBSYSTEM_WINDOWS; eff->mode_explicit = true; }
             else if (strcmp(val.data, "cli") == 0) { eff->subsystem = SUBSYSTEM_CONSOLE; eff->mode_explicit = true; }
         } else if (klen == 3u && strncmp(k, "opt", 3) == 0 && !eff->opt_explicit) {
-            eff->opt_level = atoi(val.data) > 0 ? 1 : 0;
+            int parsed_opt = 0;
+            eff->opt_level = (cz_parse_int_checked(val.data, &parsed_opt) && parsed_opt > 0) ? 1 : 0;
         } else if (klen == 3u && strncmp(k, "out", 3) == 0 && !eff->out_path) {
             strbuf_clear(out_buf);
             if (strcmp(dir.data, ".") == 0 || strchr(val.data, ':') != NULL || val.data[0] == '/' || val.data[0] == '\\') {

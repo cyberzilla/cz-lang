@@ -1,26 +1,37 @@
-// std/sqlite.cz — Wrapper SQLite3 native lintas OS (Windows winsqlite3.dll / Linux libsqlite3.so.0)
+// std/sqlite.cz — Wrapper SQLite3 native lintas OS dengan parameterized binding (anti SQL injection)
 
 const SQLITE_OK: i32 = 0
 const SQLITE_ROW: i32 = 100
 const SQLITE_DONE: i32 = 101
+const SQLITE_TRANSIENT: isize = -1
 
 #if target.os == "windows"
 extern "winsqlite3.dll" fn sqlite3_open(filename: ptr, pp_db: *ptr) -> i32
 extern "winsqlite3.dll" fn sqlite3_close(db: ptr) -> i32
 extern "winsqlite3.dll" fn sqlite3_exec(db: ptr, sql: ptr, cb: ptr, arg: ptr, errmsg: *ptr) -> i32
 extern "winsqlite3.dll" fn sqlite3_prepare_v2(db: ptr, sql: ptr, nbyte: i32, pp_stmt: *ptr, pz_tail: *ptr) -> i32
+extern "winsqlite3.dll" fn sqlite3_bind_int64(stmt: ptr, idx: i32, val: i64) -> i32
+extern "winsqlite3.dll" fn sqlite3_bind_text(stmt: ptr, idx: i32, val: ptr, n: i32, dtor: ptr) -> i32
 extern "winsqlite3.dll" fn sqlite3_step(stmt: ptr) -> i32
+extern "winsqlite3.dll" fn sqlite3_reset(stmt: ptr) -> i32
 extern "winsqlite3.dll" fn sqlite3_column_int64(stmt: ptr, col: i32) -> i64
 extern "winsqlite3.dll" fn sqlite3_column_text(stmt: ptr, col: i32) -> ptr
+extern "winsqlite3.dll" fn sqlite3_column_bytes(stmt: ptr, col: i32) -> i32
+extern "winsqlite3.dll" fn sqlite3_errmsg(db: ptr) -> ptr
 extern "winsqlite3.dll" fn sqlite3_finalize(stmt: ptr) -> i32
 #elif target.os == "linux"
 extern "libsqlite3.so.0" fn sqlite3_open(filename: ptr, pp_db: *ptr) -> i32
 extern "libsqlite3.so.0" fn sqlite3_close(db: ptr) -> i32
 extern "libsqlite3.so.0" fn sqlite3_exec(db: ptr, sql: ptr, cb: ptr, arg: ptr, errmsg: *ptr) -> i32
 extern "libsqlite3.so.0" fn sqlite3_prepare_v2(db: ptr, sql: ptr, nbyte: i32, pp_stmt: *ptr, pz_tail: *ptr) -> i32
+extern "libsqlite3.so.0" fn sqlite3_bind_int64(stmt: ptr, idx: i32, val: i64) -> i32
+extern "libsqlite3.so.0" fn sqlite3_bind_text(stmt: ptr, idx: i32, val: ptr, n: i32, dtor: ptr) -> i32
 extern "libsqlite3.so.0" fn sqlite3_step(stmt: ptr) -> i32
+extern "libsqlite3.so.0" fn sqlite3_reset(stmt: ptr) -> i32
 extern "libsqlite3.so.0" fn sqlite3_column_int64(stmt: ptr, col: i32) -> i64
 extern "libsqlite3.so.0" fn sqlite3_column_text(stmt: ptr, col: i32) -> ptr
+extern "libsqlite3.so.0" fn sqlite3_column_bytes(stmt: ptr, col: i32) -> i32
+extern "libsqlite3.so.0" fn sqlite3_errmsg(db: ptr) -> ptr
 extern "libsqlite3.so.0" fn sqlite3_finalize(stmt: ptr) -> i32
 #endif
 
@@ -55,8 +66,20 @@ fn sql_prepare(db: ptr, query: str, stmt_out: *ptr) -> i32 {
     return sqlite3_prepare_v2(db, query.ptr as ptr, query.len as i32, stmt_out, &tail)
 }
 
+fn sql_bind_i64(stmt: ptr, idx: i32, val: i64) -> i32 {
+    return sqlite3_bind_int64(stmt, idx, val)
+}
+
+fn sql_bind_text(stmt: ptr, idx: i32, val: str) -> i32 {
+    return sqlite3_bind_text(stmt, idx, val.ptr as ptr, val.len as i32, SQLITE_TRANSIENT as ptr)
+}
+
 fn sql_step(stmt: ptr) -> i32 {
     return sqlite3_step(stmt)
+}
+
+fn sql_reset(stmt: ptr) -> i32 {
+    return sqlite3_reset(stmt)
 }
 
 fn sql_col_i64(stmt: ptr, col: i32) -> i64 {
@@ -65,6 +88,17 @@ fn sql_col_i64(stmt: ptr, col: i32) -> i64 {
 
 fn sql_col_text(stmt: ptr, col: i32) -> ptr {
     return sqlite3_column_text(stmt, col)
+}
+
+fn sql_col_str(stmt: ptr, col: i32) -> str {
+    let p = sqlite3_column_text(stmt, col)
+    let n = sqlite3_column_bytes(stmt, col)
+    if p == null || n <= 0 { return "" }
+    return str{ ptr: p, len: n as usize }
+}
+
+fn sql_errmsg(db: ptr) -> ptr {
+    return sqlite3_errmsg(db)
 }
 
 fn sql_finalize(stmt: ptr) -> i32 {

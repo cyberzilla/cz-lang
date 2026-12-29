@@ -148,3 +148,92 @@ fn sha256_hash(data: *u8, len: usize, out32: *u8) -> void {
         i += 1
     }
 }
+
+struct Sha256Ctx {
+    st: [8]u32,
+    buf: [64]u8,
+    buflen: usize,
+    total_len: u64
+}
+
+fn sha256_init(ctx: *Sha256Ctx) -> void {
+    ctx.st[0] = 0x6A09E667; ctx.st[1] = 0xBB67AE85
+    ctx.st[2] = 0x3C6EF372; ctx.st[3] = 0xA54FF53A
+    ctx.st[4] = 0x510E527F; ctx.st[5] = 0x9B05688C
+    ctx.st[6] = 0x1F83D9AB; ctx.st[7] = 0x5BE0CD19
+    ctx.buflen = 0
+    ctx.total_len = 0
+}
+
+fn sha256_update(ctx: *Sha256Ctx, data: *u8, len: usize) -> void {
+    var pos: usize = 0
+    ctx.total_len += len as u64
+    while pos < len {
+        ctx.buf[ctx.buflen] = data[pos]
+        ctx.buflen += 1
+        pos += 1
+        if ctx.buflen == 64 {
+            sha256_compress(&ctx.st[0], &ctx.buf[0])
+            ctx.buflen = 0
+        }
+    }
+}
+
+fn sha256_final(ctx: *Sha256Ctx, out32: *u8) -> void {
+    var rem = ctx.buflen
+    ctx.buf[rem] = 0x80
+    rem += 1
+    if rem > 56 {
+        while rem < 64 { ctx.buf[rem] = 0; rem += 1 }
+        sha256_compress(&ctx.st[0], &ctx.buf[0])
+        rem = 0
+    }
+    while rem < 56 { ctx.buf[rem] = 0; rem += 1 }
+    let bitlen = ctx.total_len * 8
+    ctx.buf[56] = ((bitlen >> 56) & 0xFF) as u8
+    ctx.buf[57] = ((bitlen >> 48) & 0xFF) as u8
+    ctx.buf[58] = ((bitlen >> 40) & 0xFF) as u8
+    ctx.buf[59] = ((bitlen >> 32) & 0xFF) as u8
+    ctx.buf[60] = ((bitlen >> 24) & 0xFF) as u8
+    ctx.buf[61] = ((bitlen >> 16) & 0xFF) as u8
+    ctx.buf[62] = ((bitlen >> 8) & 0xFF) as u8
+    ctx.buf[63] = (bitlen & 0xFF) as u8
+    sha256_compress(&ctx.st[0], &ctx.buf[0])
+    var i: usize = 0
+    while i < 8 {
+        sha256_put_be32(out32, i * 4, ctx.st[i])
+        i += 1
+    }
+}
+
+// HMAC-SHA256 (RFC 2104 / FIPS 198-1), zero heap allocation
+fn hmac_sha256(key: *u8, key_len: usize, msg: *u8, msg_len: usize, out32: *u8) -> void {
+    var kpad: [64]u8 = [0; 64]
+    var klen = key_len
+    if klen > 64 {
+        sha256_hash(key, key_len, &kpad[0])
+        klen = 32
+    } else {
+        var i: usize = 0
+        while i < klen { kpad[i] = key[i]; i += 1 }
+    }
+    var ipad: [64]u8 = [0; 64]
+    var opad: [64]u8 = [0; 64]
+    var i: usize = 0
+    while i < 64 {
+        ipad[i] = (kpad[i] ^ 0x36) as u8
+        opad[i] = (kpad[i] ^ 0x5C) as u8
+        i += 1
+    }
+    var inner: [32]u8 = [0; 32]
+    var ctx = Sha256Ctx{}
+    sha256_init(&ctx)
+    sha256_update(&ctx, &ipad[0], 64)
+    sha256_update(&ctx, msg, msg_len)
+    sha256_final(&ctx, &inner[0])
+
+    sha256_init(&ctx)
+    sha256_update(&ctx, &opad[0], 64)
+    sha256_update(&ctx, &inner[0], 32)
+    sha256_final(&ctx, out32)
+}

@@ -36,4 +36,6 @@ bool strbuf_push_view(StrBuf *sb, StrView view);
 bool strbuf_push_fmt(StrBuf *sb, const char *fmt, ...);
 StrView strbuf_view(const StrBuf *sb);
 
+bool cz_parse_int_checked(const char *s, int *out);
+
 #endif /* CZ_COMMON_STR_H */

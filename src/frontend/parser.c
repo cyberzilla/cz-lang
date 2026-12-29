@@ -3,6 +3,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "../common/limits.h"
+
 #define CZ_MAX_COND_DEPTH 32u
 
 typedef struct CondFrame {
@@ -23,6 +25,7 @@ typedef struct Parser {
     bool allow_struct_lit;
     CondFrame cond_stack[CZ_MAX_COND_DEPTH];
     uint32_t cond_depth;
+    uint32_t recursion_depth;
 } Parser;
 
 static const Token *cur(const Parser *p) {
@@ -469,7 +472,9 @@ static bool handle_cond_directive(Parser *p) {
     return false;
 }
 
-static TypeRef *parse_type(Parser *p) {
+static TypeRef *parse_type(Parser *p);
+
+static TypeRef *parse_type_impl(Parser *p) {
     const Token *t = cur(p);
     if (match(p, TOK_STAR)) {
         TypeRef *elem = parse_type(p);
@@ -542,6 +547,17 @@ static TypeRef *parse_type(Parser *p) {
     }
     err_at(p, 10, t->span, "diharapkan nama tipe");
     return NULL;
+}
+
+static TypeRef *parse_type(Parser *p) {
+    if (p->recursion_depth >= CZ_MAX_PARSE_DEPTH) {
+        err_at(p, 15, cur(p)->span, "kedalaman nesting tipe melebihi batas (256)");
+        return NULL;
+    }
+    p->recursion_depth++;
+    TypeRef *r = parse_type_impl(p);
+    p->recursion_depth--;
+    return r;
 }
 
 static Expr *parse_expr_bp(Parser *p, int min_bp);
@@ -1022,7 +1038,7 @@ static Expr *parse_call(Parser *p, Expr *callee) {
     return call;
 }
 
-static Expr *parse_expr_bp(Parser *p, int min_bp) {
+static Expr *parse_expr_bp_impl(Parser *p, int min_bp) {
     Expr *lhs = parse_primary(p);
     if (!lhs) return NULL;
 
@@ -1090,6 +1106,17 @@ static Expr *parse_expr_bp(Parser *p, int min_bp) {
     }
 
     return lhs;
+}
+
+static Expr *parse_expr_bp(Parser *p, int min_bp) {
+    if (p->recursion_depth >= CZ_MAX_PARSE_DEPTH) {
+        err_at(p, 15, cur(p)->span, "kedalaman nesting ekspresi melebihi batas (256)");
+        return NULL;
+    }
+    p->recursion_depth++;
+    Expr *r = parse_expr_bp_impl(p, min_bp);
+    p->recursion_depth--;
+    return r;
 }
 
 static Stmt *parse_block(Parser *p);
@@ -1175,7 +1202,9 @@ static Pattern parse_pattern(Parser *p) {
     return pat;
 }
 
-static Stmt *parse_stmt(Parser *p) {
+static Stmt *parse_stmt(Parser *p);
+
+static Stmt *parse_stmt_impl(Parser *p) {
     const Token *t = cur(p);
     switch (t->kind) {
         case TOK_LBRACE:
@@ -1440,7 +1469,18 @@ static Stmt *parse_stmt(Parser *p) {
     }
 }
 
-static Stmt *parse_block(Parser *p) {
+static Stmt *parse_stmt(Parser *p) {
+    if (p->recursion_depth >= CZ_MAX_PARSE_DEPTH) {
+        err_at(p, 15, cur(p)->span, "kedalaman nesting statement melebihi batas (256)");
+        return NULL;
+    }
+    p->recursion_depth++;
+    Stmt *r = parse_stmt_impl(p);
+    p->recursion_depth--;
+    return r;
+}
+
+static Stmt *parse_block_impl(Parser *p) {
     SourceSpan sp = cur(p)->span;
     expect(p, TOK_LBRACE, 11, "diharapkan '{' pembuka blok");
 
@@ -1479,6 +1519,17 @@ static Stmt *parse_block(Parser *p) {
     }
     free(tmp);
     return blk;
+}
+
+static Stmt *parse_block(Parser *p) {
+    if (p->recursion_depth >= CZ_MAX_PARSE_DEPTH) {
+        err_at(p, 15, cur(p)->span, "kedalaman nesting blok melebihi batas (256)");
+        return NULL;
+    }
+    p->recursion_depth++;
+    Stmt *r = parse_block_impl(p);
+    p->recursion_depth--;
+    return r;
 }
 
 static bool parse_params(Parser *p, Param **out_params, size_t *out_count) {

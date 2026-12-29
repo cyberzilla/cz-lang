@@ -20,6 +20,7 @@
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <unistd.h>
 #define pkg_mkdir(p) mkdir((p), 0755)
 #define pkg_close_sock(s) close((int)(s))
@@ -113,12 +114,20 @@ typedef struct PkgDep {
 } PkgDep;
 
 static char *pkg_read_file(const char *path, size_t *out_len) {
+    if (!path || path[0] == '\0') return NULL;
+#ifdef _WIN32
+    DWORD attr = GetFileAttributesA(path);
+    if (attr == INVALID_FILE_ATTRIBUTES || (attr & FILE_ATTRIBUTE_DIRECTORY) != 0) return NULL;
+#else
+    struct stat st;
+    if (stat(path, &st) != 0 || !S_ISREG(st.st_mode)) return NULL;
+#endif
     FILE *f = fopen(path, "rb");
     if (!f) return NULL;
-    fseek(f, 0, SEEK_END);
+    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return NULL; }
     long sz = ftell(f);
-    fseek(f, 0, SEEK_SET);
-    if (sz < 0) { fclose(f); return NULL; }
+    if (sz < 0 || sz > 64L * 1024L * 1024L) { fclose(f); return NULL; }
+    if (fseek(f, 0, SEEK_SET) != 0) { fclose(f); return NULL; }
     char *buf = (char *)malloc((size_t)sz + 1u);
     if (!buf) { fclose(f); return NULL; }
     size_t n = sz > 0 ? fread(buf, 1, (size_t)sz, f) : 0;
@@ -206,6 +215,174 @@ static bool pkg_has_deps_section(const char *raw) {
     return strstr(raw, "[dependencies]") != NULL;
 }
 
+static bool pkg_is_safe_name(const char *s) {
+    if (!s || s[0] == '\0') return false;
+    size_t n = strlen(s);
+    if (n > 63u) return false;
+    for (size_t i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)s[i];
+        bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                  (c >= '0' && c <= '9') || c == '_' || c == '-';
+        if (!ok) return false;
+    }
+    return true;
+}
+
+static bool pkg_is_safe_rel_path(const char *s) {
+    if (!s || s[0] == '\0' || s[0] == '/' || s[0] == '\\') return false;
+    size_t n = strlen(s);
+    if (n >= 260u) return false;
+    for (size_t i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (c < 0x20u || c == '\\' || c == ':') return false;
+    }
+    const char *p = s;
+    while (*p) {
+        const char *sl = strchr(p, '/');
+        size_t slen = sl ? (size_t)(sl - p) : strlen(p);
+        if (slen == 0 || (slen == 2u && p[0] == '.' && p[1] == '.')) return false;
+        if (!sl) break;
+        p = sl + 1;
+    }
+    return true;
+}
+
+static bool pkg_upsert_dep(const char *manifest, const char *name, const char *path_val) {
+    size_t mlen = 0;
+    char *mraw = pkg_read_file(manifest, &mlen);
+    if (!mraw) return false;
+    StrBuf sb;
+    strbuf_init(&sb);
+    bool in_deps = false;
+    bool replaced = false;
+    bool saw_deps = false;
+    const char *p = mraw;
+    while (*p) {
+        const char *ls = p;
+        while (*p && *p != '\n') p++;
+        size_t raw_len = (size_t)(p - ls);
+        if (*p == '\n') p++;
+        char line[512];
+        size_t cl = raw_len < sizeof(line) - 1u ? raw_len : sizeof(line) - 1u;
+        memcpy(line, ls, cl);
+        line[cl] = '\0';
+        trim_ws(line);
+        if (line[0] == '[') {
+            if (in_deps && !replaced) {
+                strbuf_push_fmt(&sb, "%s = \"%s\"\n", name, path_val);
+                replaced = true;
+            }
+            in_deps = (strcmp(line, "[dependencies]") == 0);
+            if (in_deps) saw_deps = true;
+            strbuf_push_bytes(&sb, ls, raw_len);
+            strbuf_push_char(&sb, '\n');
+            continue;
+        }
+        if (in_deps && line[0] != '\0' && line[0] != '#') {
+            char *eq = strchr(line, '=');
+            if (eq) {
+                *eq = '\0';
+                trim_ws(line);
+                if (strcmp(line, name) == 0) {
+                    if (!replaced) {
+                        strbuf_push_fmt(&sb, "%s = \"%s\"\n", name, path_val);
+                        replaced = true;
+                    }
+                    continue;
+                }
+            }
+        }
+        strbuf_push_bytes(&sb, ls, raw_len);
+        strbuf_push_char(&sb, '\n');
+    }
+    if (!replaced) {
+        if (!saw_deps && !pkg_has_deps_section(mraw)) {
+            if (sb.len > 0 && sb.data[sb.len - 1] != '\n') strbuf_push_char(&sb, '\n');
+            strbuf_push_cstr(&sb, "\n[dependencies]\n");
+        }
+        strbuf_push_fmt(&sb, "%s = \"%s\"\n", name, path_val);
+    }
+    bool ok = pkg_write_file(manifest, sb.data ? sb.data : "", sb.len);
+    strbuf_destroy(&sb);
+    free(mraw);
+    return ok;
+}
+
+static bool pkg_status_is_200(const char *resp, size_t len) {
+    if (len < 12u || strncmp(resp, "HTTP/1.", 7) != 0) return false;
+    const char *sp = strchr(resp, ' ');
+    if (!sp || (size_t)(sp - resp) + 4u > len) return false;
+    while (*sp == ' ') sp++;
+    return sp[0] == '2' && sp[1] == '0' && sp[2] == '0' &&
+           (sp[3] == ' ' || sp[3] == '\r' || sp[3] == '\n');
+}
+
+static bool pkg_is_chunked_hdr(const char *hdr, size_t hlen) {
+    const char *p = hdr;
+    const char *end = hdr + hlen;
+    while (p + 18u < end) {
+        if ((p == hdr || p[-1] == '\n') &&
+            (p[0] == 'T' || p[0] == 't') && (p[1] == 'r' || p[1] == 'R') &&
+            (p[2] == 'a' || p[2] == 'A') && (p[3] == 'n' || p[3] == 'N')) {
+            char line[256];
+            size_t li = 0;
+            while (p + li < end && p[li] != '\r' && p[li] != '\n' && li + 1u < sizeof(line)) {
+                char ch = p[li];
+                line[li] = (ch >= 'A' && ch <= 'Z') ? (char)(ch + 32) : ch;
+                li++;
+            }
+            line[li] = '\0';
+            if (strncmp(line, "transfer-encoding:", 18) == 0 && strstr(line + 18, "chunked") != NULL) {
+                return true;
+            }
+        }
+        p++;
+    }
+    return false;
+}
+
+static char *pkg_decode_chunked_body(const char *raw, size_t rlen, size_t *out_len) {
+    StrBuf out;
+    strbuf_init(&out);
+    size_t p = 0;
+    while (p < rlen) {
+        size_t csz = 0;
+        size_t digits = 0;
+        while (p < rlen && raw[p] != '\r' && raw[p] != '\n' && raw[p] != ';') {
+            char c = raw[p++];
+            size_t v = 0;
+            if (c >= '0' && c <= '9') v = (size_t)(c - '0');
+            else if (c >= 'a' && c <= 'f') v = (size_t)(c - 'a' + 10);
+            else if (c >= 'A' && c <= 'F') v = (size_t)(c - 'A' + 10);
+            else { strbuf_destroy(&out); return NULL; }
+            if (csz > ((size_t)-1 >> 4)) { strbuf_destroy(&out); return NULL; }
+            csz = (csz << 4) | v;
+            digits++;
+        }
+        if (digits == 0) { strbuf_destroy(&out); return NULL; }
+        while (p < rlen && raw[p] != '\n') p++;
+        if (p >= rlen) { strbuf_destroy(&out); return NULL; }
+        p++;
+        if (csz == 0) {
+            char *res = (char *)malloc(out.len + 1u);
+            if (!res) { strbuf_destroy(&out); return NULL; }
+            if (out.len > 0) memcpy(res, out.data, out.len);
+            res[out.len] = '\0';
+            if (out_len) *out_len = out.len;
+            strbuf_destroy(&out);
+            return res;
+        }
+        if (csz > rlen - p) { strbuf_destroy(&out); return NULL; }
+        strbuf_push_bytes(&out, raw + p, csz);
+        p += csz;
+        if (p + 1u < rlen && raw[p] == '\r' && raw[p + 1u] == '\n') p += 2u;
+        else if (p < rlen && raw[p] == '\n') p += 1u;
+        else { strbuf_destroy(&out); return NULL; }
+    }
+    strbuf_destroy(&out);
+    return NULL;
+}
+
 static char *pkg_http_get(const char *url, size_t *out_len) {
     if (strncmp(url, "http://", 7) != 0) return NULL;
     const char *hp = url + 7;
@@ -221,8 +398,7 @@ static char *pkg_http_get(const char *url, size_t *out_len) {
     char *col = strchr(host_port, ':');
     if (col) {
         *col = '\0';
-        port = atoi(col + 1);
-        if (port <= 0 || port > 65535) return NULL;
+        if (!cz_parse_int_checked(col + 1, &port) || port <= 0 || port > 65535) return NULL;
     }
     if (strlen(host_port) >= sizeof(host)) return NULL;
     memcpy(host, host_port, strlen(host_port) + 1u);
@@ -254,6 +430,17 @@ static char *pkg_http_get(const char *url, size_t *out_len) {
 #endif
         return NULL;
     }
+#ifdef _WIN32
+    DWORD tv_ms = 10000u;
+    (void)setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (const char *)&tv_ms, sizeof(tv_ms));
+    (void)setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, (const char *)&tv_ms, sizeof(tv_ms));
+#else
+    struct timeval tv;
+    tv.tv_sec = 10;
+    tv.tv_usec = 0;
+    (void)setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    (void)setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+#endif
     char req[512];
     int rlen = snprintf(req, sizeof(req), "GET %s HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n\r\n", path, host);
     if (rlen <= 0 || (size_t)rlen >= sizeof(req) || send(s, req, (int)rlen, 0) != rlen) {
@@ -275,19 +462,30 @@ static char *pkg_http_get(const char *url, size_t *out_len) {
 #ifdef _WIN32
     WSACleanup();
 #endif
-    if (!resp.data || resp.len < 12u || strstr(resp.data, " 200 ") == NULL) {
+    if (!resp.data || !pkg_status_is_200(resp.data, resp.len)) {
         strbuf_destroy(&resp);
         return NULL;
     }
     const char *sep = strstr(resp.data, "\r\n\r\n");
     if (!sep) { strbuf_destroy(&resp); return NULL; }
-    size_t blen = resp.len - (size_t)((sep + 4) - resp.data);
-    char *body = (char *)malloc(blen + 1u);
-    if (!body) { strbuf_destroy(&resp); return NULL; }
-    if (blen > 0) memcpy(body, sep + 4, blen);
-    body[blen] = '\0';
+    size_t hlen = (size_t)(sep - resp.data) + 2u;
+    const char *braw = sep + 4;
+    size_t blen = resp.len - (size_t)(braw - resp.data);
+    char *body = NULL;
+    size_t final_len = 0;
+    if (pkg_is_chunked_hdr(resp.data, hlen)) {
+        body = pkg_decode_chunked_body(braw, blen, &final_len);
+    } else {
+        body = (char *)malloc(blen + 1u);
+        if (body) {
+            if (blen > 0) memcpy(body, braw, blen);
+            body[blen] = '\0';
+            final_len = blen;
+        }
+    }
     strbuf_destroy(&resp);
-    if (out_len) *out_len = blen;
+    if (!body) return NULL;
+    if (out_len) *out_len = final_len;
     return body;
 }
 
@@ -323,6 +521,10 @@ int driver_pkg(int argc, const char *const *argv) {
             return 1;
         }
         const char *want_name = argv[1];
+        if (!pkg_is_safe_name(want_name)) {
+            fprintf(stderr, "error[CZ070]: nama paket tidak valid: %s\n", want_name);
+            return 1;
+        }
         size_t ilen = 0;
         char *idx = pkg_reg_read(registry, "index.txt", &ilen);
         if (!idx) {
@@ -362,6 +564,10 @@ int driver_pkg(int argc, const char *const *argv) {
             fprintf(stderr, "error[CZ070]: paket '%s' tidak ada di registry\n", want_name);
             return 1;
         }
+        if (!pkg_is_safe_rel_path(rel_path)) {
+            fprintf(stderr, "error[CZ070]: path relatif paket tidak aman: %s\n", rel_path);
+            return 1;
+        }
         size_t plen = 0;
         char *payload = pkg_reg_read(registry, rel_path, &plen);
         if (!payload) {
@@ -386,18 +592,8 @@ int driver_pkg(int argc, const char *const *argv) {
             fprintf(stderr, "error[CZ070]: gagal menulis cache paket: %s\n", dst_file);
             return 1;
         }
-        size_t mlen = 0;
-        char *mraw = pkg_read_file(manifest, &mlen);
-        if (mraw) {
-            StrBuf sb;
-            strbuf_init(&sb);
-            strbuf_push_bytes(&sb, mraw, mlen);
-            if (sb.len > 0 && sb.data[sb.len - 1] != '\n') strbuf_push_char(&sb, '\n');
-            if (!pkg_has_deps_section(mraw)) strbuf_push_cstr(&sb, "\n[dependencies]\n");
-            strbuf_push_fmt(&sb, "%s = \"%s\"\n", want_name, pkg_dir);
-            (void)pkg_write_file(manifest, sb.data, sb.len);
-            strbuf_destroy(&sb);
-            free(mraw);
+        if (!pkg_upsert_dep(manifest, want_name, pkg_dir)) {
+            fprintf(stderr, "error[CZ070]: gagal memperbarui manifest: %s\n", manifest);
         }
         printf("PKG_FETCHED:%s@%s sha256=%s path=%s\n", want_name, want_ver, got_sha, dst_file);
         return 0;
@@ -410,27 +606,19 @@ int driver_pkg(int argc, const char *const *argv) {
         }
         const char *name = argv[1];
         const char *path = argv[2];
+        if (!pkg_is_safe_name(name)) {
+            fprintf(stderr, "error[CZ070]: nama paket tidak valid: %s\n", name);
+            return 1;
+        }
         char hash[65];
         if (!pkg_hash_entry(path, hash)) {
             fprintf(stderr, "error[CZ070]: paket lokal tidak ditemukan: %s\n", path);
             return 1;
         }
-        size_t len = 0;
-        char *raw = pkg_read_file(manifest, &len);
-        if (!raw) {
-            fprintf(stderr, "error[CZ070]: manifest tidak ditemukan: %s\n", manifest);
+        if (!pkg_upsert_dep(manifest, name, path)) {
+            fprintf(stderr, "error[CZ070]: gagal memperbarui manifest: %s\n", manifest);
             return 1;
         }
-        StrBuf sb;
-        strbuf_init(&sb);
-        strbuf_push_bytes(&sb, raw, len);
-        if (sb.len > 0 && sb.data[sb.len - 1] != '\n') strbuf_push_char(&sb, '\n');
-        if (!pkg_has_deps_section(raw)) strbuf_push_cstr(&sb, "\n[dependencies]\n");
-        strbuf_push_fmt(&sb, "%s = \"%s\"\n", name, path);
-        bool ok = pkg_write_file(manifest, sb.data, sb.len);
-        strbuf_destroy(&sb);
-        free(raw);
-        if (!ok) return 1;
         printf("PKG_ADDED:%s=%s sha256=%s\n", name, path, hash);
         return 0;
     }

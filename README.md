@@ -1,10 +1,10 @@
-# Cz-lang v3.5.0
+# Cz-lang v4.0.0 GA
 
 **Cz-lang** adalah bahasa pemrograman sistem native *zero-CRT* dengan disiplin dua ekstensi file:
 - `*.cz` — logika, modul, struct/packed struct, enum/match, akses hardware/FFI, event handler, serta fondasi `trait`/`impl`/`async`/`await`/generic `<T>`.
 - `*.czi` (*Cz Interface*) — tata letak UI deklaratif murni (*design-first*, bebas logika imperatif, mendukung Win32/GDI & native Linux X11 zero-libc).
 
-Seluruh compiler bootstrap (`build/cz.exe`) ditulis dalam **C11 murni tanpa dependensi eksternal**, dan compiler mandiri (`compiler/cz_bootstrap.cz`) telah lulus **3-stage reproducible bootstrap** (`SHA256(stage2) == SHA256(stage3)`).
+Seluruh compiler bootstrap (`build/cz.exe`) ditulis dalam **C11 murni tanpa dependensi eksternal**. File `compiler/cz_bootstrap.cz` dipertahankan sebagai *reproducible Win64 MASM bootstrap subset* (`SHA256(stage2) == SHA256(stage3)`), sementara compiler C11 menjadi jalur produksi penuh lintas `win-x64`, `linux-x64`, dan `linux-arm64`.
 
 ## Persyaratan Toolchain
 - **Compiler host C11** (salah satu): [Zig](https://ziglang.org/) atau MSVC BuildTools (`cl.exe` / `ml64.exe` / `link.exe` + Windows SDK).
@@ -16,6 +16,8 @@ Seluruh compiler bootstrap (`build/cz.exe`) ditulis dalam **C11 murni tanpa depe
 # Build compiler dan jalankan seluruh suite (Fase 1-6, bootstrap 3-stage, ARM64, golden)
 .\build.ps1 -Compiler zig -Test
 .\build.ps1 -Compiler msvc -Test
+# CI gate lengkap (unsafe-C/atoi/LOC + Zig + MSVC + GCC -Werror + ASan/LSan/UBSan)
+.\tests\verify_ci.ps1
 ```
 
 ## Pemakaian CLI (`cz.exe`)
@@ -71,10 +73,10 @@ Opsi utama: `--target=win-x64|linux-x64|linux-arm64`, `--asm=auto|nasm|ml64`, `-
 ## Struktur Direktori
 - `docs/SPEC_v0.1.md` — spesifikasi formal grammar EBNF, keyword, presedensi operator, kode diagnostik `CZxxx`, dan ADR.
 - `src/` — compiler bootstrap C11 (`common/`, `frontend/`, `ir/`, `backend/`, `driver/`).
-  - Backend terisolasi penuh di `src/backend/`: `regalloc.c`, `emit_x64_win.c`, `emit_x64_linux.c`, `emit_arm64.c`.
+  - Backend terisolasi penuh di `src/backend/`: `regalloc.c`, `emit_x64_win.c`, `emit_x64_linux.c`, `emit_arm64.c`, `direct_internal.h`, `direct_buf.c`, `direct_elf_dyn.c`, `direct_pe64.c`, `direct_elf_x64.c`, `direct_elf_arm64.c`.
 - `compiler/` — implementasi compiler self-hosted dalam Cz-lang (`cz_tokens.cz`, `cz_ast.cz`, `cz_parser.cz`, `cz_czi_parser.cz`, `cz_sema.cz`, `cz_ir.cz`, `cz_emit_x64.cz`, `czc_v1.cz`, `cz_bootstrap.cz`).
 - `pal/` — Platform Abstraction Layer (`pal/win/cz_ui_win.c`, `pal/linux/cz_sys_linux.S`, `pal/linux/cz_sys_arm64.S`).
-- `std/` — standard library dalam Cz-lang (`mem.cz`, `sys.cz`, `fs.cz`, `device.cz`, `ui.cz`).
+- `std/` — 16 modul standard library embedded dalam Cz-lang (`mem`, `sys`, `fs`, `device`, `ui`, `arena`, `strbuf`, `json`, `net`, `http`, `crypto`, `sqlite`, `tls`, dll.).
 - `scripts/` — otomasi packaging rilis (`package_release.ps1`).
 - `examples/` — contoh referensi (`hello.cz`, `serial_reader.cz`, `ui_counter/`).
 - `tests/` — unit test C, skrip E2E per fase, bootstrap 3-stage, ARM64, rilis, dan `tests/golden/`.

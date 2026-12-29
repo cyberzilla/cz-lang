@@ -1,4 +1,4 @@
-// std/json.cz — Reader JSON flat zero-allocation (cari field string/i64/bool di payload JSON)
+// std/json.cz — Reader JSON depth-aware zero-allocation (mencegah shadowing kunci bersarang)
 
 fn json_byte(s: str, idx: usize) -> u8 {
     return *(((s.ptr as usize) + idx) as *u8)
@@ -8,29 +8,91 @@ fn json_is_ws(c: u8) -> bool {
     return c == 32 || c == 9 || c == 10 || c == 13
 }
 
+fn json_skip_string(doc: str, start: usize) -> usize {
+    var i = start + 1
+    while i < doc.len {
+        let c = json_byte(doc, i)
+        if c == 92 {
+            i += 2
+            continue
+        }
+        if c == 34 {
+            return i + 1
+        }
+        i += 1
+    }
+    return doc.len
+}
+
+fn json_key_matches(doc: str, kstart: usize, key: str) -> bool {
+    var k: usize = 0
+    while k < key.len {
+        if kstart + k >= doc.len || json_byte(doc, kstart + k) != json_byte(key, k) {
+            return false
+        }
+        k += 1
+    }
+    return kstart + key.len < doc.len && json_byte(doc, kstart + key.len) == 34
+}
+
 fn json_find_key_val_pos(doc: str, key: str) -> isize {
     var i: usize = 0
-    while i + key.len + 2 < doc.len {
-        if json_byte(doc, i) == 34 {
-            let kstart = i + 1
-            var matched = true
-            var k: usize = 0
-            while k < key.len {
-                if kstart + k >= doc.len || json_byte(doc, kstart + k) != json_byte(key, k) {
-                    matched = false
-                    break
-                }
-                k += 1
-            }
-            if matched && kstart + key.len < doc.len && json_byte(doc, kstart + key.len) == 34 {
-                var p = kstart + key.len + 1
-                while p < doc.len && json_is_ws(json_byte(doc, p)) { p += 1 }
-                if p < doc.len && json_byte(doc, p) == 58 {
-                    p += 1
+    var depth: i32 = 0
+    var expect_key = false
+    while i < doc.len {
+        let c = json_byte(doc, i)
+        if json_is_ws(c) {
+            i += 1
+            continue
+        }
+        if c == 123 { // '{'
+            depth += 1
+            expect_key = (depth == 1)
+            i += 1
+            continue
+        }
+        if c == 125 { // '}'
+            depth -= 1
+            expect_key = false
+            i += 1
+            continue
+        }
+        if c == 91 { // '['
+            depth += 1
+            expect_key = false
+            i += 1
+            continue
+        }
+        if c == 93 { // ']'
+            depth -= 1
+            expect_key = false
+            i += 1
+            continue
+        }
+        if c == 44 { // ','
+            if depth == 1 { expect_key = true }
+            i += 1
+            continue
+        }
+        if c == 34 { // '"'
+            if depth == 1 && expect_key {
+                let kstart = i + 1
+                if json_key_matches(doc, kstart, key) {
+                    var p = kstart + key.len + 1
                     while p < doc.len && json_is_ws(json_byte(doc, p)) { p += 1 }
-                    return p as isize
+                    if p < doc.len && json_byte(doc, p) == 58 { // ':'
+                        p += 1
+                        while p < doc.len && json_is_ws(json_byte(doc, p)) { p += 1 }
+                        return p as isize
+                    }
                 }
+                expect_key = false
             }
+            i = json_skip_string(doc, i)
+            continue
+        }
+        if depth == 1 && c == 58 { // ':'
+            expect_key = false
         }
         i += 1
     }
@@ -72,6 +134,13 @@ fn json_get_bool(doc: str, key: str, fallback: bool) -> bool {
     return fallback
 }
 
+fn json_hex_nibble(c: u8) -> i32 {
+    if c >= 48 && c <= 57 { return (c - 48) as i32 }
+    if c >= 97 && c <= 102 { return (c - 87) as i32 }
+    if c >= 65 && c <= 70 { return (c - 55) as i32 }
+    return -1
+}
+
 fn json_copy_str(doc: str, key: str, dst: *u8, cap: usize) -> isize {
     let vp = json_find_key_val_pos(doc, key)
     if vp < 0 { return -1 }
@@ -87,7 +156,19 @@ fn json_copy_str(doc: str, key: str, dst: *u8, cap: usize) -> isize {
             if e == 110 { c = 10 }
             else if e == 114 { c = 13 }
             else if e == 116 { c = 9 }
-            else { c = e }
+            else if e == 117 && i + 4 < doc.len {
+                let h0 = json_hex_nibble(json_byte(doc, i + 1))
+                let h1 = json_hex_nibble(json_byte(doc, i + 2))
+                let h2 = json_hex_nibble(json_byte(doc, i + 3))
+                let h3 = json_hex_nibble(json_byte(doc, i + 4))
+                if h0 >= 0 && h1 >= 0 && h2 >= 0 && h3 >= 0 {
+                    let cp = (h0 << 12) | (h1 << 8) | (h2 << 4) | h3
+                    if cp < 128 { c = cp as u8 } else { c = 63 }
+                    i += 4
+                } else {
+                    c = e
+                }
+            } else { c = e }
         }
         dst[n] = c
         n += 1

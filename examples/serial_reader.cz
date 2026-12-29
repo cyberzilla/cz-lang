@@ -45,6 +45,7 @@ packed struct SensorPacket {
     checksum: u8
 }
 
+#if target.os == "windows"
 fn cetak(pesan: str) -> void {
     let stdout = GetStdHandle(STD_OUTPUT_HANDLE)
     var tertulis: u32 = 0
@@ -106,3 +107,31 @@ fn main() -> u32 {
         }
     }
 }
+#elif target.os == "linux"
+extern "linux" fn cz_linux_write(fd: i32, buf: ptr, len: usize) -> isize
+extern "linux" fn cz_linux_open(path: ptr, flags: i32, mode: u32) -> i32
+extern "linux" fn cz_linux_read(fd: i32, buf: ptr, len: usize) -> isize
+extern "linux" fn cz_linux_close(fd: i32) -> i32
+
+fn cetak(pesan: str) -> void {
+    let _n = cz_linux_write(1, pesan.ptr as ptr, pesan.len)
+}
+
+fn main() -> u32 {
+    let fd = cz_linux_open("/dev/ttyUSB0".ptr as ptr, 0, 0)
+    if fd < 0 {
+        cetak("Error: Gagal membuka port serial /dev/ttyUSB0\n")
+        return 1
+    }
+    defer cz_linux_close(fd)
+    var pkt = SensorPacket{}
+    let ukuran = sizeof(SensorPacket)
+    let got = cz_linux_read(fd, &pkt as ptr, ukuran)
+    if got < (ukuran as isize) {
+        cetak("Error: Gagal membaca paket dari perangkat\n")
+        return 2
+    }
+    cetak("Nilai sensor: {pkt.nilai}\n")
+    return 0
+}
+#endif

@@ -1,6 +1,7 @@
-// std/tls.cz — Client HTTPS/TLS 1.2/1.3 native lintas OS (Windows winhttp.dll / Linux libssl.so.3)
+// std/tls.cz — Client HTTPS/TLS 1.2/1.3 native lintas OS (paritas body-only WinHTTP / OpenSSL)
 use std.net
 use std.strbuf
+use std.http
 
 #if target.os == "windows"
 extern "kernel32.dll" fn MultiByteToWideChar(cp: u32, flags: u32, src: ptr, slen: i32, dst: ptr, dcap: i32) -> i32
@@ -8,6 +9,7 @@ extern "winhttp.dll" fn WinHttpOpen(agent: ptr, access: u32, proxy: ptr, bypass:
 extern "winhttp.dll" fn WinHttpConnect(sess: ptr, server: ptr, port: u16, reserved: u32) -> ptr
 extern "winhttp.dll" fn WinHttpOpenRequest(conn: ptr, verb: ptr, obj: ptr, ver: ptr, ref: ptr, types: ptr, flags: u32) -> ptr
 extern "winhttp.dll" fn WinHttpSetOption(h: ptr, opt: u32, buf: ptr, len: u32) -> bool
+extern "winhttp.dll" fn WinHttpSetTimeouts(h: ptr, resolve_ms: i32, connect_ms: i32, send_ms: i32, recv_ms: i32) -> bool
 extern "winhttp.dll" fn WinHttpSendRequest(req: ptr, hdrs: ptr, hlen: u32, opt: ptr, olen: u32, tlen: u32, ctx: usize) -> bool
 extern "winhttp.dll" fn WinHttpReceiveResponse(req: ptr, reserved: ptr) -> bool
 extern "winhttp.dll" fn WinHttpReadData(req: ptr, buf: ptr, to_read: u32, read: *u32) -> bool
@@ -20,7 +22,7 @@ fn tls_to_wstr(s: str, out: *u16, cap: i32) -> bool {
     return true
 }
 
-fn tls_get_ex(host: str, port: u16, path: str, out: *u8, out_cap: usize, verify_cert: bool) -> isize {
+fn tls_get_body_ex(host: str, port: u16, path: str, out: *u8, out_cap: usize, verify_cert: bool) -> isize {
     var whost: [256]u16 = [0; 256]
     var wpath: [512]u16 = [0; 512]
     var wagent: [16]u16 = [67, 122, 45, 72, 84, 84, 80, 0, 0, 0, 0, 0, 0, 0, 0, 0]
@@ -29,6 +31,7 @@ fn tls_get_ex(host: str, port: u16, path: str, out: *u8, out_cap: usize, verify_
     if !tls_to_wstr(path, &wpath[0], 512) { return -2 }
     let sess = WinHttpOpen(&wagent[0] as ptr, 0, null, null, 0)
     if sess == null { return -3 }
+    let _to = WinHttpSetTimeouts(sess, 10000, 10000, 10000, 10000)
     let conn = WinHttpConnect(sess, &whost[0] as ptr, port, 0)
     if conn == null { WinHttpCloseHandle(sess); return -4 }
     let req = WinHttpOpenRequest(conn, &wverb[0] as ptr, &wpath[0] as ptr, null, null, null, 0x00800000)
@@ -55,13 +58,32 @@ fn tls_get_ex(host: str, port: u16, path: str, out: *u8, out_cap: usize, verify_
     return total as isize
 }
 
+fn tls_get_body(host: str, port: u16, path: str, out: *u8, out_cap: usize) -> isize {
+    return tls_get_body_ex(host, port, path, out, out_cap, true)
+}
+
+fn tls_get_ex(host: str, port: u16, path: str, out: *u8, out_cap: usize, verify_cert: bool) -> isize {
+    return tls_get_body_ex(host, port, path, out, out_cap, verify_cert)
+}
+
 fn tls_get(host: str, port: u16, path: str, out: *u8, out_cap: usize) -> isize {
-    return tls_get_ex(host, port, path, out, out_cap, true)
+    return tls_get_body_ex(host, port, path, out, out_cap, true)
+}
+
+fn tls_get_body_ipv4_ex(a: u8, b: u8, c: u8, d: u8, port: u16, host: str, path: str, out: *u8, out_cap: usize, verify_cert: bool) -> isize {
+    var ip_mem: [32]u8 = [0; 32]
+    var sb = strbuf_init(&ip_mem[0], 32)
+    let _w1 = strbuf_push_u64(&sb, a as u64); let _d1 = strbuf_push_byte(&sb, 46)
+    let _w2 = strbuf_push_u64(&sb, b as u64); let _d2 = strbuf_push_byte(&sb, 46)
+    let _w3 = strbuf_push_u64(&sb, c as u64); let _d3 = strbuf_push_byte(&sb, 46)
+    let _w4 = strbuf_push_u64(&sb, d as u64)
+    let _h = host
+    let target = str{ ptr: &ip_mem[0] as ptr, len: sb.len }
+    return tls_get_body_ex(target, port, path, out, out_cap, verify_cert)
 }
 
 fn tls_get_ipv4_ex(a: u8, b: u8, c: u8, d: u8, port: u16, host: str, path: str, out: *u8, out_cap: usize, verify_cert: bool) -> isize {
-    let _ip = ((a as u32) << 24) | ((b as u32) << 16) | ((c as u32) << 8) | (d as u32)
-    return tls_get_ex(host, port, path, out, out_cap, verify_cert)
+    return tls_get_body_ipv4_ex(a, b, c, d, port, host, path, out, out_cap, verify_cert)
 }
 #elif target.os == "linux"
 extern "libssl.so.3" fn TLS_client_method() -> ptr
@@ -78,7 +100,7 @@ extern "libssl.so.3" fn SSL_read(ssl: ptr, buf: ptr, num: i32) -> i32
 extern "libssl.so.3" fn SSL_shutdown(ssl: ptr) -> i32
 extern "libssl.so.3" fn SSL_free(ssl: ptr) -> void
 
-fn tls_get_ipv4_ex(a: u8, b: u8, c: u8, d: u8, port: u16, host: str, path: str, out: *u8, out_cap: usize, verify_cert: bool) -> isize {
+fn tls_get_raw_ipv4_ex(a: u8, b: u8, c: u8, d: u8, port: u16, host: str, path: str, out: *u8, out_cap: usize, verify_cert: bool) -> isize {
     let meth = TLS_client_method()
     if meth == null { return -1 }
     let ctx = SSL_CTX_new(meth)
@@ -91,6 +113,7 @@ fn tls_get_ipv4_ex(a: u8, b: u8, c: u8, d: u8, port: u16, host: str, path: str, 
     }
     let s = net_tcp_open()
     if s < 0 { SSL_CTX_free(ctx); return -3 }
+    let _to = net_set_timeout_ms(s, 10000)
     if !net_tcp_connect(s, a, b, c, d, port) { net_tcp_close(s); SSL_CTX_free(ctx); return -4 }
     let ssl = SSL_new(ctx)
     if ssl == null { net_tcp_close(s); SSL_CTX_free(ctx); return -5 }
@@ -128,7 +151,31 @@ fn tls_get_ipv4_ex(a: u8, b: u8, c: u8, d: u8, port: u16, host: str, path: str, 
     return total as isize
 }
 
+fn tls_get_body_ipv4_ex(a: u8, b: u8, c: u8, d: u8, port: u16, host: str, path: str, out: *u8, out_cap: usize, verify_cert: bool) -> isize {
+    var raw: [4096]u8 = [0; 4096]
+    let n = tls_get_raw_ipv4_ex(a, b, c, d, port, host, path, &raw[0], 4096, verify_cert)
+    if n <= 0 { return n }
+    let rlen = n as usize
+    if http_is_chunked(&raw[0], rlen) {
+        return http_decode_chunked(&raw[0], rlen, out, out_cap)
+    }
+    let boff = http_body_offset(&raw[0], rlen)
+    if boff < 0 { return -8 }
+    var blen = rlen - (boff as usize)
+    if blen > out_cap { blen = out_cap }
+    var i: usize = 0
+    while i < blen {
+        out[i] = raw[(boff as usize) + i]
+        i += 1
+    }
+    return blen as isize
+}
+
+fn tls_get_ipv4_ex(a: u8, b: u8, c: u8, d: u8, port: u16, host: str, path: str, out: *u8, out_cap: usize, verify_cert: bool) -> isize {
+    return tls_get_body_ipv4_ex(a, b, c, d, port, host, path, out, out_cap, verify_cert)
+}
+
 fn tls_get_ipv4(a: u8, b: u8, c: u8, d: u8, port: u16, host: str, path: str, out: *u8, out_cap: usize) -> isize {
-    return tls_get_ipv4_ex(a, b, c, d, port, host, path, out, out_cap, true)
+    return tls_get_body_ipv4_ex(a, b, c, d, port, host, path, out, out_cap, true)
 }
 #endif

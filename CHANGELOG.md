@@ -1,5 +1,32 @@
 # Changelog — Cz-lang
 
+## [4.0.0] - 2026-12-29
+
+Rilis **Cz-lang v4.0.0 GA — Security Hardening, Cross-OS Parity, Monolith Decomposition & Production Readiness**: menuntaskan seluruh 5 wave audit stabilisasi (`v3.6.0`–`v4.0.0`) tanpa P0/P1 tersisa.
+
+### Security & Stability (Wave 1–3)
+- **Parser recursion cap (`CZ015`)** di `src/frontend/parser.c` (`CZ_MAX_PARSE_DEPTH = 256`), mencegah stack overflow pada input bersarang dalam (`10,000` tanda kurung).
+- **Hardening `src/driver/pkg.c`**: validasi nama paket & anti path-traversal (`..`, `/`, `\`), upsert deduplikasi `cz.toml`, strict HTTP `200` status check, timeout socket `10s`, chunked decoding, serta reject direktori/file >64 MB di `pkg_read_file()`.
+- **Process execution aman di `src/driver/build.c`**: mengganti `popen()` dengan `pipe()`+`fork()`+`execv()`+`waitpid()` (`EINTR`-safe) dan penulisan atomik `lm_add()`.
+- **Unified limits (`src/common/limits.h`)**: menyelaraskan `CZ_UI_TEXT_CAP = 512` dan `CZ_UI_MAX_NODES = 256` di seluruh emitter (`direct_pe64`, `direct_elf_x64`, `direct_elf_arm64`), `preview`, `design`, dan `pal/`.
+- **Error & parsing hygiene**: menghapus seluruh `atoi()` di `src/` (diganti `cz_parse_int_checked()`), flag OOM eksplisit pada `DirectBin`/`FixList`/`A64FixList`, depth-aware JSON parser di `src/driver/lsp.c`, serta guard `#if target.os == "linux"` di `examples/serial_reader.cz`.
+
+### Correctness, Cross-OS Parity & Stdlib Depth (Wave 2 & 5)
+- **Heap-grown `ElfDynTable`** di `src/backend/direct_elf_dyn.c`: menghapus batas statis `256` extern / `128` dinamis / `16` library `.so` (teruji `140` extern lintas `20` `.so` pada `linux-x64` & `linux-arm64`).
+- **Windows PE64 `.cz.map` debug map** (`direct_emit_pe64_map`): memancarkan daftar `SOURCE`, `FN <rva> <va> <name>`, dan `LINE <rva> <va> <line>` berdampingan dengan `.exe` hasil `--direct`.
+- **Perluasan `std/` (16 modul embedded)**:
+  - `std/json.cz`: depth-aware root key scanner (menghindari shadowing kunci bersarang) + escape `\uXXXX`.
+  - `std/tls.cz`: kontrak seragam *body-only* (`tls_get_body*`) lintas WinHTTP & OpenSSL + `WinHttpSetTimeouts` (`tls_get_raw_ipv4_ex` tetap tersedia di Linux).
+  - `std/net.cz`: `net_set_timeout_ms` (`SO_RCVTIMEO`/`SO_SNDTIMEO`) + verifikasi DNS `tx_id`, `QR == 1`, dan `RCODE == 0` (`net_dns_parse_a_checked`, `net_dns_resolve_tx`).
+  - `std/sqlite.cz`: binding berparameter anti SQL injection (`sql_bind_i64`, `sql_bind_text`, `sql_reset`, `sql_col_str`, `sql_errmsg`).
+  - `std/fs.cz`: `fs_append`, `fs_delete`, `fs_mkdir`, `fs_file_size` lintas Win32 UTF-16 & inline syscall Linux (`unlinkat`/`mkdirat`/`lseek`).
+  - `std/crypto.cz`: streaming `Sha256Ctx` (`sha256_init`/`update`/`final`) + `hmac_sha256` (RFC 2104 / FIPS 198-1, lulus vektor RFC 4231 #2).
+  - `std/http.cz`: timeout socket & auto-follow redirect `301`/`302`/`303`/`307`/`308` (`http_get_ipv4_timeout`, `http_parse_location`, `http_get_ipv4_follow`).
+
+### Architecture & CI (Wave 4 & 5)
+- **Dekomposisi monolit**: memecah `direct_emit.c` (5,663 LOC) menjadi `direct_internal.h`, `direct_buf.c`, `direct_elf_dyn.c`, `direct_pe64.c`, `direct_elf_x64.c`, dan `direct_elf_arm64.c`; memisahkan `preview.c` (Windows) dan `preview_linux.c` (Linux). Tidak ada file `.c` > 2,200 LOC.
+- **CI gate tunggal (`tests/verify_ci.ps1`)**: memvalidasi zero unsafe-C, zero `atoi()`, batas LOC, Zig `-Werror`, MSVC `/W4 /WX`, Linux GCC `-std=c11 -Wall -Wextra -Wpedantic -Werror`, serta ASan/LSan/UBSan (`cz test tests/golden` + `test_fuzz.c`).
+
 ## [3.5.0] - 2026-12-29
 
 Rilis **Cz-lang v3.5.0 — DWARF v4 `.debug_line`, Native HTTPS/TLS (`std/tls.cz`) & HTTP Package Registry (`cz pkg fetch`)**: menutup tiga celah besar tersisa dengan implementasi murni tanpa ketergantungan eksternal — line table DWARF v4 penuh untuk `addr2line`/`readelf -wL`/`gdb`, klien HTTPS/TLS lintas OS (`winhttp.dll` Windows / `libssl.so.3` Linux), dan klien registry paket HTTP/direktori dengan verifikasi SHA-256 otomatis.

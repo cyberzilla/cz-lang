@@ -30,10 +30,11 @@ fn http_build_post_json(sb: *StrBuf, host: str, path: str, body: str) -> usize {
     return sb.len
 }
 
-fn http_send_raw(a: u8, b: u8, c: u8, d: u8, port: u16, req: *u8, req_len: usize, resp: *u8, resp_cap: usize) -> isize {
+fn http_send_raw_timeout(a: u8, b: u8, c: u8, d: u8, port: u16, req: *u8, req_len: usize, resp: *u8, resp_cap: usize, timeout_ms: u32) -> isize {
     if !net_init() { return -1 }
     let s = net_tcp_open()
     if s < 0 { return -2 }
+    if timeout_ms > 0 { let _to = net_set_timeout_ms(s, timeout_ms) }
     if !net_tcp_connect(s, a, b, c, d, port) {
         net_tcp_close(s)
         return -3
@@ -64,12 +65,20 @@ fn http_send_raw(a: u8, b: u8, c: u8, d: u8, port: u16, req: *u8, req_len: usize
     return got_total as isize
 }
 
-fn http_get_ipv4(a: u8, b: u8, c: u8, d: u8, port: u16, host: str, path: str, resp: *u8, resp_cap: usize) -> isize {
+fn http_send_raw(a: u8, b: u8, c: u8, d: u8, port: u16, req: *u8, req_len: usize, resp: *u8, resp_cap: usize) -> isize {
+    return http_send_raw_timeout(a, b, c, d, port, req, req_len, resp, resp_cap, 10000)
+}
+
+fn http_get_ipv4_timeout(a: u8, b: u8, c: u8, d: u8, port: u16, host: str, path: str, resp: *u8, resp_cap: usize, timeout_ms: u32) -> isize {
     var req_buf: [512]u8 = [0; 512]
     var sb = strbuf_init(&req_buf[0], 512)
     let rlen = http_build_get(&sb, host, path)
     if rlen == 0 || rlen >= 512 { return -6 }
-    return http_send_raw(a, b, c, d, port, &req_buf[0], rlen, resp, resp_cap)
+    return http_send_raw_timeout(a, b, c, d, port, &req_buf[0], rlen, resp, resp_cap, timeout_ms)
+}
+
+fn http_get_ipv4(a: u8, b: u8, c: u8, d: u8, port: u16, host: str, path: str, resp: *u8, resp_cap: usize) -> isize {
+    return http_get_ipv4_timeout(a, b, c, d, port, host, path, resp, resp_cap, 10000)
 }
 
 fn http_post_json_ipv4(a: u8, b: u8, c: u8, d: u8, port: u16, host: str, path: str, body: str, resp: *u8, resp_cap: usize) -> isize {
@@ -266,4 +275,35 @@ fn http_send_response(conn: isize, status: i32, reason: str, content_type: str, 
     if n == 0 || n >= 1024 { return false }
     let sent = net_tcp_send(conn, &tx[0] as ptr, n)
     return sent == (n as isize)
+}
+
+fn http_parse_location(resp: *u8, resp_len: usize, out: *u8, cap: usize) -> isize {
+    var vs: usize = 0
+    var vl: usize = 0
+    if !http_find_header_val(resp, resp_len, "location:", &vs, &vl) { return -1 }
+    if vl == 0 || vl >= cap { return -2 }
+    var i: usize = 0
+    while i < vl { out[i] = resp[vs + i]; i += 1 }
+    out[vl] = 0
+    return vl as isize
+}
+
+// Ikuti redirect HTTP 301/302/303/307/308 path relatif pada server yang sama (maks max_hops)
+fn http_get_ipv4_follow(a: u8, b: u8, c: u8, d: u8, port: u16, host: str, path: str, resp: *u8, resp_cap: usize, max_hops: i32, timeout_ms: u32) -> isize {
+    var pbuf: [256]u8 = [0; 256]
+    var cur_path = path
+    var hops: i32 = 0
+    while hops <= max_hops {
+        let n = http_get_ipv4_timeout(a, b, c, d, port, host, cur_path, resp, resp_cap, timeout_ms)
+        if n <= 0 { return n }
+        let code = http_status_code(resp, n as usize)
+        if code != 301 && code != 302 && code != 303 && code != 307 && code != 308 {
+            return n
+        }
+        let ll = http_parse_location(resp, n as usize, &pbuf[0], 256)
+        if ll <= 0 || pbuf[0] != 47 { return n }
+        cur_path = str{ ptr: &pbuf[0] as ptr, len: ll as usize }
+        hops += 1
+    }
+    return -7
 }
