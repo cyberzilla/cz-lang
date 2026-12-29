@@ -62,6 +62,36 @@ cz_linux_connect:
     svc #0
     ret
 
+.globl cz_linux_bind
+cz_linux_bind:
+    mov x8, #200        // SYS_bind
+    svc #0
+    ret
+
+.globl cz_linux_listen
+cz_linux_listen:
+    mov x8, #201        // SYS_listen
+    svc #0
+    ret
+
+.globl cz_linux_accept
+cz_linux_accept:
+    mov x8, #202        // SYS_accept
+    svc #0
+    ret
+
+.globl cz_linux_clock_gettime
+cz_linux_clock_gettime:
+    mov x8, #113        // SYS_clock_gettime
+    svc #0
+    ret
+
+.globl cz_linux_nanosleep
+cz_linux_nanosleep:
+    mov x8, #101        // SYS_nanosleep
+    svc #0
+    ret
+
 .globl cz_linux_exit
 cz_linux_exit:
     // (x0 = code) -> noreturn

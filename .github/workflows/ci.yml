@@ -1,0 +1,42 @@
+name: CI
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ 'v*' ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build & verify native Linux compiler (-Werror)
+        run: |
+          gcc -std=c11 -Wall -Wextra -Wpedantic -Werror -O2 -Isrc \
+            src/common/*.c src/frontend/*.c src/ir/*.c src/backend/*.c \
+            src/driver/*.c src/main.c -lm -o build_cz_linux
+          ./build_cz_linux --version
+          ./build_cz_linux test tests/golden
+          ./build_cz_linux preview tests/golden/01_hello.cz
+          ./build_cz_linux preview examples/ui_counter/main.cz --headless-test
+      - name: Run C11 fuzz suite
+        run: |
+          gcc -std=c11 -Wall -Wextra -Wpedantic -Werror -O2 -Isrc \
+            src/common/*.c src/frontend/*.c tests/test_fuzz.c -o build_fuzz
+          ./build_fuzz
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build & run MSVC suite (/W4 /WX)
+        shell: pwsh
+        run: |
+          .\build.ps1 -Compiler msvc -Test
+          .\scripts\package_release.ps1 -Compiler msvc
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cz-lang-win-x64
+          path: dist/*.zip

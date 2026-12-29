@@ -64,6 +64,41 @@ cz_linux_connect:
     syscall
     ret
 
+.globl cz_linux_bind
+cz_linux_bind:
+    # (rdi = fd, rsi = sockaddr*, rdx = addrlen) -> rax = 0 on success
+    mov eax, 49         # SYS_bind (49)
+    syscall
+    ret
+
+.globl cz_linux_listen
+cz_linux_listen:
+    # (rdi = fd, rsi = backlog) -> rax = 0 on success
+    mov eax, 50         # SYS_listen (50)
+    syscall
+    ret
+
+.globl cz_linux_accept
+cz_linux_accept:
+    # (rdi = fd, rsi = sockaddr*, rdx = addrlen*) -> rax = client fd
+    mov eax, 43         # SYS_accept (43)
+    syscall
+    ret
+
+.globl cz_linux_clock_gettime
+cz_linux_clock_gettime:
+    # (rdi = clk_id, rsi = timespec*) -> rax = 0 on success
+    mov eax, 228        # SYS_clock_gettime (228)
+    syscall
+    ret
+
+.globl cz_linux_nanosleep
+cz_linux_nanosleep:
+    # (rdi = req*, rsi = rem*) -> rax = 0 on success
+    mov eax, 35         # SYS_nanosleep (35)
+    syscall
+    ret
+
 .globl cz_linux_exit
 cz_linux_exit:
     # (rdi = code) -> noreturn

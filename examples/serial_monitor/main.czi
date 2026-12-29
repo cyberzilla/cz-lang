@@ -1,0 +1,14 @@
+window SerialMonitor(title: "Cz Serial Monitor", width: 520, height: 320, theme: dark) {
+    column(padding: 16, gap: 10) {
+        label(id: lblHeader, text: "Cz-lang Serial Monitor (Zero-CRT Native)", size: 16, weight: bold)
+        row(gap: 8) {
+            input(id: inpPort, text: "COM3")
+            button(id: btnConnect, text: "Hubungkan")
+            button(id: btnClear, text: "Bersihkan")
+        }
+        progress(id: prgBuffer, value: 35)
+        label(id: lblStatus, text: "Status: Siap (simulasi aman / hardware ready)", color: #94a3b8)
+        label(id: lblRx, text: "RX: 0 frame | checksum OK: 0", color: #38bdf8)
+        checkbox(id: chkAutoScroll, text: "Auto-scroll & validasi checksum", checked: true)
+    }
+}

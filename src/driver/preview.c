@@ -32,6 +32,8 @@
 #define PV_NODE_BUTTON   4
 #define PV_NODE_INPUT    5
 #define PV_NODE_CHECKBOX 6
+#define PV_NODE_PROGRESS 7
+#define PV_NODE_SLIDER   8
 
 #define PV_TEXT_CAP      512
 #define PV_TIMER_ID      1
@@ -371,6 +373,8 @@ static void pv_flatten_czi_node(PvProgram *p, const CziNode *cn, int32_t parent_
     else if (str_eq_cstr(cn->kind, "button"))   n->kind = PV_NODE_BUTTON;
     else if (str_eq_cstr(cn->kind, "input"))    n->kind = PV_NODE_INPUT;
     else if (str_eq_cstr(cn->kind, "checkbox")) n->kind = PV_NODE_CHECKBOX;
+    else if (str_eq_cstr(cn->kind, "progress")) n->kind = PV_NODE_PROGRESS;
+    else if (str_eq_cstr(cn->kind, "slider"))   n->kind = PV_NODE_SLIDER;
     else                                        n->kind = PV_NODE_COLUMN;
 
     if (cn->id.len > 0) pv_copy_cstr(n->id_name, sizeof(n->id_name), cn->id.data, cn->id.len);
@@ -1104,6 +1108,8 @@ static int32_t pv_measure_height(const PvProgram *p, int32_t idx) {
     if (n->kind == PV_NODE_LABEL)    return (n->font_size > 0 ? n->font_size : 14) + 12;
     if (n->kind == PV_NODE_BUTTON || n->kind == PV_NODE_INPUT) return 38;
     if (n->kind == PV_NODE_CHECKBOX) return 30;
+    if (n->kind == PV_NODE_PROGRESS) return 22;
+    if (n->kind == PV_NODE_SLIDER)   return 28;
     if (n->kind == PV_NODE_ROW) {
         int32_t max_h = 0;
         for (int32_t i = 0; i < p->node_count; i++) {
@@ -1352,6 +1358,27 @@ static void pv_paint(PvCtx *ctx, HWND hwnd) {
             int wl = pv_utf8_to_wide(n->text, wbuf, PV_TEXT_CAP);
             DrawTextW(hdc, wbuf, wl, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
             SelectObject(hdc, oldf); DeleteObject(font);
+        } else if (n->kind == PV_NODE_PROGRESS) {
+            int32_t pct = (n->font_size >= 0 && n->font_size <= 100) ? n->font_size : 50;
+            HBRUSH tb = CreateSolidBrush(dark ? RGB(30, 41, 59) : RGB(226, 232, 240));
+            HBRUSH fb = CreateSolidBrush(btn_press);
+            RECT tr = { r.left, r.top + 3, r.right, r.bottom - 3 };
+            FillRect(hdc, &tr, tb);
+            int32_t fw = ((tr.right - tr.left - 4) * pct) / 100;
+            if (fw > 0) { RECT fr = { tr.left + 2, tr.top + 2, tr.left + 2 + fw, tr.bottom - 2 }; FillRect(hdc, &fr, fb); }
+            DeleteObject(tb); DeleteObject(fb);
+        } else if (n->kind == PV_NODE_SLIDER) {
+            int32_t pct = (n->font_size >= 0 && n->font_size <= 100) ? n->font_size : 50;
+            int32_t cy = (r.top + r.bottom) / 2;
+            RECT tr = { r.left + 6, cy - 3, r.right - 6, cy + 3 };
+            HBRUSH tb = CreateSolidBrush(dark ? RGB(51, 65, 85) : RGB(203, 213, 225));
+            HBRUSH ab = CreateSolidBrush(btn_press);
+            FillRect(hdc, &tr, tb);
+            int32_t kx = tr.left + ((tr.right - tr.left) * pct) / 100;
+            RECT ar = { tr.left, tr.top, kx, tr.bottom };
+            FillRect(hdc, &ar, ab);
+            Ellipse(hdc, kx - 7, cy - 7, kx + 7, cy + 7);
+            DeleteObject(tb); DeleteObject(ab);
         }
     }
     EndPaint(hwnd, &ps);
@@ -1574,6 +1601,8 @@ int driver_preview(const BuildOptions *opts, const char *input_path) {
 #define LP_BUTTON   4
 #define LP_INPUT    5
 #define LP_CHECKBOX 6
+#define LP_PROGRESS 7
+#define LP_SLIDER   8
 #define LP_TEXT_CAP 512
 
 typedef struct LpRect { int32_t left, top, right, bottom; } LpRect;
@@ -1748,6 +1777,8 @@ static void lp_flatten_czi(LpProg *p, const CziNode *n, int32_t parent) {
     else if (str_eq_cstr(n->kind, "button"))   nd->kind = LP_BUTTON;
     else if (str_eq_cstr(n->kind, "input"))    nd->kind = LP_INPUT;
     else if (str_eq_cstr(n->kind, "checkbox")) nd->kind = LP_CHECKBOX;
+    else if (str_eq_cstr(n->kind, "progress")) nd->kind = LP_PROGRESS;
+    else if (str_eq_cstr(n->kind, "slider"))   nd->kind = LP_SLIDER;
     else                                       nd->kind = LP_LABEL;
     nd->parent_idx = parent; nd->widget_id = n->widget_id; nd->color_rgb = 0xFFFFFFFFu; nd->event_fn_idx = -1;
     if (n->id.len > 0) lp_copy(nd->id_name, sizeof(nd->id_name), n->id.data, n->id.len);
@@ -2104,6 +2135,8 @@ static int32_t lp_measure_h(const LpProg *p, int32_t idx) {
     if (n->kind == LP_LABEL) return (n->font_size > 0 ? n->font_size : 14) + 12;
     if (n->kind == LP_BUTTON || n->kind == LP_INPUT) return 38;
     if (n->kind == LP_CHECKBOX) return 30;
+    if (n->kind == LP_PROGRESS) return 22;
+    if (n->kind == LP_SLIDER)   return 28;
     if (n->kind == LP_ROW) {
         int32_t mh = 0; for (int32_t i = 0; i < p->node_count; i++) if (p->nodes[i].parent_idx == idx) { int32_t h = lp_measure_h(p, i); if (h > mh) mh = h; }
         return mh + n->padding * 2;
@@ -2160,6 +2193,19 @@ static void lp_paint(LpCtx *c) {
             lpx_rect(c, r.left + 2, cy - 8, 16, 16, n->checked ? acc : brd);
             if (n->checked) lpx_fill(c, r.left + 6, cy - 4, 8, 8, 0xFFFFFFu);
             lpx_text(c, r.left + 26, cy + 4, n->text, fg, bg);
+        } else if (n->kind == LP_PROGRESS) {
+            int32_t pct = (n->font_size >= 0 && n->font_size <= 100) ? n->font_size : 50;
+            lpx_fill(c, r.left, r.top + 3, w, h - 6, bbg);
+            lpx_rect(c, r.left, r.top + 3, w, h - 6, brd);
+            int32_t fw = ((w - 4) * pct) / 100;
+            if (fw > 0) lpx_fill(c, r.left + 2, r.top + 5, fw, h - 10, acc);
+        } else if (n->kind == LP_SLIDER) {
+            int32_t pct = (n->font_size >= 0 && n->font_size <= 100) ? n->font_size : 50;
+            int32_t cy = r.top + h / 2, tw = w > 12 ? (w - 12) : w;
+            int32_t kx = r.left + 6 + (tw * pct) / 100;
+            lpx_fill(c, r.left + 6, cy - 3, tw, 6, brd);
+            lpx_fill(c, r.left + 6, cy - 3, kx - (r.left + 6), 6, acc);
+            lpx_fill(c, kx - 5, cy - 6, 10, 12, acc);
         }
     }
 }

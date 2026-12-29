@@ -1937,7 +1937,8 @@ bool sema_analyze_with_ui(Program *program, const CziDoc *ui_doc, StrView source
             ps.kind = SYM_PARAM;
             ps.name = param->name;
             ps.span = param->span;
-            ps.type = fn_sym->param_types[p];
+            /* Re-index out->symbols every iteration because add_symbol() may realloc! */
+            ps.type = out->symbols[d->sym_id].param_types[p];
             ps.is_mut = false;
             ps.owner_fn_id = d->sym_id;
             int32_t pid = add_symbol(&ctx, ps);

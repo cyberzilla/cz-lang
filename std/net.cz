@@ -1,0 +1,141 @@
+// std/net.cz — Socket TCP/IPv4 lintas OS (Windows ws2_32.dll & Linux raw syscalls, zero-libc)
+
+const AF_INET: i32 = 2
+const SOCK_STREAM: i32 = 1
+const IPPROTO_TCP: i32 = 6
+
+struct SockAddrIn {
+    sin_family: u16,
+    sin_port: u16,
+    sin_addr: u32,
+    sin_zero: u64
+}
+
+fn net_htons(p: u16) -> u16 {
+    return (((p & 0xFF) << 8) | ((p >> 8) & 0xFF)) as u16
+}
+
+fn net_ipv4(a: u8, b: u8, c: u8, d: u8) -> u32 {
+    return (a as u32) | ((b as u32) << 8) | ((c as u32) << 16) | ((d as u32) << 24)
+}
+
+#if target.os == "windows"
+struct WsaDataBuf {
+    raw: [408]u8
+}
+
+extern "ws2_32.dll" fn WSAStartup(ver: u16, data: ptr) -> i32
+extern "ws2_32.dll" fn WSACleanup() -> i32
+extern "ws2_32.dll" fn socket(af: i32, kind: i32, proto: i32) -> isize
+extern "ws2_32.dll" fn connect(s: isize, addr: ptr, addrlen: i32) -> i32
+extern "ws2_32.dll" fn bind(s: isize, addr: ptr, addrlen: i32) -> i32
+extern "ws2_32.dll" fn listen(s: isize, backlog: i32) -> i32
+extern "ws2_32.dll" fn accept(s: isize, addr: ptr, addrlen: ptr) -> isize
+extern "ws2_32.dll" fn send(s: isize, buf: ptr, len: i32, flags: i32) -> i32
+extern "ws2_32.dll" fn recv(s: isize, buf: ptr, len: i32, flags: i32) -> i32
+extern "ws2_32.dll" fn closesocket(s: isize) -> i32
+
+fn net_init() -> bool {
+    var wsa = WsaDataBuf{}
+    return WSAStartup(0x0202, &wsa as ptr) == 0
+}
+
+fn net_tcp_open() -> isize {
+    return socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)
+}
+
+fn net_tcp_connect(s: isize, a: u8, b: u8, c: u8, d: u8, port: u16) -> bool {
+    var sa = SockAddrIn{
+        sin_family: AF_INET as u16,
+        sin_port: net_htons(port),
+        sin_addr: net_ipv4(a, b, c, d),
+        sin_zero: 0
+    }
+    return connect(s, &sa as ptr, 16) == 0
+}
+
+fn net_tcp_listen(port: u16, backlog: i32) -> isize {
+    let s = net_tcp_open()
+    if s < 0 { return -1 }
+    var sa = SockAddrIn{
+        sin_family: AF_INET as u16,
+        sin_port: net_htons(port),
+        sin_addr: 0,
+        sin_zero: 0
+    }
+    if bind(s, &sa as ptr, 16) != 0 { closesocket(s); return -1 }
+    if listen(s, backlog) != 0 { closesocket(s); return -1 }
+    return s
+}
+
+fn net_tcp_accept(srv: isize) -> isize {
+    return accept(srv, null, null)
+}
+
+fn net_tcp_send(s: isize, buf: ptr, len: usize) -> isize {
+    return send(s, buf, len as i32, 0) as isize
+}
+
+fn net_tcp_recv(s: isize, buf: ptr, len: usize) -> isize {
+    return recv(s, buf, len as i32, 0) as isize
+}
+
+fn net_tcp_close(s: isize) -> i32 {
+    return closesocket(s)
+}
+#elif target.os == "linux"
+extern "linux" fn cz_linux_socket(af: i32, kind: i32, proto: i32) -> i32
+extern "linux" fn cz_linux_connect(fd: i32, addr: ptr, addrlen: i32) -> i32
+extern "linux" fn cz_linux_bind(fd: i32, addr: ptr, addrlen: i32) -> i32
+extern "linux" fn cz_linux_listen(fd: i32, backlog: i32) -> i32
+extern "linux" fn cz_linux_accept(fd: i32, addr: ptr, addrlen: ptr) -> i32
+extern "linux" fn cz_linux_read(fd: i32, buf: ptr, len: usize) -> isize
+extern "linux" fn cz_linux_write(fd: i32, buf: ptr, len: usize) -> isize
+extern "linux" fn cz_linux_close(fd: i32) -> i32
+
+fn net_init() -> bool { return true }
+
+fn net_tcp_open() -> isize {
+    return cz_linux_socket(AF_INET, SOCK_STREAM, IPPROTO_TCP) as isize
+}
+
+fn net_tcp_connect(s: isize, a: u8, b: u8, c: u8, d: u8, port: u16) -> bool {
+    var sa = SockAddrIn{
+        sin_family: AF_INET as u16,
+        sin_port: net_htons(port),
+        sin_addr: net_ipv4(a, b, c, d),
+        sin_zero: 0
+    }
+    return cz_linux_connect(s as i32, &sa as ptr, 16) == 0
+}
+
+fn net_tcp_listen(port: u16, backlog: i32) -> isize {
+    let s = net_tcp_open()
+    if s < 0 { return -1 }
+    var sa = SockAddrIn{
+        sin_family: AF_INET as u16,
+        sin_port: net_htons(port),
+        sin_addr: 0,
+        sin_zero: 0
+    }
+    if cz_linux_bind(s as i32, &sa as ptr, 16) != 0 { cz_linux_close(s as i32); return -1 }
+    if cz_linux_listen(s as i32, backlog) != 0 { cz_linux_close(s as i32); return -1 }
+    return s
+}
+
+fn net_tcp_accept(srv: isize) -> isize {
+    return cz_linux_accept(srv as i32, null, null) as isize
+}
+
+fn net_tcp_send(s: isize, buf: ptr, len: usize) -> isize {
+    return cz_linux_write(s as i32, buf, len)
+}
+
+fn net_tcp_recv(s: isize, buf: ptr, len: usize) -> isize {
+    return cz_linux_read(s as i32, buf, len)
+}
+
+fn net_tcp_close(s: isize) -> i32 {
+    return cz_linux_close(s as i32)
+}
+#endif

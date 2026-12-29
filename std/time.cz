@@ -1,0 +1,56 @@
+// std/time.cz — Waktu monotonik & sleep presisi lintas OS (Windows Win32 & Linux raw syscall)
+
+#if target.os == "windows"
+extern "kernel32.dll" fn QueryPerformanceCounter(out: *i64) -> bool
+extern "kernel32.dll" fn QueryPerformanceFrequency(out: *i64) -> bool
+extern "kernel32.dll" fn Sleep(ms: u32) -> void
+
+fn time_now_ms() -> i64 {
+    var cnt: i64 = 0
+    var freq: i64 = 0
+    QueryPerformanceCounter(&cnt)
+    QueryPerformanceFrequency(&freq)
+    if freq <= 0 { return 0 }
+    return (cnt * 1000) / freq
+}
+
+fn time_now_us() -> i64 {
+    var cnt: i64 = 0
+    var freq: i64 = 0
+    QueryPerformanceCounter(&cnt)
+    QueryPerformanceFrequency(&freq)
+    if freq <= 0 { return 0 }
+    return (cnt * 1000000) / freq
+}
+
+fn time_sleep_ms(ms: u32) -> void {
+    Sleep(ms)
+}
+#elif target.os == "linux"
+struct LinuxTimespec {
+    tv_sec: i64,
+    tv_nsec: i64
+}
+
+extern "linux" fn cz_linux_clock_gettime(clk_id: i32, ts: *LinuxTimespec) -> i32
+extern "linux" fn cz_linux_nanosleep(req: *LinuxTimespec, rem: *LinuxTimespec) -> i32
+
+fn time_now_ms() -> i64 {
+    var ts = LinuxTimespec{ tv_sec: 0, tv_nsec: 0 }
+    cz_linux_clock_gettime(1, &ts)
+    return (ts.tv_sec * 1000) + (ts.tv_nsec / 1000000)
+}
+
+fn time_now_us() -> i64 {
+    var ts = LinuxTimespec{ tv_sec: 0, tv_nsec: 0 }
+    cz_linux_clock_gettime(1, &ts)
+    return (ts.tv_sec * 1000000) + (ts.tv_nsec / 1000)
+}
+
+fn time_sleep_ms(ms: u32) -> void {
+    let sec = (ms / 1000) as i64
+    let nsec = ((ms % 1000) as i64) * 1000000
+    var req = LinuxTimespec{ tv_sec: sec, tv_nsec: nsec }
+    cz_linux_nanosleep(&req, null)
+}
+#endif

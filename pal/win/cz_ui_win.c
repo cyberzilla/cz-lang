@@ -22,6 +22,8 @@
 #define CZ_UI_BUTTON   4
 #define CZ_UI_INPUT    5
 #define CZ_UI_CHECKBOX 6
+#define CZ_UI_PROGRESS 7
+#define CZ_UI_SLIDER   8
 
 #define CZ_UI_TEXT_CAP  512
 #define CZ_UI_MAX_NODES 256
@@ -143,6 +145,8 @@ static int32_t measure_node_height(int32_t idx) {
     if (n->kind == CZ_UI_CHECKBOX) {
         return 30;
     }
+    if (n->kind == CZ_UI_PROGRESS) return 22;
+    if (n->kind == CZ_UI_SLIDER)   return 28;
     if (n->kind == CZ_UI_ROW) {
         int32_t max_h = 0;
         for (int32_t i = 0; i < g_win->node_count && i < CZ_UI_MAX_NODES; i++) {
@@ -365,6 +369,34 @@ static void paint_ui(HWND hwnd) {
             DrawTextW(hdc, wbuf, wlen, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
             SelectObject(hdc, oldf);
             DeleteObject(font);
+        } else if (n->kind == CZ_UI_PROGRESS) {
+            int32_t pct = (n->font_size >= 0 && n->font_size <= 100) ? n->font_size : 50;
+            HBRUSH tb = CreateSolidBrush(dark ? RGB(30, 41, 59) : RGB(226, 232, 240));
+            HBRUSH fb = CreateSolidBrush(btn_press);
+            HPEN bp = CreatePen(PS_SOLID, 1, btn_border);
+            HBRUSH ob = (HBRUSH)SelectObject(hdc, tb);
+            HPEN op = (HPEN)SelectObject(hdc, bp);
+            RoundRect(hdc, r.left, r.top + 3, r.right, r.bottom - 3, 6, 6);
+            int32_t fw = ((r.right - r.left - 4) * pct) / 100;
+            if (fw > 0) {
+                RECT fr = { r.left + 2, r.top + 5, r.left + 2 + fw, r.bottom - 5 };
+                FillRect(hdc, &fr, fb);
+            }
+            SelectObject(hdc, ob); SelectObject(hdc, op);
+            DeleteObject(tb); DeleteObject(fb); DeleteObject(bp);
+        } else if (n->kind == CZ_UI_SLIDER) {
+            int32_t pct = (n->font_size >= 0 && n->font_size <= 100) ? n->font_size : 50;
+            int32_t cy = (r.top + r.bottom) / 2;
+            RECT tr = { r.left + 6, cy - 3, r.right - 6, cy + 3 };
+            HBRUSH tb = CreateSolidBrush(dark ? RGB(51, 65, 85) : RGB(203, 213, 225));
+            HBRUSH ab = CreateSolidBrush(btn_press);
+            FillRect(hdc, &tr, tb);
+            int32_t tw = tr.right - tr.left;
+            int32_t kx = tr.left + (tw * pct) / 100;
+            RECT ar = { tr.left, tr.top, kx, tr.bottom };
+            FillRect(hdc, &ar, ab);
+            Ellipse(hdc, kx - 7, cy - 7, kx + 7, cy + 7);
+            DeleteObject(tb); DeleteObject(ab);
         }
     }
 

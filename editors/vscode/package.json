@@ -1,0 +1,26 @@
+{
+  "name": "cz-lang",
+  "displayName": "Cz-lang",
+  "description": "Language support, syntax highlighting, and LSP client for Cz-lang (*.cz & *.czi)",
+  "version": "2.7.0",
+  "publisher": "cz-lang",
+  "engines": { "vscode": "^1.80.0" },
+  "categories": ["Programming Languages"],
+  "activationEvents": ["onLanguage:cz", "onLanguage:czi"],
+  "main": "./extension.js",
+  "contributes": {
+    "languages": [
+      { "id": "cz", "aliases": ["Cz-lang", "cz"], "extensions": [".cz"], "configuration": "./language-configuration.json" },
+      { "id": "czi", "aliases": ["Cz Interface", "czi"], "extensions": [".czi"], "configuration": "./language-configuration.json" }
+    ],
+    "grammars": [
+      { "language": "cz", "scopeName": "source.cz", "path": "./syntaxes/cz.tmLanguage.json" },
+      { "language": "czi", "scopeName": "source.czi", "path": "./syntaxes/cz.tmLanguage.json" }
+    ],
+    "commands": [
+      { "command": "cz.runFile", "title": "Cz-lang: Run Current File" },
+      { "command": "cz.previewFile", "title": "Cz-lang: Live Preview" },
+      { "command": "cz.designFile", "title": "Cz-lang: Open Form Designer" }
+    ]
+  }
+}

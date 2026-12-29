@@ -1,5 +1,20 @@
 # Changelog — Cz-lang
 
+## [2.7.0] - 2026-12-29
+
+Rilis **Cz-lang v2.7.0 — Ecosystem, Real-World App, Fuzz Hardening & Linux Release**: memperluas standard library (`std/math`, `std/time`, `std/fmt`, `std/net` di-embed ke binary tunggal), menambah widget `progress` & `slider` lintas seluruh runtime GUI, membangun aplikasi nyata `examples/serial_monitor/`, menambahkan fuzzer C11 (10.000 kasus acak), ekstensi VS Code, GitHub Actions CI, dan script paket rilis Linux.
+
+### Fitur Utama
+- **Standard Library Lanjutan (Embedded di `cz.exe`)**:
+  - `std/math.cz`: `abs`/`min`/`max`/`clamp` (`i64`/`f64`), `sqrt_f64` (Newton-Raphson IEEE-754), `pow_i64`, `gcd_i64`, `lerp_f64`.
+  - `std/time.cz`: `time_now_ms`/`time_now_us`/`time_sleep_ms` (`QueryPerformanceCounter`/`Sleep` di Windows; `clock_gettime`/`nanosleep` syscall di Linux x64 & ARM64).
+  - `std/fmt.cz`: `str_eq`, `str_starts_with`, `str_find_byte`, `parse_i64`, `fmt_u32_hex`.
+  - `std/net.cz`: TCP/IPv4 zero-libc (`ws2_32.dll` di Windows; syscall `socket`/`connect`/`bind`/`listen`/`accept`/`read`/`write`/`close` di Linux x64 & ARM64).
+- **Widget UI Baru `progress` & `slider`**: didukung penuh pada `std/ui.cz`, `pal/win/cz_ui_win.c`, `pal/linux/cz_ui_x11.c`, `src/driver/preview.c` (Windows & Linux), serta `src/backend/direct_emit.c` (Win32, Linux x64, Linux ARM64).
+- **Aplikasi Referensi Nyata (`examples/serial_monitor/{main.czi,main.cz}`)**: *Serial Monitor GUI* lintas platform dengan input port, tombol connect/clear, progress buffer, checkbox auto-scroll, dan validasi checksum XOR.
+- **Fuzz Hardening (`tests/test_fuzz.c`)**: 10.000 iterasi acak (5.000 `*.cz` + 5.000 `*.czi`) terhadap lexer, parser, sema, dan `czi_parser` tanpa crash.
+- **Ekosistem & Otomasi**: ekstensi VS Code (`editors/vscode/`), GitHub Actions CI (`.github/workflows/ci.yml`), serta script packaging Linux (`scripts/package_linux.ps1` → `dist/cz-lang-v2.7.0-linux-x64.tar.gz`).
+
 ## [2.6.0] - 2026-12-29
 
 Rilis **Cz-lang v2.6.0 — True Single-Binary Self-Contained Toolchain**: menjadikan satu file `cz.exe` benar-benar mandiri secara default di seluruh jalur utama — tanpa flag `--direct`, tanpa folder `std/` eksternal, tanpa NASM/MSVC/`zig`/`ld`, dilengkapi `regalloc --opt=1` di emitter langsung, input keyboard X11 `--direct`, mini-assembler ARM64 yang diperluas, serta emitter PE64 langsung di `compiler/cz_bootstrap.cz`.

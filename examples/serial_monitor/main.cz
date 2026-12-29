@@ -1,0 +1,34 @@
+// examples/serial_monitor/main.cz — Aplikasi nyata Serial Monitor GUI (zero-CRT)
+use ui "main.czi"
+use std.device
+
+state connected: bool = false
+state rx_frames: i64 = 0
+state ok_frames: i64 = 0
+
+fn calc_checksum(a: u8, b: u8, c: u8) -> u8 {
+    return (a ^ b ^ c) as u8
+}
+
+on SerialMonitor.btnConnect.click {
+    if connected {
+        connected = false
+        SerialMonitor.lblStatus.text = "Status: Terputus"
+        SerialMonitor.btnConnect.text = "Hubungkan"
+    } else {
+        connected = true
+        rx_frames += 1
+        let cs = calc_checksum(0xAA, 0x10, 0x24)
+        if cs == 0x9E { ok_frames += 1 }
+        SerialMonitor.lblStatus.text = "Status: Terhubung (simulasi frame sensor)"
+        SerialMonitor.lblRx.text = "RX: {rx_frames} frame | checksum OK: {ok_frames}"
+        SerialMonitor.btnConnect.text = "Putuskan"
+    }
+}
+
+on SerialMonitor.btnClear.click {
+    rx_frames = 0
+    ok_frames = 0
+    SerialMonitor.lblRx.text = "RX: 0 frame | checksum OK: 0"
+    SerialMonitor.lblStatus.text = "Status: Buffer dibersihkan"
+}

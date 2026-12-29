@@ -639,6 +639,59 @@ fn main() -> i32 {
     & $cz build (Join-Path $root 'examples/ui_form/main.cz') --target=linux-x64 "--out=$fx64"
     & $cz build (Join-Path $root 'examples/ui_form/main.cz') --target=linux-arm64 "--out=$fa64"
     Assert-True ((Test-Path $fx64) -and (Test-Path $fa64)) 'v2.6 direct X11 ui_form (KeyPress+ButtonRelease) builds x64 & arm64'
+
+    # 23. v2.7.0: std/math, std/time, std/fmt, std/net + Serial Monitor GUI + progress/slider + fuzz
+    $std27 = Join-Path $tmpDir 'std_v27.cz'
+    @'
+use std.sys
+use std.math
+use std.time
+use std.fmt
+use std.net
+
+fn main() -> i32 {
+    let t0 = time_now_ms()
+    let sq = sqrt_f64(9.0) as i64
+    let g = gcd_i64(48, 18)
+    let p = pow_i64(2, 10)
+    let n = parse_i64("-1234")
+    let eq = str_eq("cz", "cz") && str_starts_with("czlang", "cz")
+    let net_ok = net_init() && (net_htons(0x1234) == 0x3412)
+    let t1 = time_now_ms()
+    if sq == 3 && g == 6 && p == 1024 && n == -1234 && eq && net_ok && t1 >= t0 {
+        sys.println("STD_V27_OK")
+        return 0
+    }
+    return 1
+}
+'@ | Set-Content -Path $std27 -Encoding utf8NoBOM
+    $s27Win = Join-Path $tmpDir 'std_v27.exe'
+    & $cz build $std27 "--out=$s27Win"
+    $s27wo = if (Test-Path $s27Win) { (& $s27Win | Out-String).Trim() } else { '' }
+    Assert-True ($LASTEXITCODE -eq 0 -and $s27wo -eq 'STD_V27_OK') "v2.7 std math/time/fmt/net win-x64 out='$s27wo'"
+    $s27Lnx = Join-Path $tmpDir 'std_v27_x64.elf'
+    & $cz build $std27 --target=linux-x64 "--out=$s27Lnx"
+    $ws27 = Convert-ToWslPath $s27Lnx
+    $s27lo = (& $wsl.Source -e bash -c "cp '$ws27' /tmp/cz_v27_std && chmod +x /tmp/cz_v27_std && /tmp/cz_v27_std" 2>&1 | Out-String).Trim()
+    Assert-True ($LASTEXITCODE -eq 0 -and $s27lo -eq 'STD_V27_OK') "v2.7 std math/time/fmt/net linux-x64 out='$s27lo'"
+    $s27A64 = Join-Path $tmpDir 'std_v27_a64.elf'
+    & $cz build $std27 --target=linux-arm64 "--out=$s27A64"
+    $wa27 = Convert-ToWslPath $s27A64
+    $s27ao = (& $wsl.Source -e bash -c "cp '$wa27' /tmp/cz_v27_std_a64 && chmod +x /tmp/cz_v27_std_a64 && qemu-aarch64 /tmp/cz_v27_std_a64" 2>&1 | Out-String).Trim()
+    Assert-True ($LASTEXITCODE -eq 0 -and $s27ao -eq 'STD_V27_OK') "v2.7 std math/time/fmt/net linux-arm64 qemu out='$s27ao'"
+
+    $smPv = (& $cz preview (Join-Path $root 'examples/serial_monitor/main.cz') --headless-test | Out-String).Trim()
+    Assert-True ($LASTEXITCODE -eq 0 -and $smPv -match 'PREVIEW_OK:') "v2.7 serial_monitor GUI preview ok out='$smPv'"
+    $smExe = Join-Path $tmpDir 'serial_monitor.exe'
+    $smElf = Join-Path $tmpDir 'serial_monitor_x64.elf'
+    $smA64 = Join-Path $tmpDir 'serial_monitor_a64.elf'
+    & $cz build (Join-Path $root 'examples/serial_monitor/main.cz') "--out=$smExe"
+    & $cz build (Join-Path $root 'examples/serial_monitor/main.cz') --target=linux-x64 "--out=$smElf"
+    & $cz build (Join-Path $root 'examples/serial_monitor/main.cz') --target=linux-arm64 "--out=$smA64"
+    Assert-True ((Test-Path $smExe) -and (Test-Path $smElf) -and (Test-Path $smA64)) 'v2.7 serial_monitor builds win-x64, linux-x64, linux-arm64'
+
+    $fzOut = (& $wsl.Source -e bash -c "cd '$wRoot' && gcc -std=c11 -Wall -Wextra -Wpedantic -Werror -O2 -Isrc src/common/*.c src/frontend/*.c tests/test_fuzz.c -o /tmp/cz_fuzz && /tmp/cz_fuzz" 2>&1 | Out-String).Trim()
+    Assert-True ($LASTEXITCODE -eq 0 -and $fzOut -match 'fuzz tests: 10000 passed, 0 failed') "v2.7 lexer/parser/sema/czi fuzz out='$fzOut'"
 }
 
 Write-Host "release_e2e tests: $pass passed, $fail failed"

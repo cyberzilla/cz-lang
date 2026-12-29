@@ -1573,11 +1573,13 @@ static int32_t ui_layout_node(
     if (str_eq_cstr(n->kind, "button"))        lf.kind = 4;
     else if (str_eq_cstr(n->kind, "input"))    lf.kind = 5;
     else if (str_eq_cstr(n->kind, "checkbox")) lf.kind = 6;
+    else if (str_eq_cstr(n->kind, "progress")) lf.kind = 7;
+    else if (str_eq_cstr(n->kind, "slider"))   lf.kind = 8;
     else                                       lf.kind = 3;
 
     lf.widget_id = n->widget_id;
     lf.x = x; lf.y = y; lf.w = avail_w;
-    lf.h = (lf.kind == 3) ? (fsize + 10) : (lf.kind == 4 || lf.kind == 5) ? 32 : 24;
+    lf.h = (lf.kind == 3) ? (fsize + 10) : (lf.kind == 4 || lf.kind == 5) ? 32 : (lf.kind == 7) ? 22 : (lf.kind == 8) ? 28 : 24;
     if (lf.h < 22) lf.h = 22;
     lf.rgb = ul->dark ? 0xF8FAFCu : 0x0F172Au;
     lf.colorref = rgb_to_cref(lf.rgb);
@@ -1587,6 +1589,11 @@ static int32_t ui_layout_node(
     }
     if ((p = czi_find_prop(n->props, n->prop_count, "checked")) && p->kind == CZI_VAL_BOOL && p->bool_val) {
         lf.flags = 1;
+    } else if ((lf.kind == 7 || lf.kind == 8) && (p = czi_find_prop(n->props, n->prop_count, "value")) && p->kind == CZI_VAL_INT) {
+        int32_t v = (int32_t)p->int_val;
+        lf.flags = v < 0 ? 0 : (v > 100 ? 100 : v);
+    } else if (lf.kind == 7 || lf.kind == 8) {
+        lf.flags = 50;
     }
     if ((p = czi_find_prop(n->props, n->prop_count, "text")) && p->kind == CZI_VAL_STRING) {
         size_t tl = p->str_val.len < 255u ? p->str_val.len : 255u;
@@ -1737,6 +1744,10 @@ static void emit_direct_ui_stubs(DirectBin *c, FixList *fixes, const DirectUiLay
     size_t k_inp = db_jcc_rel32(c, 0x84);
     db_bytes(c, "\x83\xF8\x06", 3);
     size_t k_chk = db_jcc_rel32(c, 0x84);
+    db_bytes(c, "\x83\xF8\x07", 3);
+    size_t k_prg = db_jcc_rel32(c, 0x84);
+    db_bytes(c, "\x83\xF8\x08", 3);
+    size_t k_sld = db_jcc_rel32(c, 0x84);
     size_t after_bg = db_jmp_rel32(c);
     db_patch_here(c, k_btn);
     db_u8(c, 0xB9); db_u32(c, btn_col);
@@ -1798,6 +1809,29 @@ static void emit_direct_ui_stubs(DirectBin *c, FixList *fixes, const DirectUiLay
     db_bytes(c, "\x4C\x89\xE1\x4C\x89\xFA\x41\xB8\xFF\xFF\xFF\xFF", 12);
     db_bytes(c, "\x4C\x8D\x8D", 3); db_u32(c, (uint32_t)-136); /* lea r9, [rbp-136] */
     db_call_iat_fix(c, fixes, SIAT_DRAW_TEXT_A);
+    size_t skip_txt = db_jmp_rel32(c);
+
+    /* PROGRESS (7) / SLIDER (8) */
+    db_patch_here(c, k_prg); db_patch_here(c, k_sld);
+    db_u8(c, 0xB9); db_u32(c, btn_col);
+    db_call_iat_fix(c, fixes, SIAT_CREATE_SOLID_BRUSH);
+    db_bytes(c, "\x48\x89\x85", 3); db_u32(c, (uint32_t)-144);
+    db_bytes(c, "\x4C\x89\xE1\x48\x8D\x95", 6); db_u32(c, (uint32_t)-136);
+    db_bytes(c, "\x4C\x8B\x85", 3); db_u32(c, (uint32_t)-144);
+    db_call_iat_fix(c, fixes, SIAT_FILL_RECT);
+    db_bytes(c, "\x48\x8B\x8D", 3); db_u32(c, (uint32_t)-144);
+    db_call_iat_fix(c, fixes, SIAT_DELETE_OBJECT);
+    db_bytes(c, "\x41\x8B\x46\x10\x41\x0F\xAF\x46\x1C\x31\xD2\xB9\x64\x00\x00\x00\xF7\xF1", 18);
+    db_bytes(c, "\x41\x03\x46\x08\x89\x85", 6); db_u32(c, (uint32_t)-128);
+    db_u8(c, 0xB9); db_u32(c, acc_col);
+    db_call_iat_fix(c, fixes, SIAT_CREATE_SOLID_BRUSH);
+    db_bytes(c, "\x48\x89\x85", 3); db_u32(c, (uint32_t)-144);
+    db_bytes(c, "\x4C\x89\xE1\x48\x8D\x95", 6); db_u32(c, (uint32_t)-136);
+    db_bytes(c, "\x4C\x8B\x85", 3); db_u32(c, (uint32_t)-144);
+    db_call_iat_fix(c, fixes, SIAT_FILL_RECT);
+    db_bytes(c, "\x48\x8B\x8D", 3); db_u32(c, (uint32_t)-144);
+    db_call_iat_fix(c, fixes, SIAT_DELETE_OBJECT);
+    db_patch_here(c, skip_txt);
     db_bytes(c, "\x49\x83\xC6\x20", 4);
     db_bytes(c, "\x49\x81\xC7\x00\x01\x00\x00", 7);
     db_bytes(c, "\x41\xFF\xC5", 3);
@@ -2437,6 +2471,10 @@ static void emit_direct_lx_ui_stubs(
     size_t p_inp = db_jcc_rel32(c, 0x84);
     db_bytes(c, "\x83\xF8\x06", 3);
     size_t p_chk = db_jcc_rel32(c, 0x84);
+    db_bytes(c, "\x83\xF8\x07", 3);
+    size_t p_prg = db_jcc_rel32(c, 0x84);
+    db_bytes(c, "\x83\xF8\x08", 3);
+    size_t p_sld = db_jcc_rel32(c, 0x84);
     size_t p_next1 = db_jmp_rel32(c);
 
     /* LABEL */
@@ -2483,8 +2521,21 @@ static void emit_direct_lx_ui_stubs(
     db_bytes(c, "\x41\x8B\x4C\x24\x18", 5);
     db_bytes(c, "\x41\xB8", 2); db_u32(c, bg_rgb);
     db_call_to(c, txt_off);
+    size_t p_next4 = db_jmp_rel32(c);
 
-    db_patch_here(c, p_next1); db_patch_here(c, p_next2); db_patch_here(c, p_next3);
+    /* PROGRESS (7) / SLIDER (8): draw track + proportional fill using flags (0..100) */
+    db_patch_here(c, p_prg); db_patch_here(c, p_sld);
+    db_bytes(c, "\x41\x8B\x7C\x24\x08\x41\x8B\x74\x24\x0C\x83\xC6\x04\x41\x8B\x54\x24\x10\xB9\x0C\x00\x00\x00", 23);
+    db_bytes(c, "\x41\xB8", 2); db_u32(c, btn_rgb);
+    db_bytes(c, "\x41\xB9\x46\x00\x00\x00", 6);
+    db_call_to(c, box_off);
+    db_bytes(c, "\x41\x8B\x44\x24\x10\x41\x0F\xAF\x44\x24\x1C\x31\xD2\xB9\x64\x00\x00\x00\xF7\xF1\x89\xC2", 22);
+    db_bytes(c, "\x41\x8B\x7C\x24\x08\x41\x8B\x74\x24\x0C\x83\xC6\x04\xB9\x0C\x00\x00\x00", 18);
+    db_bytes(c, "\x41\xB8", 2); db_u32(c, acc_rgb);
+    db_bytes(c, "\x41\xB9\x46\x00\x00\x00", 6);
+    db_call_to(c, box_off);
+
+    db_patch_here(c, p_next1); db_patch_here(c, p_next2); db_patch_here(c, p_next3); db_patch_here(c, p_next4);
     db_bytes(c, "\x49\x83\xC4\x20", 4);
     db_bytes(c, "\x49\x81\xC5\x00\x01\x00\x00", 7);
     db_bytes(c, "\x41\xFF\xC6", 3);
@@ -2801,6 +2852,20 @@ bool direct_emit_elf64_x64(const IrModule *mod, uint32_t opt_level, DirectBin *o
     db_bytes(&code, "\x49\x89\xCA\xB8\x09\x00\x00\x00\x0F\x05\xC3", 11);
     size_t stub_munmap = code.len;
     db_u8(&code, 0xB8); db_u32(&code, 11u); db_u8(&code, 0x0F); db_u8(&code, 0x05); db_u8(&code, 0xC3);
+    size_t stub_socket = code.len;
+    db_u8(&code, 0xB8); db_u32(&code, 41u); db_u8(&code, 0x0F); db_u8(&code, 0x05); db_u8(&code, 0xC3);
+    size_t stub_connect = code.len;
+    db_u8(&code, 0xB8); db_u32(&code, 42u); db_u8(&code, 0x0F); db_u8(&code, 0x05); db_u8(&code, 0xC3);
+    size_t stub_accept = code.len;
+    db_u8(&code, 0xB8); db_u32(&code, 43u); db_u8(&code, 0x0F); db_u8(&code, 0x05); db_u8(&code, 0xC3);
+    size_t stub_bind = code.len;
+    db_u8(&code, 0xB8); db_u32(&code, 49u); db_u8(&code, 0x0F); db_u8(&code, 0x05); db_u8(&code, 0xC3);
+    size_t stub_listen = code.len;
+    db_u8(&code, 0xB8); db_u32(&code, 50u); db_u8(&code, 0x0F); db_u8(&code, 0x05); db_u8(&code, 0xC3);
+    size_t stub_clock = code.len;
+    db_u8(&code, 0xB8); db_u32(&code, 228u); db_u8(&code, 0x0F); db_u8(&code, 0x05); db_u8(&code, 0xC3);
+    size_t stub_sleep = code.len;
+    db_u8(&code, 0xB8); db_u32(&code, 35u); db_u8(&code, 0x0F); db_u8(&code, 0x05); db_u8(&code, 0xC3);
     size_t stub_exit = code.len;
     db_u8(&code, 0xB8); db_u32(&code, 60u); db_u8(&code, 0x0F); db_u8(&code, 0x05); db_u8(&code, 0x0F); db_u8(&code, 0x0B);
 
@@ -2908,6 +2973,13 @@ bool direct_emit_elf64_x64(const IrModule *mod, uint32_t opt_level, DirectBin *o
             else if (str_eq_cstr(sn, "cz_linux_close"))  target_va = (int64_t)(text_va + stub_close);
             else if (str_eq_cstr(sn, "cz_linux_mmap"))   target_va = (int64_t)(text_va + stub_mmap);
             else if (str_eq_cstr(sn, "cz_linux_munmap")) target_va = (int64_t)(text_va + stub_munmap);
+            else if (str_eq_cstr(sn, "cz_linux_socket")) target_va = (int64_t)(text_va + stub_socket);
+            else if (str_eq_cstr(sn, "cz_linux_connect")) target_va = (int64_t)(text_va + stub_connect);
+            else if (str_eq_cstr(sn, "cz_linux_bind"))   target_va = (int64_t)(text_va + stub_bind);
+            else if (str_eq_cstr(sn, "cz_linux_listen")) target_va = (int64_t)(text_va + stub_listen);
+            else if (str_eq_cstr(sn, "cz_linux_accept")) target_va = (int64_t)(text_va + stub_accept);
+            else if (str_eq_cstr(sn, "cz_linux_clock_gettime")) target_va = (int64_t)(text_va + stub_clock);
+            else if (str_eq_cstr(sn, "cz_linux_nanosleep")) target_va = (int64_t)(text_va + stub_sleep);
             else if (str_eq_cstr(sn, "cz_linux_exit"))   target_va = (int64_t)(text_va + stub_exit);
             else {
                 SourceSpan sp = { str_view("", 0), 1, 1, 0, 1 };
@@ -3481,6 +3553,8 @@ static void a64_emit_lx_ui_stubs(
     a64_i(c, 0x7100113Fu); size_t pbtn = a64_bcond_ph(c, 0u);
     a64_i(c, 0x7100153Fu); size_t pinp = a64_bcond_ph(c, 0u);
     a64_i(c, 0x7100193Fu); size_t pchk = a64_bcond_ph(c, 0u);
+    a64_i(c, 0x71001D3Fu); size_t pprg = a64_bcond_ph(c, 0u);
+    a64_i(c, 0x7100213Fu); size_t psld = a64_bcond_ph(c, 0u);
     size_t pn1 = a64_b_ph(c);
 
     /* LABEL */
@@ -3532,8 +3606,21 @@ static void a64_emit_lx_ui_stubs(
     a64_i(c, 0xB9400E61u); a64_add_imm(c, 1, 1, 16);
     a64_mov_reg(c, 2, 20); a64_i(c, 0xB9401A63u); a64_mov_imm64(c, 4, bg_rgb);
     a64_bl_to(c, txt_off);
+    size_t pn4 = a64_b_ph(c);
 
-    a64_patch_b(c, pn1, c->len); a64_patch_b(c, pn2, c->len); a64_patch_b(c, pn3, c->len);
+    /* PROGRESS (7) / SLIDER (8) */
+    a64_patch_cb(c, pprg, c->len); a64_patch_cb(c, psld, c->len);
+    a64_i(c, 0xB9400A60u); a64_i(c, 0xB9400E61u); a64_add_imm(c, 1, 1, 4);
+    a64_i(c, 0xB9401262u); a64_movz(c, 3, 12, 0);
+    a64_mov_imm64(c, 4, btn_rgb); a64_movz(c, 5, 70, 0);
+    a64_bl_to(c, box_off);
+    a64_i(c, 0xB9401269u); a64_i(c, 0xB9401E6Au); a64_i(c, 0x9B0A7D29u);
+    a64_movz(c, 11, 100, 0); a64_i(c, 0x9ACB0922u); /* udiv x2, x9, x11 */
+    a64_i(c, 0xB9400A60u); a64_i(c, 0xB9400E61u); a64_add_imm(c, 1, 1, 4);
+    a64_movz(c, 3, 12, 0); a64_mov_imm64(c, 4, acc_rgb); a64_movz(c, 5, 70, 0);
+    a64_bl_to(c, box_off);
+
+    a64_patch_b(c, pn1, c->len); a64_patch_b(c, pn2, c->len); a64_patch_b(c, pn3, c->len); a64_patch_b(c, pn4, c->len);
     a64_add_imm(c, 19, 19, 32); a64_add_imm(c, 20, 20, 256); a64_add_imm(c, 21, 21, 1);
     a64_b_to(c, pl);
     a64_patch_cb(c, pd, c->len);
@@ -3934,6 +4021,13 @@ bool direct_emit_elf64_arm64(const IrModule *mod, uint32_t opt_level, DirectBin 
     size_t s_close = code.len; a64_movz(&code, 8, 57, 0);  a64_i(&code, 0xD4000001u); a64_i(&code, 0xD65F03C0u);
     size_t s_mmap = code.len;  a64_movz(&code, 8, 222, 0); a64_i(&code, 0xD4000001u); a64_i(&code, 0xD65F03C0u);
     size_t s_munm = code.len;  a64_movz(&code, 8, 215, 0); a64_i(&code, 0xD4000001u); a64_i(&code, 0xD65F03C0u);
+    size_t s_sock = code.len;  a64_movz(&code, 8, 198, 0); a64_i(&code, 0xD4000001u); a64_i(&code, 0xD65F03C0u);
+    size_t s_bind = code.len;  a64_movz(&code, 8, 200, 0); a64_i(&code, 0xD4000001u); a64_i(&code, 0xD65F03C0u);
+    size_t s_lstn = code.len;  a64_movz(&code, 8, 201, 0); a64_i(&code, 0xD4000001u); a64_i(&code, 0xD65F03C0u);
+    size_t s_acpt = code.len;  a64_movz(&code, 8, 202, 0); a64_i(&code, 0xD4000001u); a64_i(&code, 0xD65F03C0u);
+    size_t s_conn = code.len;  a64_movz(&code, 8, 203, 0); a64_i(&code, 0xD4000001u); a64_i(&code, 0xD65F03C0u);
+    size_t s_clk  = code.len;  a64_movz(&code, 8, 113, 0); a64_i(&code, 0xD4000001u); a64_i(&code, 0xD65F03C0u);
+    size_t s_slp  = code.len;  a64_movz(&code, 8, 101, 0); a64_i(&code, 0xD4000001u); a64_i(&code, 0xD65F03C0u);
     size_t s_exit = code.len;  a64_movz(&code, 8, 93, 0);  a64_i(&code, 0xD4000001u); a64_i(&code, 0xD4200000u);
 
     a64_emit_fmt_stubs(&code, &fl, &fmt_offs);
@@ -4355,6 +4449,13 @@ bool direct_emit_elf64_arm64(const IrModule *mod, uint32_t opt_level, DirectBin 
             else if (str_eq_cstr(sn, "cz_linux_close")) t_off = s_close;
             else if (str_eq_cstr(sn, "cz_linux_mmap")) t_off = s_mmap;
             else if (str_eq_cstr(sn, "cz_linux_munmap")) t_off = s_munm;
+            else if (str_eq_cstr(sn, "cz_linux_socket")) t_off = s_sock;
+            else if (str_eq_cstr(sn, "cz_linux_bind"))   t_off = s_bind;
+            else if (str_eq_cstr(sn, "cz_linux_listen")) t_off = s_lstn;
+            else if (str_eq_cstr(sn, "cz_linux_accept")) t_off = s_acpt;
+            else if (str_eq_cstr(sn, "cz_linux_connect")) t_off = s_conn;
+            else if (str_eq_cstr(sn, "cz_linux_clock_gettime")) t_off = s_clk;
+            else if (str_eq_cstr(sn, "cz_linux_nanosleep")) t_off = s_slp;
             else if (str_eq_cstr(sn, "cz_linux_exit")) t_off = s_exit;
             else {
                 SourceSpan sp = { str_view("", 0), 1, 1, 0, 1 };

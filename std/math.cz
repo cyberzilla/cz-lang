@@ -1,0 +1,85 @@
+// std/math.cz — Matematika murni zero-dependency (integer + IEEE-754 f64)
+
+const MATH_PI: f64 = 3.14159265358979323846
+const MATH_E: f64 = 2.71828182845904523536
+
+fn abs_i64(x: i64) -> i64 {
+    if x < 0 { return -x }
+    return x
+}
+
+fn min_i64(a: i64, b: i64) -> i64 {
+    if a < b { return a }
+    return b
+}
+
+fn max_i64(a: i64, b: i64) -> i64 {
+    if a > b { return a }
+    return b
+}
+
+fn clamp_i64(x: i64, lo: i64, hi: i64) -> i64 {
+    if x < lo { return lo }
+    if x > hi { return hi }
+    return x
+}
+
+fn abs_f64(x: f64) -> f64 {
+    if x < 0.0 { return -x }
+    return x
+}
+
+fn min_f64(a: f64, b: f64) -> f64 {
+    if a < b { return a }
+    return b
+}
+
+fn max_f64(a: f64, b: f64) -> f64 {
+    if a > b { return a }
+    return b
+}
+
+fn clamp_f64(x: f64, lo: f64, hi: f64) -> f64 {
+    if x < lo { return lo }
+    if x > hi { return hi }
+    return x
+}
+
+fn sqrt_f64(x: f64) -> f64 {
+    if x <= 0.0 { return 0.0 }
+    var g = x
+    if g < 1.0 { g = 1.0 }
+    var i: i32 = 0
+    while i < 24 {
+        g = 0.5 * (g + (x / g))
+        i += 1
+    }
+    return g
+}
+
+fn pow_i64(base: i64, exp: i32) -> i64 {
+    var res: i64 = 1
+    var b = base
+    var e = exp
+    while e > 0 {
+        if (e & 1) != 0 { res = res * b }
+        b = b * b
+        e = e >> 1
+    }
+    return res
+}
+
+fn gcd_i64(a: i64, b: i64) -> i64 {
+    var x = abs_i64(a)
+    var y = abs_i64(b)
+    while y != 0 {
+        let t = x % y
+        x = y
+        y = t
+    }
+    return x
+}
+
+fn lerp_f64(a: f64, b: f64, t: f64) -> f64 {
+    return a + (b - a) * t
+}

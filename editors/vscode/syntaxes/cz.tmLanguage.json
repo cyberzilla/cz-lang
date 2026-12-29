@@ -1,0 +1,14 @@
+{
+  "name": "Cz-lang",
+  "scopeName": "source.cz",
+  "patterns": [
+    { "name": "comment.line.double-slash.cz", "match": "//.*$" },
+    { "name": "string.quoted.double.cz", "begin": "\"", "end": "\"", "patterns": [{ "name": "constant.character.escape.cz", "match": "\\\\." }] },
+    { "name": "constant.other.color.czi", "match": "#[0-9a-fA-F]{6,8}\\b" },
+    { "name": "constant.numeric.cz", "match": "\\b(0x[0-9a-fA-F_]+|[0-9][0-9_]*(\\.[0-9_]+)?)\\b" },
+    { "name": "keyword.control.cz", "match": "\\b(fn|let|var|const|struct|packed|enum|trait|impl|for|in|if|else|match|while|return|break|continue|defer|use|extern|state|on|async|await|as|sizeof|asm|window|component)\\b" },
+    { "name": "support.type.cz", "match": "\\b(i8|i16|i32|i64|isize|u8|u16|u32|u64|usize|f32|f64|bool|str|ptr|void)\\b" },
+    { "name": "support.class.czi", "match": "\\b(column|row|label|button|input|checkbox|progress|slider)\\b" },
+    { "name": "constant.language.cz", "match": "\\b(true|false|null)\\b" }
+  ]
+}

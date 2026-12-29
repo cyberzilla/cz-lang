@@ -552,7 +552,9 @@ static Expr *parse_struct_lit(Parser *p, StrView type_name, SourceSpan sp) {
 
     skip_terms(p);
     while (!check(p, TOK_RBRACE) && !at_eof(p)) {
+        size_t before = p->pos;
         const Token *fname = expect(p, TOK_IDENT, 10, "diharapkan nama field pada struct literal");
+        if (p->panic) break;
         expect(p, TOK_COLON, 11, "diharapkan ':' setelah nama field");
         bool prev_allow = p->allow_struct_lit;
         p->allow_struct_lit = true;
@@ -578,6 +580,7 @@ static Expr *parse_struct_lit(Parser *p, StrView type_name, SourceSpan sp) {
             continue;
         }
         skip_terms(p);
+        if (p->pos == before) advance(p);
         break;
     }
     expect(p, TOK_RBRACE, 11, "diharapkan '}' penutup struct literal");
@@ -1236,9 +1239,11 @@ static Stmt *parse_stmt(Parser *p) {
             size_t count = 0, cap = 0;
             skip_terms(p);
             while (!check(p, TOK_RBRACE) && !at_eof(p)) {
+                size_t before = p->pos;
                 SourceSpan asp = cur(p)->span;
                 Pattern pat = parse_pattern(p);
                 expect(p, TOK_FAT_ARROW, 10, "diharapkan '=>' pada lengan match");
+                if (p->panic) break;
                 Stmt *arm_body = NULL;
                 Expr *arm_expr = NULL;
                 if (check(p, TOK_LBRACE)) {
@@ -1265,6 +1270,7 @@ static Stmt *parse_stmt(Parser *p) {
                 tmp[count].expr = arm_expr;
                 tmp[count].span = asp;
                 count++;
+                if (p->pos == before) advance(p);
                 skip_terms(p);
             }
             expect(p, TOK_RBRACE, 11, "diharapkan '}' penutup blok match");
@@ -1376,6 +1382,7 @@ static Stmt *parse_block(Parser *p) {
 
     skip_terms(p);
     while (!check(p, TOK_RBRACE) && !at_eof(p)) {
+        size_t before = p->pos;
         Stmt *st = parse_stmt(p);
         if (st) {
             if (count == cap) {
@@ -1388,6 +1395,7 @@ static Stmt *parse_block(Parser *p) {
             tmp[count++] = st;
         }
         if (p->panic) sync_stmt(p);
+        if (p->pos == before && !at_eof(p)) advance(p);
         skip_terms(p);
     }
 
@@ -1470,6 +1478,7 @@ static Decl *parse_struct_decl(Parser *p, bool is_packed, SourceSpan sp) {
     while (!check(p, TOK_RBRACE) && !at_eof(p)) {
         const Token *fname = expect(p, TOK_IDENT, 10, "diharapkan nama field struct");
         expect(p, TOK_COLON, 11, "diharapkan ':' setelah nama field");
+        if (p->panic) break;
         TypeRef *ftype = parse_type(p);
 
         StructFieldDecl fd;
@@ -1526,6 +1535,7 @@ static Decl *parse_enum_decl(Parser *p, SourceSpan sp) {
     skip_terms(p);
     while (!check(p, TOK_RBRACE) && !at_eof(p)) {
         const Token *vname = expect(p, TOK_IDENT, 10, "diharapkan nama varian enum");
+        if (p->panic) break;
         EnumVariantDecl vd;
         memset(&vd, 0, sizeof(vd));
         vd.name = vname->lexeme;
@@ -1687,7 +1697,9 @@ static Decl *parse_top_decl(Parser *p) {
             size_t mc = 0, mcap = 0;
             skip_terms(p);
             while (!check(p, TOK_RBRACE) && !at_eof(p)) {
+                size_t before = p->pos;
                 expect(p, TOK_KW_FN, 10, "diharapkan deklarasi 'fn' di dalam trait");
+                if (p->panic) break;
                 const Token *mn = expect(p, TOK_IDENT, 10, "diharapkan nama metode trait");
                 Param *dp = NULL; size_t dpc = 0;
                 parse_params(p, &dp, &dpc);
@@ -1698,6 +1710,7 @@ static Decl *parse_top_decl(Parser *p) {
                     if (g) { mnames = g; mcap = nc; }
                 }
                 if (mc < mcap) mnames[mc++] = mn->lexeme;
+                if (p->pos == before && !at_eof(p)) advance(p);
                 skip_terms(p);
             }
             expect(p, TOK_RBRACE, 11, "diharapkan '}' penutup trait");
@@ -1727,6 +1740,7 @@ static Decl *parse_top_decl(Parser *p) {
             size_t mc = 0, mcap = 0;
             skip_terms(p);
             while (!check(p, TOK_RBRACE) && !at_eof(p)) {
+                size_t before = p->pos;
                 Decl *md = parse_top_decl(p);
                 if (md) {
                     if (mc == mcap) {
@@ -1736,6 +1750,8 @@ static Decl *parse_top_decl(Parser *p) {
                     }
                     if (mc < mcap) methods[mc++] = md;
                 }
+                if (p->panic) break;
+                if (p->pos == before && !at_eof(p)) advance(p);
                 skip_terms(p);
             }
             expect(p, TOK_RBRACE, 11, "diharapkan '}' penutup impl");

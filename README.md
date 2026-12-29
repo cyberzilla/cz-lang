@@ -1,4 +1,4 @@
-# Cz-lang v2.6.0
+# Cz-lang v2.7.0
 
 **Cz-lang** adalah bahasa pemrograman sistem native *zero-CRT* dengan disiplin dua ekstensi file:
 - `*.cz` — logika, modul, struct/packed struct, enum/match, akses hardware/FFI, event handler, serta fondasi `trait`/`impl`/`async`/`await`/generic `<T>`.
@@ -58,8 +58,9 @@ cd my_app
 .\build\cz.exe pkg lock
 .\build\cz.exe pkg verify
 
-# Paket rilis portabel (dist/cz-lang-v2.6.0-win-x64.zip + SHA256SUMS.txt + smoke test)
+# Paket rilis portabel (Windows zip + Linux tar.gz + SHA256SUMS.txt + smoke test)
 .\scripts\package_release.ps1
+.\scripts\package_linux.ps1
 
 # Golden test suite
 .\build\cz.exe test tests/golden

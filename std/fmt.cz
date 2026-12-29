@@ -1,0 +1,71 @@
+// std/fmt.cz — Utilitas string/formatting & parsing angka zero-allocation
+
+fn fmt_byte_at(s: str, idx: usize) -> u8 {
+    return *(((s.ptr as usize) + idx) as *u8)
+}
+
+fn str_eq(a: str, b: str) -> bool {
+    if a.len != b.len { return false }
+    var i: usize = 0
+    while i < a.len {
+        if fmt_byte_at(a, i) != fmt_byte_at(b, i) { return false }
+        i += 1
+    }
+    return true
+}
+
+fn str_starts_with(s: str, prefix: str) -> bool {
+    if prefix.len > s.len { return false }
+    var i: usize = 0
+    while i < prefix.len {
+        if fmt_byte_at(s, i) != fmt_byte_at(prefix, i) { return false }
+        i += 1
+    }
+    return true
+}
+
+fn str_find_byte(s: str, ch: u8) -> isize {
+    var i: usize = 0
+    while i < s.len {
+        if fmt_byte_at(s, i) == ch { return i as isize }
+        i += 1
+    }
+    return -1
+}
+
+fn parse_i64(s: str) -> i64 {
+    if s.len == 0 { return 0 }
+    var i: usize = 0
+    var neg = false
+    if fmt_byte_at(s, 0) == 45 {
+        neg = true
+        i = 1
+    }
+    var acc: i64 = 0
+    while i < s.len {
+        let c = fmt_byte_at(s, i)
+        if c < 48 || c > 57 { break }
+        acc = (acc * 10) + ((c - 48) as i64)
+        i += 1
+    }
+    if neg { return -acc }
+    return acc
+}
+
+fn hex_nibble(n: u8) -> u8 {
+    let v = n & 0x0F
+    if v < 10 { return (48 + v) as u8 }
+    return (55 + v) as u8
+}
+
+fn fmt_u32_hex(val: u32, out: *u8) -> usize {
+    var i: i32 = 0
+    while i < 8 {
+        let shift = ((7 - i) * 4) as u32
+        let nib = ((val >> shift) & 0x0F) as u8
+        let p = ((out as usize) + (i as usize)) as *u8
+        *p = hex_nibble(nib)
+        i += 1
+    }
+    return 8
+}
