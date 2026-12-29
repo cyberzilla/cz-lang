@@ -21,6 +21,11 @@
 #define DZ_BUTTON   4
 #define DZ_INPUT    5
 #define DZ_CHECKBOX 6
+#define DZ_PROGRESS 7
+#define DZ_SLIDER   8
+#define DZ_TEXTAREA 9
+#define DZ_TAB      10
+#define DZ_LIST     11
 
 #define DZ_TEXT_CAP  256
 #define DZ_MAX_NODES 256
@@ -161,6 +166,11 @@ static const char *dz_kind_name(int32_t kind) {
         case DZ_BUTTON:   return "button";
         case DZ_INPUT:    return "input";
         case DZ_CHECKBOX: return "checkbox";
+        case DZ_PROGRESS: return "progress";
+        case DZ_SLIDER:   return "slider";
+        case DZ_TEXTAREA: return "textarea";
+        case DZ_TAB:      return "tab";
+        case DZ_LIST:     return "list";
         default:          return "label";
     }
 }
@@ -176,6 +186,11 @@ static void dz_flatten(DzDoc *doc, const CziNode *n, int32_t parent_idx) {
     else if (str_eq_cstr(n->kind, "button"))   dn->kind = DZ_BUTTON;
     else if (str_eq_cstr(n->kind, "input"))    dn->kind = DZ_INPUT;
     else if (str_eq_cstr(n->kind, "checkbox")) dn->kind = DZ_CHECKBOX;
+    else if (str_eq_cstr(n->kind, "progress")) dn->kind = DZ_PROGRESS;
+    else if (str_eq_cstr(n->kind, "slider"))   dn->kind = DZ_SLIDER;
+    else if (str_eq_cstr(n->kind, "textarea")) dn->kind = DZ_TEXTAREA;
+    else if (str_eq_cstr(n->kind, "tab"))      dn->kind = DZ_TAB;
+    else if (str_eq_cstr(n->kind, "list"))     dn->kind = DZ_LIST;
     else                                       dn->kind = DZ_LABEL;
     dn->parent_idx = parent_idx;
     dn->color_rgb = 0xFFFFFFFFu;
@@ -189,6 +204,7 @@ static void dz_flatten(DzDoc *doc, const CziNode *n, int32_t parent_idx) {
     if ((p = czi_find_prop(n->props, n->prop_count, "padding")) && p->kind == CZI_VAL_INT) dn->padding = (int32_t)p->int_val;
     if ((p = czi_find_prop(n->props, n->prop_count, "gap")) && p->kind == CZI_VAL_INT)     dn->gap = (int32_t)p->int_val;
     if ((p = czi_find_prop(n->props, n->prop_count, "size")) && p->kind == CZI_VAL_INT)    dn->font_size = (int32_t)p->int_val;
+    if ((p = czi_find_prop(n->props, n->prop_count, "value")) && p->kind == CZI_VAL_INT)   dn->font_size = (int32_t)p->int_val;
     if ((p = czi_find_prop(n->props, n->prop_count, "weight")) && str_eq_cstr(p->str_val, "bold")) dn->font_bold = 1;
     if ((p = czi_find_prop(n->props, n->prop_count, "color")) && p->kind == CZI_VAL_COLOR) dn->color_rgb = p->color_rgba;
 
@@ -288,7 +304,7 @@ static void dz_emit_node(const DzDoc *doc, int32_t idx, int depth, StrBuf *sb) {
         strbuf_push_fmt(sb, "id: %s", n->id);
         first = false;
     }
-    if (n->kind != DZ_COL && n->kind != DZ_ROW) {
+    if (n->kind != DZ_COL && n->kind != DZ_ROW && n->kind != DZ_PROGRESS && n->kind != DZ_SLIDER) {
         if (!first) strbuf_push_cstr(sb, ", ");
         strbuf_push_cstr(sb, "text: ");
         dz_push_escaped(sb, n->text);
@@ -306,7 +322,8 @@ static void dz_emit_node(const DzDoc *doc, int32_t idx, int depth, StrBuf *sb) {
     }
     if (n->font_size > 0) {
         if (!first) strbuf_push_cstr(sb, ", ");
-        strbuf_push_fmt(sb, "size: %d", n->font_size);
+        if (n->kind == DZ_PROGRESS || n->kind == DZ_SLIDER) strbuf_push_fmt(sb, "value: %d", n->font_size);
+        else strbuf_push_fmt(sb, "size: %d", n->font_size);
         first = false;
     }
     if (n->font_bold) {
@@ -498,6 +515,11 @@ static int32_t dz_measure_h(const DzDoc *d, int32_t idx) {
     if (n->kind == DZ_LABEL)    return (n->font_size > 0 ? n->font_size : 14) + 12;
     if (n->kind == DZ_BUTTON || n->kind == DZ_INPUT) return 38;
     if (n->kind == DZ_CHECKBOX) return 30;
+    if (n->kind == DZ_PROGRESS) return 22;
+    if (n->kind == DZ_SLIDER)   return 28;
+    if (n->kind == DZ_TEXTAREA) return 68;
+    if (n->kind == DZ_TAB)      return 28;
+    if (n->kind == DZ_LIST)     return 64;
     if (n->kind == DZ_ROW) {
         int32_t mh = 0;
         for (int32_t i = 0; i < d->node_count; i++) if (d->nodes[i].parent_idx == idx) {
@@ -717,6 +739,48 @@ static void dz_paint(DzCtx *ctx, HWND hwnd) {
         } else if (n->kind == DZ_LABEL) {
             SetTextColor(hdc, dark ? RGB(248, 250, 252) : RGB(15, 23, 42));
             dz_draw_text_w(hdc, n->text, r, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        } else if (n->kind == DZ_PROGRESS || n->kind == DZ_SLIDER) {
+            int32_t pct = (n->font_size >= 0 && n->font_size <= 100) ? n->font_size : 50;
+            HBRUSH trb = CreateSolidBrush(dark ? RGB(30, 41, 59) : RGB(226, 232, 240));
+            HBRUSH ab = CreateSolidBrush(RGB(59, 130, 246));
+            RECT tr = (n->kind == DZ_PROGRESS)
+                ? (RECT){ r.left, r.top + 3, r.right, r.bottom - 3 }
+                : (RECT){ r.left + 6, (r.top + r.bottom) / 2 - 3, r.right - 6, (r.top + r.bottom) / 2 + 3 };
+            FillRect(hdc, &tr, trb);
+            int32_t fw = ((tr.right - tr.left) * pct) / 100;
+            RECT fr = { tr.left, tr.top, tr.left + fw, tr.bottom };
+            FillRect(hdc, &fr, ab);
+            if (n->kind == DZ_SLIDER) {
+                int32_t cy = (r.top + r.bottom) / 2;
+                Ellipse(hdc, tr.left + fw - 7, cy - 7, tr.left + fw + 7, cy + 7);
+            }
+            DeleteObject(trb); DeleteObject(ab);
+        } else if (n->kind == DZ_TEXTAREA || n->kind == DZ_LIST) {
+            HBRUSH bb = CreateSolidBrush(dark ? RGB(15, 23, 42) : RGB(255, 255, 255));
+            HPEN bp = CreatePen(PS_SOLID, 1, RGB(100, 116, 139));
+            HBRUSH ob = (HBRUSH)SelectObject(hdc, bb); HPEN op = (HPEN)SelectObject(hdc, bp);
+            RoundRect(hdc, r.left, r.top, r.right, r.bottom, 4, 4);
+            SelectObject(hdc, ob); SelectObject(hdc, op); DeleteObject(bb); DeleteObject(bp);
+            if (n->kind == DZ_LIST) {
+                HPEN dp = CreatePen(PS_SOLID, 1, dark ? RGB(30, 41, 59) : RGB(226, 232, 240));
+                HPEN odp = (HPEN)SelectObject(hdc, dp);
+                for (int32_t ly = r.top + 22; ly < r.bottom - 4; ly += 22) {
+                    MoveToEx(hdc, r.left + 2, ly, NULL); LineTo(hdc, r.right - 2, ly);
+                }
+                SelectObject(hdc, odp); DeleteObject(dp);
+            }
+            RECT tr = { r.left + 8, r.top + 5, r.right - 8, r.bottom - 4 };
+            SetTextColor(hdc, dark ? RGB(226, 232, 240) : RGB(15, 23, 42));
+            dz_draw_text_w(hdc, n->text, tr, DT_LEFT | DT_TOP | DT_WORDBREAK);
+        } else if (n->kind == DZ_TAB) {
+            HBRUSH tabb = CreateSolidBrush(dark ? RGB(30, 41, 59) : RGB(241, 245, 249));
+            HBRUSH ab = CreateSolidBrush(RGB(59, 130, 246));
+            FillRect(hdc, &r, tabb);
+            RECT ul = { r.left, r.bottom - 2, r.right, r.bottom }; FillRect(hdc, &ul, ab);
+            RECT tr = { r.left + 8, r.top, r.right - 8, r.bottom - 2 };
+            SetTextColor(hdc, dark ? RGB(248, 250, 252) : RGB(15, 23, 42));
+            dz_draw_text_w(hdc, n->text, tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+            DeleteObject(tabb); DeleteObject(ab);
         } else {
             HPEN dp = CreatePen(PS_DOT, 1, RGB(71, 85, 105));
             HBRUSH nb = (HBRUSH)GetStockObject(NULL_BRUSH);
@@ -967,6 +1031,11 @@ int driver_design(const BuildOptions *opts, const char *input_path) {
 #define LX_BUTTON   4
 #define LX_INPUT    5
 #define LX_CHECKBOX 6
+#define LX_PROGRESS 7
+#define LX_SLIDER   8
+#define LX_TEXTAREA 9
+#define LX_TAB      10
+#define LX_LIST     11
 
 #define LX_TEXT_CAP  256
 #define LX_MAX_NODES 256
@@ -1037,6 +1106,8 @@ static const char *lx_kind_name(int32_t k) {
     switch (k) {
         case LX_COL: return "column"; case LX_ROW: return "row"; case LX_LABEL: return "label";
         case LX_BUTTON: return "button"; case LX_INPUT: return "input"; case LX_CHECKBOX: return "checkbox";
+        case LX_PROGRESS: return "progress"; case LX_SLIDER: return "slider";
+        case LX_TEXTAREA: return "textarea"; case LX_TAB: return "tab"; case LX_LIST: return "list";
         default: return "label";
     }
 }
@@ -1069,6 +1140,11 @@ static void lx_import_node(LxDoc *doc, const CziNode *cn, int32_t parent) {
     else if (str_eq_cstr(cn->kind, "button"))   ln->kind = LX_BUTTON;
     else if (str_eq_cstr(cn->kind, "input"))    ln->kind = LX_INPUT;
     else if (str_eq_cstr(cn->kind, "checkbox")) ln->kind = LX_CHECKBOX;
+    else if (str_eq_cstr(cn->kind, "progress")) ln->kind = LX_PROGRESS;
+    else if (str_eq_cstr(cn->kind, "slider"))   ln->kind = LX_SLIDER;
+    else if (str_eq_cstr(cn->kind, "textarea")) ln->kind = LX_TEXTAREA;
+    else if (str_eq_cstr(cn->kind, "tab"))      ln->kind = LX_TAB;
+    else if (str_eq_cstr(cn->kind, "list"))     ln->kind = LX_LIST;
     else                                        ln->kind = LX_LABEL;
     ln->parent_idx = parent;
     ln->color_rgb = 0xFFFFFFFFu;
@@ -1077,6 +1153,7 @@ static void lx_import_node(LxDoc *doc, const CziNode *cn, int32_t parent) {
     if ((p = czi_find_prop(cn->props, cn->prop_count, "padding")) && p->kind == CZI_VAL_INT) ln->padding = (int32_t)p->int_val;
     if ((p = czi_find_prop(cn->props, cn->prop_count, "gap")) && p->kind == CZI_VAL_INT) ln->gap = (int32_t)p->int_val;
     if ((p = czi_find_prop(cn->props, cn->prop_count, "size")) && p->kind == CZI_VAL_INT) ln->font_size = (int32_t)p->int_val;
+    if ((p = czi_find_prop(cn->props, cn->prop_count, "value")) && p->kind == CZI_VAL_INT) ln->font_size = (int32_t)p->int_val;
     if ((p = czi_find_prop(cn->props, cn->prop_count, "weight")) && str_eq_cstr(p->str_val, "bold")) ln->font_bold = 1;
     if ((p = czi_find_prop(cn->props, cn->prop_count, "color")) && p->kind == CZI_VAL_COLOR) ln->color_rgb = p->color_rgba;
     if ((p = czi_find_prop(cn->props, cn->prop_count, "text")) && p->kind == CZI_VAL_STRING) lx_copy_sv(ln->text, sizeof(ln->text), p->str_val);
@@ -1130,13 +1207,18 @@ static void lx_emit_node(const LxDoc *doc, int32_t idx, int depth, StrBuf *sb) {
     strbuf_push_fmt(sb, "%s(", lx_kind_name(n->kind));
     bool first = true;
     if (n->id[0]) { strbuf_push_fmt(sb, "id: %s", n->id); first = false; }
-    if (n->text[0] || n->kind >= LX_LABEL) {
+    if (n->text[0] || (n->kind >= LX_LABEL && n->kind != LX_PROGRESS && n->kind != LX_SLIDER)) {
         if (!first) strbuf_push_cstr(sb, ", ");
         strbuf_push_cstr(sb, "text: "); lx_emit_escaped(sb, n->text); first = false;
     }
     if (n->padding > 0)   { if (!first) strbuf_push_cstr(sb, ", "); strbuf_push_fmt(sb, "padding: %d", n->padding); first = false; }
     if (n->gap > 0)       { if (!first) strbuf_push_cstr(sb, ", "); strbuf_push_fmt(sb, "gap: %d", n->gap); first = false; }
-    if (n->font_size > 0) { if (!first) strbuf_push_cstr(sb, ", "); strbuf_push_fmt(sb, "size: %d", n->font_size); first = false; }
+    if (n->font_size > 0) {
+        if (!first) strbuf_push_cstr(sb, ", ");
+        if (n->kind == LX_PROGRESS || n->kind == LX_SLIDER) strbuf_push_fmt(sb, "value: %d", n->font_size);
+        else strbuf_push_fmt(sb, "size: %d", n->font_size);
+        first = false;
+    }
     if (n->font_bold)     { if (!first) strbuf_push_cstr(sb, ", "); strbuf_push_cstr(sb, "weight: bold"); first = false; }
     if (n->color_rgb != 0xFFFFFFFFu) { if (!first) strbuf_push_cstr(sb, ", "); strbuf_push_fmt(sb, "color: #%06x", n->color_rgb & 0xFFFFFFu); }
     strbuf_push_char(sb, ')');
@@ -1244,6 +1326,11 @@ static int32_t lx_measure_h(const LxDoc *d, int32_t idx) {
     if (n->kind == LX_LABEL) return (n->font_size > 0 ? n->font_size : 14) + 12;
     if (n->kind == LX_BUTTON || n->kind == LX_INPUT) return 38;
     if (n->kind == LX_CHECKBOX) return 30;
+    if (n->kind == LX_PROGRESS) return 22;
+    if (n->kind == LX_SLIDER)   return 28;
+    if (n->kind == LX_TEXTAREA) return 68;
+    if (n->kind == LX_TAB)      return 28;
+    if (n->kind == LX_LIST)     return 64;
     if (n->kind == LX_ROW) {
         int32_t mh = 0;
         for (int32_t i = 0; i < d->node_count; i++) if (d->nodes[i].parent_idx == idx) { int32_t h = lx_measure_h(d, i); if (h > mh) mh = h; }
@@ -1458,6 +1545,33 @@ static void lx_paint(LxCtx *c) {
         } else if (n->kind == LX_LABEL) {
             uint32_t tc = (n->color_rgb != 0xFFFFFFFFu) ? (n->color_rgb & 0xFFFFFFu) : wfg;
             lx_draw_text(c, r.left, r.top + h / 2 + 4, n->text, tc, wbg);
+        } else if (n->kind == LX_PROGRESS || n->kind == LX_SLIDER) {
+            int32_t pct = (n->font_size >= 0 && n->font_size <= 100) ? n->font_size : 50;
+            uint32_t tbg = c->doc.dark_theme ? 0x1E293Bu : 0xE2E8F0u;
+            if (n->kind == LX_PROGRESS) {
+                lx_fill_rect(c, r.left, r.top + 3, w, h - 6, tbg);
+                lx_draw_rect(c, r.left, r.top + 3, w, h - 6, border);
+                int32_t fw = ((w - 4) * pct) / 100;
+                if (fw > 0) lx_fill_rect(c, r.left + 2, r.top + 5, fw, h - 10, accent);
+            } else {
+                int32_t cy = r.top + h / 2, tw = w > 12 ? (w - 12) : w;
+                int32_t kx = r.left + 6 + (tw * pct) / 100;
+                lx_fill_rect(c, r.left + 6, cy - 3, tw, 6, border);
+                lx_fill_rect(c, r.left + 6, cy - 3, kx - (r.left + 6), 6, accent);
+                lx_fill_rect(c, kx - 5, cy - 6, 10, 12, accent);
+            }
+        } else if (n->kind == LX_TEXTAREA || n->kind == LX_LIST) {
+            uint32_t fill = c->doc.dark_theme ? 0x0F172Au : 0xFFFFFFu;
+            lx_fill_rect(c, r.left, r.top, w, h, fill); lx_draw_rect(c, r.left, r.top, w, h, border);
+            if (n->kind == LX_LIST) {
+                for (int32_t ly = r.top + 22; ly < r.bottom - 4; ly += 22) lx_fill_rect(c, r.left + 2, ly, w - 4, 1, border);
+            }
+            lx_draw_text(c, r.left + 8, r.top + 16, n->text, wfg, fill);
+        } else if (n->kind == LX_TAB) {
+            uint32_t fill = c->doc.dark_theme ? 0x1E293Bu : 0xF1F5F9u;
+            lx_fill_rect(c, r.left, r.top, w, h, fill);
+            lx_fill_rect(c, r.left, r.bottom - 2, w, 2, accent);
+            lx_draw_text(c, r.left + 8, r.top + h / 2 + 4, n->text, wfg, fill);
         } else {
             lx_draw_rect(c, r.left, r.top, w, h, c->doc.dark_theme ? 0x1E293Bu : 0xCBD5E1u);
         }

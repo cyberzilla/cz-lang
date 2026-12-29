@@ -34,6 +34,9 @@
 #define PV_NODE_CHECKBOX 6
 #define PV_NODE_PROGRESS 7
 #define PV_NODE_SLIDER   8
+#define PV_NODE_TEXTAREA 9
+#define PV_NODE_TAB      10
+#define PV_NODE_LIST     11
 
 #define PV_TEXT_CAP      512
 #define PV_TIMER_ID      1
@@ -375,6 +378,9 @@ static void pv_flatten_czi_node(PvProgram *p, const CziNode *cn, int32_t parent_
     else if (str_eq_cstr(cn->kind, "checkbox")) n->kind = PV_NODE_CHECKBOX;
     else if (str_eq_cstr(cn->kind, "progress")) n->kind = PV_NODE_PROGRESS;
     else if (str_eq_cstr(cn->kind, "slider"))   n->kind = PV_NODE_SLIDER;
+    else if (str_eq_cstr(cn->kind, "textarea")) n->kind = PV_NODE_TEXTAREA;
+    else if (str_eq_cstr(cn->kind, "tab"))      n->kind = PV_NODE_TAB;
+    else if (str_eq_cstr(cn->kind, "list"))     n->kind = PV_NODE_LIST;
     else                                        n->kind = PV_NODE_COLUMN;
 
     if (cn->id.len > 0) pv_copy_cstr(n->id_name, sizeof(n->id_name), cn->id.data, cn->id.len);
@@ -1110,6 +1116,9 @@ static int32_t pv_measure_height(const PvProgram *p, int32_t idx) {
     if (n->kind == PV_NODE_CHECKBOX) return 30;
     if (n->kind == PV_NODE_PROGRESS) return 22;
     if (n->kind == PV_NODE_SLIDER)   return 28;
+    if (n->kind == PV_NODE_TEXTAREA) return 68;
+    if (n->kind == PV_NODE_TAB)      return 28;
+    if (n->kind == PV_NODE_LIST)     return 64;
     if (n->kind == PV_NODE_ROW) {
         int32_t max_h = 0;
         for (int32_t i = 0; i < p->node_count; i++) {
@@ -1379,6 +1388,45 @@ static void pv_paint(PvCtx *ctx, HWND hwnd) {
             FillRect(hdc, &ar, ab);
             Ellipse(hdc, kx - 7, cy - 7, kx + 7, cy + 7);
             DeleteObject(tb); DeleteObject(ab);
+        } else if (n->kind == PV_NODE_TEXTAREA || n->kind == PV_NODE_LIST) {
+            HBRUSH bgb = CreateSolidBrush(dark ? RGB(15, 23, 42) : RGB(255, 255, 255));
+            HPEN bp = CreatePen(PS_SOLID, 1, btn_border);
+            HBRUSH ob = (HBRUSH)SelectObject(hdc, bgb); HPEN op = (HPEN)SelectObject(hdc, bp);
+            RoundRect(hdc, r.left, r.top, r.right, r.bottom, 4, 4);
+            SelectObject(hdc, ob); SelectObject(hdc, op);
+            if (n->kind == PV_NODE_LIST) {
+                HPEN dp = CreatePen(PS_SOLID, 1, dark ? RGB(30, 41, 59) : RGB(226, 232, 240));
+                HPEN odp = (HPEN)SelectObject(hdc, dp);
+                for (int32_t ly = r.top + 22; ly < r.bottom - 4; ly += 22) {
+                    MoveToEx(hdc, r.left + 2, ly, NULL); LineTo(hdc, r.right - 2, ly);
+                }
+                SelectObject(hdc, odp); DeleteObject(dp);
+            }
+            RECT tr = { r.left + 8, r.top + 5, r.right - 8, r.bottom - 4 };
+            HFONT font = CreateFontW(-MulDiv(11, dpi_y, 72), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+                                     DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                                     CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
+            HFONT oldf = (HFONT)SelectObject(hdc, font);
+            SetTextColor(hdc, fg_col);
+            wchar_t wbuf[PV_TEXT_CAP]; int wl = pv_utf8_to_wide(n->text, wbuf, PV_TEXT_CAP);
+            DrawTextW(hdc, wbuf, wl, &tr, DT_LEFT | DT_TOP | DT_WORDBREAK);
+            SelectObject(hdc, oldf); DeleteObject(font);
+            DeleteObject(bgb); DeleteObject(bp);
+        } else if (n->kind == PV_NODE_TAB) {
+            HBRUSH tb = CreateSolidBrush(dark ? RGB(30, 41, 59) : RGB(241, 245, 249));
+            HBRUSH ab = CreateSolidBrush(btn_press);
+            FillRect(hdc, &r, tb);
+            RECT ul = { r.left, r.bottom - 2, r.right, r.bottom }; FillRect(hdc, &ul, ab);
+            RECT tr = { r.left + 8, r.top, r.right - 8, r.bottom - 2 };
+            HFONT font = CreateFontW(-MulDiv(11, dpi_y, 72), 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
+                                     DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                                     CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
+            HFONT oldf = (HFONT)SelectObject(hdc, font);
+            SetTextColor(hdc, fg_col);
+            wchar_t wbuf[PV_TEXT_CAP]; int wl = pv_utf8_to_wide(n->text, wbuf, PV_TEXT_CAP);
+            DrawTextW(hdc, wbuf, wl, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+            SelectObject(hdc, oldf); DeleteObject(font);
+            DeleteObject(tb); DeleteObject(ab);
         }
     }
     EndPaint(hwnd, &ps);
@@ -1603,6 +1651,9 @@ int driver_preview(const BuildOptions *opts, const char *input_path) {
 #define LP_CHECKBOX 6
 #define LP_PROGRESS 7
 #define LP_SLIDER   8
+#define LP_TEXTAREA 9
+#define LP_TAB      10
+#define LP_LIST     11
 #define LP_TEXT_CAP 512
 
 typedef struct LpRect { int32_t left, top, right, bottom; } LpRect;
@@ -1779,6 +1830,9 @@ static void lp_flatten_czi(LpProg *p, const CziNode *n, int32_t parent) {
     else if (str_eq_cstr(n->kind, "checkbox")) nd->kind = LP_CHECKBOX;
     else if (str_eq_cstr(n->kind, "progress")) nd->kind = LP_PROGRESS;
     else if (str_eq_cstr(n->kind, "slider"))   nd->kind = LP_SLIDER;
+    else if (str_eq_cstr(n->kind, "textarea")) nd->kind = LP_TEXTAREA;
+    else if (str_eq_cstr(n->kind, "tab"))      nd->kind = LP_TAB;
+    else if (str_eq_cstr(n->kind, "list"))     nd->kind = LP_LIST;
     else                                       nd->kind = LP_LABEL;
     nd->parent_idx = parent; nd->widget_id = n->widget_id; nd->color_rgb = 0xFFFFFFFFu; nd->event_fn_idx = -1;
     if (n->id.len > 0) lp_copy(nd->id_name, sizeof(nd->id_name), n->id.data, n->id.len);
@@ -2137,6 +2191,9 @@ static int32_t lp_measure_h(const LpProg *p, int32_t idx) {
     if (n->kind == LP_CHECKBOX) return 30;
     if (n->kind == LP_PROGRESS) return 22;
     if (n->kind == LP_SLIDER)   return 28;
+    if (n->kind == LP_TEXTAREA) return 68;
+    if (n->kind == LP_TAB)      return 28;
+    if (n->kind == LP_LIST)     return 64;
     if (n->kind == LP_ROW) {
         int32_t mh = 0; for (int32_t i = 0; i < p->node_count; i++) if (p->nodes[i].parent_idx == idx) { int32_t h = lp_measure_h(p, i); if (h > mh) mh = h; }
         return mh + n->padding * 2;
@@ -2206,6 +2263,17 @@ static void lp_paint(LpCtx *c) {
             lpx_fill(c, r.left + 6, cy - 3, tw, 6, brd);
             lpx_fill(c, r.left + 6, cy - 3, kx - (r.left + 6), 6, acc);
             lpx_fill(c, kx - 5, cy - 6, 10, 12, acc);
+        } else if (n->kind == LP_TEXTAREA || n->kind == LP_LIST) {
+            uint32_t f = dark ? 0x0F172Au : 0xFFFFFFu;
+            lpx_fill(c, r.left, r.top, w, h, f); lpx_rect(c, r.left, r.top, w, h, (i == c->focus_idx) ? acc : brd);
+            if (n->kind == LP_LIST) {
+                for (int32_t ly = r.top + 22; ly < r.bottom - 4; ly += 22) lpx_fill(c, r.left + 2, ly, w - 4, 1, brd);
+            }
+            lpx_text(c, r.left + 8, r.top + 16, n->text, fg, f);
+        } else if (n->kind == LP_TAB) {
+            lpx_fill(c, r.left, r.top, w, h, bbg);
+            lpx_fill(c, r.left, r.bottom - 2, w, 2, acc);
+            lpx_text(c, r.left + 8, r.top + h / 2 + 4, n->text, fg, bbg);
         }
     }
 }

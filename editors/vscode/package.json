@@ -2,7 +2,7 @@
   "name": "cz-lang",
   "displayName": "Cz-lang",
   "description": "Language support, syntax highlighting, and LSP client for Cz-lang (*.cz & *.czi)",
-  "version": "2.7.0",
+  "version": "2.8.0",
   "publisher": "cz-lang",
   "engines": { "vscode": "^1.80.0" },
   "categories": ["Programming Languages"],

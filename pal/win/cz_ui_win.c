@@ -24,6 +24,9 @@
 #define CZ_UI_CHECKBOX 6
 #define CZ_UI_PROGRESS 7
 #define CZ_UI_SLIDER   8
+#define CZ_UI_TEXTAREA 9
+#define CZ_UI_TAB      10
+#define CZ_UI_LIST     11
 
 #define CZ_UI_TEXT_CAP  512
 #define CZ_UI_MAX_NODES 256
@@ -147,6 +150,9 @@ static int32_t measure_node_height(int32_t idx) {
     }
     if (n->kind == CZ_UI_PROGRESS) return 22;
     if (n->kind == CZ_UI_SLIDER)   return 28;
+    if (n->kind == CZ_UI_TEXTAREA) return 68;
+    if (n->kind == CZ_UI_TAB)      return 28;
+    if (n->kind == CZ_UI_LIST)     return 64;
     if (n->kind == CZ_UI_ROW) {
         int32_t max_h = 0;
         for (int32_t i = 0; i < g_win->node_count && i < CZ_UI_MAX_NODES; i++) {
@@ -396,6 +402,48 @@ static void paint_ui(HWND hwnd) {
             RECT ar = { tr.left, tr.top, kx, tr.bottom };
             FillRect(hdc, &ar, ab);
             Ellipse(hdc, kx - 7, cy - 7, kx + 7, cy + 7);
+            DeleteObject(tb); DeleteObject(ab);
+        } else if (n->kind == CZ_UI_TEXTAREA || n->kind == CZ_UI_LIST) {
+            HBRUSH bgb = CreateSolidBrush(dark ? RGB(15, 23, 42) : RGB(255, 255, 255));
+            HPEN bp = CreatePen(PS_SOLID, 1, btn_border);
+            HBRUSH ob = (HBRUSH)SelectObject(hdc, bgb);
+            HPEN op = (HPEN)SelectObject(hdc, bp);
+            RoundRect(hdc, r.left, r.top, r.right, r.bottom, 4, 4);
+            SelectObject(hdc, ob); SelectObject(hdc, op);
+            if (n->kind == CZ_UI_LIST) {
+                HPEN dp = CreatePen(PS_SOLID, 1, dark ? RGB(30, 41, 59) : RGB(226, 232, 240));
+                HPEN odp = (HPEN)SelectObject(hdc, dp);
+                for (int32_t ly = r.top + 22; ly < r.bottom - 4; ly += 22) {
+                    MoveToEx(hdc, r.left + 2, ly, NULL);
+                    LineTo(hdc, r.right - 2, ly);
+                }
+                SelectObject(hdc, odp); DeleteObject(dp);
+            }
+            RECT tr = { r.left + 8, r.top + 5, r.right - 8, r.bottom - 4 };
+            HFONT font = CreateFontW(-MulDiv(11, dpi_y, 72), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+                                     DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                                     CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
+            HFONT oldf = (HFONT)SelectObject(hdc, font);
+            SetTextColor(hdc, fg_col);
+            int wlen = cz_utf8_to_wide(g_texts[i], wbuf, CZ_UI_TEXT_CAP);
+            DrawTextW(hdc, wbuf, wlen, &tr, DT_LEFT | DT_TOP | DT_WORDBREAK);
+            SelectObject(hdc, oldf); DeleteObject(font);
+            DeleteObject(bgb); DeleteObject(bp);
+        } else if (n->kind == CZ_UI_TAB) {
+            HBRUSH tb = CreateSolidBrush(dark ? RGB(30, 41, 59) : RGB(241, 245, 249));
+            HBRUSH ab = CreateSolidBrush(btn_press);
+            FillRect(hdc, &r, tb);
+            RECT ul = { r.left, r.bottom - 2, r.right, r.bottom };
+            FillRect(hdc, &ul, ab);
+            RECT tr = { r.left + 8, r.top, r.right - 8, r.bottom - 2 };
+            HFONT font = CreateFontW(-MulDiv(11, dpi_y, 72), 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
+                                     DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                                     CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
+            HFONT oldf = (HFONT)SelectObject(hdc, font);
+            SetTextColor(hdc, fg_col);
+            int wlen = cz_utf8_to_wide(g_texts[i], wbuf, CZ_UI_TEXT_CAP);
+            DrawTextW(hdc, wbuf, wlen, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+            SelectObject(hdc, oldf); DeleteObject(font);
             DeleteObject(tb); DeleteObject(ab);
         }
     }

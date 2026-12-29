@@ -267,7 +267,8 @@ static void lsp_build_completion_json(int req_id, StrBuf *out) {
         "fn", "async", "await", "let", "var", "const", "struct", "packed", "enum",
         "trait", "impl", "match", "if", "else", "while", "for", "in", "return",
         "defer", "extern", "use", "sizeof", "as", "window", "column", "row",
-        "label", "button", "input", "checkbox", "state", "on"
+        "label", "button", "input", "checkbox", "progress", "slider",
+        "textarea", "tab", "list", "state", "on"
     };
     strbuf_push_fmt(out, "{\"jsonrpc\":\"2.0\",\"id\":%d,\"result\":[", req_id);
     for (size_t i = 0; i < sizeof(ITEMS) / sizeof(ITEMS[0]); i++) {

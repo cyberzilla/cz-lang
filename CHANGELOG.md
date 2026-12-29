@@ -1,5 +1,19 @@
 # Changelog — Cz-lang
 
+## [2.8.0] - 2026-12-29
+
+Rilis **Cz-lang v2.8.0 — Dynamic `.so` FFI, Complete Widget Suite & Native `linux-arm64` Distribution**: menutup seluruh tiga catatan tersisa dari v2.7.0 — pemuatan dinamis `.so` pada ELF64 x86-64 `--direct` tanpa `ld`/`gcc`/`zig`, penambahan widget `textarea`, `tab`, dan `list` sekaligus sinkronisasi penuh ke `cz design`, serta paket rilis native `linux-arm64.tar.gz` terverifikasi `qemu-aarch64`.
+
+### Fitur Utama
+- **Dynamic `.so` FFI di Linux `--direct` (`src/backend/direct_emit.c`)**:
+  - Ketika program `--target=linux-x64` memanggil simbol `extern` non-syscall (misalnya `extern "libc.so.6" fn puts`, `strlen`, `fflush`, atau `extern "libm.so.6" fn sqrt`), emitter langsung menghasilkan ELF64 dinamis standar (`PT_PHDR`, `PT_INTERP`, `PT_LOAD` page-0/RX/R/RW, `PT_DYNAMIC`, `.dynstr`, `.dynsym`, SysV `.hash`, `.rela`, `.got`, trampoline PLT 6-byte `FF 25`, `DF_1_NOW`) tanpa linker eksternal.
+  - Program yang hanya memakai `cz_linux_*` syscall (termasuk `std.sys`) tetap menghasilkan static zero-libc ELF64 3-`PT_LOAD` (~12 KB) — simbol `extern` yang tidak dipakai (seperti stub `ExitProcess` bawaan IR) tidak pernah mencemari `DT_NEEDED`.
+- **Widget Lanjutan `textarea`, `tab`, `list` & Sinkronisasi `cz design`**:
+  - Menambah `UI_NODE_TEXTAREA = 9`, `UI_NODE_TAB = 10`, `UI_NODE_LIST = 11` pada `std/ui.cz` (re-embedded ke `src/driver/embedded_std.h`), `pal/win/cz_ui_win.c`, `pal/linux/cz_ui_x11.c`, `src/driver/preview.c` (Windows & Linux), `src/backend/direct_emit.c` (Win32, Linux x64, Linux ARM64), `src/driver/lsp.c`, dan `editors/vscode/syntaxes/cz.tmLanguage.json`.
+  - Menyinkronkan seluruh widget `progress`, `slider`, `textarea`, `tab`, dan `list` (render, tinggi layout, import & serialize round-trip `value:`) ke `src/driver/design.c` jalur Windows (`DZ_*`) maupun Linux (`LX_*`).
+- **Paket Rilis Native `linux-arm64` (`scripts/package_linux.ps1`)**:
+  - Cross-compile compiler `cz` ke `aarch64-linux-musl` (`zig cc -std=c11 -Wall -Wextra -Wpedantic -Werror -O2`), uji eksekusi via `qemu-aarch64`, dan kemas menjadi `dist/cz-lang-v2.8.0-linux-arm64.tar.gz` mendampingi `linux-x64.tar.gz` dan `win-x64.zip`.
+
 ## [2.7.0] - 2026-12-29
 
 Rilis **Cz-lang v2.7.0 — Ecosystem, Real-World App, Fuzz Hardening & Linux Release**: memperluas standard library (`std/math`, `std/time`, `std/fmt`, `std/net` di-embed ke binary tunggal), menambah widget `progress` & `slider` lintas seluruh runtime GUI, membangun aplikasi nyata `examples/serial_monitor/`, menambahkan fuzzer C11 (10.000 kasus acak), ekstensi VS Code, GitHub Actions CI, dan script paket rilis Linux.

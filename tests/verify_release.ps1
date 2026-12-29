@@ -692,6 +692,63 @@ fn main() -> i32 {
 
     $fzOut = (& $wsl.Source -e bash -c "cd '$wRoot' && gcc -std=c11 -Wall -Wextra -Wpedantic -Werror -O2 -Isrc src/common/*.c src/frontend/*.c tests/test_fuzz.c -o /tmp/cz_fuzz && /tmp/cz_fuzz" 2>&1 | Out-String).Trim()
     Assert-True ($LASTEXITCODE -eq 0 -and $fzOut -match 'fuzz tests: 10000 passed, 0 failed') "v2.7 lexer/parser/sema/czi fuzz out='$fzOut'"
+
+    # 24. v2.8.0: Dynamic .so FFI (linux-x64 --direct) + static zero-libc preserved + textarea/tab/list widgets & design sync
+    $dynSrc = Join-Path $tmpDir 'dyn_so_v28.cz'
+    @'
+extern "libc.so.6" fn puts(s: ptr) -> i32
+extern "libc.so.6" fn strlen(s: ptr) -> usize
+extern "libc.so.6" fn fflush(stream: ptr) -> i32
+extern "libm.so.6" fn sqrt(x: f64) -> f64
+
+fn main() -> i32 {
+    let msg: str = "DYN_SO_V28_OK"
+    let r1 = puts(msg.ptr as ptr)
+    let r2 = fflush(null)
+    let n: usize = strlen(msg.ptr as ptr)
+    let r: f64 = sqrt(16.0)
+    if r1 < 0 || r2 != 0 || n != 13 || r < 3.99 || r > 4.01 { return 1 }
+    return 42
+}
+'@ | Set-Content -Path $dynSrc -Encoding utf8NoBOM
+    $dynElf = Join-Path $tmpDir 'dyn_so_v28.elf'
+    & $cz build $dynSrc --target=linux-x64 "--out=$dynElf"
+    $wdyn = Convert-ToWslPath $dynElf
+    $dynOut = (& $wsl.Source -e bash -c "cp '$wdyn' /tmp/cz_v28_dyn && chmod +x /tmp/cz_v28_dyn && /tmp/cz_v28_dyn" 2>&1 | Out-String).Trim()
+    $dynRc = $LASTEXITCODE
+    Assert-True ($dynRc -eq 42 -and $dynOut -eq 'DYN_SO_V28_OK') "v2.8 dynamic .so FFI (libc+libm) rc=$dynRc out='$dynOut'"
+
+    $stPh = (& $wsl.Source -e bash -c "readelf -h /tmp/cz_v27_std | grep -i 'program headers:'" 2>&1 | Out-String).Trim()
+    Assert-True ($LASTEXITCODE -eq 0 -and $stPh -match ':\s*3$') "v2.8 static zero-libc ELF64 keeps phnum=3 ('$stPh')"
+
+    $w28Czi = Join-Path $tmpDir 'widgets_v28.czi'
+    @'
+window WidgetDemo(title: "v2.8 Widgets", width: 420, height: 420, theme: "dark") {
+    column(padding: 16, gap: 8) {
+        tab(id: tab1, text: "Overview")
+        label(id: lbl1, text: "All v2.8 widgets")
+        progress(id: prg1, value: 75)
+        slider(id: sld1, value: 40)
+        textarea(id: ta1, text: "Multiline notes")
+        list(id: lst1, text: "Item 1")
+        button(id: btn1, text: "OK")
+    }
+}
+'@ | Set-Content -Path $w28Czi -Encoding utf8NoBOM
+    $w28Pv = (& $cz preview $w28Czi --headless-test | Out-String).Trim()
+    Assert-True ($LASTEXITCODE -eq 0 -and $w28Pv -match 'PREVIEW_WIDGET:tab1=Overview' -and $w28Pv -match 'PREVIEW_WIDGET:ta1=Multiline notes' -and $w28Pv -match 'PREVIEW_WIDGET:lst1=Item 1') "v2.8 preview renders tab/textarea/list out='$w28Pv'"
+    $w28DzW = (& $cz design $w28Czi --headless-test | Out-String).Trim()
+    Assert-True ($LASTEXITCODE -eq 0 -and $w28DzW -match 'DESIGN_OK:nodes=9,roundtrip=pass') "v2.8 Windows design roundtrip ok out='$w28DzW'"
+    $ww28 = Convert-ToWslPath $w28Czi
+    $w28DzL = (& $wsl.Source -e bash -c "/tmp/cz_dz_t '$ww28'" 2>&1 | Out-String).Trim()
+    Assert-True ($LASTEXITCODE -eq 0 -and $w28DzL -eq 'DESIGN_OK:platform=linux,nodes=9,roundtrip=pass') "v2.8 Linux design roundtrip ok out='$w28DzL'"
+    $w28Exe = Join-Path $tmpDir 'widgets_v28.exe'
+    $w28X64 = Join-Path $tmpDir 'widgets_v28_x64.elf'
+    $w28A64 = Join-Path $tmpDir 'widgets_v28_a64.elf'
+    & $cz build $w28Czi "--out=$w28Exe"
+    & $cz build $w28Czi --target=linux-x64 "--out=$w28X64"
+    & $cz build $w28Czi --target=linux-arm64 "--out=$w28A64"
+    Assert-True ((Test-Path $w28Exe) -and (Test-Path $w28X64) -and (Test-Path $w28A64)) 'v2.8 widget demo builds win-x64, linux-x64, linux-arm64'
 }
 
 Write-Host "release_e2e tests: $pass passed, $fail failed"

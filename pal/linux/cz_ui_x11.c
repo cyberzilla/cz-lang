@@ -26,6 +26,9 @@ extern int64_t cz_linux_connect(int64_t fd, const void *addr, uint64_t addrlen);
 #define CZ_UI_CHECKBOX 6
 #define CZ_UI_PROGRESS 7
 #define CZ_UI_SLIDER   8
+#define CZ_UI_TEXTAREA 9
+#define CZ_UI_TAB      10
+#define CZ_UI_LIST     11
 
 #define CZ_UI_TEXT_CAP  512
 #define CZ_UI_MAX_NODES 256
@@ -230,6 +233,9 @@ static int32_t measure_node_height(int32_t idx) {
     if (n->kind == CZ_UI_CHECKBOX) return 30;
     if (n->kind == CZ_UI_PROGRESS) return 22;
     if (n->kind == CZ_UI_SLIDER)   return 28;
+    if (n->kind == CZ_UI_TEXTAREA) return 68;
+    if (n->kind == CZ_UI_TAB)      return 28;
+    if (n->kind == CZ_UI_LIST)     return 64;
     if (n->kind == CZ_UI_ROW) {
         int32_t max_h = 0;
         for (int32_t i = 0; i < g_win->node_count && i < CZ_UI_MAX_NODES; i++) {
@@ -360,6 +366,20 @@ static void paint_ui(void) {
             x_fill_rect(r.left + 6, cy - 3, tw, 6, border);
             x_fill_rect(r.left + 6, cy - 3, kx - (r.left + 6), 6, accent);
             x_fill_rect(kx - 5, cy - 6, 10, 12, accent);
+        } else if (n->kind == CZ_UI_TEXTAREA || n->kind == CZ_UI_LIST) {
+            uint32_t fill = dark ? 0x0F172Au : 0xFFFFFFu;
+            x_fill_rect(r.left, r.top, w, h, fill);
+            x_draw_rect(r.left, r.top, w, h, (i == g_focus_idx) ? accent : border);
+            if (n->kind == CZ_UI_LIST) {
+                for (int32_t ly = r.top + 22; ly < r.bottom - 4; ly += 22) {
+                    x_fill_rect(r.left + 2, ly, w - 4, 1, border);
+                }
+            }
+            x_draw_text(r.left + 8, r.top + 16, g_texts[i], fg, fill);
+        } else if (n->kind == CZ_UI_TAB) {
+            x_fill_rect(r.left, r.top, w, h, btn_bg);
+            x_fill_rect(r.left, r.bottom - 2, w, 2, accent);
+            x_draw_text(r.left + 8, r.top + (h / 2) + 4, g_texts[i], fg, btn_bg);
         }
     }
 }

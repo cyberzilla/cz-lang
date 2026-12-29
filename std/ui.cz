@@ -9,6 +9,9 @@ const UI_NODE_INPUT: i32 = 5
 const UI_NODE_CHECKBOX: i32 = 6
 const UI_NODE_PROGRESS: i32 = 7
 const UI_NODE_SLIDER: i32 = 8
+const UI_NODE_TEXTAREA: i32 = 9
+const UI_NODE_TAB: i32 = 10
+const UI_NODE_LIST: i32 = 11
 
 const UI_COLOR_DEFAULT: u32 = 0xFFFFFFFF
 const UI_COLOR_DARK_BG: u32 = 0x001E1E24
