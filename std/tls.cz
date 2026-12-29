@@ -47,8 +47,8 @@ struct ScStreamSizes {
 }
 
 struct ScHandle {
-    dwLower: u64,
-    dwUpper: u64
+    dwLower: usize,
+    dwUpper: usize
 }
 
 struct ScTlsConn {
@@ -143,11 +143,13 @@ fn tls_sc_open_sock(s: isize, sni_host: str, verify_cert: bool, out: *ScTlsConn)
     }
     out.rx_enc_cap = cap; out.rx_plain_cap = cap; out.tx_cap = cap
 
-    // SCHANNEL_CRED (80B Win64): dwVersion=4 @0, grbitEnabledProtocols=0 @56, dwFlags @72
+    // SCHANNEL_CRED: Win32=56B (dwFlags @48), Win64=80B (dwFlags @72), dwVersion=4 @0
     var scred: [80]u8 = [0; 80]
     let pver = &scred[0] as *u32
     *pver = 4
-    let pflags = ((&scred[0] as usize) + 72) as *u32
+    var fl_off: usize = 72
+    if sizeof(ptr) == 4 { fl_off = 48 }
+    let pflags = ((&scred[0] as usize) + fl_off) as *u32
     if verify_cert { *pflags = 0x30 } // SCH_CRED_NO_DEFAULT_CREDS | SCH_CRED_AUTO_CRED_VALIDATION
     else           { *pflags = 0x18 } // SCH_CRED_NO_DEFAULT_CREDS | SCH_CRED_MANUAL_CRED_VALIDATION
 

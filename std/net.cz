@@ -451,17 +451,18 @@ fn net_tcp_close(s: isize) -> i32 {
 }
 
 struct NetTimeVal {
-    tv_sec: i64,
-    tv_usec: i64
+    tv_sec: isize,
+    tv_usec: isize
 }
 
 fn net_set_timeout_ms(s: isize, ms: u32) -> bool {
     var tv = NetTimeVal{
-        tv_sec: (ms / 1000) as i64,
-        tv_usec: ((ms % 1000) * 1000) as i64
+        tv_sec: (ms / 1000) as isize,
+        tv_usec: ((ms % 1000) * 1000) as isize
     }
-    let r1 = cz_linux_setsockopt(s as i32, 1, 20, &tv as ptr, 16) // SOL_SOCKET, SO_RCVTIMEO
-    let r2 = cz_linux_setsockopt(s as i32, 1, 21, &tv as ptr, 16) // SOL_SOCKET, SO_SNDTIMEO
+    let tv_sz = sizeof(NetTimeVal) as i32
+    let r1 = cz_linux_setsockopt(s as i32, 1, 20, &tv as ptr, tv_sz) // SOL_SOCKET, SO_RCVTIMEO
+    let r2 = cz_linux_setsockopt(s as i32, 1, 21, &tv as ptr, tv_sz) // SOL_SOCKET, SO_SNDTIMEO
     return r1 == 0 && r2 == 0
 }
 
@@ -776,10 +777,11 @@ fn net_win_dns_lookup(host: str, qtype: u16, out_buf: *u8, want_len: usize) -> b
     var found = false
     while cur != null {
         let base = cur as usize
-        let wtype = *((base + 16) as *u16)
-        let wlen = *((base + 18) as *u16)
+        let psz = sizeof(ptr)
+        let wtype = *((base + psz * 2) as *u16)
+        let wlen = *((base + psz * 2 + 2) as *u16)
+        let dp = (base + psz * 2 + 16) as *u8
         if wtype == qtype && (wlen as usize) == want_len {
-            let dp = (base + 32) as *u8
             var k: usize = 0
             while k < want_len { out_buf[k] = dp[k]; k += 1 }
             found = true

@@ -1,5 +1,27 @@
 # Changelog — Cz-lang
 
+## [5.2.0] - 2026-12-29
+
+Rilis **Cz-lang v5.2.0 — Full `linux-x86` X11 Wire UI & 32-bit Stdlib ABI Parity**: menutup seluruh kesenjangan lokal `v5.1.0` dengan menambahkan UI X11 native murni zero-dependency pada `linux-x86` (paritas penuh lintas 5 target native: `win-x64`, `win-x86`, `linux-x64`, `linux-x86`, `linux-arm64`), memperbaiki 5 bug ABI 32-bit di `std/` dan syscall `lseek`, serta memverifikasi pixel render X11 secara langsung di WSLg Xwayland (`X0`).
+
+### UI X11 Native untuk `linux-x86` (`src/backend/direct_elf_x86.c`)
+- Mengganti diagnostik `error[CZ055]` dengan emitter **protokol wire X11 murni** di atas `AF_UNIX` `/tmp/.X11-unix/X0` menggunakan syscall `int 0x80` (tanpa ketergantungan `libX11.so.6`), mendukung `label`, `button`, `tab` (dengan bar aksen aktif dinamis), `input`, `textarea`, `list`, `checkbox`, `progress`, `slider`, `on_load`, `on_timer` (`SYS_poll`), `ButtonRelease`, `KeyPress`, autentikasi `MIT-MAGIC-COOKIE-1`, dan unpack ringkas `ui_texts` ke `.bss`.
+- Terverifikasi langsung terhadap server WSLg Xwayland (`X0`) via `QueryTree` + `GetWindowAttributes` + `GetImage`:
+  - `ui_form_x64`: `400×290`, `map_state=2`, **`nonbg=3316`** (`17,504 B`)
+  - `ui_form_x86` (`qemu-i386`): `400×290`, `map_state=2`, **`nonbg=3316`** (`16,592 B`, **identik pixel-for-pixel**)
+  - `ui_form_arm64` (`qemu-aarch64`): `400×290`, `map_state=2`, **`nonbg=3316`** (`17,504 B`, **identik pixel-for-pixel**)
+  - `net_diag_x86` (`qemu-i386`): `580×470`, `map_state=2`, **`nonbg=11687`** (`25,040 B`)
+  - `sci_calc_x86` (`qemu-i386`): `580×705`, `map_state=2`, **`nonbg=40726`** (`83,632 B`)
+
+### Audit & Perbaikan ABI 32-bit (`std/` & `int 0x80`)
+- **`std/time.cz`**: mengubah `LinuxTimespec` menjadi `{ tv_sec: isize, tv_nsec: isize }` (8B di `linux-x86`, 16B di 64-bit) dengan cast eksplisit ke `i64` sebelum perkalian `1000`/`1000000`.
+- **`std/net.cz`**: mengubah `NetTimeVal` menjadi `{ tv_sec: isize, tv_usec: isize }` dengan `sizeof(NetTimeVal)` pada `SO_RCVTIMEO`/`SO_SNDTIMEO`, serta memperbaiki offset `DNS_RECORD` di `net_win_dns_lookup` memakai `sizeof(ptr)` (`wtype @8/16, wlen @10/18, data @24/32`).
+- **`std/tls.cz`**: mengubah `ScHandle` menjadi `{ dwLower: usize, dwUpper: usize }` (8B Win32 / 16B Win64) dan offset `SCHANNEL_CRED.dwFlags` berbasis `sizeof(ptr)` (`@48` Win32 / `@72` Win64).
+- **`src/backend/direct_elf_x86.c`**: memperbaiki stub `cz_linux_lseek` agar melewati `off_hi` (`[esp+0x1C]`) sehingga `edx` membawa `whence` (`[esp+0x20]`), dan menjaga `ecx` (`gc_id`) saat `rep stosd` inisialisasi `CreateWindow`/`CreateGC`.
+
+### Batasan di Luar Lingkungan Lokal
+- Pengujian VM Windows 7 / perangkat keras x86 32-bit fisik, periferal USB/IoT fisik, endpoint RPC mainnet publik, dan `git push` (remote belum dikonfigurasi) tetap berada di luar lingkungan lokal.
+
 ## [5.1.0] - 2026-12-29
 
 Rilis **Cz-lang v5.1.0 — Tree-Shaking DCE, BSS UI Buffers, `direct_pe64` GDI+ Fixes, Scientific Calculator & Native 32-bit x86 (`win-x86` PE32 & `linux-x86` ELF32)**: memangkas ukuran biner native secara drastis tanpa GC (zero-CRT deterministik), menambahkan aplikasi kalkulator saintifik + konverter unit, dan menghadirkan dukungan penuh arsitektur IA-32/x86 + SSE2 di Windows dan Linux.

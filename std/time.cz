@@ -28,8 +28,8 @@ fn time_sleep_ms(ms: u32) -> void {
 }
 #elif target.os == "linux"
 struct LinuxTimespec {
-    tv_sec: i64,
-    tv_nsec: i64
+    tv_sec: isize,
+    tv_nsec: isize
 }
 
 extern "linux" fn cz_linux_clock_gettime(clk_id: i32, ts: *LinuxTimespec) -> i32
@@ -38,18 +38,18 @@ extern "linux" fn cz_linux_nanosleep(req: *LinuxTimespec, rem: *LinuxTimespec) -
 fn time_now_ms() -> i64 {
     var ts = LinuxTimespec{ tv_sec: 0, tv_nsec: 0 }
     cz_linux_clock_gettime(1, &ts)
-    return (ts.tv_sec * 1000) + (ts.tv_nsec / 1000000)
+    return ((ts.tv_sec as i64) * 1000) + ((ts.tv_nsec as i64) / 1000000)
 }
 
 fn time_now_us() -> i64 {
     var ts = LinuxTimespec{ tv_sec: 0, tv_nsec: 0 }
     cz_linux_clock_gettime(1, &ts)
-    return (ts.tv_sec * 1000000) + (ts.tv_nsec / 1000)
+    return ((ts.tv_sec as i64) * 1000000) + ((ts.tv_nsec as i64) / 1000)
 }
 
 fn time_sleep_ms(ms: u32) -> void {
-    let sec = (ms / 1000) as i64
-    let nsec = ((ms % 1000) as i64) * 1000000
+    let sec = (ms / 1000) as isize
+    let nsec = ((ms % 1000) as isize) * 1000000
     var req = LinuxTimespec{ tv_sec: sec, tv_nsec: nsec }
     cz_linux_nanosleep(&req, null)
 }

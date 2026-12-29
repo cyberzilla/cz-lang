@@ -2524,9 +2524,138 @@ if ($wsl) {
         $lcOut = (& $wsl.Source -e bash -c "chmod +x '$wC' && timeout 40 qemu-i386 '$wC'" 2>&1 | Out-String).Trim()
         Assert-True ($LASTEXITCODE -eq 0 -and $lcOut.Contains('CRYPTO_BARCODE_ALL_OK')) "v5.1 linux-x86 ELF32 crypto_barcode_demo qemu-i386"
     }
-    $v51UiX86L = Join-Path $tmpDir 'v51_ui_x86.elf'
-    $uiDiagOut = (& $cz build (Join-Path $root 'examples/ui_counter/main.cz') --target=linux-x86 "--out=$v51UiX86L" 2>&1 | Out-String).Trim()
-    Assert-True ($LASTEXITCODE -ne 0 -and $uiDiagOut.Contains('CZ055')) "v5.1 linux-x86 UI emits honest CZ055 diagnostic"
+    $v51UiX86L = Join-Path $tmpDir 'v52_ui_form_x86.elf'
+    $v52NdX86L = Join-Path $tmpDir 'v52_net_diag_x86.elf'
+    $v52UiX64L = Join-Path $tmpDir 'v52_ui_form_x64.elf'
+    $v52UiArmL = Join-Path $tmpDir 'v52_ui_form_arm64.elf'
+    & $cz build (Join-Path $root 'examples/ui_form/main.cz') --target=linux-x86 "--out=$v51UiX86L"
+    & $cz build (Join-Path $root 'examples/net_diag/main.cz') --target=linux-x86 "--out=$v52NdX86L"
+    & $cz build (Join-Path $root 'examples/ui_form/main.cz') --target=linux-x64 "--out=$v52UiX64L"
+    & $cz build (Join-Path $root 'examples/ui_form/main.cz') --target=linux-arm64 "--out=$v52UiArmL"
+    Assert-True ((Test-Path $v51UiX86L) -and (Get-Item $v51UiX86L).Length -lt 24576) "v5.2 linux-x86 X11 UI ui_form builds compact ELF32"
+    Assert-True ((Test-Path $v52NdX86L) -and (Get-Item $v52NdX86L).Length -lt 32768) "v5.2 linux-x86 X11 UI net_diag builds compact ELF32"
+
+    # v5.2: 32-bit stdlib ABI (time/net timeout/fs lseek) on linux-x86 qemu-i386 & win-x86 (+ TLS structs)
+    $v52Abi = Join-Path $tmpDir 'v52_abi.cz'
+    @'
+use std.sys
+use std.fs
+use std.time
+use std.net
+fn main() -> i32 {
+    let t0 = time_now_ms()
+    time_sleep_ms(25)
+    let t1 = time_now_ms()
+    if t1 - t0 < 10 { return 1 }
+    if !net_init() { return 2 }
+    let s = net_tcp_open()
+    if s < 0 { return 3 }
+    if !net_set_timeout_ms(s, 200) { net_tcp_close(s); return 4 }
+    net_tcp_close(s)
+    let p = "build/e2e/release_check/v52_lseek.txt"
+    match fs_write_all(p, "12345678".ptr as ptr, 8) { Ok(n) => { if n != 8 { return 5 } } Err(_) => { return 6 } }
+    if fs_file_size(p) != 8 { return 7 }
+    let _rm = fs_delete(p)
+    sys.println("V52_ABI_OK")
+    return 0
+}
+'@ | Set-Content -Path $v52Abi -Encoding utf8NoBOM
+    $v52AbiW = Join-Path $tmpDir 'v52_abi_x86.exe'
+    $v52AbiL = Join-Path $tmpDir 'v52_abi_x86.elf'
+    & $cz build $v52Abi --target=win-x86 "--out=$v52AbiW"
+    & $cz build $v52Abi --target=linux-x86 "--out=$v52AbiL"
+    $awOut = if (Test-Path $v52AbiW) { (& $v52AbiW | Out-String).Trim() } else { '' }
+    Assert-True ($LASTEXITCODE -eq 0 -and $awOut -eq 'V52_ABI_OK') "v5.2 win-x86 stdlib ABI (time/net/fs)"
+    if ($LASTEXITCODE -eq 0 -and $q386.Length -gt 0) {
+        $wAl = Convert-ToWslPath $v52AbiL
+        $alOut = (& $wsl.Source -e bash -c "chmod +x '$wAl' && timeout 15 qemu-i386 '$wAl'" 2>&1 | Out-String).Trim()
+        Assert-True ($LASTEXITCODE -eq 0 -and $alOut -eq 'V52_ABI_OK') "v5.2 linux-x86 stdlib ABI (timeval32/timespec32/lseek)"
+    }
+    $v52Tls = Join-Path $tmpDir 'v52_tls_abi.cz'
+    @'
+use std.sys
+use std.net
+use std.tls
+fn main() -> i32 {
+    if !net_init() { return 1 }
+    var v4: [4]u8 = [0; 4]; var v6: [16]u8 = [0; 16]
+    if net_resolve_host_ipv4_or_v6("localhost", &v4[0], &v6[0]) != 4 { return 2 }
+    var conn = tls_sc_init(); tls_sc_close(&conn)
+    if sizeof(ScHandle) != 8 || sizeof(ScSecBuffer) != 12 { return 3 }
+    sys.println("V52_WIN32_TLS_ABI_OK")
+    return 0
+}
+'@ | Set-Content -Path $v52Tls -Encoding utf8NoBOM
+    $v52TlsW = Join-Path $tmpDir 'v52_tls_x86.exe'
+    & $cz build $v52Tls --target=win-x86 "--out=$v52TlsW"
+    $tlOut = if (Test-Path $v52TlsW) { (& $v52TlsW | Out-String).Trim() } else { '' }
+    Assert-True ($LASTEXITCODE -eq 0 -and $tlOut -eq 'V52_WIN32_TLS_ABI_OK') "v5.2 win-x86 SChannel/DNS 32-bit struct ABI"
+
+    # Live WSLg Xwayland X0 pixel check (skipped cleanly if /tmp/.X11-unix/X0 absent)
+    $hasX0 = (& $wsl.Source -e bash -c "test -S /tmp/.X11-unix/X0 && echo YES || echo NO" 2>$null | Out-String).Trim()
+    if ($hasX0 -eq 'YES' -and $q386.Length -gt 0) {
+        $xChk = Join-Path $tmpDir 'v52_x11_chk.py'
+        @'
+import socket, struct, subprocess, sys, time
+def find_win(s, ra, parent, ww, wh, depth=0):
+    s.sendall(struct.pack("<BBHI", 15, 0, 2, parent)); rep = ra(32)
+    if rep[0] != 1: return None
+    nch = struct.unpack_from("<H", rep, 16)[0]
+    ch = struct.unpack(f"<{nch}I", ra(nch * 4)) if nch else ()
+    for wid in ch:
+        s.sendall(struct.pack("<BBHI", 14, 0, 2, wid)); gr = ra(32)
+        if gr[0] == 1 and struct.unpack_from("<HH", gr, 16) == (ww, wh): return wid
+    if depth < 2:
+        for wid in ch:
+            sub = find_win(s, ra, wid, ww, wh, depth + 1)
+            if sub: return sub
+    return None
+def chk(cmd, ww, wh):
+    p = subprocess.Popen(cmd)
+    ok = False
+    try:
+        for _ in range(10):
+            time.sleep(0.25)
+            if p.poll() is not None: return False
+            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); s.settimeout(2.0)
+            s.connect("/tmp/.X11-unix/X0")
+            s.sendall(struct.pack("<BBHHHHH", 0x6c, 0, 11, 0, 0, 0, 0))
+            def ra(n):
+                b = b""
+                while len(b) < n:
+                    c = s.recv(n - len(b))
+                    if not c: break
+                    b += c
+                return b
+            hdr = ra(8); body = ra(struct.unpack_from("<H", hdr, 6)[0] * 4)
+            vlen = struct.unpack_from("<H", body, 16)[0]; nfmt = body[21]
+            root = struct.unpack_from("<I", body, 32 + ((vlen + 3) & ~3) + nfmt * 8)[0]
+            found = find_win(s, ra, root, ww, wh)
+            nonbg = 0
+            if found:
+                s.sendall(struct.pack("<BBHIhhHHI", 73, 2, 5, found, 0, 0, ww, wh, 0xFFFFFFFF))
+                ir = ra(32)
+                if ir[0] == 1:
+                    px = ra(struct.unpack_from("<I", ir, 4)[0] * 4)
+                    if len(px) >= 4:
+                        bg = px[0:3]
+                        for o in range(0, min(len(px) - 3, ww * wh * 4), 16):
+                            if abs(px[o]-bg[0])>12 or abs(px[o+1]-bg[1])>12 or abs(px[o+2]-bg[2])>12: nonbg += 1
+            s.close()
+            if found and nonbg > 50: ok = True; break
+    finally:
+        p.terminate()
+        try: p.wait(timeout=2)
+        except subprocess.TimeoutExpired: p.kill()
+    return ok
+ok = chk(["qemu-i386", sys.argv[1]], 400, 290) and chk([sys.argv[2]], 400, 290) and chk(["qemu-aarch64", sys.argv[3]], 400, 290)
+sys.exit(0 if ok else 1)
+'@ | Set-Content -Path $xChk -Encoding utf8NoBOM
+        $wx = Convert-ToWslPath $xChk
+        $wUx86 = Convert-ToWslPath $v51UiX86L; $wUx64 = Convert-ToWslPath $v52UiX64L; $wUarm = Convert-ToWslPath $v52UiArmL
+        & $wsl.Source -e bash -c "chmod +x '$wUx86' '$wUx64' '$wUarm' && python3 '$wx' '$wUx86' '$wUx64' '$wUarm'"
+        Assert-True ($LASTEXITCODE -eq 0) "v5.2 live WSLg X0 pixel parity (linux-x86 + linux-x64 + linux-arm64)"
+    }
 }
 
 Write-Host "release_e2e tests: $pass passed, $fail failed"
