@@ -2127,6 +2127,7 @@ static uint64_t lvm_call_extern(LpProg *p, const IrInstr *ins, uint8_t *mem, con
     if (str_eq_cstr(sn, "cz_linux_bind"))    return (uint64_t)bind((int)a[0], (const struct sockaddr *)(uintptr_t)a[1], (socklen_t)a[2]);
     if (str_eq_cstr(sn, "cz_linux_listen"))  return (uint64_t)listen((int)a[0], (int)a[1]);
     if (str_eq_cstr(sn, "cz_linux_accept"))  return (uint64_t)accept((int)a[0], (struct sockaddr *)(uintptr_t)a[1], (socklen_t *)(uintptr_t)a[2]);
+    if (str_eq_cstr(sn, "cz_linux_setsockopt")) return (uint64_t)setsockopt((int)a[0], (int)a[1], (int)a[2], (const void *)(uintptr_t)a[3], (socklen_t)a[4]);
     if (str_eq_cstr(sn, "cz_linux_clock_gettime")) return (uint64_t)clock_gettime((clockid_t)a[0], (struct timespec *)(uintptr_t)a[1]);
     if (str_eq_cstr(sn, "cz_linux_nanosleep"))     return (uint64_t)nanosleep((const struct timespec *)(uintptr_t)a[0], (struct timespec *)(uintptr_t)a[1]);
     if (str_eq_cstr(sn, "cz_linux_poll"))          return (uint64_t)poll((struct pollfd *)(uintptr_t)a[0], (nfds_t)a[1], (int)a[2]);

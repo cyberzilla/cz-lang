@@ -80,6 +80,13 @@ cz_linux_accept:
     svc #0
     ret
 
+.globl cz_linux_setsockopt
+cz_linux_setsockopt:
+    // (x0 = fd, x1 = level, x2 = optname, x3 = optval*, x4 = optlen) -> x0 = 0 on success
+    mov x8, #208        // SYS_setsockopt
+    svc #0
+    ret
+
 .globl cz_linux_clock_gettime
 cz_linux_clock_gettime:
     mov x8, #113        // SYS_clock_gettime

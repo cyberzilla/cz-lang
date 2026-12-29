@@ -933,6 +933,85 @@ on TstWin.btnRead.click {
     $wndA64 = Convert-ToWslPath $ndGuiA64
     $ndA64Wr = (& $wsl.Source -e bash -c "cp '$wndA64' /tmp/cz_v31_nd_a64 && chmod +x /tmp/cz_v31_nd_a64 && timeout 0.7 qemu-aarch64 -strace /tmp/cz_v31_nd_a64 2>&1 | grep -c 'write(3,' || true" 2>&1 | Out-String).Trim()
     Assert-True ([int]$ndA64Wr -ge 10) "v3.1 net_diag direct ELF64 ARM64 X11 paints live write_calls=$ndA64Wr"
+
+    # 28. v3.2.0: \{ \} JSON escape, str{ ptr, len } literal, SO_REUSEADDR (echo_srv x64 -> arm64), std.http live loopback
+    $brSrc = Join-Path $tmpDir 'brace_v32.cz'
+    @'
+use std.json
+fn main() -> i32 {
+    let doc: str = "\{\"host\": \"127.0.0.1\", \"port\": 4580, \"ok\": true\}"
+    if json_get_i64(doc, "port", -1) != 4580 { return 1 }
+    if !json_get_bool(doc, "ok", false) { return 2 }
+    var out: [32]u8 = [0; 32]
+    if json_copy_str(doc, "host", &out[0], 32) != 9 { return 3 }
+    return 42
+}
+'@ | Set-Content -Path $brSrc -Encoding utf8NoBOM
+    $brExe = Join-Path $tmpDir 'brace_v32.exe'
+    & $cz build $brSrc "--out=$brExe"
+    if (Test-Path $brExe) { & $brExe; $brRc = $LASTEXITCODE } else { $brRc = -1 }
+    Assert-True ($brRc -eq 42) "v3.2 \{ \} JSON escape without {{}} rc=$brRc"
+
+    $hcWin = Join-Path $tmpDir 'http_v32.exe'
+    $hcX64 = Join-Path $tmpDir 'http_v32_x64.elf'
+    $hcA64 = Join-Path $tmpDir 'http_v32_a64.elf'
+    & $cz build (Join-Path $root 'examples/http_client.cz') "--out=$hcWin"
+    & $cz build (Join-Path $root 'examples/http_client.cz') --target=linux-x64 "--out=$hcX64"
+    & $cz build (Join-Path $root 'examples/http_client.cz') --target=linux-arm64 "--out=$hcA64"
+    Assert-True ((Test-Path $hcWin) -and (Test-Path $hcX64) -and (Test-Path $hcA64)) 'v3.2 examples/http_client.cz builds win-x64, linux-x64, linux-arm64'
+
+    $pyHttp = Join-Path $tmpDir 'http_srv_v32.py'
+    @'
+from http.server import BaseHTTPRequestHandler, HTTPServer
+import sys
+n = int(sys.argv[1]) if len(sys.argv) > 1 else 1
+class H(BaseHTTPRequestHandler):
+    def do_GET(self):
+        b = b'{"ok": true, "port": 4580}'
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(b)))
+        self.end_headers()
+        self.wfile.write(b)
+    def log_message(self, *a):
+        pass
+s = HTTPServer(("127.0.0.1", 4580), H)
+s.allow_reuse_address = True
+for _ in range(n):
+    s.handle_request()
+'@ | Set-Content -Path $pyHttp -Encoding utf8NoBOM
+    $hpW = Start-Process -FilePath python -ArgumentList $pyHttp, '1' -PassThru -NoNewWindow
+    Start-Sleep -Milliseconds 300
+    $hcWinOut = (& $hcWin | Out-String).Trim()
+    $hcWinRc = $LASTEXITCODE
+    if (-not $hpW.HasExited) { $hpW.WaitForExit(3000) | Out-Null }
+    if (-not $hpW.HasExited) { $hpW.Kill() }
+    Assert-True ($hcWinRc -eq 0 -and $hcWinOut -eq 'HTTP_OK:status=200,clen=26,ok=true,port=4580') "v3.2 std.http GET loopback win-x64 rc=$hcWinRc out='$hcWinOut'"
+
+    $whcX = Convert-ToWslPath $hcX64
+    $whcA = Convert-ToWslPath $hcA64
+    $wpyH = Convert-ToWslPath $pyHttp
+    $hcLnxOut = (& $wsl.Source -e bash -c "cp '$whcX' /tmp/cz_v32_hc_x64 && cp '$whcA' /tmp/cz_v32_hc_a64 && chmod +x /tmp/cz_v32_hc_x64 /tmp/cz_v32_hc_a64 && python3 '$wpyH' 2 & HP=`$!; sleep 0.35; echo X64:`$(/tmp/cz_v32_hc_x64); echo A64:`$(qemu-aarch64 /tmp/cz_v32_hc_a64); wait `$HP 2>/dev/null || true" 2>&1 | Out-String).Trim()
+    Assert-True ($hcLnxOut -match 'X64:HTTP_OK:status=200,clen=26,ok=true,port=4580' -and $hcLnxOut -match 'A64:HTTP_OK:status=200,clen=26,ok=true,port=4580') "v3.2 std.http GET loopback linux-x64 & linux-arm64 qemu out='$hcLnxOut'"
+
+    $pyEcho = Join-Path $tmpDir 'echo_cli_v32.py'
+    @'
+import socket, sys
+tag = sys.argv[1]
+s = socket.create_connection(("127.0.0.1", 4545), 2)
+s.sendall(b"CZPING")
+print(tag + ":" + s.recv(64).decode())
+s.close()
+'@ | Set-Content -Path $pyEcho -Encoding utf8NoBOM
+    $wpyE = Convert-ToWslPath $pyEcho
+    $esX64 = Join-Path $tmpDir 'echo_srv_v32_x64.elf'
+    $esA64 = Join-Path $tmpDir 'echo_srv_v32_a64.elf'
+    & $cz build (Join-Path $root 'examples/net_diag/echo_srv.cz') --target=linux-x64 "--out=$esX64"
+    & $cz build (Join-Path $root 'examples/net_diag/echo_srv.cz') --target=linux-arm64 "--out=$esA64"
+    $wesX = Convert-ToWslPath $esX64
+    $wesA = Convert-ToWslPath $esA64
+    $esReuseOut = (& $wsl.Source -e bash -c "cp '$wesX' /tmp/cz_v32_es_x64 && cp '$wesA' /tmp/cz_v32_es_a64 && chmod +x /tmp/cz_v32_es_x64 /tmp/cz_v32_es_a64 && /tmp/cz_v32_es_x64 >/tmp/es1.out 2>&1 & S1=`$!; sleep 0.25; python3 '$wpyE' E1; wait `$S1 2>/dev/null || true; timeout 3 qemu-aarch64 /tmp/cz_v32_es_a64 >/tmp/es2.out 2>&1 & S2=`$!; sleep 0.4; python3 '$wpyE' E2; wait `$S2 2>/dev/null || true" 2>&1 | Out-String).Trim()
+    Assert-True ($esReuseOut -match 'E1:CZPING' -and $esReuseOut -match 'E2:CZPING') "v3.2 SO_REUSEADDR back-to-back echo_srv x64 -> arm64 out='$esReuseOut'"
 }
 
 Write-Host "release_e2e tests: $pass passed, $fail failed"

@@ -984,16 +984,18 @@ static Type *check_expr(SemaCtx *ctx, Expr *e, Type *expected) {
             t = ctx->res->ty_usize;
             break;
         case EXPR_STRUCT_LIT: {
-            int32_t sym_id = scope_lookup_local(ctx->global, e->as.struct_lit.type_name);
-            if (sym_id < 0 || ctx->res->symbols[sym_id].kind != SYM_TYPE ||
-                ctx->res->symbols[sym_id].type->kind != TY_STRUCT) {
+            bool is_str_lit = str_eq_cstr(e->as.struct_lit.type_name, "str");
+            int32_t sym_id = is_str_lit ? -1 : scope_lookup_local(ctx->global, e->as.struct_lit.type_name);
+            if (!is_str_lit &&
+                (sym_id < 0 || ctx->res->symbols[sym_id].kind != SYM_TYPE ||
+                 ctx->res->symbols[sym_id].type->kind != TY_STRUCT)) {
                 diag_error(ctx->diags, 27, e->span, ctx->source_text,
                            "struct '%.*s' tidak ditemukan",
                            (int)e->as.struct_lit.type_name.len, e->as.struct_lit.type_name.data);
                 t = ctx->res->ty_error;
                 break;
             }
-            Type *st = ctx->res->symbols[sym_id].type;
+            Type *st = is_str_lit ? ctx->res->ty_str : ctx->res->symbols[sym_id].type;
             e->sym_id = sym_id;
             for (size_t i = 0; i < e->as.struct_lit.item_count; i++) {
                 StructInitItem *it = &e->as.struct_lit.items[i];
@@ -1005,25 +1007,31 @@ static Type *check_expr(SemaCtx *ctx, Expr *e, Type *expected) {
                         break;
                     }
                 }
-                const StructField *found = NULL;
-                for (uint32_t f = 0; f < st->field_count; f++) {
-                    if (str_eq(st->fields[f].name, it->name)) { found = &st->fields[f]; break; }
+                Type *ft = NULL;
+                if (is_str_lit) {
+                    if (str_eq_cstr(it->name, "ptr")) ft = ctx->res->ty_ptr;
+                    else if (str_eq_cstr(it->name, "len")) ft = ctx->res->ty_usize;
+                } else {
+                    for (uint32_t f = 0; f < st->field_count; f++) {
+                        if (str_eq(st->fields[f].name, it->name)) { ft = st->fields[f].type; break; }
+                    }
                 }
-                if (!found) {
+                if (!ft) {
                     diag_error(ctx->diags, 32, it->span, ctx->source_text,
                                "field '%.*s' tidak ditemukan pada struct '%.*s'",
-                               (int)it->name.len, it->name.data, (int)st->name.len, st->name.data);
+                               (int)it->name.len, it->name.data,
+                               (int)e->as.struct_lit.type_name.len, e->as.struct_lit.type_name.data);
                     check_expr(ctx, it->value, NULL);
                     continue;
                 }
-                Type *vt = check_expr(ctx, it->value, found->type);
-                if (!type_assignable(found->type, vt)) {
+                Type *vt = check_expr(ctx, it->value, ft);
+                if (!type_assignable(ft, vt)) {
                     StrBuf b1, b2;
                     strbuf_init(&b1); strbuf_init(&b2);
                     diag_error(ctx->diags, 21, it->value->span, ctx->source_text,
                                "tipe field '%.*s' tidak cocok: mengharapkan '%s', ditemukan '%s'",
                                (int)it->name.len, it->name.data,
-                               type_debug_name(found->type, &b1), type_debug_name(vt, &b2));
+                               type_debug_name(ft, &b1), type_debug_name(vt, &b2));
                     strbuf_destroy(&b1); strbuf_destroy(&b2);
                 }
             }

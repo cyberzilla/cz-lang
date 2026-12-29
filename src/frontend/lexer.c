@@ -246,6 +246,8 @@ static bool validate_escape(Lexer *lex) {
         case '"':
         case '\'':
         case '0':
+        case '{':
+        case '}':
             return true;
         case 'x': {
             if (!is_hex(peek(lex, 0)) || !is_hex(peek(lex, 1))) {

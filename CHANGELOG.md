@@ -1,5 +1,21 @@
 # Changelog — Cz-lang
 
+## [3.2.0] - 2026-12-29
+
+Rilis **Cz-lang v3.2.0 — Zero-Alloc `std/http.cz`, `SO_REUSEADDR` Socket Parity, `\{`/`\}` Escapes & `str{ ptr, len }` Literal**: menambah klien HTTP/1.1 zero-allocation lintas OS (`win-x64`, `linux-x64`, `linux-arm64`), memperbaiki `TIME_WAIT` port reuse di `std/net.cz` (`cz_linux_setsockopt` / Win32 `setsockopt`), mendukung escape `\{` & `\}` di string literal sehingga JSON tidak wajib memakai `{{...}}`, serta mengizinkan konstruksi langsung `str{ ptr: ..., len: ... }`.
+
+### Fitur Utama
+- **Pustaka `std/http.cz` & Contoh `examples/http_client.cz` (13 modul embedded)**:
+  - `http_build_get`, `http_build_post_json`, `http_send_raw`, `http_get_ipv4`, `http_status_code`, `http_body_offset`, `http_content_length` di atas `std.net` + `std.strbuf` (zero-CRT, zero-malloc).
+  - Di-embed ke `src/driver/embedded_std.h` via `scripts/gen_embedded_std.ps1` (13 modul, 191.199 byte).
+- **Dukungan `setsockopt` & `SO_REUSEADDR` (`std/net.cz`, `pal/linux/`, `direct_emit.c`, `preview.c`)**:
+  - Menambah syscall `cz_linux_setsockopt` (`SYS_setsockopt=54` x86-64 / `208` AArch64) dan Win32 `setsockopt`, otomatis diaktifkan pada `net_tcp_listen()`.
+  - Memastikan server `echo_srv.cz` bisa di-bind ulang seketika (`x64` → `arm64`) tanpa `errno=98 EADDRINUSE` (`TIME_WAIT`).
+- **Escape `\{` & `\}` pada string literal (`src/frontend/{lexer.c,parser.c,czi_parser.c}`)**:
+  - Literal JSON kini dapat ditulis `"\{\"ok\": true\}"` tanpa harus menggandakan kurung kurawal menjadi `{{...}}`.
+- **Konstruksi `str{ ptr: ..., len: ... }` (`src/frontend/sema.c`, `src/ir/ir_gen.c`)**:
+  - Mengizinkan slicing zero-copy dari buffer byte mentah ke tipe `str` (mis. body HTTP ke `std.json`).
+
 ## [3.1.0] - 2026-12-29
 
 Rilis **Cz-lang v3.1.0 — Readable `.text`, Zero-Alloc `std/{arena,strbuf,json}`, Dynamic `tab`/`list` Direct-Emit & Linux X11 Timer Fix**: melengkapi pembacaan teks widget langsung dari logika Cz, memperkaya pustaka standar embedded tanpa alokasi heap, menghapus konstanta jumlah segmen `/3` & `&3` pada emitter direct UI, serta memperbaiki crash `SIGSEGV` pada GUI timer `linux-x64 --direct`.

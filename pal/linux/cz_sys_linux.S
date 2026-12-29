@@ -85,6 +85,14 @@ cz_linux_accept:
     syscall
     ret
 
+.globl cz_linux_setsockopt
+cz_linux_setsockopt:
+    # (rdi = fd, rsi = level, rdx = optname, rcx = optval*, r8 = optlen) -> rax = 0 on success
+    mov r10, rcx
+    mov eax, 54         # SYS_setsockopt (54)
+    syscall
+    ret
+
 .globl cz_linux_clock_gettime
 cz_linux_clock_gettime:
     # (rdi = clk_id, rsi = timespec*) -> rax = 0 on success

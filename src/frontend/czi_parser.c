@@ -105,6 +105,8 @@ static StrView decode_czi_str(Arena *arena, StrView lex) {
                 case 't':  strbuf_push_char(&sb, '\t'); break;
                 case '\\': strbuf_push_char(&sb, '\\'); break;
                 case '"':  strbuf_push_char(&sb, '"'); break;
+                case '{':  strbuf_push_char(&sb, '{'); break;
+                case '}':  strbuf_push_char(&sb, '}'); break;
                 default:   strbuf_push_char(&sb, s[i]); break;
             }
         } else {

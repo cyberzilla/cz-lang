@@ -208,6 +208,8 @@ static StrView decode_string_literal(Parser *p, StrView lexeme) {
                 case '"':  strbuf_push_char(&sb, '"'); break;
                 case '\'': strbuf_push_char(&sb, '\''); break;
                 case '0':  strbuf_push_char(&sb, '\0'); break;
+                case '{':  strbuf_push_char(&sb, '{'); break;
+                case '}':  strbuf_push_char(&sb, '}'); break;
                 case 'x': {
                     if (i + 2u < len) {
                         uint8_t byte = (uint8_t)((hex_digit(s[i + 1u]) << 4) | hex_digit(s[i + 2u]));
@@ -641,6 +643,8 @@ static Expr *parse_interp_string(Parser *p, const Token *tok) {
                 case '"':  strbuf_push_char(&lit, '"'); break;
                 case '\'': strbuf_push_char(&lit, '\''); break;
                 case '0':  strbuf_push_char(&lit, '\0'); break;
+                case '{':  strbuf_push_char(&lit, '{'); break;
+                case '}':  strbuf_push_char(&lit, '}'); break;
                 case 'x':
                     if (i + 2u < len) {
                         uint8_t byte = (uint8_t)((hex_digit(s[i + 1u]) << 4) | hex_digit(s[i + 2u]));

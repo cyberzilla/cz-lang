@@ -582,22 +582,28 @@ static int32_t lower_expr(IrGenCtx *ctx, const Expr *e) {
 
             for (size_t i = 0; i < e->as.struct_lit.item_count; i++) {
                 const StructInitItem *it = &e->as.struct_lit.items[i];
-                const StructField *sf = NULL;
-                for (uint32_t f = 0; f < st->field_count; f++) {
-                    if (str_eq(st->fields[f].name, it->name)) { sf = &st->fields[f]; break; }
+                Type *ft = NULL;
+                uint32_t foff = 0;
+                if (st->kind == TY_STR) {
+                    if (str_eq_cstr(it->name, "ptr")) { ft = ctx->sema->ty_ptr; foff = 0u; }
+                    else if (str_eq_cstr(it->name, "len")) { ft = ctx->sema->ty_usize; foff = 8u; }
+                } else {
+                    for (uint32_t f = 0; f < st->field_count; f++) {
+                        if (str_eq(st->fields[f].name, it->name)) { ft = st->fields[f].type; foff = st->fields[f].offset; break; }
+                    }
                 }
-                if (!sf) continue;
+                if (!ft) continue;
                 int32_t base = new_slot(fn, ctx->sema->ty_ptr, false, 0);
                 IrInstr *ad = emit(fn, IR_ADDR_OF);
                 ad->dst = base; ad->a = dst; ad->type = ctx->sema->ty_ptr;
 
                 int32_t fptr = new_slot(fn, ctx->sema->ty_ptr, false, 0);
                 IrInstr *fp = emit(fn, IR_FIELD_PTR);
-                fp->dst = fptr; fp->a = base; fp->imm_u64 = (uint64_t)sf->offset; fp->type = ctx->sema->ty_ptr;
+                fp->dst = fptr; fp->a = base; fp->imm_u64 = (uint64_t)foff; fp->type = ctx->sema->ty_ptr;
 
                 int32_t val = lower_expr(ctx, it->value);
                 IrInstr *store = emit(fn, IR_STORE);
-                store->a = fptr; store->b = val; store->src_type = sf->type;
+                store->a = fptr; store->b = val; store->src_type = ft;
             }
             return dst;
         }

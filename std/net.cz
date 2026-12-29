@@ -31,6 +31,7 @@ extern "ws2_32.dll" fn connect(s: isize, addr: ptr, addrlen: i32) -> i32
 extern "ws2_32.dll" fn bind(s: isize, addr: ptr, addrlen: i32) -> i32
 extern "ws2_32.dll" fn listen(s: isize, backlog: i32) -> i32
 extern "ws2_32.dll" fn accept(s: isize, addr: ptr, addrlen: ptr) -> isize
+extern "ws2_32.dll" fn setsockopt(s: isize, level: i32, optname: i32, optval: ptr, optlen: i32) -> i32
 extern "ws2_32.dll" fn send(s: isize, buf: ptr, len: i32, flags: i32) -> i32
 extern "ws2_32.dll" fn recv(s: isize, buf: ptr, len: i32, flags: i32) -> i32
 extern "ws2_32.dll" fn closesocket(s: isize) -> i32
@@ -57,6 +58,8 @@ fn net_tcp_connect(s: isize, a: u8, b: u8, c: u8, d: u8, port: u16) -> bool {
 fn net_tcp_listen(port: u16, backlog: i32) -> isize {
     let s = net_tcp_open()
     if s < 0 { return -1 }
+    var one: i32 = 1
+    let _re = setsockopt(s, 0xFFFF, 4, &one as ptr, 4)
     var sa = SockAddrIn{
         sin_family: AF_INET as u16,
         sin_port: net_htons(port),
@@ -89,6 +92,7 @@ extern "linux" fn cz_linux_connect(fd: i32, addr: ptr, addrlen: i32) -> i32
 extern "linux" fn cz_linux_bind(fd: i32, addr: ptr, addrlen: i32) -> i32
 extern "linux" fn cz_linux_listen(fd: i32, backlog: i32) -> i32
 extern "linux" fn cz_linux_accept(fd: i32, addr: ptr, addrlen: ptr) -> i32
+extern "linux" fn cz_linux_setsockopt(fd: i32, level: i32, optname: i32, optval: ptr, optlen: i32) -> i32
 extern "linux" fn cz_linux_read(fd: i32, buf: ptr, len: usize) -> isize
 extern "linux" fn cz_linux_write(fd: i32, buf: ptr, len: usize) -> isize
 extern "linux" fn cz_linux_close(fd: i32) -> i32
@@ -112,6 +116,8 @@ fn net_tcp_connect(s: isize, a: u8, b: u8, c: u8, d: u8, port: u16) -> bool {
 fn net_tcp_listen(port: u16, backlog: i32) -> isize {
     let s = net_tcp_open()
     if s < 0 { return -1 }
+    var one: i32 = 1
+    let _re = cz_linux_setsockopt(s as i32, 1, 2, &one as ptr, 4)
     var sa = SockAddrIn{
         sin_family: AF_INET as u16,
         sin_port: net_htons(port),

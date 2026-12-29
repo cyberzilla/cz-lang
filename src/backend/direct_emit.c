@@ -3186,7 +3186,8 @@ static bool is_cz_linux_syscall(StrView sn) {
            str_eq_cstr(sn, "cz_linux_mmap") || str_eq_cstr(sn, "cz_linux_munmap") ||
            str_eq_cstr(sn, "cz_linux_socket") || str_eq_cstr(sn, "cz_linux_connect") ||
            str_eq_cstr(sn, "cz_linux_bind") || str_eq_cstr(sn, "cz_linux_listen") ||
-           str_eq_cstr(sn, "cz_linux_accept") || str_eq_cstr(sn, "cz_linux_clock_gettime") ||
+           str_eq_cstr(sn, "cz_linux_accept") || str_eq_cstr(sn, "cz_linux_setsockopt") ||
+           str_eq_cstr(sn, "cz_linux_clock_gettime") ||
            str_eq_cstr(sn, "cz_linux_nanosleep") || str_eq_cstr(sn, "cz_linux_poll") ||
            str_eq_cstr(sn, "cz_linux_exit");
 }
@@ -3245,6 +3246,8 @@ bool direct_emit_elf64_x64(const IrModule *mod, uint32_t opt_level, DirectBin *o
     db_u8(&code, 0xB8); db_u32(&code, 49u); db_u8(&code, 0x0F); db_u8(&code, 0x05); db_u8(&code, 0xC3);
     size_t stub_listen = code.len;
     db_u8(&code, 0xB8); db_u32(&code, 50u); db_u8(&code, 0x0F); db_u8(&code, 0x05); db_u8(&code, 0xC3);
+    size_t stub_setsockopt = code.len;
+    db_bytes(&code, "\x49\x89\xCA\xB8\x36\x00\x00\x00\x0F\x05\xC3", 11);
     size_t stub_clock = code.len;
     db_u8(&code, 0xB8); db_u32(&code, 228u); db_u8(&code, 0x0F); db_u8(&code, 0x05); db_u8(&code, 0xC3);
     size_t stub_sleep = code.len;
@@ -3485,6 +3488,7 @@ bool direct_emit_elf64_x64(const IrModule *mod, uint32_t opt_level, DirectBin *o
             else if (str_eq_cstr(sn, "cz_linux_bind"))   target_va = (int64_t)(text_va + stub_bind);
             else if (str_eq_cstr(sn, "cz_linux_listen")) target_va = (int64_t)(text_va + stub_listen);
             else if (str_eq_cstr(sn, "cz_linux_accept")) target_va = (int64_t)(text_va + stub_accept);
+            else if (str_eq_cstr(sn, "cz_linux_setsockopt")) target_va = (int64_t)(text_va + stub_setsockopt);
             else if (str_eq_cstr(sn, "cz_linux_clock_gettime")) target_va = (int64_t)(text_va + stub_clock);
             else if (str_eq_cstr(sn, "cz_linux_nanosleep")) target_va = (int64_t)(text_va + stub_sleep);
             else if (str_eq_cstr(sn, "cz_linux_poll"))      target_va = (int64_t)(text_va + stub_poll);
@@ -4711,6 +4715,7 @@ bool direct_emit_elf64_arm64(const IrModule *mod, uint32_t opt_level, DirectBin 
     size_t s_lstn = code.len;  a64_movz(&code, 8, 201, 0); a64_i(&code, 0xD4000001u); a64_i(&code, 0xD65F03C0u);
     size_t s_acpt = code.len;  a64_movz(&code, 8, 202, 0); a64_i(&code, 0xD4000001u); a64_i(&code, 0xD65F03C0u);
     size_t s_conn = code.len;  a64_movz(&code, 8, 203, 0); a64_i(&code, 0xD4000001u); a64_i(&code, 0xD65F03C0u);
+    size_t s_ssopt = code.len; a64_movz(&code, 8, 208, 0); a64_i(&code, 0xD4000001u); a64_i(&code, 0xD65F03C0u);
     size_t s_clk  = code.len;  a64_movz(&code, 8, 113, 0); a64_i(&code, 0xD4000001u); a64_i(&code, 0xD65F03C0u);
     size_t s_slp  = code.len;  a64_movz(&code, 8, 101, 0); a64_i(&code, 0xD4000001u); a64_i(&code, 0xD65F03C0u);
     size_t s_poll = code.len;
@@ -5262,6 +5267,7 @@ bool direct_emit_elf64_arm64(const IrModule *mod, uint32_t opt_level, DirectBin 
             else if (str_eq_cstr(sn, "cz_linux_listen")) t_off = s_lstn;
             else if (str_eq_cstr(sn, "cz_linux_accept")) t_off = s_acpt;
             else if (str_eq_cstr(sn, "cz_linux_connect")) t_off = s_conn;
+            else if (str_eq_cstr(sn, "cz_linux_setsockopt")) t_off = s_ssopt;
             else if (str_eq_cstr(sn, "cz_linux_clock_gettime")) t_off = s_clk;
             else if (str_eq_cstr(sn, "cz_linux_nanosleep")) t_off = s_slp;
             else if (str_eq_cstr(sn, "cz_linux_poll"))      t_off = s_poll;

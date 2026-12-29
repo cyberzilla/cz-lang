@@ -1,0 +1,139 @@
+// std/http.cz — Client HTTP/1.1 & parser respons zero-allocation di atas std.net + std.strbuf
+use std.net
+use std.strbuf
+
+fn http_lower(c: u8) -> u8 {
+    if c >= 65 && c <= 90 { return (c + 32) as u8 }
+    return c
+}
+
+fn http_build_get(sb: *StrBuf, host: str, path: str) -> usize {
+    strbuf_clear(sb)
+    let _w1 = strbuf_push_str(sb, "GET ")
+    let _w2 = strbuf_push_str(sb, path)
+    let _w3 = strbuf_push_str(sb, " HTTP/1.1\r\nHost: ")
+    let _w4 = strbuf_push_str(sb, host)
+    let _w5 = strbuf_push_str(sb, "\r\nConnection: close\r\n\r\n")
+    return sb.len
+}
+
+fn http_build_post_json(sb: *StrBuf, host: str, path: str, body: str) -> usize {
+    strbuf_clear(sb)
+    let _w1 = strbuf_push_str(sb, "POST ")
+    let _w2 = strbuf_push_str(sb, path)
+    let _w3 = strbuf_push_str(sb, " HTTP/1.1\r\nHost: ")
+    let _w4 = strbuf_push_str(sb, host)
+    let _w5 = strbuf_push_str(sb, "\r\nContent-Type: application/json\r\nContent-Length: ")
+    let _w6 = strbuf_push_u64(sb, body.len as u64)
+    let _w7 = strbuf_push_str(sb, "\r\nConnection: close\r\n\r\n")
+    let _w8 = strbuf_push_str(sb, body)
+    return sb.len
+}
+
+fn http_send_raw(a: u8, b: u8, c: u8, d: u8, port: u16, req: *u8, req_len: usize, resp: *u8, resp_cap: usize) -> isize {
+    if !net_init() { return -1 }
+    let s = net_tcp_open()
+    if s < 0 { return -2 }
+    if !net_tcp_connect(s, a, b, c, d, port) {
+        net_tcp_close(s)
+        return -3
+    }
+    var sent_total: usize = 0
+    while sent_total < req_len {
+        let p = ((req as usize) + sent_total) as ptr
+        let n = net_tcp_send(s, p, req_len - sent_total)
+        if n <= 0 {
+            net_tcp_close(s)
+            return -4
+        }
+        sent_total += n as usize
+    }
+    var got_total: usize = 0
+    while got_total < resp_cap {
+        let p = ((resp as usize) + got_total) as ptr
+        let n = net_tcp_recv(s, p, resp_cap - got_total)
+        if n < 0 {
+            net_tcp_close(s)
+            if got_total > 0 { return got_total as isize }
+            return -5
+        }
+        if n == 0 { break }
+        got_total += n as usize
+    }
+    net_tcp_close(s)
+    return got_total as isize
+}
+
+fn http_get_ipv4(a: u8, b: u8, c: u8, d: u8, port: u16, host: str, path: str, resp: *u8, resp_cap: usize) -> isize {
+    var req_buf: [512]u8 = [0; 512]
+    var sb = strbuf_init(&req_buf[0], 512)
+    let rlen = http_build_get(&sb, host, path)
+    if rlen == 0 || rlen >= 512 { return -6 }
+    return http_send_raw(a, b, c, d, port, &req_buf[0], rlen, resp, resp_cap)
+}
+
+fn http_status_code(resp: *u8, resp_len: usize) -> i32 {
+    var i: usize = 0
+    while i < resp_len && resp[i] != 32 && resp[i] != 10 {
+        i += 1
+    }
+    if i >= resp_len || resp[i] != 32 { return -1 }
+    while i < resp_len && resp[i] == 32 { i += 1 }
+    if i + 3 > resp_len { return -1 }
+    let d0 = resp[i]
+    let d1 = resp[i + 1]
+    let d2 = resp[i + 2]
+    if d0 < 48 || d0 > 57 || d1 < 48 || d1 > 57 || d2 < 48 || d2 > 57 { return -1 }
+    return ((d0 - 48) as i32) * 100 + ((d1 - 48) as i32) * 10 + ((d2 - 48) as i32)
+}
+
+fn http_body_offset(resp: *u8, resp_len: usize) -> isize {
+    if resp_len < 4 { return -1 }
+    var i: usize = 0
+    while i + 3 < resp_len {
+        if resp[i] == 13 && resp[i + 1] == 10 && resp[i + 2] == 13 && resp[i + 3] == 10 {
+            return (i + 4) as isize
+        }
+        i += 1
+    }
+    return -1
+}
+
+fn http_content_length(resp: *u8, resp_len: usize) -> isize {
+    let hdr_end = http_body_offset(resp, resp_len)
+    var limit = resp_len
+    if hdr_end > 0 { limit = hdr_end as usize }
+    let key: str = "content-length:"
+    var i: usize = 0
+    while i + key.len < limit {
+        var at_line_start = (i == 0)
+        if !at_line_start && resp[i - 1] == 10 { at_line_start = true }
+        if at_line_start {
+            var matched = true
+            var k: usize = 0
+            while k < key.len {
+                let kb = *(((key.ptr as usize) + k) as *u8)
+                if http_lower(resp[i + k]) != kb {
+                    matched = false
+                    break
+                }
+                k += 1
+            }
+            if matched {
+                var p = i + key.len
+                while p < limit && (resp[p] == 32 || resp[p] == 9) { p += 1 }
+                var acc: isize = 0
+                var seen = false
+                while p < limit && resp[p] >= 48 && resp[p] <= 57 {
+                    acc = acc * 10 + ((resp[p] - 48) as isize)
+                    seen = true
+                    p += 1
+                }
+                if seen { return acc }
+                return -1
+            }
+        }
+        i += 1
+    }
+    return -1
+}

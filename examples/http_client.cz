@@ -1,0 +1,28 @@
+// examples/http_client.cz — Contoh client HTTP/1.1 + parser JSON zero-allocation (Windows & Linux)
+use std.sys
+use std.http
+use std.json
+
+fn main() -> i32 {
+    var resp: [2048]u8 = [0; 2048]
+    let n = http_get_ipv4(127, 0, 0, 1, 4580, "127.0.0.1:4580", "/status", &resp[0], 2048)
+    if n <= 0 {
+        sys.println("HTTP_ERR:{n}")
+        return 1
+    }
+    let st = http_status_code(&resp[0], n as usize)
+    let boff = http_body_offset(&resp[0], n as usize)
+    let clen = http_content_length(&resp[0], n as usize)
+    if st != 200 || boff < 0 {
+        sys.println("HTTP_BAD_STATUS:{st}")
+        return 2
+    }
+    let body_ptr = ((&resp[0] as usize) + (boff as usize)) as ptr
+    let body_len = (n as usize) - (boff as usize)
+    let body = str{ ptr: body_ptr, len: body_len }
+    let ok = json_get_bool(body, "ok", false)
+    let port = json_get_i64(body, "port", -1)
+    sys.println("HTTP_OK:status={st},clen={clen},ok={ok},port={port}")
+    if ok && port == 4580 { return 0 }
+    return 3
+}
