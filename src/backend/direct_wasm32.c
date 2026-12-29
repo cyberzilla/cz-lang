@@ -154,8 +154,10 @@ static void w_write_slot(const WasmFnCtx *ctx, uint32_t slot, uint8_t got) {
 static bool w_emit_func_body(
     const IrModule *mod, uint32_t fi,
     const uint32_t *str_offs, const uint32_t *glob_offs,
+    const uint32_t *ext_to_imp, uint32_t imp_count,
     DirectBin *code_out, DiagList *diags
 ) {
+    (void)diags;
     const IrFunc *fn = &mod->funcs[fi];
     uint32_t nslots = fn->slot_count;
     uint32_t pc_local = nslots;
@@ -431,6 +433,69 @@ static bool w_emit_func_body(
                 db_u8(&body, 0x45u); /* i32.eqz */
                 w_write_slot(&ctx, (uint32_t)in->dst, 0x7Fu);
                 break;
+            case IR_FADD: case IR_FSUB: case IR_FMUL: case IR_FDIV: {
+                bool is64 = (dvt == 0x7Cu);
+                uint8_t op = 0;
+                w_read_slot(&ctx, (uint32_t)in->a, dvt);
+                w_read_slot(&ctx, (uint32_t)in->b, dvt);
+                if (in->op == IR_FADD)      op = is64 ? 0xA0u : 0x92u;
+                else if (in->op == IR_FSUB) op = is64 ? 0xA1u : 0x93u;
+                else if (in->op == IR_FMUL) op = is64 ? 0xA2u : 0x94u;
+                else                        op = is64 ? 0xA3u : 0x95u;
+                db_u8(&body, op);
+                w_write_slot(&ctx, (uint32_t)in->dst, dvt);
+                break;
+            }
+            case IR_FNEG:
+                w_read_slot(&ctx, (uint32_t)in->a, dvt);
+                db_u8(&body, (dvt == 0x7Cu) ? 0x9Au : 0x8Cu);
+                w_write_slot(&ctx, (uint32_t)in->dst, dvt);
+                break;
+            case IR_ITOF: {
+                const Type *at = fn->slots[in->a].type;
+                bool src64 = (w_valtype(at) == 0x7Eu);
+                bool sg = at && at->is_signed;
+                w_read_slot(&ctx, (uint32_t)in->a, src64 ? 0x7Eu : 0x7Fu);
+                if (dvt == 0x7Cu) db_u8(&body, src64 ? (sg ? 0xB9u : 0xBAu) : (sg ? 0xB7u : 0xB8u));
+                else              db_u8(&body, src64 ? (sg ? 0xB4u : 0xB5u) : (sg ? 0xB2u : 0xB3u));
+                w_write_slot(&ctx, (uint32_t)in->dst, dvt);
+                break;
+            }
+            case IR_FTOI: {
+                const Type *at = fn->slots[in->a].type;
+                bool src64 = (w_valtype(at) == 0x7Cu);
+                bool sg = dt && dt->is_signed;
+                w_read_slot(&ctx, (uint32_t)in->a, src64 ? 0x7Cu : 0x7Du);
+                if (dvt == 0x7Eu) db_u8(&body, src64 ? (sg ? 0xB0u : 0xB1u) : (sg ? 0xAEu : 0xAFu));
+                else              db_u8(&body, src64 ? (sg ? 0xAAu : 0xABu) : (sg ? 0xA8u : 0xA9u));
+                w_write_slot(&ctx, (uint32_t)in->dst, dvt);
+                break;
+            }
+            case IR_FCAST: {
+                const Type *at = fn->slots[in->a].type;
+                bool src64 = (w_valtype(at) == 0x7Cu);
+                w_read_slot(&ctx, (uint32_t)in->a, src64 ? 0x7Cu : 0x7Du);
+                if (dvt == 0x7Cu && !src64) db_u8(&body, 0xBBu); /* f64.promote_f32 */
+                else if (dvt == 0x7Du && src64) db_u8(&body, 0xB6u); /* f32.demote_f64 */
+                w_write_slot(&ctx, (uint32_t)in->dst, dvt);
+                break;
+            }
+            case IR_FCMP_EQ: case IR_FCMP_NE: case IR_FCMP_LT:
+            case IR_FCMP_LE: case IR_FCMP_GT: case IR_FCMP_GE: {
+                bool is64 = (svt == 0x7Cu);
+                uint8_t op = 0;
+                w_read_slot(&ctx, (uint32_t)in->a, svt);
+                w_read_slot(&ctx, (uint32_t)in->b, svt);
+                if (in->op == IR_FCMP_EQ)      op = is64 ? 0x61u : 0x5Bu;
+                else if (in->op == IR_FCMP_NE) op = is64 ? 0x62u : 0x5Cu;
+                else if (in->op == IR_FCMP_LT) op = is64 ? 0x63u : 0x5Du;
+                else if (in->op == IR_FCMP_GT) op = is64 ? 0x64u : 0x5Eu;
+                else if (in->op == IR_FCMP_LE) op = is64 ? 0x65u : 0x5Fu;
+                else                           op = is64 ? 0x66u : 0x60u;
+                db_u8(&body, op);
+                w_write_slot(&ctx, (uint32_t)in->dst, 0x7Fu);
+                break;
+            }
             case IR_CMP_EQ: case IR_CMP_NE: case IR_CMP_LT:
             case IR_CMP_LE: case IR_CMP_GT: case IR_CMP_GE: {
                 bool is64 = (svt == 0x7Eu);
@@ -493,7 +558,7 @@ static bool w_emit_func_body(
                     if (w_is_agg(pt)) w_read_ptr_or_agg(&ctx, (uint32_t)as);
                     else              w_read_slot(&ctx, (uint32_t)as, w_valtype(pt));
                 }
-                db_u8(&body, 0x10u); w_uleb(&body, in->sym_index);
+                db_u8(&body, 0x10u); w_uleb(&body, imp_count + in->sym_index);
                 if (callee->ret_type && callee->ret_type->kind != TY_VOID && in->dst >= 0) {
                     w_write_slot(&ctx, (uint32_t)in->dst, w_valtype(callee->ret_type));
                 }
@@ -509,13 +574,29 @@ static bool w_emit_func_body(
                 }
                 db_u8(&body, 0x0Fu); /* return */
                 break;
-            case IR_EXTERN_CALL:
-                if (diags) {
-                    SourceSpan sp = { mod->source_file, in->line ? in->line : 1u, 1, 0, 1 };
-                    diag_error(diags, 55, sp, str_view("", 0), "target wasm32 tidak mendukung OS extern call langsung");
+            case IR_EXTERN_CALL: {
+                uint32_t mapped = (in->sym_index < mod->extern_count) ? ext_to_imp[in->sym_index] : UINT32_MAX;
+                if (mapped == UINT32_MAX) {
+                    if (diags) {
+                        SourceSpan sp = { mod->source_file, in->line ? in->line : 1u, 1, 0, 1 };
+                        diag_error(diags, 55, sp, str_view("", 0), "indeks extern wasm32 tidak valid");
+                    }
+                    ok = false;
+                    break;
                 }
-                ok = false;
+                const IrExtern *ext = &mod->externs[in->sym_index];
+                for (uint32_t a = 0; a < in->arg_count; a++) {
+                    int32_t as = in->args[a];
+                    const Type *pt = (a < ext->param_count) ? ext->param_types[a] : fn->slots[as].type;
+                    if (w_is_agg(pt)) w_read_ptr_or_agg(&ctx, (uint32_t)as);
+                    else              w_read_slot(&ctx, (uint32_t)as, w_valtype(pt));
+                }
+                db_u8(&body, 0x10u); w_uleb(&body, mapped);
+                if (ext->ret_type && ext->ret_type->kind != TY_VOID && in->dst >= 0) {
+                    w_write_slot(&ctx, (uint32_t)in->dst, w_valtype(ext->ret_type));
+                }
                 break;
+            }
             default:
                 break;
         }
@@ -525,7 +606,10 @@ static bool w_emit_func_body(
     /* Fallback return value for end-of-function reachability */
     if (frame_sz > 0) { w_local_get(&body, fp_local); db_u8(&body, 0x24u); w_uleb(&body, 0); }
     if (fn->ret_type && fn->ret_type->kind != TY_VOID) {
-        if (w_valtype(fn->ret_type) == 0x7Eu) w_i64_const(&body, 0);
+        uint8_t rvt = w_valtype(fn->ret_type);
+        if (rvt == 0x7Eu) w_i64_const(&body, 0);
+        else if (rvt == 0x7Du) { uint32_t z = 0; db_u8(&body, 0x43u); db_bytes(&body, &z, 4); }
+        else if (rvt == 0x7Cu) { uint64_t z = 0; db_u8(&body, 0x44u); db_bytes(&body, &z, 8); }
         else w_i32_const(&body, 0);
     }
     db_u8(&body, 0x0Bu); /* end func */
@@ -562,14 +646,51 @@ bool direct_emit_wasm32(const IrModule *mod, DirectBin *out, DiagList *diags) {
     }
     uint32_t sp_init = (uint32_t)align_up(data_base + data_buf.len + 16u, 16u);
 
-    /* Type section (id=1): 1 signature per function */
-    DirectBin sec_type, sec_func, sec_mem, sec_glob, sec_exp, sec_code, sec_data;
-    memset(&sec_type, 0, sizeof(sec_type)); memset(&sec_func, 0, sizeof(sec_func));
-    memset(&sec_mem, 0, sizeof(sec_mem));   memset(&sec_glob, 0, sizeof(sec_glob));
-    memset(&sec_exp, 0, sizeof(sec_exp));   memset(&sec_code, 0, sizeof(sec_code));
-    memset(&sec_data, 0, sizeof(sec_data));
+    /* Type section (id=1): extern imports first, then local functions */
+    DirectBin sec_type, sec_imp, sec_func, sec_mem, sec_glob, sec_exp, sec_code, sec_data;
+    memset(&sec_type, 0, sizeof(sec_type)); memset(&sec_imp, 0, sizeof(sec_imp));
+    memset(&sec_func, 0, sizeof(sec_func)); memset(&sec_mem, 0, sizeof(sec_mem));
+    memset(&sec_glob, 0, sizeof(sec_glob)); memset(&sec_exp, 0, sizeof(sec_exp));
+    memset(&sec_code, 0, sizeof(sec_code)); memset(&sec_data, 0, sizeof(sec_data));
 
-    w_uleb(&sec_type, mod->func_count);
+    /* Emit only extern imports actually referenced by IR_EXTERN_CALL. */
+    uint32_t *ext_to_imp = (uint32_t *)malloc((mod->extern_count ? mod->extern_count : 1u) * sizeof(uint32_t));
+    for (uint32_t ei = 0; ei < mod->extern_count; ei++) ext_to_imp[ei] = UINT32_MAX;
+    for (uint32_t fi = 0; fi < mod->func_count; fi++) {
+        const IrFunc *fn = &mod->funcs[fi];
+        for (uint32_t ii = 0; ii < fn->instr_count; ii++) {
+            const IrInstr *in = &fn->instrs[ii];
+            if (in->op == IR_EXTERN_CALL && in->sym_index < mod->extern_count && ext_to_imp[in->sym_index] == UINT32_MAX) {
+                ext_to_imp[in->sym_index] = 0u; /* mark used */
+            }
+        }
+    }
+    uint32_t imp_count = 0;
+    for (uint32_t ei = 0; ei < mod->extern_count; ei++) {
+        if (ext_to_imp[ei] != UINT32_MAX) ext_to_imp[ei] = imp_count++;
+    }
+
+    w_uleb(&sec_type, imp_count + mod->func_count);
+    if (imp_count > 0) w_uleb(&sec_imp, imp_count);
+    for (uint32_t ei = 0; ei < mod->extern_count; ei++) {
+        if (ext_to_imp[ei] == UINT32_MAX) continue;
+        const IrExtern *ext = &mod->externs[ei];
+        db_u8(&sec_type, 0x60u); /* functype */
+        w_uleb(&sec_type, ext->param_count);
+        for (uint32_t p = 0; p < ext->param_count; p++) db_u8(&sec_type, w_valtype(ext->param_types[p]));
+        if (ext->ret_type && ext->ret_type->kind != TY_VOID) {
+            w_uleb(&sec_type, 1); db_u8(&sec_type, w_valtype(ext->ret_type));
+        } else {
+            w_uleb(&sec_type, 0);
+        }
+        const char *mname = (ext->lib_name.len > 0) ? ext->lib_name.data : "env";
+        size_t mlen = (ext->lib_name.len > 0) ? ext->lib_name.len : 3u;
+        w_str(&sec_imp, mname, mlen);
+        w_str(&sec_imp, ext->sym_name.data, ext->sym_name.len);
+        db_u8(&sec_imp, 0x00u); /* import kind = func */
+        w_uleb(&sec_imp, ext_to_imp[ei]); /* type index */
+    }
+
     w_uleb(&sec_func, mod->func_count);
     for (uint32_t fi = 0; fi < mod->func_count; fi++) {
         const IrFunc *fn = &mod->funcs[fi];
@@ -581,7 +702,7 @@ bool direct_emit_wasm32(const IrModule *mod, DirectBin *out, DiagList *diags) {
         } else {
             w_uleb(&sec_type, 0);
         }
-        w_uleb(&sec_func, fi);
+        w_uleb(&sec_func, imp_count + fi);
     }
 
     /* Memory section (id=5): 4 pages (256 KiB) */
@@ -591,20 +712,20 @@ bool direct_emit_wasm32(const IrModule *mod, DirectBin *out, DiagList *diags) {
     w_uleb(&sec_glob, 1); db_u8(&sec_glob, 0x7Fu); db_u8(&sec_glob, 0x01u);
     w_i32_const(&sec_glob, (int32_t)sp_init); db_u8(&sec_glob, 0x0Bu);
 
-    /* Export section (id=7): memory + every function */
+    /* Export section (id=7): memory + every local function (shifted by imp_count) */
     w_uleb(&sec_exp, mod->func_count + 1u);
     w_str(&sec_exp, "memory", 6); db_u8(&sec_exp, 0x02u); w_uleb(&sec_exp, 0);
     for (uint32_t fi = 0; fi < mod->func_count; fi++) {
         const IrFunc *fn = &mod->funcs[fi];
         w_str(&sec_exp, fn->name.data, fn->name.len);
-        db_u8(&sec_exp, 0x00u); w_uleb(&sec_exp, fi);
+        db_u8(&sec_exp, 0x00u); w_uleb(&sec_exp, imp_count + fi);
     }
 
     /* Code section (id=10) */
     bool ok = true;
     w_uleb(&sec_code, mod->func_count);
     for (uint32_t fi = 0; fi < mod->func_count; fi++) {
-        if (!w_emit_func_body(mod, fi, str_offs, glob_offs, &sec_code, diags)) { ok = false; break; }
+        if (!w_emit_func_body(mod, fi, str_offs, glob_offs, ext_to_imp, imp_count, &sec_code, diags)) { ok = false; break; }
     }
 
     /* Data section (id=11) */
@@ -618,6 +739,7 @@ bool direct_emit_wasm32(const IrModule *mod, DirectBin *out, DiagList *diags) {
     if (ok) {
         db_bytes(out, "\x00" "asm\x01\x00\x00\x00", 8);
         w_section(out, 1u, &sec_type);
+        w_section(out, 2u, &sec_imp);
         w_section(out, 3u, &sec_func);
         w_section(out, 5u, &sec_mem);
         w_section(out, 6u, &sec_glob);
@@ -627,10 +749,11 @@ bool direct_emit_wasm32(const IrModule *mod, DirectBin *out, DiagList *diags) {
         if (out->oom) ok = false;
     }
 
-    direct_bin_destroy(&sec_type); direct_bin_destroy(&sec_func);
-    direct_bin_destroy(&sec_mem);  direct_bin_destroy(&sec_glob);
-    direct_bin_destroy(&sec_exp);  direct_bin_destroy(&sec_code);
-    direct_bin_destroy(&sec_data); direct_bin_destroy(&data_buf);
-    free(str_offs); free(glob_offs);
+    direct_bin_destroy(&sec_type); direct_bin_destroy(&sec_imp);
+    direct_bin_destroy(&sec_func); direct_bin_destroy(&sec_mem);
+    direct_bin_destroy(&sec_glob); direct_bin_destroy(&sec_exp);
+    direct_bin_destroy(&sec_code); direct_bin_destroy(&sec_data);
+    direct_bin_destroy(&data_buf);
+    free(ext_to_imp); free(str_offs); free(glob_offs);
     return ok;
 }

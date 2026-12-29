@@ -1,0 +1,22 @@
+// examples/wasm_wasi.cz — Modul WebAssembly dengan host imports (WASI & env) serta float f64.
+// Compile: cz build examples/wasm_wasi.cz --target=wasm32 --out=build/wasi_demo.wasm
+extern "env" fn log_i64(v: i64) -> void
+extern "wasi_snapshot_preview1" fn fd_write(fd: i32, iovs: ptr, iovs_len: i32, nwritten: *i32) -> i32
+
+struct WasiIov {
+    buf: u32,
+    len: u32
+}
+
+fn calc_fee_f64(amount: f64, pct: f64) -> f64 {
+    return amount + (amount * pct) / 100.0
+}
+
+fn main() -> i32 {
+    let fee = calc_fee_f64(1000.0, 2.5)
+    log_i64(fee as i64)
+    let msg = "WASI_OK\n"
+    var iov = WasiIov{ buf: (msg.ptr as usize) as u32, len: msg.len as u32 }
+    var wrote: i32 = 0
+    return fd_write(1, &iov as ptr, 1, &wrote)
+}

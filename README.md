@@ -1,4 +1,4 @@
-# Cz-lang v4.4.0
+# Cz-lang v4.5.0
 
 **Cz-lang** adalah bahasa pemrograman sistem native *zero-CRT* dengan disiplin dua ekstensi file:
 - `*.cz` — logika, modul, struct/packed struct, enum/match, akses hardware/FFI, event handler, serta fondasi `trait`/`impl`/`async`/`await`/generic `<T>`.
@@ -68,8 +68,9 @@ cd my_app
 .\build\cz.exe build examples/web3_demo.cz --out=build/web3_demo.exe
 .\build\web3_demo.exe
 
-# Direct WebAssembly (.wasm) tanpa LLVM/Emscripten
+# Direct WebAssembly (.wasm) + WASI/host imports tanpa LLVM/Emscripten
 .\build\cz.exe build examples/wasm_contract.cz --target=wasm32 --out=build/contract.wasm
+.\build\cz.exe build examples/wasm_wasi.cz --target=wasm32 --out=build/wasi_demo.wasm
 
 # Golden test suite
 .\build\cz.exe test tests/golden
@@ -85,7 +86,7 @@ Opsi utama: `--target=win-x64|linux-x64|linux-arm64|wasm32`, `--asm=auto|nasm|ml
 - `pal/` — Platform Abstraction Layer (`pal/win/cz_ui_win.c`, `pal/linux/cz_sys_linux.S`, `pal/linux/cz_sys_arm64.S`).
 - `std/` — 34 modul standard library embedded dalam Cz-lang: core (`mem`, `sys`, `fs`, `device`, `ui`, `arena`, `strbuf`, `json`, `math`, `fmt`, `time`), jaringan dual-stack IPv4/IPv6 (`net`, `http`, `tls`, `ws` `ws://`/`wss://`, `sqlite`, `crypto`), hardware & IoT (`serial`, `gpio`, `i2c`, `spi`, `mqtt`, `printer`, `usb`, `wifi`, `bt`, `camera`, `biometric`), serta Web3 (`u256`, `encoding`, `secp256k1`, `ed25519`, `wallet`, `web3`).
 - `scripts/` — otomasi packaging rilis (`package_release.ps1`).
-- `examples/` — contoh referensi (`hello.cz`, `serial_reader.cz`, `ui_counter/`, `web3_demo.cz`, `wasm_contract.cz`).
+- `examples/` — contoh referensi (`hello.cz`, `serial_reader.cz`, `ui_counter/`, `web3_demo.cz`, `wasm_contract.cz`, `wasm_wasi.cz`).
 - `tests/` — unit test C, skrip E2E per fase, bootstrap 3-stage, ARM64, rilis, dan `tests/golden/`.
 - `docs/RELEASE_PLAN_v1.0.md` — checklist kesiapan rilis v1.0.0.
 - `rencana_blueprint_cz_lang.md` — blueprint arsitektur dan checklist fase proyek.

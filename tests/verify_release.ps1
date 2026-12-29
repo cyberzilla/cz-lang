@@ -2150,6 +2150,150 @@ with tempfile.TemporaryDirectory() as td:
     $wV44Elf = Convert-ToWslPath $v44Elf
     $v44LinOut = (& $wsl.Source -e bash -c "chmod +x '$wV44Elf' && python3 '$wV44Py' '$wV44Elf'" 2>&1 | Out-String).Trim()
     Assert-True ($LASTEXITCODE -eq 0 -and $v44LinOut.Contains('IPV6_WSS_OK')) "v4.4 IPv6 + DNS AAAA + HTTP6/HTTPS6 + ws/wss loopback (linux-x64)"
+
+    # v4.5: WASM host imports (WASI) + f64 ops, Windows SChannel TLS/WSS + Host override, Auto-DNS, EVM ABI decoder
+    $wasiOut = Join-Path $tmpDir 'wasi_demo_v45.wasm'
+    & $cz build (Join-Path $root 'examples\wasm_wasi.cz') --target=wasm32 "--out=$wasiOut"
+    $wasiJs = "const fs=require('fs');const mod=new WebAssembly.Module(fs.readFileSync(process.argv[1]));const imps=WebAssembly.Module.imports(mod);if(imps.length!==2||imps[0].module!=='env'||imps[1].module!=='wasi_snapshot_preview1')process.exit(2);let mem,logs=[],out='';const inst=new WebAssembly.Instance(mod,{env:{log_i64(v){logs.push(v.toString())}},wasi_snapshot_preview1:{fd_write(fd,iovs,cnt,nwr){const dv=new DataView(mem.buffer);const u8=new Uint8Array(mem.buffer);let tot=0;for(let i=0;i<cnt;i++){const ptr=dv.getUint32(iovs+i*8,true);const len=dv.getUint32(iovs+i*8+4,true);out+=Buffer.from(u8.subarray(ptr,ptr+len)).toString('utf8');tot+=len;}dv.setUint32(nwr,tot,true);return 0;}}});mem=inst.exports.memory;const rc=inst.exports.main();const fee=inst.exports.calc_fee_f64(200.0,7.5);console.log(rc+'|'+fee+'|'+logs.join(',')+'|'+out.trim());"
+    $wasiRes = (& node -e $wasiJs $wasiOut 2>&1 | Out-String).Trim()
+    Assert-True ($LASTEXITCODE -eq 0 -and $wasiRes -eq '0|215|1025|WASI_OK') "v4.5 WASM WASI/env imports + f64 ops ($wasiRes)"
+
+    $v45Src = Join-Path $tmpDir 'v45_suite.cz'
+    $v45Py  = Join-Path $tmpDir 'v45_suite.py'
+    @'
+use std.sys
+use std.u256
+use std.net
+use std.tls
+use std.ws
+use std.web3
+fn main() -> i32 {
+    var ns4: [4]u8 = [0; 4]; var ns6: [16]u8 = [0; 16]
+    let r4 = "# c\nnameserver 10.255.255.254\n"
+    if net_parse_first_nameserver(r4.ptr as *u8, r4.len, &ns4[0], &ns6[0]) != 4 || ns4[3] != 254 { return 1 }
+    let r6 = "nameserver 2001:4860:4860::8888\n"
+    if net_parse_first_nameserver(r6.ptr as *u8, r6.len, &ns4[0], &ns6[0]) != 6 || ns6[15] != 0x88 { return 2 }
+    var sl: [32]u8 = [0; 32]; abi_put_u64(987654321, &sl[0]); var du: u64 = 0
+    if !abi_decode_u64(&sl[0], 32, 0, &du) || du != 987654321 { return 3 }
+    sl[0] = 1; if abi_decode_u64(&sl[0], 32, 0, &du) { return 4 }
+    abi_put_u64(1, &sl[0]); var db: bool = false
+    if !abi_decode_bool(&sl[0], 32, 0, &db) || !db { return 5 }
+    var ai: [20]u8 = [0; 20]; ai[0] = 0xAB; ai[19] = 0xCD
+    abi_put_address(&ai[0], &sl[0]); var ao: [20]u8 = [0; 20]
+    if !abi_decode_address(&sl[0], 32, 0, &ao[0]) || ao[0] != 0xAB || ao[19] != 0xCD { return 6 }
+    var dyn_b: [160]u8 = [0; 160]; let hi = "hello abi dynamic bytes"
+    let dbl = abi_encode_bytes_dyn(hi.ptr as *u8, hi.len, &dyn_b[0], 160)
+    var bo: [64]u8 = [0; 64]
+    if dbl <= 0 || abi_decode_bytes_dyn(&dyn_b[0], dbl as usize, 0, &bo[0], 63) != (hi.len as isize) { return 7 }
+    var ar_i: [3]U256 = [u256_from_u64(11), u256_from_u64(222), u256_from_u64(3333)]
+    var ar_e: [256]u8 = [0; 256]; let ael = abi_encode_u256_array_dyn(&ar_i[0], 3, &ar_e[0], 256)
+    var ar_o: [4]U256 = [U256{}; 4]
+    if ael <= 0 || abi_decode_u256_array_dyn(&ar_e[0], ael as usize, 0, &ar_o[0], 4) != 3 || !u256_eq(&ar_o[2], &ar_i[2]) { return 8 }
+    var rb: [512]u8 = [0; 512]
+    if rpc_call_url_json("http://localhost:18875/rpc", "eth_chainId", "[]", 1, &rb[0], 511, false) <= 0 { return 9 }
+    if rpc_call_url_json("https://localhost:18876/rpc", "eth_chainId", "[]", 2, &rb[0], 511, false) <= 0 { return 10 }
+    if rpc_call_url_json("https://[::1]:18876/rpc", "eth_chainId", "[]", 3, &rb[0], 511, false) <= 0 { return 11 }
+    let hh = tls_post_json_ipv4_ex(127, 0, 0, 1, 18876, "rpc.cz.local", "/vh", "\{\"jsonrpc\":\"2.0\",\"method\":\"host_check\",\"params\":[],\"id\":4\}", &rb[0], 511, false)
+    if hh <= 0 { return 12 }
+    sys.println("VHOST:{str{ ptr: &rb[0] as ptr, len: hh as usize }}")
+    var wb: [256]u8 = [0; 256]; var op: u8 = 0
+    var c1 = ws_conn_init()
+    if ws_open_url("ws://localhost:18877/ws", false, &c1) != 0 { return 13 }
+    if !ws_conn_send_text(&c1, "h1") || ws_conn_recv(&c1, &wb[0], 255, &op) <= 0 { ws_conn_close(&c1); return 14 }
+    ws_conn_close(&c1)
+    var c2 = ws_conn_init()
+    if ws_open_url("wss://localhost:18879/ws", false, &c2) != 0 { return 15 }
+    let pg = "cz"
+    if !ws_conn_send_ping(&c2, pg.ptr as *u8, pg.len) { ws_conn_close(&c2); return 16 }
+    if ws_conn_recv(&c2, &wb[0], 255, &op) != 2 || op != 10 { ws_conn_close(&c2); return 17 }
+    if !ws_conn_send_text(&c2, "h2") || ws_conn_recv(&c2, &wb[0], 255, &op) <= 0 { ws_conn_close(&c2); return 18 }
+    ws_conn_close(&c2)
+    sys.println("V45_OK")
+    return 0
+}
+'@ | Set-Content -Path $v45Src -Encoding utf8NoBOM
+    @'
+import base64, hashlib, http.server, json, os, socket, ssl, subprocess, sys, tempfile, threading, time
+stop_ev = threading.Event()
+class HTTPServerV6Dual(http.server.HTTPServer):
+    address_family = socket.AF_INET6
+    def server_bind(self):
+        self.socket.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+        super().server_bind()
+def run_http(port, r, pair=None):
+    class H(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *a): pass
+        def do_POST(self):
+            req = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))).decode())
+            res = self.headers.get("Host", "") if req.get("method") == "host_check" else "0x1"
+            b = json.dumps({"jsonrpc": "2.0", "id": req.get("id", 1), "result": res}).encode()
+            self.send_response(200); self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(b))); self.send_header("Connection", "close")
+            self.end_headers(); self.wfile.write(b)
+    s = HTTPServerV6Dual(("::", port), H)
+    if pair:
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER); ctx.load_cert_chain(*pair)
+        s.socket = ctx.wrap_socket(s.socket, server_side=True)
+    s.timeout = 0.5; r.set(); t_end = time.time() + 20
+    while time.time() < t_end and not stop_ev.is_set():
+        try: s.handle_request()
+        except Exception: pass
+    s.server_close()
+def recv_ws(conn):
+    f = conn.recv(2)
+    if len(f) < 2: return None, b""
+    op = f[0] & 0x0F; m = conn.recv(4) if (f[1] & 0x80) else b"\x00"*4
+    data = bytes(b ^ m[i & 3] for i, b in enumerate(conn.recv(f[1] & 0x7F)))
+    return op, data
+def run_ws(port, r, pair=None):
+    s = socket.socket(socket.AF_INET6, socket.SOCK_STREAM); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    s.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0); s.bind(("::", port)); s.listen(4); s.settimeout(0.5)
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER) if pair else None
+    if ctx: ctx.load_cert_chain(*pair)
+    r.set(); t_end = time.time() + 20
+    while time.time() < t_end and not stop_ev.is_set():
+        try: raw_c, _ = s.accept()
+        except socket.timeout: continue
+        conn = None
+        try:
+            conn = ctx.wrap_socket(raw_c, server_side=True) if ctx else raw_c; conn.settimeout(5.0)
+            hdr = conn.recv(4096).decode(errors="ignore")
+            key = [l.split(":", 1)[1].strip() for l in hdr.split("\r\n") if l.lower().startswith("sec-websocket-key:")][0]
+            acc = base64.b64encode(hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()).decode()
+            conn.sendall(f"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {acc}\r\n\r\n".encode())
+            for _ in range(5):
+                op, data = recv_ws(conn)
+                if op is None or op == 8: break
+                if op == 9: conn.sendall(bytes([0x8A, len(data)]) + data)
+                elif op == 1: rep = b"ok:" + data; conn.sendall(bytes([0x81, len(rep)]) + rep)
+        except Exception: pass
+        finally:
+            try: (conn or raw_c).close()
+            except Exception: pass
+    s.close()
+with tempfile.TemporaryDirectory() as td:
+    c, k = os.path.join(td, "c.pem"), os.path.join(td, "k.pem")
+    subprocess.check_call(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", k, "-out", c, "-days", "1", "-subj", "/CN=localhost"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    ev = [threading.Event() for _ in range(4)]
+    ts = [threading.Thread(target=run_http, args=(18875, ev[0], None), daemon=True), threading.Thread(target=run_http, args=(18876, ev[1], (c, k)), daemon=True),
+          threading.Thread(target=run_ws, args=(18877, ev[2], None), daemon=True), threading.Thread(target=run_ws, args=(18879, ev[3], (c, k)), daemon=True)]
+    for t in ts: t.start()
+    for e in ev: e.wait()
+    try: print(subprocess.check_output([sys.argv[1]], stderr=subprocess.STDOUT, timeout=20).decode(), end="")
+    finally:
+        stop_ev.set()
+        for t in ts: t.join(timeout=1)
+'@ | Set-Content -Path $v45Py -Encoding utf8NoBOM
+    $v45Exe = Join-Path $tmpDir 'v45_suite.exe'
+    $v45Elf = Join-Path $tmpDir 'v45_suite_x64'
+    & $cz build $v45Src "--out=$v45Exe"
+    & $cz build $v45Src --target=linux-x64 "--out=$v45Elf"
+    $v45WinOut = (& python $v45Py $v45Exe 2>&1 | Out-String).Trim()
+    Assert-True ($LASTEXITCODE -eq 0 -and $v45WinOut.Contains('rpc.cz.local') -and $v45WinOut.Contains('V45_OK')) "v4.5 SChannel WSS/ping/Host + DNS + ABI decoder + URL RPC (win-x64)"
+    $wV45Py = Convert-ToWslPath $v45Py
+    $wV45Elf = Convert-ToWslPath $v45Elf
+    $v45LinOut = (& $wsl.Source -e bash -c "chmod +x '$wV45Elf' && python3 '$wV45Py' '$wV45Elf'" 2>&1 | Out-String).Trim()
+    Assert-True ($LASTEXITCODE -eq 0 -and $v45LinOut.Contains('rpc.cz.local') -and $v45LinOut.Contains('V45_OK')) "v4.5 OpenSSL WSS/ping/Host + DNS + ABI decoder + URL RPC (linux-x64)"
 }
 
 Write-Host "release_e2e tests: $pass passed, $fail failed"

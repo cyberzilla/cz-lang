@@ -256,6 +256,8 @@ extern "ws2_32.dll" fn recv(s: isize, buf: ptr, len: i32, flags: i32) -> i32
 extern "ws2_32.dll" fn sendto(s: isize, buf: ptr, len: i32, flags: i32, to: ptr, tolen: i32) -> i32
 extern "ws2_32.dll" fn recvfrom(s: isize, buf: ptr, len: i32, flags: i32, from: ptr, fromlen: ptr) -> i32
 extern "ws2_32.dll" fn closesocket(s: isize) -> i32
+extern "dnsapi.dll" fn DnsQuery_A(name: ptr, wtype: u16, opts: u32, extra: ptr, out_res: *ptr, reserved: ptr) -> i32
+extern "dnsapi.dll" fn DnsFree(data: ptr, free_type: i32) -> void
 
 fn net_init() -> bool {
     var wsa = WsaDataBuf{}
@@ -398,6 +400,7 @@ extern "linux" fn cz_linux_write(fd: i32, buf: ptr, len: usize) -> isize
 extern "linux" fn cz_linux_sendto(fd: i32, buf: ptr, len: usize, flags: i32, addr: ptr, addrlen: i32) -> isize
 extern "linux" fn cz_linux_recvfrom(fd: i32, buf: ptr, len: usize, flags: i32, addr: ptr, addrlen: ptr) -> isize
 extern "linux" fn cz_linux_close(fd: i32) -> i32
+extern "linux" fn cz_linux_open(path: ptr, flags: i32, mode: i32) -> i32
 
 fn net_init() -> bool { return true }
 
@@ -710,4 +713,182 @@ fn net_dns_resolve_aaaa_v6(host: str, dns16: *u8, dns_port: u16, out16: *u8) -> 
     net_tcp_close(s)
     if got <= 0 { return false }
     return net_dns_parse_aaaa_checked(&rbuf[0], got as usize, 0x435C, true, out16)
+}
+
+// Parse first "nameserver <ip>" line from resolv.conf content (returns 4 for IPv4, 6 for IPv6, 0 if none)
+fn net_parse_first_nameserver(buf: *u8, len: usize, out_v4: *u8, out_v6: *u8) -> i32 {
+    let kw = "nameserver"
+    let kp = kw.ptr as *u8
+    var i: usize = 0
+    while i < len {
+        var ls = i
+        while ls < len && (buf[ls] == 32 || buf[ls] == 9) { ls += 1 }
+        var le = ls
+        while le < len && buf[le] != 10 && buf[le] != 13 { le += 1 }
+        if le - ls > 11 && buf[ls] != 35 {
+            var mk = true
+            var k: usize = 0
+            while k < 10 {
+                if buf[ls + k] != kp[k] { mk = false; break }
+                k += 1
+            }
+            if mk && (buf[ls + 10] == 32 || buf[ls + 10] == 9) {
+                var p = ls + 10
+                while p < le && (buf[p] == 32 || buf[p] == 9) { p += 1 }
+                var pe = p
+                while pe < le && buf[pe] != 32 && buf[pe] != 9 && buf[pe] != 35 { pe += 1 }
+                let tok = str{ ptr: ((buf as usize) + p) as ptr, len: pe - p }
+                if net_parse_ipv4(tok, out_v4) { return 4 }
+                if net_parse_ipv6(tok, out_v6) { return 6 }
+            }
+        }
+        i = le
+        while i < len && (buf[i] == 10 || buf[i] == 13) { i += 1 }
+    }
+    return 0
+}
+
+fn net_eq_ascii_ci(s: str, target_lower: str) -> bool {
+    if s.len != target_lower.len { return false }
+    var i: usize = 0
+    while i < s.len {
+        var c = *(((s.ptr as usize) + i) as *u8)
+        if c >= 65 && c <= 90 { c = (c + 32) as u8 }
+        if c != *(((target_lower.ptr as usize) + i) as *u8) { return false }
+        i += 1
+    }
+    return true
+}
+
+#if target.os == "windows"
+fn net_win_dns_lookup(host: str, qtype: u16, out_buf: *u8, want_len: usize) -> bool {
+    if host.len == 0 || host.len > 250 { return false }
+    var chost: [256]u8 = [0; 256]
+    let hp = host.ptr as *u8
+    var i: usize = 0
+    while i < host.len { chost[i] = hp[i]; i += 1 }
+    chost[host.len] = 0
+    var head: ptr = null
+    if DnsQuery_A(&chost[0] as ptr, qtype, 0, null, &head, null) != 0 || head == null {
+        return false
+    }
+    var cur = head
+    var found = false
+    while cur != null {
+        let base = cur as usize
+        let wtype = *((base + 16) as *u16)
+        let wlen = *((base + 18) as *u16)
+        if wtype == qtype && (wlen as usize) == want_len {
+            let dp = (base + 32) as *u8
+            var k: usize = 0
+            while k < want_len { out_buf[k] = dp[k]; k += 1 }
+            found = true
+            break
+        }
+        cur = *(base as *ptr)
+    }
+    DnsFree(head, 1)
+    return found
+}
+
+// Resolves literal IPv4, [IPv6]/IPv6, "localhost", or OS DNS hostname (A then AAAA).
+// Returns 4 (IPv4 written to out_v4), 6 (IPv6 written to out_v6), or 0 on failure.
+fn net_resolve_host_ipv4_or_v6(host: str, out_v4: *u8, out_v6: *u8) -> i32 {
+    let clean = net_strip_ipv6_brackets(host)
+    if net_parse_ipv4(clean, out_v4) { return 4 }
+    if net_parse_ipv6(clean, out_v6) { return 6 }
+    if net_eq_ascii_ci(clean, "localhost") {
+        out_v4[0] = 127; out_v4[1] = 0; out_v4[2] = 0; out_v4[3] = 1
+        return 4
+    }
+    if net_win_dns_lookup(clean, 1, out_v4, 4) { return 4 }
+    if net_win_dns_lookup(clean, 28, out_v6, 16) { return 6 }
+    return 0
+}
+#elif target.os == "linux"
+fn net_linux_get_nameserver(out_v4: *u8, out_v6: *u8) -> i32 {
+    let path = "/etc/resolv.conf"
+    let fd = cz_linux_open(path.ptr as ptr, 0, 0)
+    if fd >= 0 {
+        var buf: [2048]u8 = [0; 2048]
+        let n = cz_linux_read(fd, &buf[0] as ptr, 2048)
+        let _c = cz_linux_close(fd)
+        if n > 0 {
+            let fam = net_parse_first_nameserver(&buf[0], n as usize, out_v4, out_v6)
+            if fam == 4 || fam == 6 { return fam }
+        }
+    }
+    out_v4[0] = 1; out_v4[1] = 1; out_v4[2] = 1; out_v4[3] = 1
+    return 4
+}
+
+fn net_resolve_host_ipv4_or_v6(host: str, out_v4: *u8, out_v6: *u8) -> i32 {
+    let clean = net_strip_ipv6_brackets(host)
+    if net_parse_ipv4(clean, out_v4) { return 4 }
+    if net_parse_ipv6(clean, out_v6) { return 6 }
+    if net_eq_ascii_ci(clean, "localhost") {
+        out_v4[0] = 127; out_v4[1] = 0; out_v4[2] = 0; out_v4[3] = 1
+        return 4
+    }
+    var ns4: [4]u8 = [0; 4]
+    var ns6: [16]u8 = [0; 16]
+    let nsfam = net_linux_get_nameserver(&ns4[0], &ns6[0])
+    if nsfam == 4 {
+        if net_dns_resolve_via(clean, ns4[0], ns4[1], ns4[2], ns4[3], 53, out_v4) { return 4 }
+        if net_dns_resolve_aaaa_via(clean, ns4[0], ns4[1], ns4[2], ns4[3], 53, out_v6) { return 6 }
+    } else if nsfam == 6 {
+        if net_dns_resolve_aaaa_v6(clean, &ns6[0], 53, out_v6) { return 6 }
+    }
+    if net_dns_resolve_via(clean, 1, 1, 1, 1, 53, out_v4) { return 4 }
+    return 0
+}
+#endif
+
+fn net_resolve_host_ip(host: str, out: *u8, out_cap: usize) -> isize {
+    var v4: [4]u8 = [0; 4]
+    var v6: [16]u8 = [0; 16]
+    let fam = net_resolve_host_ipv4_or_v6(host, &v4[0], &v6[0])
+    if fam == 4 {
+        if out_cap < 16 { return -1 }
+        var p: usize = 0
+        var idx: usize = 0
+        while idx < 4 {
+            var val = v4[idx] as u32
+            var digs: [3]u8 = [0; 3]
+            var dn: usize = 0
+            if val == 0 { digs[0] = 48; dn = 1 }
+            else { while val > 0 { digs[dn] = (48 + (val % 10)) as u8; val /= 10; dn += 1 } }
+            while dn > 0 { dn -= 1; out[p] = digs[dn]; p += 1 }
+            if idx < 3 { out[p] = 46; p += 1 }
+            idx += 1
+        }
+        out[p] = 0
+        return p as isize
+    }
+    if fam == 6 {
+        return net_format_ipv6(&v6[0], out, out_cap)
+    }
+    return -2
+}
+
+fn net_tcp_connect_host(host: str, port: u16) -> isize {
+    if !net_init() { return -1 }
+    var v4: [4]u8 = [0; 4]
+    var v6: [16]u8 = [0; 16]
+    let fam = net_resolve_host_ipv4_or_v6(host, &v4[0], &v6[0])
+    if fam == 4 {
+        let s = net_tcp_open()
+        if s < 0 { return -2 }
+        let _to = net_set_timeout_ms(s, 10000)
+        if !net_tcp_connect(s, v4[0], v4[1], v4[2], v4[3], port) { net_tcp_close(s); return -3 }
+        return s
+    }
+    if fam == 6 {
+        let s = net_tcp6_open()
+        if s < 0 { return -2 }
+        let _to = net_set_timeout_ms(s, 10000)
+        if !net_tcp6_connect(s, &v6[0], port, 0) { net_tcp_close(s); return -3 }
+        return s
+    }
+    return -11
 }

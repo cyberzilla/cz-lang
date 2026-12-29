@@ -1,5 +1,31 @@
 # Changelog — Cz-lang
 
+## [4.5.0] - 2026-12-29
+
+Rilis **Cz-lang v4.5.0 — Windows SChannel TLS/WSS (Win7–11), Auto-DNS Dual-Stack, EVM ABI Decoder & WASM Host Imports / Floats**: menutup seluruh batasan fungsional `v4.3.0` dan `v4.4.0` dengan implementasi native zero-CRT.
+
+### Perubahan Utama
+- **Native Windows SChannel TLS (`std/tls.cz`, `secur32.dll`)**:
+  - Menambah `ScTlsConn` dan fungsi `tls_sc_open_sock`/`ipv4`/`ipv6`/`host`, `tls_sc_write`, `tls_sc_read`, `tls_sc_close`, serta `tls_sc_get_body_*`/`tls_sc_post_json_*` berbasis `AcquireCredentialsHandleW`, `InitializeSecurityContextW`, `QueryContextAttributesW`, `EncryptMessage`, `DecryptMessage`, dan `HeapAlloc`/`HeapFree` (zero-leak, ABI Win64 terverifikasi: `SCHANNEL_CRED=80B`, `SecBuffer=16B`, `SecPkgContext_StreamSizes=20B`).
+  - Mengarahkan `tls_get_body_ipv4_ex`, `tls_post_json_ipv4_ex`, `tls_get_body_ipv6_ex`, dan `tls_post_json_ipv6_ex` Windows ke SChannel sehingga mendukung **Host & SNI override eksplisit** serta kompatibel **Windows 7 SP1 – Windows 11**.
+- **WebSocket `wss://` SChannel + Ping/Pong & Auto-DNS (`std/ws.cz`)**:
+  - Windows `wss://` beralih dari WinHTTP WebSocket (Win8+) ke raw RFC 6455 di atas **SChannel (`mode = 3`)** — kini bekerja pada **Windows 7 SP1 – Windows 11**, mendukung override `Host`/`SNI`, dan **`ws_conn_send_ping` aktif di semua OS & mode**.
+  - `ws_open_url("ws://..." | "wss://...")` dan `wss_open_host` kini otomatis me-resolve hostname (IPv4/IPv6 dual-stack) di **Linux maupun Windows**.
+- **Auto-DNS Resolver Lintas OS (`std/net.cz`)**:
+  - Linux membaca nameserver pertama (IPv4/IPv6) dari `/etc/resolv.conf` (`net_parse_first_nameserver`, `net_linux_get_nameserver`) dengan fallback `1.1.1.1`; Windows memakai `dnsapi.dll::DnsQuery_A` (`A` & `AAAA`, `DnsFree`).
+  - Menambah `net_resolve_host_ipv4_or_v6`, `net_resolve_host_ip`, dan `net_tcp_connect_host`.
+- **EVM ABI Decoder & URL JSON-RPC (`std/web3.cz`)**:
+  - Menambah `abi_decode_u256`, `abi_decode_u64` (cek overflow 192-bit atas), `abi_decode_bool`, `abi_decode_address` (cek 12B atas), `abi_encode_bytes_dyn`, `abi_decode_bytes_dyn`, `abi_encode_u256_array_dyn`, `abi_decode_u256_array_dyn`.
+  - Menambah `rpc_call_url_json("http://..." | "https://...", method, params_json, id, out, cap, verify_cert)` dengan auto-DNS IPv4/IPv6 dan SChannel Host/SNI di Windows.
+- **Direct WebAssembly Host Imports (WASI) & Float Ops (`src/backend/direct_wasm32.c`, `examples/wasm_wasi.cz`)**:
+  - Memancarkan **Import Section (`id=2`)** dengan *reachability DCE* (hanya `extern` yang benar-benar dipanggil oleh `IR_EXTERN_CALL`, sehingga `kernel32.dll::ExitProcess` bawaan tidak bocor ke `.wasm`).
+  - Mendukung `extern "env"` / `extern "wasi_snapshot_preview1"` serta seluruh operasi float `f32`/`f64` (`IR_FADD`/`FSUB`/`FMUL`/`FDIV`/`FNEG`, `IR_FCMP_*`, `IR_ITOF`/`FTOI`/`FCAST`, dan fallback return float).
+  - Contoh baru [wasm_wasi.cz](examples/wasm_wasi.cz) teruji di Node.js (`rc=0`, `fee=215`, `logs=1025`, `stdout="WASI_OK\n"`).
+
+### Catatan Jujur / Batasan
+- Uji jaringan (`v4.3`–`v4.5`) dilakukan terhadap server loopback lokal (`127.0.0.1`/`::1`/`localhost`), bukan endpoint mainnet publik atau VM Windows 7 fisik (namun seluruh simbol yang dipakai `secur32.dll`/`dnsapi.dll`/`ws2_32.dll` merupakan API OS Windows 7 SP1+).
+- Struct pointer pada `wasm32` masih memakai ukuran field `sema` 64-bit; untuk ABI WASI `ciovec` gunakan `{ buf: u32, len: u32 }`. Deployment otomatis on-chain (Stylus/CosmWasm) dan driver hardware wallet fisik berada di luar ruang lingkup stdlib.
+
 ## [4.4.0] - 2026-12-29
 
 Rilis **Cz-lang v4.4.0 — Full IPv6 (`AF_INET6`), DNS `AAAA`, `ws://`/`wss://` URL Client & Dual-Stack Parity**: melengkapi stack jaringan & Web3 zero-CRT dengan dukungan IPv6 penuh, WebSocket terenkripsi (`wss://`) lintas Windows & Linux, serta perbaikan `MSG_NOSIGNAL` untuk Linux TCP `send`.

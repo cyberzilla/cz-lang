@@ -14,6 +14,424 @@ extern "winhttp.dll" fn WinHttpSendRequest(req: ptr, hdrs: ptr, hlen: u32, opt: 
 extern "winhttp.dll" fn WinHttpReceiveResponse(req: ptr, reserved: ptr) -> bool
 extern "winhttp.dll" fn WinHttpReadData(req: ptr, buf: ptr, to_read: u32, read: *u32) -> bool
 extern "winhttp.dll" fn WinHttpCloseHandle(h: ptr) -> bool
+extern "kernel32.dll" fn GetProcessHeap() -> ptr
+extern "kernel32.dll" fn HeapAlloc(heap: ptr, flags: u32, bytes: usize) -> ptr
+extern "kernel32.dll" fn HeapFree(heap: ptr, flags: u32, mem: ptr) -> bool
+extern "secur32.dll" fn AcquireCredentialsHandleW(principal: ptr, pkg: ptr, cred_use: u32, logon_id: ptr, auth_data: ptr, get_key_fn: ptr, get_key_arg: ptr, cred_out: ptr, expiry_out: ptr) -> i32
+extern "secur32.dll" fn InitializeSecurityContextW(cred: ptr, ctx: ptr, target: ptr, ctx_req: u32, reserved1: u32, data_rep: u32, input: ptr, reserved2: u32, new_ctx: ptr, output: ptr, ctx_attr: *u32, expiry: ptr) -> i32
+extern "secur32.dll" fn QueryContextAttributesW(ctx: ptr, attr: u32, buf: ptr) -> i32
+extern "secur32.dll" fn EncryptMessage(ctx: ptr, qop: u32, msg: ptr, seq: u32) -> i32
+extern "secur32.dll" fn DecryptMessage(ctx: ptr, msg: ptr, seq: u32, qop: *u32) -> i32
+extern "secur32.dll" fn FreeContextBuffer(buf: ptr) -> i32
+extern "secur32.dll" fn DeleteSecurityContext(ctx: ptr) -> i32
+extern "secur32.dll" fn FreeCredentialsHandle(cred: ptr) -> i32
+
+struct ScSecBuffer {
+    cbBuffer: u32,
+    BufferType: u32,
+    pvBuffer: ptr
+}
+
+struct ScSecBufferDesc {
+    ulVersion: u32,
+    cBuffers: u32,
+    pBuffers: ptr
+}
+
+struct ScStreamSizes {
+    cbHeader: u32,
+    cbTrailer: u32,
+    cbMaximumMessage: u32,
+    cBuffers: u32,
+    cbBlockSize: u32
+}
+
+struct ScHandle {
+    dwLower: u64,
+    dwUpper: u64
+}
+
+struct ScTlsConn {
+    sock: isize,
+    cred: ScHandle,
+    ctx: ScHandle,
+    has_cred: bool,
+    has_ctx: bool,
+    hdr_sz: usize,
+    trl_sz: usize,
+    max_msg: usize,
+    rx_enc: *u8,
+    rx_enc_cap: usize,
+    rx_enc_len: usize,
+    rx_plain: *u8,
+    rx_plain_cap: usize,
+    rx_plain_off: usize,
+    rx_plain_len: usize,
+    tx_buf: *u8,
+    tx_cap: usize
+}
+
+fn tls_sc_init() -> ScTlsConn {
+    return ScTlsConn{
+        sock: -1,
+        cred: ScHandle{ dwLower: 0, dwUpper: 0 },
+        ctx: ScHandle{ dwLower: 0, dwUpper: 0 },
+        has_cred: false, has_ctx: false,
+        hdr_sz: 0, trl_sz: 0, max_msg: 0,
+        rx_enc: null as *u8, rx_enc_cap: 0, rx_enc_len: 0,
+        rx_plain: null as *u8, rx_plain_cap: 0, rx_plain_off: 0, rx_plain_len: 0,
+        tx_buf: null as *u8, tx_cap: 0
+    }
+}
+
+fn tls_sc_memmove(dst: *u8, src: *u8, n: usize) -> void {
+    var i: usize = 0
+    while i < n { dst[i] = src[i]; i += 1 }
+}
+
+fn tls_sc_send_all(s: isize, buf: ptr, len: usize) -> bool {
+    var sent: usize = 0
+    while sent < len {
+        let p = ((buf as usize) + sent) as ptr
+        let n = net_tcp_send(s, p, len - sent)
+        if n <= 0 { return false }
+        sent += n as usize
+    }
+    return true
+}
+
+fn tls_sc_strip_port(host: str) -> str {
+    let hp = host.ptr as *u8
+    if host.len >= 2 && hp[0] == 91 {
+        var i: usize = 1
+        while i < host.len && hp[i] != 93 { i += 1 }
+        if i < host.len { return str{ ptr: ((hp as usize) + 1) as ptr, len: i - 1 } }
+    }
+    var colons: usize = 0
+    var last_c: usize = 0
+    var j: usize = 0
+    while j < host.len {
+        if hp[j] == 58 { colons += 1; last_c = j }
+        j += 1
+    }
+    if colons == 1 { return str{ ptr: hp as ptr, len: last_c } }
+    return host
+}
+
+fn tls_sc_close(c: *ScTlsConn) -> void {
+    let heap = GetProcessHeap()
+    if c.has_ctx { let _d1 = DeleteSecurityContext(&c.ctx as ptr); c.has_ctx = false }
+    if c.has_cred { let _d2 = FreeCredentialsHandle(&c.cred as ptr); c.has_cred = false }
+    if c.sock >= 0 { let _cc = net_tcp_close(c.sock); c.sock = -1 }
+    if (c.rx_enc as usize) != 0 { let _f1 = HeapFree(heap, 0, c.rx_enc as ptr); c.rx_enc = null as *u8 }
+    if (c.rx_plain as usize) != 0 { let _f2 = HeapFree(heap, 0, c.rx_plain as ptr); c.rx_plain = null as *u8 }
+    if (c.tx_buf as usize) != 0 { let _f3 = HeapFree(heap, 0, c.tx_buf as ptr); c.tx_buf = null as *u8 }
+    *c = tls_sc_init()
+}
+
+// Native Windows SChannel TLS 1.0-1.3 client (works on Windows 7 SP1 - Windows 11, supports SNI/Host override).
+fn tls_sc_open_sock(s: isize, sni_host: str, verify_cert: bool, out: *ScTlsConn) -> i32 {
+    *out = tls_sc_init()
+    out.sock = s
+    let heap = GetProcessHeap()
+    let cap: usize = 32768
+    out.rx_enc = HeapAlloc(heap, 8, cap) as *u8
+    out.rx_plain = HeapAlloc(heap, 8, cap) as *u8
+    out.tx_buf = HeapAlloc(heap, 8, cap) as *u8
+    if (out.rx_enc as usize) == 0 || (out.rx_plain as usize) == 0 || (out.tx_buf as usize) == 0 {
+        tls_sc_close(out); return -20
+    }
+    out.rx_enc_cap = cap; out.rx_plain_cap = cap; out.tx_cap = cap
+
+    // SCHANNEL_CRED (80B Win64): dwVersion=4 @0, grbitEnabledProtocols=0 @56, dwFlags @72
+    var scred: [80]u8 = [0; 80]
+    let pver = &scred[0] as *u32
+    *pver = 4
+    let pflags = ((&scred[0] as usize) + 72) as *u32
+    if verify_cert { *pflags = 0x30 } // SCH_CRED_NO_DEFAULT_CREDS | SCH_CRED_AUTO_CRED_VALIDATION
+    else           { *pflags = 0x18 } // SCH_CRED_NO_DEFAULT_CREDS | SCH_CRED_MANUAL_CRED_VALIDATION
+
+    var wpkg: [64]u16 = [0; 64]
+    if !tls_to_wstr("Microsoft Unified Security Protocol Provider", &wpkg[0], 64) {
+        tls_sc_close(out); return -21
+    }
+    var expiry: i64 = 0
+    if AcquireCredentialsHandleW(null, &wpkg[0] as ptr, 2, null, &scred[0] as ptr, null, null, &out.cred as ptr, &expiry as ptr) != 0 {
+        tls_sc_close(out); return -22
+    }
+    out.has_cred = true
+
+    var wsni: [256]u16 = [0; 256]
+    let sni_clean = tls_sc_strip_port(sni_host)
+    var target_ptr: ptr = null
+    if sni_clean.len > 0 && tls_to_wstr(sni_clean, &wsni[0], 256) {
+        target_ptr = &wsni[0] as ptr
+    }
+    let req_flags: u32 = 0x0000C11C
+    var attrs: u32 = 0
+
+    // Leg 1: generate ClientHello
+    var obuf = ScSecBuffer{ cbBuffer: 0, BufferType: 2, pvBuffer: null }
+    var odesc = ScSecBufferDesc{ ulVersion: 0, cBuffers: 1, pBuffers: &obuf as ptr }
+    var st = InitializeSecurityContextW(&out.cred as ptr, null, target_ptr, req_flags, 0, 0x10, null, 0, &out.ctx as ptr, &odesc as ptr, &attrs, &expiry as ptr)
+    if st != 0 && st != 0x00090312 {
+        tls_sc_close(out); return -23
+    }
+    out.has_ctx = true
+    if obuf.cbBuffer > 0 && obuf.pvBuffer != null {
+        let ok = tls_sc_send_all(s, obuf.pvBuffer, obuf.cbBuffer as usize)
+        let _fb = FreeContextBuffer(obuf.pvBuffer)
+        if !ok { tls_sc_close(out); return -24 }
+    }
+
+    // Leg 2..N: handshake loop
+    var io_len: usize = 0
+    var need_recv = (st == 0x00090312)
+    var iter: i32 = 0
+    while (st == 0x00090312 || st == -2146893032) && iter < 64 {
+        iter += 1
+        if need_recv || io_len == 0 {
+            if io_len >= out.rx_enc_cap { tls_sc_close(out); return -25 }
+            let rp = ((out.rx_enc as usize) + io_len) as ptr
+            let got = net_tcp_recv(s, rp, out.rx_enc_cap - io_len)
+            if got <= 0 { tls_sc_close(out); return -26 }
+            io_len += got as usize
+        }
+        var in_bufs: [2]ScSecBuffer = [
+            ScSecBuffer{ cbBuffer: io_len as u32, BufferType: 2, pvBuffer: out.rx_enc as ptr },
+            ScSecBuffer{ cbBuffer: 0, BufferType: 0, pvBuffer: null }
+        ]
+        var idesc = ScSecBufferDesc{ ulVersion: 0, cBuffers: 2, pBuffers: &in_bufs[0] as ptr }
+        obuf = ScSecBuffer{ cbBuffer: 0, BufferType: 2, pvBuffer: null }
+        odesc = ScSecBufferDesc{ ulVersion: 0, cBuffers: 1, pBuffers: &obuf as ptr }
+        st = InitializeSecurityContextW(&out.cred as ptr, &out.ctx as ptr, target_ptr, req_flags, 0, 0x10, &idesc as ptr, 0, &out.ctx as ptr, &odesc as ptr, &attrs, &expiry as ptr)
+        if st == -2146893032 { // SEC_E_INCOMPLETE_MESSAGE (0x80090318)
+            need_recv = true
+            continue
+        }
+        if obuf.cbBuffer > 0 && obuf.pvBuffer != null {
+            let ok = tls_sc_send_all(s, obuf.pvBuffer, obuf.cbBuffer as usize)
+            let _fb = FreeContextBuffer(obuf.pvBuffer)
+            if !ok { tls_sc_close(out); return -27 }
+        }
+        if st != 0 && st != 0x00090312 {
+            tls_sc_close(out); return -28
+        }
+        if in_bufs[1].BufferType == 5 && in_bufs[1].cbBuffer > 0 { // SECBUFFER_EXTRA
+            let extra = in_bufs[1].cbBuffer as usize
+            if extra <= io_len {
+                tls_sc_memmove(out.rx_enc, ((out.rx_enc as usize) + (io_len - extra)) as *u8, extra)
+                io_len = extra
+                need_recv = false
+            } else {
+                io_len = 0; need_recv = true
+            }
+        } else {
+            io_len = 0
+            need_recv = (st == 0x00090312)
+        }
+    }
+    if st != 0 { tls_sc_close(out); return -29 }
+    out.rx_enc_len = io_len
+
+    var sz = ScStreamSizes{}
+    if QueryContextAttributesW(&out.ctx as ptr, 4, &sz as ptr) != 0 {
+        tls_sc_close(out); return -30
+    }
+    out.hdr_sz = sz.cbHeader as usize
+    out.trl_sz = sz.cbTrailer as usize
+    out.max_msg = sz.cbMaximumMessage as usize
+    if out.hdr_sz + out.trl_sz + 1024 > out.tx_cap {
+        tls_sc_close(out); return -31
+    }
+    return 0
+}
+
+fn tls_sc_open_ipv4(a: u8, b: u8, c: u8, d: u8, port: u16, sni_host: str, verify_cert: bool, out: *ScTlsConn) -> i32 {
+    if !net_init() { return -1 }
+    let s = net_tcp_open()
+    if s < 0 { return -2 }
+    let _to = net_set_timeout_ms(s, 10000)
+    if !net_tcp_connect(s, a, b, c, d, port) { net_tcp_close(s); return -3 }
+    let rc = tls_sc_open_sock(s, sni_host, verify_cert, out)
+    if rc != 0 { return rc }
+    return 0
+}
+
+fn tls_sc_open_ipv6(addr16: *u8, port: u16, sni_host: str, verify_cert: bool, out: *ScTlsConn) -> i32 {
+    if !net_init() { return -1 }
+    let s = net_tcp6_open()
+    if s < 0 { return -2 }
+    let _to = net_set_timeout_ms(s, 10000)
+    if !net_tcp6_connect(s, addr16, port, 0) { net_tcp_close(s); return -3 }
+    let rc = tls_sc_open_sock(s, sni_host, verify_cert, out)
+    if rc != 0 { return rc }
+    return 0
+}
+
+fn tls_sc_open_host(host: str, port: u16, verify_cert: bool, out: *ScTlsConn) -> i32 {
+    let s = net_tcp_connect_host(host, port)
+    if s < 0 { return s as i32 }
+    return tls_sc_open_sock(s, host, verify_cert, out)
+}
+
+fn tls_sc_write(c: *ScTlsConn, buf: ptr, len: usize) -> isize {
+    let src = buf as *u8
+    var sent: usize = 0
+    while sent < len {
+        var chunk = len - sent
+        if chunk > c.max_msg { chunk = c.max_msg }
+        if c.hdr_sz + chunk + c.trl_sz > c.tx_cap { chunk = c.tx_cap - c.hdr_sz - c.trl_sz }
+        tls_sc_memmove(((c.tx_buf as usize) + c.hdr_sz) as *u8, ((src as usize) + sent) as *u8, chunk)
+        var bufs: [4]ScSecBuffer = [
+            ScSecBuffer{ cbBuffer: c.hdr_sz as u32, BufferType: 7, pvBuffer: c.tx_buf as ptr },
+            ScSecBuffer{ cbBuffer: chunk as u32, BufferType: 1, pvBuffer: ((c.tx_buf as usize) + c.hdr_sz) as ptr },
+            ScSecBuffer{ cbBuffer: c.trl_sz as u32, BufferType: 6, pvBuffer: ((c.tx_buf as usize) + c.hdr_sz + chunk) as ptr },
+            ScSecBuffer{ cbBuffer: 0, BufferType: 0, pvBuffer: null }
+        ]
+        var desc = ScSecBufferDesc{ ulVersion: 0, cBuffers: 4, pBuffers: &bufs[0] as ptr }
+        if EncryptMessage(&c.ctx as ptr, 0, &desc as ptr, 0) != 0 { return -1 }
+        let total = (bufs[0].cbBuffer + bufs[1].cbBuffer + bufs[2].cbBuffer) as usize
+        if !tls_sc_send_all(c.sock, c.tx_buf as ptr, total) { return -2 }
+        sent += chunk
+    }
+    return sent as isize
+}
+
+fn tls_sc_read(c: *ScTlsConn, buf: ptr, len: usize) -> isize {
+    if c.rx_plain_off < c.rx_plain_len {
+        var avail = c.rx_plain_len - c.rx_plain_off
+        if avail > len { avail = len }
+        tls_sc_memmove(buf as *u8, ((c.rx_plain as usize) + c.rx_plain_off) as *u8, avail)
+        c.rx_plain_off += avail
+        if c.rx_plain_off == c.rx_plain_len { c.rx_plain_off = 0; c.rx_plain_len = 0 }
+        return avail as isize
+    }
+    var guard: i32 = 0
+    while guard < 128 {
+        guard += 1
+        if c.rx_enc_len > 0 {
+            var bufs: [4]ScSecBuffer = [
+                ScSecBuffer{ cbBuffer: c.rx_enc_len as u32, BufferType: 1, pvBuffer: c.rx_enc as ptr },
+                ScSecBuffer{ cbBuffer: 0, BufferType: 0, pvBuffer: null },
+                ScSecBuffer{ cbBuffer: 0, BufferType: 0, pvBuffer: null },
+                ScSecBuffer{ cbBuffer: 0, BufferType: 0, pvBuffer: null }
+            ]
+            var desc = ScSecBufferDesc{ ulVersion: 0, cBuffers: 4, pBuffers: &bufs[0] as ptr }
+            var qop: u32 = 0
+            let st = DecryptMessage(&c.ctx as ptr, &desc as ptr, 0, &qop)
+            if st == 0x00090317 { return 0 } // SEC_I_CONTEXT_EXPIRED
+            if st == 0 {
+                var data_ptr: *u8 = null as *u8
+                var data_len: usize = 0
+                var extra_ptr: *u8 = null as *u8
+                var extra_len: usize = 0
+                var bi: usize = 0
+                while bi < 4 {
+                    if bufs[bi].BufferType == 1 && bufs[bi].cbBuffer > 0 {
+                        data_ptr = bufs[bi].pvBuffer as *u8
+                        data_len = bufs[bi].cbBuffer as usize
+                    } else if bufs[bi].BufferType == 5 && bufs[bi].cbBuffer > 0 {
+                        extra_ptr = bufs[bi].pvBuffer as *u8
+                        extra_len = bufs[bi].cbBuffer as usize
+                    }
+                    bi += 1
+                }
+                if data_len > 0 {
+                    var cp = data_len
+                    if cp > c.rx_plain_cap { cp = c.rx_plain_cap }
+                    tls_sc_memmove(c.rx_plain, data_ptr, cp)
+                    c.rx_plain_off = 0
+                    c.rx_plain_len = cp
+                }
+                if extra_len > 0 && extra_len <= c.rx_enc_cap {
+                    tls_sc_memmove(c.rx_enc, extra_ptr, extra_len)
+                    c.rx_enc_len = extra_len
+                } else {
+                    c.rx_enc_len = 0
+                }
+                if c.rx_plain_len > 0 {
+                    var avail = c.rx_plain_len
+                    if avail > len { avail = len }
+                    tls_sc_memmove(buf as *u8, c.rx_plain, avail)
+                    c.rx_plain_off = avail
+                    if c.rx_plain_off == c.rx_plain_len { c.rx_plain_off = 0; c.rx_plain_len = 0 }
+                    return avail as isize
+                }
+                continue
+            }
+            if st != -2146893032 { return -1 } // not SEC_E_INCOMPLETE_MESSAGE
+        }
+        if c.rx_enc_len >= c.rx_enc_cap { return -2 }
+        let rp = ((c.rx_enc as usize) + c.rx_enc_len) as ptr
+        let got = net_tcp_recv(c.sock, rp, c.rx_enc_cap - c.rx_enc_len)
+        if got <= 0 { return 0 }
+        c.rx_enc_len += got as usize
+    }
+    return -3
+}
+
+fn tls_sc_http_exchange(c: *ScTlsConn, req: *u8, req_len: usize, out: *u8, out_cap: usize) -> isize {
+    if tls_sc_write(c, req as ptr, req_len) <= 0 { tls_sc_close(c); return -7 }
+    var raw: [4096]u8 = [0; 4096]
+    var total: usize = 0
+    while total < 4096 {
+        let p = ((&raw[0] as usize) + total) as ptr
+        let n = tls_sc_read(c, p, 4096 - total)
+        if n <= 0 { break }
+        total += n as usize
+    }
+    tls_sc_close(c)
+    if total == 0 { return -8 }
+    if http_is_chunked(&raw[0], total) { return http_decode_chunked(&raw[0], total, out, out_cap) }
+    let boff = http_body_offset(&raw[0], total)
+    if boff < 0 { return -9 }
+    var blen = total - (boff as usize)
+    if blen > out_cap { blen = out_cap }
+    var i: usize = 0
+    while i < blen { out[i] = raw[(boff as usize) + i]; i += 1 }
+    return blen as isize
+}
+
+fn tls_sc_get_body_ipv4_ex(a: u8, b: u8, c: u8, d: u8, port: u16, host: str, path: str, out: *u8, out_cap: usize, verify_cert: bool) -> isize {
+    var conn = tls_sc_init()
+    let rc = tls_sc_open_ipv4(a, b, c, d, port, host, verify_cert, &conn)
+    if rc != 0 { return rc as isize }
+    var req_buf: [512]u8 = [0; 512]
+    var sb = strbuf_init(&req_buf[0], 512)
+    let rlen = http_build_get(&sb, host, path)
+    return tls_sc_http_exchange(&conn, &req_buf[0], rlen, out, out_cap)
+}
+
+fn tls_sc_post_json_ipv4_ex(a: u8, b: u8, c: u8, d: u8, port: u16, host: str, path: str, body: str, out: *u8, out_cap: usize, verify_cert: bool) -> isize {
+    var conn = tls_sc_init()
+    let rc = tls_sc_open_ipv4(a, b, c, d, port, host, verify_cert, &conn)
+    if rc != 0 { return rc as isize }
+    var req_buf: [2048]u8 = [0; 2048]
+    var sb = strbuf_init(&req_buf[0], 2048)
+    let rlen = http_build_post_json(&sb, host, path, body)
+    return tls_sc_http_exchange(&conn, &req_buf[0], rlen, out, out_cap)
+}
+
+fn tls_sc_get_body_ipv6_ex(addr16: *u8, port: u16, host: str, path: str, out: *u8, out_cap: usize, verify_cert: bool) -> isize {
+    var conn = tls_sc_init()
+    let rc = tls_sc_open_ipv6(addr16, port, host, verify_cert, &conn)
+    if rc != 0 { return rc as isize }
+    var req_buf: [512]u8 = [0; 512]
+    var sb = strbuf_init(&req_buf[0], 512)
+    let rlen = http_build_get(&sb, host, path)
+    return tls_sc_http_exchange(&conn, &req_buf[0], rlen, out, out_cap)
+}
+
+fn tls_sc_post_json_ipv6_ex(addr16: *u8, port: u16, host: str, path: str, body: str, out: *u8, out_cap: usize, verify_cert: bool) -> isize {
+    var conn = tls_sc_init()
+    let rc = tls_sc_open_ipv6(addr16, port, host, verify_cert, &conn)
+    if rc != 0 { return rc as isize }
+    var req_buf: [2048]u8 = [0; 2048]
+    var sb = strbuf_init(&req_buf[0], 2048)
+    let rlen = http_build_post_json(&sb, host, path, body)
+    return tls_sc_http_exchange(&conn, &req_buf[0], rlen, out, out_cap)
+}
 
 fn tls_to_wstr(s: str, out: *u16, cap: i32) -> bool {
     let n = MultiByteToWideChar(65001, 0, s.ptr as ptr, s.len as i32, out as ptr, cap - 1)
@@ -89,15 +507,7 @@ fn tls_get(host: str, port: u16, path: str, out: *u8, out_cap: usize) -> isize {
 }
 
 fn tls_get_body_ipv4_ex(a: u8, b: u8, c: u8, d: u8, port: u16, host: str, path: str, out: *u8, out_cap: usize, verify_cert: bool) -> isize {
-    var ip_mem: [32]u8 = [0; 32]
-    var sb = strbuf_init(&ip_mem[0], 32)
-    let _w1 = strbuf_push_u64(&sb, a as u64); let _d1 = strbuf_push_byte(&sb, 46)
-    let _w2 = strbuf_push_u64(&sb, b as u64); let _d2 = strbuf_push_byte(&sb, 46)
-    let _w3 = strbuf_push_u64(&sb, c as u64); let _d3 = strbuf_push_byte(&sb, 46)
-    let _w4 = strbuf_push_u64(&sb, d as u64)
-    let _h = host
-    let target = str{ ptr: &ip_mem[0] as ptr, len: sb.len }
-    return tls_get_body_ex(target, port, path, out, out_cap, verify_cert)
+    return tls_sc_get_body_ipv4_ex(a, b, c, d, port, host, path, out, out_cap, verify_cert)
 }
 
 fn tls_get_ipv4_ex(a: u8, b: u8, c: u8, d: u8, port: u16, host: str, path: str, out: *u8, out_cap: usize, verify_cert: bool) -> isize {
@@ -153,33 +563,15 @@ fn tls_post_json(host: str, port: u16, path: str, body: str, out: *u8, out_cap: 
 }
 
 fn tls_post_json_ipv4_ex(a: u8, b: u8, c: u8, d: u8, port: u16, host: str, path: str, body: str, out: *u8, out_cap: usize, verify_cert: bool) -> isize {
-    var ip_mem: [32]u8 = [0; 32]
-    var sb = strbuf_init(&ip_mem[0], 32)
-    let _w1 = strbuf_push_u64(&sb, a as u64); let _d1 = strbuf_push_byte(&sb, 46)
-    let _w2 = strbuf_push_u64(&sb, b as u64); let _d2 = strbuf_push_byte(&sb, 46)
-    let _w3 = strbuf_push_u64(&sb, c as u64); let _d3 = strbuf_push_byte(&sb, 46)
-    let _w4 = strbuf_push_u64(&sb, d as u64)
-    let _h = host
-    let target = str{ ptr: &ip_mem[0] as ptr, len: sb.len }
-    return tls_post_json_ex(target, port, path, body, out, out_cap, verify_cert)
+    return tls_sc_post_json_ipv4_ex(a, b, c, d, port, host, path, body, out, out_cap, verify_cert)
 }
 
 fn tls_get_body_ipv6_ex(addr16: *u8, port: u16, host: str, path: str, out: *u8, out_cap: usize, verify_cert: bool) -> isize {
-    var ip_mem: [64]u8 = [0; 64]
-    let n = net_format_ipv6(addr16, &ip_mem[0], 64)
-    if n <= 0 { return -1 }
-    let _h = host
-    let target = str{ ptr: &ip_mem[0] as ptr, len: n as usize }
-    return tls_get_body_ex(target, port, path, out, out_cap, verify_cert)
+    return tls_sc_get_body_ipv6_ex(addr16, port, host, path, out, out_cap, verify_cert)
 }
 
 fn tls_post_json_ipv6_ex(addr16: *u8, port: u16, host: str, path: str, body: str, out: *u8, out_cap: usize, verify_cert: bool) -> isize {
-    var ip_mem: [64]u8 = [0; 64]
-    let n = net_format_ipv6(addr16, &ip_mem[0], 64)
-    if n <= 0 { return -1 }
-    let _h = host
-    let target = str{ ptr: &ip_mem[0] as ptr, len: n as usize }
-    return tls_post_json_ex(target, port, path, body, out, out_cap, verify_cert)
+    return tls_sc_post_json_ipv6_ex(addr16, port, host, path, body, out, out_cap, verify_cert)
 }
 #elif target.os == "linux"
 extern "libssl.so.3" fn TLS_client_method() -> ptr

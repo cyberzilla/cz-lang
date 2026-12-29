@@ -1,7 +1,6 @@
-// std/ws.cz — Client WebSocket RFC 6455 (ws:// & wss://, IPv4 & IPv6, URL parser) zero-allocation.
-// Berguna untuk Web3 RPC subscriptions (eth_subscribe newHeads/logs, Solana logsSubscribe).
-// Windows: ws:// memakai raw RFC 6455 (Win7-11), wss:// memakai winhttp.dll WebSocket (Win8-11).
-// Linux:   ws:// memakai raw TCP syscall, wss:// memakai OpenSSL libssl.so.3 (IPv4 & IPv6).
+// std/ws.cz — Client WebSocket RFC 6455 (ws:// & wss://, IPv4, IPv6 & auto-DNS hostname) zero-allocation.
+// Windows: ws:// memakai raw RFC 6455, wss:// memakai native SChannel (secur32.dll, Win7 SP1-11, Host/SNI + ping/pong!).
+// Linux:   ws:// memakai raw TCP syscall, wss:// memakai OpenSSL libssl.so.3 (IPv4, IPv6 & auto-DNS /etc/resolv.conf).
 use std.net
 use std.strbuf
 use std.crypto
@@ -9,25 +8,29 @@ use std.encoding
 use std.tls
 
 #if target.os == "windows"
-extern "winhttp.dll" fn WinHttpWebSocketCompleteUpgrade(req: ptr, ctx: usize) -> ptr
-extern "winhttp.dll" fn WinHttpWebSocketSend(ws: ptr, buf_type: u32, buf: ptr, len: u32) -> u32
-extern "winhttp.dll" fn WinHttpWebSocketReceive(ws: ptr, buf: ptr, len: u32, bytes_read: *u32, buf_type: *u32) -> u32
-extern "winhttp.dll" fn WinHttpWebSocketClose(ws: ptr, status: u16, reason: ptr, reason_len: u32) -> u32
-#endif
-
 struct WsConn {
     sock: isize,
     tls_ctx: ptr,
     tls_ssl: ptr,
-    win_sess: ptr,
-    win_conn: ptr,
-    win_ws: ptr,
-    mode: i32 // 0 = raw TCP (ws://), 1 = OpenSSL (wss:// Linux), 2 = WinHTTP (wss:// Windows)
+    sc: ScTlsConn,
+    mode: i32 // 0 = raw TCP (ws://), 3 = SChannel (wss:// Win7-11)
 }
 
 fn ws_conn_init() -> WsConn {
-    return WsConn{ sock: -1, tls_ctx: null, tls_ssl: null, win_sess: null, win_conn: null, win_ws: null, mode: 0 }
+    return WsConn{ sock: -1, tls_ctx: null, tls_ssl: null, sc: tls_sc_init(), mode: 0 }
 }
+#elif target.os == "linux"
+struct WsConn {
+    sock: isize,
+    tls_ctx: ptr,
+    tls_ssl: ptr,
+    mode: i32 // 0 = raw TCP (ws://), 1 = OpenSSL (wss:// Linux)
+}
+
+fn ws_conn_init() -> WsConn {
+    return WsConn{ sock: -1, tls_ctx: null, tls_ssl: null, mode: 0 }
+}
+#endif
 
 fn ws_compute_accept(client_key: str, out: *u8, out_cap: usize) -> isize {
     var concat: [128]u8 = [0; 128]
@@ -50,6 +53,28 @@ fn ws_build_handshake(sb: *StrBuf, host: str, path: str, key_b64: str) -> usize 
     let _w7 = strbuf_push_str(sb, "\r\nSec-WebSocket-Version: 13\r\n\r\n")
     return sb.len
 }
+
+#if target.os == "windows"
+fn ws_io_send(c: *WsConn, buf: ptr, len: usize) -> isize {
+    if c.mode == 3 { return tls_sc_write(&c.sc, buf, len) }
+    return net_tcp_send(c.sock, buf, len)
+}
+
+fn ws_io_recv(c: *WsConn, buf: ptr, len: usize) -> isize {
+    if c.mode == 3 { return tls_sc_read(&c.sc, buf, len) }
+    return net_tcp_recv(c.sock, buf, len)
+}
+#elif target.os == "linux"
+fn ws_io_send(c: *WsConn, buf: ptr, len: usize) -> isize {
+    if c.mode == 1 { return tls_ssl_write(c.tls_ssl, buf, len) }
+    return net_tcp_send(c.sock, buf, len)
+}
+
+fn ws_io_recv(c: *WsConn, buf: ptr, len: usize) -> isize {
+    if c.mode == 1 { return tls_ssl_read(c.tls_ssl, buf, len) }
+    return net_tcp_recv(c.sock, buf, len)
+}
+#endif
 
 fn ws_io_send_all(c: *WsConn, buf: *u8, len: usize) -> bool {
     var pos: usize = 0
@@ -102,7 +127,7 @@ fn ws_handshake_conn(c: *WsConn, host: str, path: str) -> i32 {
     return 0
 }
 
-// Sends a masked RFC 6455 frame over WsConn (opcode 0x1=text, 0x2=bin, 0x8=close, 0x9=ping)
+// Sends a masked RFC 6455 frame over WsConn (opcode 0x1=text, 0x2=bin, 0x8=close, 0x9=ping, 0xA=pong)
 fn ws_send_frame_conn(c: *WsConn, opcode: u8, payload: *u8, len: usize, mask4: *u8) -> bool {
     var hdr: [14]u8 = [0; 14]
     hdr[0] = (0x80 | (opcode & 0x0F)) as u8
@@ -195,144 +220,52 @@ fn ws_open_ipv6(addr16: *u8, port: u16, host: str, path: str, out: *WsConn) -> i
 }
 
 #if target.os == "windows"
-fn ws_io_send(c: *WsConn, buf: ptr, len: usize) -> isize {
-    return net_tcp_send(c.sock, buf, len)
+fn wss_open_ipv4(a: u8, b: u8, c: u8, d: u8, port: u16, host: str, path: str, verify_cert: bool, out: *WsConn) -> i32 {
+    *out = ws_conn_init()
+    let rc = tls_sc_open_ipv4(a, b, c, d, port, host, verify_cert, &out.sc)
+    if rc != 0 { return rc }
+    out.sock = out.sc.sock
+    out.mode = 3
+    let hrc = ws_handshake_conn(out, host, path)
+    if hrc != 0 { tls_sc_close(&out.sc); *out = ws_conn_init(); return hrc }
+    return 0
 }
 
-fn ws_io_recv(c: *WsConn, buf: ptr, len: usize) -> isize {
-    return net_tcp_recv(c.sock, buf, len)
+fn wss_open_ipv6(addr16: *u8, port: u16, host: str, path: str, verify_cert: bool, out: *WsConn) -> i32 {
+    *out = ws_conn_init()
+    let rc = tls_sc_open_ipv6(addr16, port, host, verify_cert, &out.sc)
+    if rc != 0 { return rc }
+    out.sock = out.sc.sock
+    out.mode = 3
+    let hrc = ws_handshake_conn(out, host, path)
+    if hrc != 0 { tls_sc_close(&out.sc); *out = ws_conn_init(); return hrc }
+    return 0
 }
 
 fn wss_open_host(host: str, port: u16, path: str, verify_cert: bool, out: *WsConn) -> i32 {
     *out = ws_conn_init()
-    var hbuf: [128]u8 = [0; 128]
-    let wh = tls_win_format_host(host, &hbuf[0], 128)
-    var whost: [256]u16 = [0; 256]
-    var wpath: [512]u16 = [0; 512]
-    var wagent: [16]u16 = [67, 122, 45, 87, 83, 83, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
-    var wverb: [8]u16 = [71, 69, 84, 0, 0, 0, 0, 0]
-    if !tls_to_wstr(wh, &whost[0], 256) { return -1 }
-    if !tls_to_wstr(path, &wpath[0], 512) { return -2 }
-    let sess = WinHttpOpen(&wagent[0] as ptr, 0, null, null, 0)
-    if sess == null { return -3 }
-    let _to = WinHttpSetTimeouts(sess, 10000, 10000, 10000, 10000)
-    let conn = WinHttpConnect(sess, &whost[0] as ptr, port, 0)
-    if conn == null { WinHttpCloseHandle(sess); return -4 }
-    let req = WinHttpOpenRequest(conn, &wverb[0] as ptr, &wpath[0] as ptr, null, null, null, 0x00800000)
-    if req == null { WinHttpCloseHandle(conn); WinHttpCloseHandle(sess); return -5 }
-    if !verify_cert {
-        var sec_flags: u32 = 0x00003300
-        let _so = WinHttpSetOption(req, 31, &sec_flags as ptr, 4)
-    }
-    if !WinHttpSetOption(req, 114, null, 0) {
-        WinHttpCloseHandle(req); WinHttpCloseHandle(conn); WinHttpCloseHandle(sess); return -6
-    }
-    if !WinHttpSendRequest(req, null, 0, null, 0, 0, 0) {
-        WinHttpCloseHandle(req); WinHttpCloseHandle(conn); WinHttpCloseHandle(sess); return -7
-    }
-    if !WinHttpReceiveResponse(req, null) {
-        WinHttpCloseHandle(req); WinHttpCloseHandle(conn); WinHttpCloseHandle(sess); return -8
-    }
-    let ws = WinHttpWebSocketCompleteUpgrade(req, 0)
-    WinHttpCloseHandle(req)
-    if ws == null { WinHttpCloseHandle(conn); WinHttpCloseHandle(sess); return -9 }
-    out.win_sess = sess
-    out.win_conn = conn
-    out.win_ws = ws
-    out.mode = 2
+    let rc = tls_sc_open_host(host, port, verify_cert, &out.sc)
+    if rc != 0 { return rc }
+    out.sock = out.sc.sock
+    out.mode = 3
+    let hrc = ws_handshake_conn(out, host, path)
+    if hrc != 0 { tls_sc_close(&out.sc); *out = ws_conn_init(); return hrc }
     return 0
 }
 
-fn wss_open_ipv4(a: u8, b: u8, c: u8, d: u8, port: u16, host: str, path: str, verify_cert: bool, out: *WsConn) -> i32 {
-    var ip_mem: [32]u8 = [0; 32]
-    var sb = strbuf_init(&ip_mem[0], 32)
-    let _w1 = strbuf_push_u64(&sb, a as u64); let _d1 = strbuf_push_byte(&sb, 46)
-    let _w2 = strbuf_push_u64(&sb, b as u64); let _d2 = strbuf_push_byte(&sb, 46)
-    let _w3 = strbuf_push_u64(&sb, c as u64); let _d3 = strbuf_push_byte(&sb, 46)
-    let _w4 = strbuf_push_u64(&sb, d as u64)
-    let _h = host
-    return wss_open_host(str{ ptr: &ip_mem[0] as ptr, len: sb.len }, port, path, verify_cert, out)
-}
-
-fn wss_open_ipv6(addr16: *u8, port: u16, host: str, path: str, verify_cert: bool, out: *WsConn) -> i32 {
-    var ip_mem: [64]u8 = [0; 64]
-    let n = net_format_ipv6(addr16, &ip_mem[0], 64)
-    if n <= 0 { return -1 }
-    let _h = host
-    return wss_open_host(str{ ptr: &ip_mem[0] as ptr, len: n as usize }, port, path, verify_cert, out)
-}
-
-fn ws_conn_send_text(c: *WsConn, msg: str) -> bool {
-    if c.mode == 2 {
-        return WinHttpWebSocketSend(c.win_ws, 2, msg.ptr as ptr, msg.len as u32) == 0
-    }
-    var m: [4]u8 = [0x37, 0xFA, 0x21, 0x3D]
-    return ws_send_frame_conn(c, 1, msg.ptr as *u8, msg.len, &m[0])
-}
-
-fn ws_conn_send_binary(c: *WsConn, data: *u8, len: usize) -> bool {
-    if c.mode == 2 {
-        return WinHttpWebSocketSend(c.win_ws, 0, data as ptr, len as u32) == 0
-    }
-    var m: [4]u8 = [0x5A, 0x19, 0x7E, 0xC3]
-    return ws_send_frame_conn(c, 2, data, len, &m[0])
-}
-
-fn ws_conn_send_ping(c: *WsConn, data: *u8, len: usize) -> bool {
-    if c.mode == 2 { return false } // WinHTTP handles ping/pong transparently
-    var m: [4]u8 = [0x91, 0x24, 0x6B, 0x0D]
-    return ws_send_frame_conn(c, 9, data, len, &m[0])
-}
-
-fn ws_conn_recv(c: *WsConn, out: *u8, out_cap: usize, out_opcode: *u8) -> isize {
-    if c.mode == 2 {
-        var total: usize = 0
-        var bt: u32 = 0
-        while total < out_cap {
-            var got: u32 = 0
-            let p = ((out as usize) + total) as ptr
-            let st = WinHttpWebSocketReceive(c.win_ws, p, (out_cap - total) as u32, &got, &bt)
-            if st != 0 { return -1 }
-            total += got as usize
-            if bt == 0 || bt == 2 || bt == 4 { break }
-        }
-        if bt == 4 { *out_opcode = 8 }
-        else if bt == 0 || bt == 1 { *out_opcode = 2 }
-        else { *out_opcode = 1 }
-        if total < out_cap { out[total] = 0 }
-        return total as isize
-    }
-    return ws_recv_frame_conn(c, out, out_cap, out_opcode)
-}
-
 fn ws_conn_close(c: *WsConn) -> void {
-    if c.mode == 2 {
-        if c.win_ws != null {
-            let _cl = WinHttpWebSocketClose(c.win_ws, 1000, null, 0)
-            WinHttpCloseHandle(c.win_ws)
-        }
-        if c.win_conn != null { WinHttpCloseHandle(c.win_conn) }
-        if c.win_sess != null { WinHttpCloseHandle(c.win_sess) }
-        *c = ws_conn_init()
-        return
-    }
     var m: [4]u8 = [0x11, 0x22, 0x33, 0x44]
     var empty: [1]u8 = [0]
     let _f = ws_send_frame_conn(c, 8, &empty[0], 0, &m[0])
+    if c.mode == 3 {
+        tls_sc_close(&c.sc)
+        *c = ws_conn_init()
+        return
+    }
     if c.sock >= 0 { let _cc = net_tcp_close(c.sock) }
     *c = ws_conn_init()
 }
 #elif target.os == "linux"
-fn ws_io_send(c: *WsConn, buf: ptr, len: usize) -> isize {
-    if c.mode == 1 { return tls_ssl_write(c.tls_ssl, buf, len) }
-    return net_tcp_send(c.sock, buf, len)
-}
-
-fn ws_io_recv(c: *WsConn, buf: ptr, len: usize) -> isize {
-    if c.mode == 1 { return tls_ssl_read(c.tls_ssl, buf, len) }
-    return net_tcp_recv(c.sock, buf, len)
-}
-
 fn wss_open_ipv4(a: u8, b: u8, c: u8, d: u8, port: u16, host: str, path: str, verify_cert: bool, out: *WsConn) -> i32 {
     *out = ws_conn_init()
     var ctx: ptr = null; var ssl: ptr = null
@@ -357,14 +290,27 @@ fn wss_open_ipv6(addr16: *u8, port: u16, host: str, path: str, verify_cert: bool
 
 fn wss_open_host(host: str, port: u16, path: str, verify_cert: bool, out: *WsConn) -> i32 {
     *out = ws_conn_init()
-    var ctx: ptr = null; var ssl: ptr = null
-    let s = tls_ssl_open_host_ip(host, port, host, verify_cert, &ctx, &ssl)
-    if s < 0 { return s as i32 }
-    out.sock = s; out.tls_ctx = ctx; out.tls_ssl = ssl; out.mode = 1
-    let rc = ws_handshake_conn(out, host, path)
-    if rc != 0 { tls_ssl_close(s, ctx, ssl); *out = ws_conn_init(); return rc }
-    return 0
+    var v4: [4]u8 = [0; 4]
+    var v6: [16]u8 = [0; 16]
+    let fam = net_resolve_host_ipv4_or_v6(host, &v4[0], &v6[0])
+    if fam == 4 { return wss_open_ipv4(v4[0], v4[1], v4[2], v4[3], port, host, path, verify_cert, out) }
+    if fam == 6 { return wss_open_ipv6(&v6[0], port, host, path, verify_cert, out) }
+    return -14
 }
+
+fn ws_conn_close(c: *WsConn) -> void {
+    var m: [4]u8 = [0x11, 0x22, 0x33, 0x44]
+    var empty: [1]u8 = [0]
+    let _f = ws_send_frame_conn(c, 8, &empty[0], 0, &m[0])
+    if c.mode == 1 {
+        tls_ssl_close(c.sock, c.tls_ctx, c.tls_ssl)
+        *c = ws_conn_init()
+        return
+    }
+    if c.sock >= 0 { let _cc = net_tcp_close(c.sock) }
+    *c = ws_conn_init()
+}
+#endif
 
 fn ws_conn_send_text(c: *WsConn, msg: str) -> bool {
     var m: [4]u8 = [0x37, 0xFA, 0x21, 0x3D]
@@ -385,20 +331,6 @@ fn ws_conn_recv(c: *WsConn, out: *u8, out_cap: usize, out_opcode: *u8) -> isize 
     return ws_recv_frame_conn(c, out, out_cap, out_opcode)
 }
 
-fn ws_conn_close(c: *WsConn) -> void {
-    var m: [4]u8 = [0x11, 0x22, 0x33, 0x44]
-    var empty: [1]u8 = [0]
-    let _f = ws_send_frame_conn(c, 8, &empty[0], 0, &m[0])
-    if c.mode == 1 {
-        tls_ssl_close(c.sock, c.tls_ctx, c.tls_ssl)
-        *c = ws_conn_init()
-        return
-    }
-    if c.sock >= 0 { let _cc = net_tcp_close(c.sock) }
-    *c = ws_conn_init()
-}
-#endif
-
 fn ws_starts_with(s: str, pfx: str) -> bool {
     if s.len < pfx.len { return false }
     var i: usize = 0
@@ -409,7 +341,7 @@ fn ws_starts_with(s: str, pfx: str) -> bool {
     return true
 }
 
-// Parses "ws://[host]:port/path" or "wss://[host]:port/path" (supports IPv4, [IPv6], & hostname on Windows wss://)
+// Parses "ws://[host]:port/path" or "wss://[host]:port/path" (IPv4, [IPv6], & hostname auto-DNS on Win & Linux)
 fn ws_open_url(url: str, verify_cert: bool, out: *WsConn) -> i32 {
     var is_tls = false
     var off: usize = 0
@@ -471,15 +403,16 @@ fn ws_open_url(url: str, verify_cert: bool, out: *WsConn) -> i32 {
         let _e = strbuf_push_u64(&hsb, port as u64)
     }
     let host_hdr = str{ ptr: &hdr_buf[0] as ptr, len: hsb.len }
-    if is_tls {
-        return wss_open_host(host, port, path, verify_cert, out)
-    }
+
     var v4: [4]u8 = [0; 4]
-    if !is_v6 && net_parse_ipv4(host, &v4[0]) {
+    var v6: [16]u8 = [0; 16]
+    let fam = net_resolve_host_ipv4_or_v6(host, &v4[0], &v6[0])
+    if fam == 4 {
+        if is_tls { return wss_open_ipv4(v4[0], v4[1], v4[2], v4[3], port, host_hdr, path, verify_cert, out) }
         return ws_open_ipv4(v4[0], v4[1], v4[2], v4[3], port, host_hdr, path, out)
     }
-    var v6: [16]u8 = [0; 16]
-    if net_parse_ipv6(host, &v6[0]) {
+    if fam == 6 {
+        if is_tls { return wss_open_ipv6(&v6[0], port, host_hdr, path, verify_cert, out) }
         return ws_open_ipv6(&v6[0], port, host_hdr, path, out)
     }
     return -14

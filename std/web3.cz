@@ -113,6 +113,118 @@ fn abi_erc20_balance_of(owner20: *u8, out36: *u8) -> usize {
     return 36
 }
 
+// ======================= EVM ABI DECODER & DYNAMIC ENCODER =======================
+
+fn abi_decode_u256(data: *u8, len: usize, slot_idx: usize, out: *U256) -> bool {
+    let off = slot_idx * 32
+    if off + 32 > len { return false }
+    u256_from_be(((data as usize) + off) as *u8, out)
+    return true
+}
+
+fn abi_decode_u64(data: *u8, len: usize, slot_idx: usize, out: *u64) -> bool {
+    let off = slot_idx * 32
+    if off + 32 > len { return false }
+    var i: usize = 0
+    while i < 24 {
+        if data[off + i] != 0 { return false }
+        i += 1
+    }
+    var v: u64 = 0
+    i = 24
+    while i < 32 {
+        v = (v << 8) | (data[off + i] as u64)
+        i += 1
+    }
+    *out = v
+    return true
+}
+
+fn abi_decode_bool(data: *u8, len: usize, slot_idx: usize, out: *bool) -> bool {
+    var v: u64 = 0
+    if !abi_decode_u64(data, len, slot_idx, &v) { return false }
+    if v > 1 { return false }
+    *out = (v == 1)
+    return true
+}
+
+fn abi_decode_address(data: *u8, len: usize, slot_idx: usize, out20: *u8) -> bool {
+    let off = slot_idx * 32
+    if off + 32 > len { return false }
+    var i: usize = 0
+    while i < 12 {
+        if data[off + i] != 0 { return false }
+        i += 1
+    }
+    i = 0
+    while i < 20 { out20[i] = data[off + 12 + i]; i += 1 }
+    return true
+}
+
+// Encodes a single dynamic bytes/string parameter at ABI base (32B offset + 32B len + padded data).
+fn abi_encode_bytes_dyn(src: *u8, src_len: usize, out: *u8, out_cap: usize) -> isize {
+    let padded = ((src_len + 31) / 32) * 32
+    let need = 64 + padded
+    if need > out_cap { return -1 }
+    var i: usize = 0
+    while i < need { out[i] = 0; i += 1 }
+    u256_write_be64(out, 24, 32)
+    u256_write_be64(out, 56, src_len as u64)
+    i = 0
+    while i < src_len { out[64 + i] = src[i]; i += 1 }
+    return need as isize
+}
+
+// Decodes a dynamic bytes/string value referenced by head slot `slot_idx` (relative to `data`).
+fn abi_decode_bytes_dyn(data: *u8, len: usize, slot_idx: usize, out: *u8, out_cap: usize) -> isize {
+    var rel_off: u64 = 0
+    if !abi_decode_u64(data, len, slot_idx, &rel_off) { return -1 }
+    let base = rel_off as usize
+    if base + 32 > len { return -2 }
+    var dlen64: u64 = 0
+    if !abi_decode_u64(((data as usize) + base) as *u8, len - base, 0, &dlen64) { return -3 }
+    let dlen = dlen64 as usize
+    if base + 32 + dlen > len || dlen > out_cap { return -4 }
+    var i: usize = 0
+    while i < dlen { out[i] = data[base + 32 + i]; i += 1 }
+    if dlen < out_cap { out[dlen] = 0 }
+    return dlen as isize
+}
+
+// Encodes a single dynamic uint256[] parameter (32B offset + 32B count + N*32B items).
+fn abi_encode_u256_array_dyn(items: *U256, count: usize, out: *u8, out_cap: usize) -> isize {
+    let need = 64 + count * 32
+    if need > out_cap { return -1 }
+    var i: usize = 0
+    while i < 64 { out[i] = 0; i += 1 }
+    u256_write_be64(out, 24, 32)
+    u256_write_be64(out, 56, count as u64)
+    i = 0
+    while i < count {
+        u256_to_be(((items as usize) + i * 32) as *U256, ((out as usize) + 64 + i * 32) as *u8)
+        i += 1
+    }
+    return need as isize
+}
+
+// Decodes a dynamic uint256[] referenced by head slot `slot_idx`.
+fn abi_decode_u256_array_dyn(data: *u8, len: usize, slot_idx: usize, out_items: *U256, max_items: usize) -> isize {
+    var rel_off: u64 = 0
+    if !abi_decode_u64(data, len, slot_idx, &rel_off) { return -1 }
+    let base = rel_off as usize
+    if base + 32 > len { return -2 }
+    var cnt64: u64 = 0
+    if !abi_decode_u64(((data as usize) + base) as *u8, len - base, 0, &cnt64) { return -3 }
+    let cnt = cnt64 as usize
+    if cnt > max_items || base + 32 + cnt * 32 > len { return -4 }
+    var i: usize = 0
+    while i < cnt {
+        u256_from_be(((data as usize) + base + 32 + i * 32) as *u8, ((out_items as usize) + i * 32) as *U256)
+        i += 1
+    }
+    return cnt as isize
+}
+
 // ======================= EIP-1559 (TYPE 2) TRANSACTION SIGNER =======================
 
 struct Eip1559Tx {
@@ -282,4 +394,83 @@ fn btc_rpc_block_count_http(a: u8, b: u8, c: u8, d: u8, port: u16, host: str, pa
     if n <= 0 { return -1 }
     let doc = str{ ptr: &resp[0] as ptr, len: n as usize }
     return json_get_i64(doc, "result", -2)
+}
+
+// High-level JSON-RPC call accepting "http://[host]:port/path" or "https://[host]:port/path"
+// (supports IPv4, [IPv6], and hostnames with automatic DNS resolution + Win7-11 SChannel Host/SNI).
+fn rpc_call_url_json(url: str, method: str, params_json: str, id: u64,
+                     out_body: *u8, out_cap: usize, verify_cert: bool) -> isize {
+    var is_tls = false
+    var off: usize = 0
+    var port: u16 = 80
+    if ws_starts_with(url, "https://") {
+        is_tls = true; off = 8; port = 443
+    } else if ws_starts_with(url, "http://") {
+        is_tls = false; off = 7; port = 80
+    } else {
+        return -10
+    }
+    let up = url.ptr as *u8
+    var is_v6 = false
+    var h_start = off
+    var h_end = off
+    if off < url.len && up[off] == 91 {
+        is_v6 = true
+        h_start = off + 1
+        var p = h_start
+        while p < url.len && up[p] != 93 { p += 1 }
+        if p >= url.len { return -11 }
+        h_end = p
+        off = p + 1
+    } else {
+        var p = off
+        while p < url.len && up[p] != 58 && up[p] != 47 { p += 1 }
+        h_end = p
+        off = p
+    }
+    if h_end <= h_start { return -12 }
+    var explicit_port = false
+    if off < url.len && up[off] == 58 {
+        explicit_port = true
+        off += 1
+        var pv: u32 = 0
+        var pd: usize = 0
+        while off < url.len && up[off] != 47 {
+            if up[off] < 48 || up[off] > 57 { return -13 }
+            pv = pv * 10 + ((up[off] - 48) as u32)
+            if pv > 65535 { return -13 }
+            pd += 1
+            off += 1
+        }
+        if pd == 0 || pv == 0 { return -13 }
+        port = pv as u16
+    }
+    var path: str = "/"
+    if off < url.len && up[off] == 47 {
+        path = str{ ptr: ((up as usize) + off) as ptr, len: url.len - off }
+    }
+    let host = str{ ptr: ((up as usize) + h_start) as ptr, len: h_end - h_start }
+    var hdr_buf: [288]u8 = [0; 288]
+    var hsb = strbuf_init(&hdr_buf[0], 288)
+    if is_v6 { let _a = strbuf_push_byte(&hsb, 91) }
+    let _b = strbuf_push_str(&hsb, host)
+    if is_v6 { let _c = strbuf_push_byte(&hsb, 93) }
+    if explicit_port {
+        let _d = strbuf_push_byte(&hsb, 58)
+        let _e = strbuf_push_u64(&hsb, port as u64)
+    }
+    let host_hdr = str{ ptr: &hdr_buf[0] as ptr, len: hsb.len }
+
+    var v4: [4]u8 = [0; 4]
+    var v6: [16]u8 = [0; 16]
+    let fam = net_resolve_host_ipv4_or_v6(host, &v4[0], &v6[0])
+    if fam == 4 {
+        if is_tls { return rpc_call_https_ipv4(v4[0], v4[1], v4[2], v4[3], port, host_hdr, path, method, params_json, id, out_body, out_cap, verify_cert) }
+        return rpc_call_http_ipv4(v4[0], v4[1], v4[2], v4[3], port, host_hdr, path, method, params_json, id, out_body, out_cap)
+    }
+    if fam == 6 {
+        if is_tls { return rpc_call_https_ipv6(&v6[0], port, host_hdr, path, method, params_json, id, out_body, out_cap, verify_cert) }
+        return rpc_call_http_ipv6(&v6[0], port, host_hdr, path, method, params_json, id, out_body, out_cap)
+    }
+    return -14
 }
