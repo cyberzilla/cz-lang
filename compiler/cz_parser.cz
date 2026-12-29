@@ -1,0 +1,532 @@
+// compiler/cz_parser.cz — Recursive Descent + Precedence-Climbing Parser (Self-Hosted)
+// Mendukung const, struct, extern fn, fn ganda, let/var, assignment field/variabel,
+// if/else, while/break/continue, return, pointer (&/*), field access (.), struct literal,
+// cast (as), sizeof(T), string literal, dan ekspresi penuh Cz-lang.
+
+use cz_tokens
+use cz_ast
+
+struct TypeRefInfo {
+    name_start: usize,
+    name_len: usize,
+    ptr_depth: i32
+}
+
+struct ParCtx {
+    src: *u8,
+    tokens: *TkList,
+    pool: *AstPool,
+    pos: usize,
+    failed: bool,
+    err_line: i32
+}
+
+fn par_peek(p: *ParCtx) -> *TkToken {
+    return tk_at(p.tokens, p.pos)
+}
+
+fn par_peek_at(p: *ParCtx, offset: usize) -> *TkToken {
+    let idx = p.pos + offset
+    if idx >= p.tokens.count {
+        return tk_at(p.tokens, p.tokens.count - 1)
+    }
+    return tk_at(p.tokens, idx)
+}
+
+fn par_fail(p: *ParCtx, line: i32) -> i32 {
+    if !p.failed {
+        p.failed = true
+        p.err_line = line
+    }
+    return -1
+}
+
+fn par_expect(p: *ParCtx, kind: i32) -> *TkToken {
+    let t = par_peek(p)
+    if t.kind != kind {
+        par_fail(p, t.line)
+        return t
+    }
+    p.pos += 1
+    return t
+}
+
+fn par_parse_type(p: *ParCtx) -> TypeRefInfo {
+    var tr = TypeRefInfo{ name_start: 0, name_len: 0, ptr_depth: 0 }
+    while par_peek(p).kind == TK_STAR {
+        tr.ptr_depth += 1
+        p.pos += 1
+    }
+    let t = par_peek(p)
+    if t.kind == TK_IDENT {
+        tr.name_start = t.start
+        tr.name_len = t.len
+        p.pos += 1
+    } else {
+        par_fail(p, t.line)
+    }
+    return tr
+}
+
+fn par_set_type(pool: *AstPool, idx: i32, tr: TypeRefInfo) -> void {
+    let n = ast_at(pool, idx)
+    n.type_start = tr.name_start
+    n.type_len = tr.name_len
+    n.type_ptr_depth = tr.ptr_depth
+}
+
+fn par_bin_prec(kind: i32) -> i32 {
+    if kind == TK_OR { return 1 }
+    if kind == TK_AND { return 2 }
+    if kind == TK_EQEQ || kind == TK_NE { return 3 }
+    if kind == TK_LT || kind == TK_LE || kind == TK_GT || kind == TK_GE { return 4 }
+    if kind == TK_PLUS || kind == TK_MINUS { return 5 }
+    if kind == TK_STAR || kind == TK_SLASH || kind == TK_PERCENT { return 6 }
+    return 0
+}
+
+fn par_is_assign_op(kind: i32) -> bool {
+    return kind == TK_EQ || kind == TK_PLUSEQ || kind == TK_MINUSEQ ||
+           kind == TK_STAREQ || kind == TK_SLASHEQ
+}
+
+fn par_is_struct_lit_ahead(p: *ParCtx) -> bool {
+    // Disambiguasi `Name { field: expr }` atau `Name {}` vs `if cond { ... }` / `while cond { ... }`
+    if par_peek(p).kind != TK_LBRACE { return false }
+    let t1 = par_peek_at(p, 1)
+    if t1.kind == TK_RBRACE { return true }
+    if t1.kind == TK_IDENT && par_peek_at(p, 2).kind == TK_COLON { return true }
+    return false
+}
+
+fn par_postfix(p: *ParCtx, base_idx: i32) -> i32 {
+    var lhs = base_idx
+    while !p.failed {
+        let nxt = par_peek(p)
+        if nxt.kind == TK_DOT {
+            p.pos += 1
+            let fld = par_expect(p, TK_IDENT)
+            if p.failed { return -1 }
+            let fn_nd = ast_new(p.pool, ND_FIELD, nxt.line, nxt.col)
+            if fn_nd < 0 { return par_fail(p, nxt.line) }
+            ast_at(p.pool, fn_nd).first = lhs
+            ast_at(p.pool, fn_nd).str_start = fld.start
+            ast_at(p.pool, fn_nd).str_len = fld.len
+            lhs = fn_nd
+        } else {
+            break
+        }
+    }
+    return lhs
+}
+
+fn par_primary(p: *ParCtx) -> i32 {
+    let t = par_peek(p)
+    if t.kind == TK_INT {
+        p.pos += 1
+        let n = ast_new(p.pool, ND_INT, t.line, t.col)
+        if n < 0 { return par_fail(p, t.line) }
+        ast_at(p.pool, n).int_val = t.int_val
+        return n
+    }
+    if t.kind == TK_STR {
+        p.pos += 1
+        let n = ast_new(p.pool, ND_STR, t.line, t.col)
+        if n < 0 { return par_fail(p, t.line) }
+        ast_at(p.pool, n).str_start = t.start
+        ast_at(p.pool, n).str_len = t.len
+        return par_postfix(p, n)
+    }
+    if t.kind == TK_KW_TRUE || t.kind == TK_KW_FALSE {
+        p.pos += 1
+        let n = ast_new(p.pool, ND_BOOL, t.line, t.col)
+        if n < 0 { return par_fail(p, t.line) }
+        if t.kind == TK_KW_TRUE { ast_at(p.pool, n).int_val = 1 }
+        return n
+    }
+    if t.kind == TK_KW_NULL {
+        p.pos += 1
+        return ast_new(p.pool, ND_NULL, t.line, t.col)
+    }
+    if t.kind == TK_KW_SIZEOF {
+        p.pos += 1
+        par_expect(p, TK_LPAREN)
+        let tr = par_parse_type(p)
+        par_expect(p, TK_RPAREN)
+        if p.failed { return -1 }
+        let n = ast_new(p.pool, ND_SIZEOF, t.line, t.col)
+        if n < 0 { return par_fail(p, t.line) }
+        par_set_type(p.pool, n, tr)
+        return n
+    }
+    if t.kind == TK_LPAREN {
+        p.pos += 1
+        let inner = par_expr(p, 1)
+        par_expect(p, TK_RPAREN)
+        return par_postfix(p, inner)
+    }
+    if t.kind == TK_MINUS || t.kind == TK_BANG || t.kind == TK_AMP || t.kind == TK_STAR {
+        p.pos += 1
+        let rhs = par_primary(p)
+        if rhs < 0 { return -1 }
+        let n = ast_new(p.pool, ND_UNOP, t.line, t.col)
+        if n < 0 { return par_fail(p, t.line) }
+        ast_at(p.pool, n).op = t.kind
+        ast_at(p.pool, n).first = rhs
+        return n
+    }
+    if t.kind == TK_IDENT {
+        p.pos += 1
+        // Panggilan fungsi: ident(arg0, arg1, ...)
+        if par_peek(p).kind == TK_LPAREN {
+            p.pos += 1
+            var args_head: i32 = -1
+            while par_peek(p).kind != TK_RPAREN && par_peek(p).kind != TK_EOF && !p.failed {
+                let arg = par_expr(p, 1)
+                if arg < 0 { return -1 }
+                args_head = ast_append_child(p.pool, args_head, arg)
+                if par_peek(p).kind == TK_COMMA {
+                    p.pos += 1
+                } else if par_peek(p).kind != TK_RPAREN {
+                    return par_fail(p, par_peek(p).line)
+                }
+            }
+            par_expect(p, TK_RPAREN)
+            let call = ast_new(p.pool, ND_CALL, t.line, t.col)
+            if call < 0 { return par_fail(p, t.line) }
+            ast_at(p.pool, call).str_start = t.start
+            ast_at(p.pool, call).str_len = t.len
+            ast_at(p.pool, call).first = args_head
+            return par_postfix(p, call)
+        }
+        // Struct literal: Name { field: expr, ... }
+        if par_is_struct_lit_ahead(p) {
+            p.pos += 1
+            var inits_head: i32 = -1
+            while par_peek(p).kind != TK_RBRACE && par_peek(p).kind != TK_EOF && !p.failed {
+                let fnm = par_expect(p, TK_IDENT)
+                par_expect(p, TK_COLON)
+                let fval = par_expr(p, 1)
+                if fval < 0 { return -1 }
+                let fi = ast_new(p.pool, ND_FIELD_INIT, fnm.line, fnm.col)
+                if fi < 0 { return par_fail(p, fnm.line) }
+                ast_at(p.pool, fi).str_start = fnm.start
+                ast_at(p.pool, fi).str_len = fnm.len
+                ast_at(p.pool, fi).first = fval
+                inits_head = ast_append_child(p.pool, inits_head, fi)
+                if par_peek(p).kind == TK_COMMA { p.pos += 1 }
+            }
+            par_expect(p, TK_RBRACE)
+            let sl = ast_new(p.pool, ND_STRUCT_LIT, t.line, t.col)
+            if sl < 0 { return par_fail(p, t.line) }
+            ast_at(p.pool, sl).str_start = t.start
+            ast_at(p.pool, sl).str_len = t.len
+            ast_at(p.pool, sl).first = inits_head
+            return sl
+        }
+        let n = ast_new(p.pool, ND_IDENT, t.line, t.col)
+        if n < 0 { return par_fail(p, t.line) }
+        ast_at(p.pool, n).str_start = t.start
+        ast_at(p.pool, n).str_len = t.len
+        return par_postfix(p, n)
+    }
+    return par_fail(p, t.line)
+}
+
+fn par_expr(p: *ParCtx, min_prec: i32) -> i32 {
+    var lhs = par_primary(p)
+    if lhs < 0 { return -1 }
+
+    while !p.failed {
+        let op_tok = par_peek(p)
+        if op_tok.kind == TK_KW_AS {
+            p.pos += 1
+            let tr = par_parse_type(p)
+            let cn = ast_new(p.pool, ND_CAST, op_tok.line, op_tok.col)
+            if cn < 0 { return par_fail(p, op_tok.line) }
+            ast_at(p.pool, cn).first = lhs
+            par_set_type(p.pool, cn, tr)
+            lhs = cn
+            continue
+        }
+        let prec = par_bin_prec(op_tok.kind)
+        if prec < min_prec { break }
+        p.pos += 1
+        let rhs = par_expr(p, prec + 1)
+        if rhs < 0 { return -1 }
+        let bin = ast_new(p.pool, ND_BINOP, op_tok.line, op_tok.col)
+        if bin < 0 { return par_fail(p, op_tok.line) }
+        ast_at(p.pool, bin).op = op_tok.kind
+        ast_at(p.pool, bin).first = lhs
+        ast_at(p.pool, bin).second = rhs
+        lhs = bin
+    }
+    return lhs
+}
+
+fn par_block(p: *ParCtx) -> i32 {
+    let lb = par_expect(p, TK_LBRACE)
+    if p.failed { return -1 }
+    var head: i32 = -1
+    while par_peek(p).kind != TK_RBRACE && par_peek(p).kind != TK_EOF && !p.failed {
+        let st = par_stmt(p)
+        if st < 0 { return -1 }
+        head = ast_append_child(p.pool, head, st)
+        if par_peek(p).kind == TK_SEMI { p.pos += 1 }
+    }
+    par_expect(p, TK_RBRACE)
+    let blk = ast_new(p.pool, ND_BLOCK, lb.line, lb.col)
+    if blk < 0 { return par_fail(p, lb.line) }
+    ast_at(p.pool, blk).first = head
+    return blk
+}
+
+fn par_stmt(p: *ParCtx) -> i32 {
+    let t = par_peek(p)
+
+    if t.kind == TK_KW_LET || t.kind == TK_KW_VAR {
+        p.pos += 1
+        let name = par_expect(p, TK_IDENT)
+        if p.failed { return -1 }
+        var has_ty = false
+        var tr = TypeRefInfo{ name_start: 0, name_len: 0, ptr_depth: 0 }
+        if par_peek(p).kind == TK_COLON {
+            p.pos += 1
+            tr = par_parse_type(p)
+            has_ty = true
+        }
+        par_expect(p, TK_EQ)
+        let init = par_expr(p, 1)
+        if init < 0 { return -1 }
+        var kind = ND_LET
+        if t.kind == TK_KW_VAR { kind = ND_VAR }
+        let n = ast_new(p.pool, kind, t.line, t.col)
+        if n < 0 { return par_fail(p, t.line) }
+        ast_at(p.pool, n).str_start = name.start
+        ast_at(p.pool, n).str_len = name.len
+        ast_at(p.pool, n).first = init
+        if has_ty { par_set_type(p.pool, n, tr) }
+        return n
+    }
+
+    if t.kind == TK_KW_RETURN {
+        p.pos += 1
+        let n = ast_new(p.pool, ND_RETURN, t.line, t.col)
+        if n < 0 { return par_fail(p, t.line) }
+        let nxt = par_peek(p).kind
+        if nxt != TK_RBRACE && nxt != TK_SEMI && nxt != TK_EOF && par_peek(p).line == t.line {
+            let val = par_expr(p, 1)
+            if val < 0 { return -1 }
+            ast_at(p.pool, n).first = val
+        }
+        return n
+    }
+
+    if t.kind == TK_KW_IF {
+        p.pos += 1
+        let cond = par_expr(p, 1)
+        if cond < 0 { return -1 }
+        let then_blk = par_block(p)
+        if then_blk < 0 { return -1 }
+        var else_blk: i32 = -1
+        if par_peek(p).kind == TK_KW_ELSE {
+            p.pos += 1
+            if par_peek(p).kind == TK_KW_IF {
+                else_blk = par_stmt(p)
+            } else {
+                else_blk = par_block(p)
+            }
+            if else_blk < 0 { return -1 }
+        }
+        let n = ast_new(p.pool, ND_IF, t.line, t.col)
+        if n < 0 { return par_fail(p, t.line) }
+        ast_at(p.pool, n).first = cond
+        ast_at(p.pool, n).second = then_blk
+        ast_at(p.pool, n).third = else_blk
+        return n
+    }
+
+    if t.kind == TK_KW_WHILE {
+        p.pos += 1
+        let cond = par_expr(p, 1)
+        if cond < 0 { return -1 }
+        let body = par_block(p)
+        if body < 0 { return -1 }
+        let n = ast_new(p.pool, ND_WHILE, t.line, t.col)
+        if n < 0 { return par_fail(p, t.line) }
+        ast_at(p.pool, n).first = cond
+        ast_at(p.pool, n).second = body
+        return n
+    }
+
+    if t.kind == TK_KW_BREAK {
+        p.pos += 1
+        return ast_new(p.pool, ND_BREAK, t.line, t.col)
+    }
+
+    if t.kind == TK_KW_CONTINUE {
+        p.pos += 1
+        return ast_new(p.pool, ND_CONTINUE, t.line, t.col)
+    }
+
+    // Parse ekspresi LHS terlebih dulu sehingga mendukung `x = v`, `s.f = v`, dan `*p = v`
+    let lhs = par_expr(p, 1)
+    if lhs < 0 { return -1 }
+    if par_is_assign_op(par_peek(p).kind) {
+        let op = par_peek(p).kind
+        p.pos += 1
+        let rhs = par_expr(p, 1)
+        if rhs < 0 { return -1 }
+        let n = ast_new(p.pool, ND_ASSIGN, t.line, t.col)
+        if n < 0 { return par_fail(p, t.line) }
+        ast_at(p.pool, n).op = op
+        ast_at(p.pool, n).first = lhs
+        ast_at(p.pool, n).second = rhs
+        return n
+    }
+
+    let es = ast_new(p.pool, ND_EXPR_STMT, t.line, t.col)
+    if es < 0 { return par_fail(p, t.line) }
+    ast_at(p.pool, es).first = lhs
+    return es
+}
+
+fn par_params(p: *ParCtx) -> i32 {
+    par_expect(p, TK_LPAREN)
+    if p.failed { return -1 }
+    var head: i32 = -1
+    while par_peek(p).kind != TK_RPAREN && par_peek(p).kind != TK_EOF && !p.failed {
+        let pn = par_expect(p, TK_IDENT)
+        par_expect(p, TK_COLON)
+        let tr = par_parse_type(p)
+        let param = ast_new(p.pool, ND_PARAM, pn.line, pn.col)
+        if param < 0 { return par_fail(p, pn.line) }
+        ast_at(p.pool, param).str_start = pn.start
+        ast_at(p.pool, param).str_len = pn.len
+        par_set_type(p.pool, param, tr)
+        head = ast_append_child(p.pool, head, param)
+        if par_peek(p).kind == TK_COMMA { p.pos += 1 }
+    }
+    par_expect(p, TK_RPAREN)
+    return head
+}
+
+fn par_const_decl(p: *ParCtx) -> i32 {
+    let kw = par_expect(p, TK_KW_CONST)
+    let name = par_expect(p, TK_IDENT)
+    var has_ty = false
+    var tr = TypeRefInfo{ name_start: 0, name_len: 0, ptr_depth: 0 }
+    if par_peek(p).kind == TK_COLON {
+        p.pos += 1
+        tr = par_parse_type(p)
+        has_ty = true
+    }
+    par_expect(p, TK_EQ)
+    let init = par_expr(p, 1)
+    if init < 0 { return -1 }
+    let nd = ast_new(p.pool, ND_CONST, kw.line, kw.col)
+    if nd < 0 { return par_fail(p, kw.line) }
+    ast_at(p.pool, nd).str_start = name.start
+    ast_at(p.pool, nd).str_len = name.len
+    ast_at(p.pool, nd).first = init
+    if has_ty { par_set_type(p.pool, nd, tr) }
+    return nd
+}
+
+fn par_struct_decl(p: *ParCtx) -> i32 {
+    let kw = par_expect(p, TK_KW_STRUCT)
+    let name = par_expect(p, TK_IDENT)
+    par_expect(p, TK_LBRACE)
+    var fhead: i32 = -1
+    while par_peek(p).kind != TK_RBRACE && par_peek(p).kind != TK_EOF && !p.failed {
+        let fnm = par_expect(p, TK_IDENT)
+        par_expect(p, TK_COLON)
+        let tr = par_parse_type(p)
+        let fd = ast_new(p.pool, ND_FIELD_DEF, fnm.line, fnm.col)
+        if fd < 0 { return par_fail(p, fnm.line) }
+        ast_at(p.pool, fd).str_start = fnm.start
+        ast_at(p.pool, fd).str_len = fnm.len
+        par_set_type(p.pool, fd, tr)
+        fhead = ast_append_child(p.pool, fhead, fd)
+        if par_peek(p).kind == TK_COMMA { p.pos += 1 }
+    }
+    par_expect(p, TK_RBRACE)
+    let nd = ast_new(p.pool, ND_STRUCT, kw.line, kw.col)
+    if nd < 0 { return par_fail(p, kw.line) }
+    ast_at(p.pool, nd).str_start = name.start
+    ast_at(p.pool, nd).str_len = name.len
+    ast_at(p.pool, nd).first = fhead
+    return nd
+}
+
+fn par_extern_decl(p: *ParCtx) -> i32 {
+    let kw = par_expect(p, TK_KW_EXTERN)
+    let lib = par_expect(p, TK_STR)
+    par_expect(p, TK_KW_FN)
+    let name = par_expect(p, TK_IDENT)
+    let params = par_params(p)
+    var ret = TypeRefInfo{ name_start: 0, name_len: 0, ptr_depth: 0 }
+    if par_peek(p).kind == TK_ARROW {
+        p.pos += 1
+        ret = par_parse_type(p)
+    }
+    if p.failed { return -1 }
+    let nd = ast_new(p.pool, ND_EXTERN_FN, kw.line, kw.col)
+    if nd < 0 { return par_fail(p, kw.line) }
+    ast_at(p.pool, nd).str_start = name.start
+    ast_at(p.pool, nd).str_len = name.len
+    ast_at(p.pool, nd).lib_start = lib.start
+    ast_at(p.pool, nd).lib_len = lib.len
+    ast_at(p.pool, nd).first = params
+    par_set_type(p.pool, nd, ret)
+    return nd
+}
+
+fn par_fn_decl(p: *ParCtx) -> i32 {
+    let kw = par_expect(p, TK_KW_FN)
+    let name = par_expect(p, TK_IDENT)
+    let params = par_params(p)
+    var ret = TypeRefInfo{ name_start: 0, name_len: 0, ptr_depth: 0 }
+    if par_peek(p).kind == TK_ARROW {
+        p.pos += 1
+        ret = par_parse_type(p)
+    }
+    let body = par_block(p)
+    if body < 0 { return -1 }
+    let fn_nd = ast_new(p.pool, ND_FN, kw.line, kw.col)
+    if fn_nd < 0 { return par_fail(p, kw.line) }
+    ast_at(p.pool, fn_nd).str_start = name.start
+    ast_at(p.pool, fn_nd).str_len = name.len
+    ast_at(p.pool, fn_nd).first = params
+    ast_at(p.pool, fn_nd).second = body
+    par_set_type(p.pool, fn_nd, ret)
+    return fn_nd
+}
+
+fn par_parse_program(src: *u8, tokens: *TkList, pool: *AstPool) -> i32 {
+    var ctx = ParCtx{
+        src: src,
+        tokens: tokens,
+        pool: pool,
+        pos: 0,
+        failed: false,
+        err_line: 0
+    }
+    var head: i32 = -1
+    while par_peek(&ctx).kind != TK_EOF && !ctx.failed {
+        let tk = par_peek(&ctx).kind
+        var decl: i32 = -1
+        if tk == TK_KW_FN { decl = par_fn_decl(&ctx) }
+        else if tk == TK_KW_CONST { decl = par_const_decl(&ctx) }
+        else if tk == TK_KW_STRUCT { decl = par_struct_decl(&ctx) }
+        else if tk == TK_KW_EXTERN { decl = par_extern_decl(&ctx) }
+        else { decl = par_fail(&ctx, par_peek(&ctx).line) }
+        if decl < 0 { return -1 }
+        head = ast_append_child(pool, head, decl)
+    }
+    if ctx.failed { return -1 }
+    let prog = ast_new(pool, ND_PROGRAM, 1, 1)
+    if prog < 0 { return -1 }
+    ast_at(pool, prog).first = head
+    return prog
+}

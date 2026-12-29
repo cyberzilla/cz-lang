@@ -1,0 +1,703 @@
+// compiler/cz_sema.cz — Two-Pass Semantic Analyzer & Type Checker (Self-Hosted)
+// Memvalidasi simbol, struct layout/offset, const, extern fn, auto-deref *Struct.field,
+// mutabilitas let/var (CZ023), duplikasi (CZ022), jumlah argumen (CZ024), dan loop (CZ034).
+
+use cz_tokens
+use cz_ast
+
+const TY_ERROR: i32 = 0
+const TY_VOID: i32 = 1
+const TY_BOOL: i32 = 2
+const TY_I8: i32 = 3
+const TY_U8: i32 = 4
+const TY_I16: i32 = 5
+const TY_U16: i32 = 6
+const TY_I32: i32 = 7
+const TY_U32: i32 = 8
+const TY_I64: i32 = 9
+const TY_U64: i32 = 10
+const TY_ISIZE: i32 = 11
+const TY_USIZE: i32 = 12
+const TY_PTR: i32 = 13
+const TY_STR: i32 = 14
+
+const TYK_PRIM: i32 = 0
+const TYK_PTR: i32 = 1
+const TYK_STRUCT: i32 = 2
+
+const SYM_VAR: i32 = 1
+const SYM_CONST: i32 = 2
+const SYM_FN: i32 = 3
+const SYM_TYPE: i32 = 4
+
+struct SemaType {
+    kind: i32,
+    size: i32,
+    align: i32,
+    elem_ty: i32,
+    name_start: usize,
+    name_len: usize,
+    field_start: i32,
+    field_count: i32
+}
+
+struct SemaField {
+    name_start: usize,
+    name_len: usize,
+    ty_id: i32,
+    offset: i32
+}
+
+struct SemaFn {
+    name_start: usize,
+    name_len: usize,
+    lib_start: usize,
+    lib_len: usize,
+    param_count: i32,
+    ret_ty: i32,
+    is_extern: i32,
+    ast_idx: i32
+}
+
+struct SemaSym {
+    kind: i32,
+    ty_id: i32,
+    is_mut: i32,
+    scope_depth: i32,
+    ref_id: i32,
+    name_start: usize,
+    name_len: usize,
+    const_val: i64
+}
+
+// Anotasi paralel per AstNode (menjaga cz_ast.cz murni sintaks)
+struct NodeAnn {
+    ty_id: i32,
+    sym_id: i32,
+    fn_id: i32,
+    field_offset: i32,
+    is_auto_deref: i32,
+    is_const_ref: i32,
+    const_val: i64
+}
+
+struct SemaState {
+    src: *u8,
+    pool: *AstPool,
+    types: ptr,
+    type_count: usize,
+    type_cap: usize,
+    fields: ptr,
+    field_count: usize,
+    field_cap: usize,
+    fns: ptr,
+    fn_count: usize,
+    fn_cap: usize,
+    syms: ptr,
+    sym_count: usize,
+    sym_cap: usize,
+    anns: ptr,
+    scope_depth: i32,
+    loop_depth: i32,
+    err_code: i32,
+    err_line: i32
+}
+
+fn sm_ty_at(s: *SemaState, id: i32) -> *SemaType {
+    return ((s.types as usize) + ((id as usize) * sizeof(SemaType))) as *SemaType
+}
+
+fn sm_fld_at(s: *SemaState, id: i32) -> *SemaField {
+    return ((s.fields as usize) + ((id as usize) * sizeof(SemaField))) as *SemaField
+}
+
+fn sm_fn_at(s: *SemaState, id: i32) -> *SemaFn {
+    return ((s.fns as usize) + ((id as usize) * sizeof(SemaFn))) as *SemaFn
+}
+
+fn sm_sym_at(s: *SemaState, id: i32) -> *SemaSym {
+    return ((s.syms as usize) + ((id as usize) * sizeof(SemaSym))) as *SemaSym
+}
+
+fn sm_ann_at(s: *SemaState, node_idx: i32) -> *NodeAnn {
+    return ((s.anns as usize) + ((node_idx as usize) * sizeof(NodeAnn))) as *NodeAnn
+}
+
+fn sm_err(s: *SemaState, code: i32, line: i32) -> i32 {
+    if s.err_code == 0 {
+        s.err_code = code
+        s.err_line = line
+    }
+    return TY_ERROR
+}
+
+fn sm_align_up(val: i32, align: i32) -> i32 {
+    if align <= 1 { return val }
+    let r = val % align
+    if r == 0 { return val }
+    return val + (align - r)
+}
+
+fn sm_add_prim(s: *SemaState, size: i32, align: i32) -> i32 {
+    let id = s.type_count as i32
+    let t = sm_ty_at(s, id)
+    t.kind = TYK_PRIM
+    t.size = size
+    t.align = align
+    t.elem_ty = -1
+    t.name_start = 0
+    t.name_len = 0
+    t.field_start = 0
+    t.field_count = 0
+    s.type_count += 1
+    return id
+}
+
+fn sm_init_builtins(s: *SemaState) -> void {
+    // Urutan HARUS sama dengan konstanta TY_* di atas (0..14)
+    sm_add_prim(s, 8, 8)   // 0: TY_ERROR
+    sm_add_prim(s, 0, 1)   // 1: TY_VOID
+    sm_add_prim(s, 1, 1)   // 2: TY_BOOL
+    sm_add_prim(s, 1, 1)   // 3: TY_I8
+    sm_add_prim(s, 1, 1)   // 4: TY_U8
+    sm_add_prim(s, 2, 2)   // 5: TY_I16
+    sm_add_prim(s, 2, 2)   // 6: TY_U16
+    sm_add_prim(s, 4, 4)   // 7: TY_I32
+    sm_add_prim(s, 4, 4)   // 8: TY_U32
+    sm_add_prim(s, 8, 8)   // 9: TY_I64
+    sm_add_prim(s, 8, 8)   // 10: TY_U64
+    sm_add_prim(s, 8, 8)   // 11: TY_ISIZE
+    sm_add_prim(s, 8, 8)   // 12: TY_USIZE
+    sm_add_prim(s, 8, 8)   // 13: TY_PTR
+    sm_add_prim(s, 16, 8)  // 14: TY_STR { ptr, len }
+}
+
+fn sm_make_ptr_type(s: *SemaState, elem_ty: i32) -> i32 {
+    // Deduplikasi tipe pointer yang sudah ada
+    var i: usize = 15
+    while i < s.type_count {
+        let t = sm_ty_at(s, i as i32)
+        if t.kind == TYK_PTR && t.elem_ty == elem_ty {
+            return i as i32
+        }
+        i += 1
+    }
+    if s.type_count >= s.type_cap { return TY_ERROR }
+    let id = s.type_count as i32
+    let t = sm_ty_at(s, id)
+    t.kind = TYK_PTR
+    t.size = 8
+    t.align = 8
+    t.elem_ty = elem_ty
+    t.name_start = 0
+    t.name_len = 0
+    t.field_start = 0
+    t.field_count = 0
+    s.type_count += 1
+    return id
+}
+
+fn sm_find_type(s: *SemaState, start: usize, len: usize) -> i32 {
+    if len == 0 { return TY_VOID }
+    if tk_span_eq(s.src, start, len, "void") { return TY_VOID }
+    if tk_span_eq(s.src, start, len, "bool") { return TY_BOOL }
+    if tk_span_eq(s.src, start, len, "i8") { return TY_I8 }
+    if tk_span_eq(s.src, start, len, "u8") { return TY_U8 }
+    if tk_span_eq(s.src, start, len, "i16") { return TY_I16 }
+    if tk_span_eq(s.src, start, len, "u16") { return TY_U16 }
+    if tk_span_eq(s.src, start, len, "i32") { return TY_I32 }
+    if tk_span_eq(s.src, start, len, "u32") { return TY_U32 }
+    if tk_span_eq(s.src, start, len, "i64") { return TY_I64 }
+    if tk_span_eq(s.src, start, len, "u64") { return TY_U64 }
+    if tk_span_eq(s.src, start, len, "isize") { return TY_ISIZE }
+    if tk_span_eq(s.src, start, len, "usize") { return TY_USIZE }
+    if tk_span_eq(s.src, start, len, "ptr") { return TY_PTR }
+    if tk_span_eq(s.src, start, len, "str") { return TY_STR }
+    var i: usize = 15
+    while i < s.type_count {
+        let t = sm_ty_at(s, i as i32)
+        if t.kind == TYK_STRUCT && tk_span_eq2(s.src, t.name_start, t.name_len, start, len) {
+            return i as i32
+        }
+        i += 1
+    }
+    return -1
+}
+
+fn sm_resolve_typeref(s: *SemaState, start: usize, len: usize, ptr_depth: i32, line: i32) -> i32 {
+    if len == 0 && ptr_depth == 0 { return TY_VOID }
+    var ty = sm_find_type(s, start, len)
+    if ty < 0 {
+        return sm_err(s, 20, line)
+    }
+    var d: i32 = 0
+    while d < ptr_depth {
+        ty = sm_make_ptr_type(s, ty)
+        d += 1
+    }
+    return ty
+}
+
+fn sm_find_fn(s: *SemaState, start: usize, len: usize) -> i32 {
+    var i: usize = 0
+    while i < s.fn_count {
+        let f = sm_fn_at(s, i as i32)
+        if tk_span_eq2(s.src, f.name_start, f.name_len, start, len) {
+            return i as i32
+        }
+        i += 1
+    }
+    return -1
+}
+
+fn sm_find_sym(s: *SemaState, start: usize, len: usize) -> i32 {
+    var i = s.sym_count
+    while i > 0 {
+        i -= 1
+        let sym = sm_sym_at(s, i as i32)
+        if tk_span_eq2(s.src, sym.name_start, sym.name_len, start, len) {
+            return i as i32
+        }
+    }
+    return -1
+}
+
+fn sm_add_sym(s: *SemaState, kind: i32, ty_id: i32, is_mut: i32, ref_id: i32, start: usize, len: usize, cval: i64, line: i32) -> i32 {
+    // Tolak duplikasi pada scope yang sama
+    var i = s.sym_count
+    while i > 0 {
+        i -= 1
+        let ex = sm_sym_at(s, i as i32)
+        if ex.scope_depth < s.scope_depth { break }
+        if tk_span_eq2(s.src, ex.name_start, ex.name_len, start, len) {
+            sm_err(s, 22, line)
+            return -1
+        }
+    }
+    if s.sym_count >= s.sym_cap {
+        sm_err(s, 52, line)
+        return -1
+    }
+    let id = s.sym_count as i32
+    let sym = sm_sym_at(s, id)
+    sym.kind = kind
+    sym.ty_id = ty_id
+    sym.is_mut = is_mut
+    sym.scope_depth = s.scope_depth
+    sym.ref_id = ref_id
+    sym.name_start = start
+    sym.name_len = len
+    sym.const_val = cval
+    s.sym_count += 1
+    return id
+}
+
+fn sm_pop_scope(s: *SemaState, saved_count: usize) -> void {
+    s.sym_count = saved_count
+    s.scope_depth -= 1
+}
+
+fn sm_eval_const(s: *SemaState, idx: i32) -> i64 {
+    let n = ast_at(s.pool, idx)
+    if n.kind == ND_INT || n.kind == ND_BOOL { return n.int_val }
+    if n.kind == ND_UNOP && n.op == TK_MINUS { return -sm_eval_const(s, n.first) }
+    if n.kind == ND_BINOP {
+        let a = sm_eval_const(s, n.first)
+        let b = sm_eval_const(s, n.second)
+        if n.op == TK_PLUS { return a + b }
+        if n.op == TK_MINUS { return a - b }
+        if n.op == TK_STAR { return a * b }
+        if n.op == TK_SLASH && b != 0 { return a / b }
+    }
+    if n.kind == ND_IDENT {
+        let sid = sm_find_sym(s, n.str_start, n.str_len)
+        if sid >= 0 && sm_sym_at(s, sid).kind == SYM_CONST {
+            return sm_sym_at(s, sid).const_val
+        }
+    }
+    sm_err(s, 21, n.line)
+    return 0
+}
+
+fn sm_is_lvalue(s: *SemaState, idx: i32) -> i32 {
+    // 0 = bukan lvalue, 1 = immutable, 2 = mutable
+    let n = ast_at(s.pool, idx)
+    if n.kind == ND_IDENT {
+        let sid = sm_ann_at(s, idx).sym_id
+        if sid < 0 { return 0 }
+        let sym = sm_sym_at(s, sid)
+        if sym.kind != SYM_VAR { return 1 }
+        if sym.is_mut != 0 { return 2 }
+        return 1
+    }
+    if n.kind == ND_UNOP && n.op == TK_STAR { return 2 }
+    if n.kind == ND_FIELD {
+        if sm_ann_at(s, idx).is_auto_deref != 0 { return 2 }
+        return sm_is_lvalue(s, n.first)
+    }
+    return 0
+}
+
+fn sm_check_expr(s: *SemaState, idx: i32) -> i32 {
+    if idx < 0 { return TY_VOID }
+    let n = ast_at(s.pool, idx)
+    let ann = sm_ann_at(s, idx)
+    var ty = TY_ERROR
+
+    if n.kind == ND_INT { ty = TY_I64 }
+    else if n.kind == ND_BOOL { ty = TY_BOOL }
+    else if n.kind == ND_STR { ty = TY_STR }
+    else if n.kind == ND_NULL { ty = TY_PTR }
+    else if n.kind == ND_SIZEOF {
+        let target_ty = sm_resolve_typeref(s, n.type_start, n.type_len, n.type_ptr_depth, n.line)
+        ann.const_val = sm_ty_at(s, target_ty).size as i64
+        ann.is_const_ref = 1
+        ty = TY_USIZE
+    } else if n.kind == ND_IDENT {
+        let sid = sm_find_sym(s, n.str_start, n.str_len)
+        if sid < 0 {
+            ty = sm_err(s, 20, n.line)
+        } else {
+            let sym = sm_sym_at(s, sid)
+            ann.sym_id = sid
+            ty = sym.ty_id
+            if sym.kind == SYM_CONST {
+                ann.is_const_ref = 1
+                ann.const_val = sym.const_val
+            }
+        }
+    } else if n.kind == ND_UNOP {
+        let ot = sm_check_expr(s, n.first)
+        if n.op == TK_MINUS { ty = ot }
+        else if n.op == TK_BANG { ty = TY_BOOL }
+        else if n.op == TK_AMP {
+            if sm_is_lvalue(s, n.first) == 0 {
+                ty = sm_err(s, 31, n.line)
+            } else {
+                ty = sm_make_ptr_type(s, ot)
+            }
+        } else if n.op == TK_STAR {
+            let tinfo = sm_ty_at(s, ot)
+            if tinfo.kind == TYK_PTR { ty = tinfo.elem_ty }
+            else { ty = sm_err(s, 29, n.line) }
+        }
+    } else if n.kind == ND_CAST {
+        sm_check_expr(s, n.first)
+        ty = sm_resolve_typeref(s, n.type_start, n.type_len, n.type_ptr_depth, n.line)
+    } else if n.kind == ND_BINOP {
+        let lt = sm_check_expr(s, n.first)
+        sm_check_expr(s, n.second)
+        if n.op == TK_EQEQ || n.op == TK_NE || n.op == TK_LT || n.op == TK_LE ||
+           n.op == TK_GT || n.op == TK_GE || n.op == TK_AND || n.op == TK_OR {
+            ty = TY_BOOL
+        } else {
+            ty = lt
+        }
+    } else if n.kind == ND_CALL {
+        let fid = sm_find_fn(s, n.str_start, n.str_len)
+        if fid < 0 {
+            ty = sm_err(s, 20, n.line)
+        } else {
+            let finfo = sm_fn_at(s, fid)
+            ann.fn_id = fid
+            var ac: i32 = 0
+            var cur = n.first
+            while cur >= 0 {
+                sm_check_expr(s, cur)
+                ac += 1
+                cur = ast_at(s.pool, cur).next
+            }
+            if ac != finfo.param_count {
+                sm_err(s, 24, n.line)
+            }
+            ty = finfo.ret_ty
+        }
+    } else if n.kind == ND_FIELD {
+        let obj_ty = sm_check_expr(s, n.first)
+        if obj_ty == TY_STR {
+            if tk_span_eq(s.src, n.str_start, n.str_len, "ptr") {
+                ann.field_offset = 0
+                ty = sm_make_ptr_type(s, TY_U8)
+            } else if tk_span_eq(s.src, n.str_start, n.str_len, "len") {
+                ann.field_offset = 8
+                ty = TY_USIZE
+            } else {
+                ty = sm_err(s, 32, n.line)
+            }
+        } else {
+            var st_ty = obj_ty
+            let oinfo = sm_ty_at(s, obj_ty)
+            if oinfo.kind == TYK_PTR && oinfo.elem_ty >= 0 &&
+               sm_ty_at(s, oinfo.elem_ty).kind == TYK_STRUCT {
+                st_ty = oinfo.elem_ty
+                ann.is_auto_deref = 1
+            }
+            let st = sm_ty_at(s, st_ty)
+            if st.kind != TYK_STRUCT {
+                ty = sm_err(s, 32, n.line)
+            } else {
+                var found: i32 = -1
+                var fi: i32 = 0
+                while fi < st.field_count {
+                    let fld = sm_fld_at(s, st.field_start + fi)
+                    if tk_span_eq2(s.src, fld.name_start, fld.name_len, n.str_start, n.str_len) {
+                        found = st.field_start + fi
+                        break
+                    }
+                    fi += 1
+                }
+                if found < 0 {
+                    ty = sm_err(s, 32, n.line)
+                } else {
+                    let ff = sm_fld_at(s, found)
+                    ann.field_offset = ff.offset
+                    ty = ff.ty_id
+                }
+            }
+        }
+    } else if n.kind == ND_STRUCT_LIT {
+        let st_ty = sm_find_type(s, n.str_start, n.str_len)
+        if st_ty < 0 || sm_ty_at(s, st_ty).kind != TYK_STRUCT {
+            ty = sm_err(s, 20, n.line)
+        } else {
+            let st = sm_ty_at(s, st_ty)
+            var icur = n.first
+            while icur >= 0 {
+                let fi_nd = ast_at(s.pool, icur)
+                sm_check_expr(s, fi_nd.first)
+                var fidx: i32 = -1
+                var fi: i32 = 0
+                while fi < st.field_count {
+                    let fld = sm_fld_at(s, st.field_start + fi)
+                    if tk_span_eq2(s.src, fld.name_start, fld.name_len, fi_nd.str_start, fi_nd.str_len) {
+                        fidx = st.field_start + fi
+                        break
+                    }
+                    fi += 1
+                }
+                if fidx < 0 {
+                    sm_err(s, 32, fi_nd.line)
+                } else {
+                    let fann = sm_ann_at(s, icur)
+                    fann.field_offset = sm_fld_at(s, fidx).offset
+                    fann.ty_id = sm_fld_at(s, fidx).ty_id
+                }
+                icur = fi_nd.next
+            }
+            ty = st_ty
+        }
+    }
+
+    ann.ty_id = ty
+    return ty
+}
+
+fn sm_check_stmt(s: *SemaState, idx: i32) -> void {
+    if idx < 0 { return }
+    let n = ast_at(s.pool, idx)
+
+    if n.kind == ND_BLOCK {
+        let saved = s.sym_count
+        s.scope_depth += 1
+        var cur = n.first
+        while cur >= 0 {
+            sm_check_stmt(s, cur)
+            cur = ast_at(s.pool, cur).next
+        }
+        sm_pop_scope(s, saved)
+        return
+    }
+    if n.kind == ND_LET || n.kind == ND_VAR {
+        let init_ty = sm_check_expr(s, n.first)
+        var vty = init_ty
+        if n.type_len > 0 || n.type_ptr_depth > 0 {
+            vty = sm_resolve_typeref(s, n.type_start, n.type_len, n.type_ptr_depth, n.line)
+        }
+        var is_mut: i32 = 0
+        if n.kind == ND_VAR { is_mut = 1 }
+        let sid = sm_add_sym(s, SYM_VAR, vty, is_mut, -1, n.str_start, n.str_len, 0, n.line)
+        let ann = sm_ann_at(s, idx)
+        ann.sym_id = sid
+        ann.ty_id = vty
+        return
+    }
+    if n.kind == ND_ASSIGN {
+        sm_check_expr(s, n.first)
+        let lv = sm_is_lvalue(s, n.first)
+        if lv == 0 { sm_err(s, 31, n.line) }
+        else if lv == 1 { sm_err(s, 23, n.line) }
+        sm_check_expr(s, n.second)
+        return
+    }
+    if n.kind == ND_RETURN {
+        if n.first >= 0 { sm_check_expr(s, n.first) }
+        return
+    }
+    if n.kind == ND_IF {
+        sm_check_expr(s, n.first)
+        sm_check_stmt(s, n.second)
+        if n.third >= 0 { sm_check_stmt(s, n.third) }
+        return
+    }
+    if n.kind == ND_WHILE {
+        sm_check_expr(s, n.first)
+        s.loop_depth += 1
+        sm_check_stmt(s, n.second)
+        s.loop_depth -= 1
+        return
+    }
+    if n.kind == ND_BREAK || n.kind == ND_CONTINUE {
+        if s.loop_depth <= 0 { sm_err(s, 34, n.line) }
+        return
+    }
+    if n.kind == ND_EXPR_STMT {
+        sm_check_expr(s, n.first)
+        return
+    }
+}
+
+fn sm_analyze_program(s: *SemaState, prog_idx: i32) -> bool {
+    sm_init_builtins(s)
+    // Bersihkan tabel anotasi (-1 pada sym_id/fn_id)
+    var ai: usize = 0
+    while ai < s.pool.count {
+        let a = sm_ann_at(s, ai as i32)
+        a.ty_id = TY_VOID
+        a.sym_id = -1
+        a.fn_id = -1
+        a.field_offset = 0
+        a.is_auto_deref = 0
+        a.is_const_ref = 0
+        a.const_val = 0
+        ai += 1
+    }
+
+    let head = ast_at(s.pool, prog_idx).first
+
+    // Pass 1a: daftarkan nama semua struct
+    var cur = head
+    while cur >= 0 {
+        let d = ast_at(s.pool, cur)
+        if d.kind == ND_STRUCT {
+            if sm_find_type(s, d.str_start, d.str_len) >= 0 {
+                sm_err(s, 22, d.line)
+            } else {
+                let tid = s.type_count as i32
+                let st = sm_ty_at(s, tid)
+                st.kind = TYK_STRUCT
+                st.size = 0
+                st.align = 1
+                st.elem_ty = -1
+                st.name_start = d.str_start
+                st.name_len = d.str_len
+                st.field_start = 0
+                st.field_count = 0
+                s.type_count += 1
+                sm_ann_at(s, cur).ty_id = tid
+            }
+        }
+        cur = d.next
+    }
+
+    // Pass 1b: hitung offset & ukuran field tiap struct
+    cur = head
+    while cur >= 0 {
+        let d = ast_at(s.pool, cur)
+        if d.kind == ND_STRUCT {
+            let tid = sm_ann_at(s, cur).ty_id
+            let st = sm_ty_at(s, tid)
+            st.field_start = s.field_count as i32
+            var off: i32 = 0
+            var max_align: i32 = 1
+            var fc: i32 = 0
+            var fcur = d.first
+            while fcur >= 0 {
+                let fd = ast_at(s.pool, fcur)
+                let fty = sm_resolve_typeref(s, fd.type_start, fd.type_len, fd.type_ptr_depth, fd.line)
+                let fal = sm_ty_at(s, fty).align
+                let fsz = sm_ty_at(s, fty).size
+                off = sm_align_up(off, fal)
+                let fld = sm_fld_at(s, s.field_count as i32)
+                fld.name_start = fd.str_start
+                fld.name_len = fd.str_len
+                fld.ty_id = fty
+                fld.offset = off
+                s.field_count += 1
+                off += fsz
+                if fal > max_align { max_align = fal }
+                fc += 1
+                fcur = fd.next
+            }
+            st.field_count = fc
+            st.align = max_align
+            st.size = sm_align_up(off, max_align)
+        }
+        cur = d.next
+    }
+
+    // Pass 1c: daftarkan const, extern fn, dan fn
+    cur = head
+    while cur >= 0 {
+        let d = ast_at(s.pool, cur)
+        if d.kind == ND_CONST {
+            let cv = sm_eval_const(s, d.first)
+            var cty = TY_I64
+            if d.type_len > 0 || d.type_ptr_depth > 0 {
+                cty = sm_resolve_typeref(s, d.type_start, d.type_len, d.type_ptr_depth, d.line)
+            }
+            sm_add_sym(s, SYM_CONST, cty, 0, -1, d.str_start, d.str_len, cv, d.line)
+        } else if d.kind == ND_FN || d.kind == ND_EXTERN_FN {
+            if sm_find_fn(s, d.str_start, d.str_len) >= 0 {
+                sm_err(s, 22, d.line)
+            } else {
+                let fid = s.fn_count as i32
+                let fn_rec = sm_fn_at(s, fid)
+                fn_rec.name_start = d.str_start
+                fn_rec.name_len = d.str_len
+                fn_rec.lib_start = d.lib_start
+                fn_rec.lib_len = d.lib_len
+                fn_rec.ret_ty = sm_resolve_typeref(s, d.type_start, d.type_len, d.type_ptr_depth, d.line)
+                fn_rec.is_extern = 0
+                if d.kind == ND_EXTERN_FN { fn_rec.is_extern = 1 }
+                fn_rec.ast_idx = cur
+                var pc: i32 = 0
+                var pcur = d.first
+                while pcur >= 0 {
+                    pc += 1
+                    pcur = ast_at(s.pool, pcur).next
+                }
+                fn_rec.param_count = pc
+                s.fn_count += 1
+                sm_ann_at(s, cur).fn_id = fid
+            }
+        }
+        cur = d.next
+    }
+
+    // Pass 2: typecheck isi tiap fungsi
+    cur = head
+    while cur >= 0 {
+        let d = ast_at(s.pool, cur)
+        if d.kind == ND_FN {
+            let saved = s.sym_count
+            s.scope_depth = 1
+            s.loop_depth = 0
+            var pcur = d.first
+            while pcur >= 0 {
+                let pn = ast_at(s.pool, pcur)
+                let pty = sm_resolve_typeref(s, pn.type_start, pn.type_len, pn.type_ptr_depth, pn.line)
+                let sid = sm_add_sym(s, SYM_VAR, pty, 0, -1, pn.str_start, pn.str_len, 0, pn.line)
+                let pann = sm_ann_at(s, pcur)
+                pann.sym_id = sid
+                pann.ty_id = pty
+                pcur = pn.next
+            }
+            sm_check_stmt(s, d.second)
+            s.sym_count = saved
+            s.scope_depth = 0
+        }
+        cur = d.next
+    }
+
+    return s.err_code == 0
+}

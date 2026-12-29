@@ -1,0 +1,56 @@
+// pal/linux/cz_sys_arm64.S — Zero-libc Linux AArch64 syscall shim (AAPCS64)
+// Compiled directly by `zig cc -target aarch64-linux-musl -nostdlib` when targeting linux-arm64.
+.text
+
+.globl cz_linux_read
+cz_linux_read:
+    // (x0 = fd, x1 = buf, x2 = len) -> x0 = bytes read
+    mov x8, #63         // SYS_read
+    svc #0
+    ret
+
+.globl cz_linux_write
+cz_linux_write:
+    // (x0 = fd, x1 = buf, x2 = len) -> x0 = bytes written
+    mov x8, #64         // SYS_write
+    svc #0
+    ret
+
+.globl cz_linux_open
+cz_linux_open:
+    // (x0 = path, x1 = flags, x2 = mode) -> x0 = fd (via SYS_openat AT_FDCWD=-100)
+    mov x3, x2          // mode -> x3
+    mov x2, x1          // flags -> x2
+    mov x1, x0          // path -> x1
+    mov x0, #-100       // AT_FDCWD
+    mov x8, #56         // SYS_openat
+    svc #0
+    ret
+
+.globl cz_linux_close
+cz_linux_close:
+    // (x0 = fd) -> x0 = 0 on success
+    mov x8, #57         // SYS_close
+    svc #0
+    ret
+
+.globl cz_linux_mmap
+cz_linux_mmap:
+    // (x0 = addr, x1 = len, x2 = prot, x3 = flags, x4 = fd, x5 = off) -> x0 = addr
+    mov x8, #222        // SYS_mmap
+    svc #0
+    ret
+
+.globl cz_linux_munmap
+cz_linux_munmap:
+    // (x0 = addr, x1 = len) -> x0 = 0 on success
+    mov x8, #215        // SYS_munmap
+    svc #0
+    ret
+
+.globl cz_linux_exit
+cz_linux_exit:
+    // (x0 = code) -> noreturn
+    mov x8, #93         // SYS_exit
+    svc #0
+    brk #0

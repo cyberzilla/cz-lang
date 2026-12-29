@@ -1,0 +1,16 @@
+// Referensi Fase 0 / Target lulus Fase 4 (v0.4)
+// Layout murni bebas logika imperatif. Valid dijalankan sendirian tanpa main.cz.
+
+window Counter(title: "Cz Counter", width: 360, height: 220, theme: dark) {
+    column(padding: 20, gap: 12) {
+        label(id: lblTitle, text: "Penghitung Cz-lang", size: 16, weight: bold)
+        label(id: lblCount, text: "Nilai: 0", size: 28, weight: bold, color: #f8fafc)
+        label(id: lblStatus, text: "Siap", color: #94a3b8)
+
+        row(gap: 10) {
+            button(id: btnDec, text: "-1")
+            button(id: btnInc, text: "+1")
+            button(id: btnReset, text: "Reset")
+        }
+    }
+}

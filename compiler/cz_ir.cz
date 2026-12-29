@@ -1,0 +1,713 @@
+// compiler/cz_ir.cz — Low-Level Typed Three-Address Code IR & Optimizer (Self-Hosted)
+// Bebas nama register CPU / konvensi ABI fisik (murni netral arsitektur & OS).
+
+use cz_tokens
+use cz_ast
+use cz_sema
+
+const IR_NOP: i32 = 0
+const IR_CONST_INT: i32 = 1
+const IR_CONST_STR: i32 = 2
+const IR_COPY: i32 = 3
+const IR_ADD: i32 = 4
+const IR_SUB: i32 = 5
+const IR_MUL: i32 = 6
+const IR_DIV: i32 = 7
+const IR_MOD: i32 = 8
+const IR_NEG: i32 = 9
+const IR_NOT: i32 = 10
+const IR_EQ: i32 = 11
+const IR_NE: i32 = 12
+const IR_LT: i32 = 13
+const IR_LE: i32 = 14
+const IR_GT: i32 = 15
+const IR_GE: i32 = 16
+const IR_LABEL: i32 = 17
+const IR_JMP: i32 = 18
+const IR_JZ: i32 = 19
+const IR_JNZ: i32 = 20
+const IR_RET: i32 = 21
+const IR_CALL: i32 = 22
+const IR_EXTERN_CALL: i32 = 23
+const IR_ADDR_LOCAL: i32 = 24
+const IR_FIELD_ADDR: i32 = 25
+const IR_LOAD_PTR: i32 = 26
+const IR_STORE_PTR: i32 = 27
+const IR_ZERO_SLOT: i32 = 28
+
+struct IrInstr {
+    op: i32,
+    dst: i32,
+    a: i32,
+    b: i32,
+    ty_id: i32,
+    arg_start: i32,
+    arg_count: i32,
+    imm_val: i64,
+    sym_start: usize,
+    sym_len: usize
+}
+
+struct IrSlot {
+    ty_id: i32,
+    size: i32
+}
+
+struct IrFunc {
+    name_start: usize,
+    name_len: usize,
+    inst_start: i32,
+    inst_count: i32,
+    slot_start: i32,
+    slot_count: i32,
+    param_count: i32,
+    ret_ty: i32
+}
+
+struct IrExtern {
+    name_start: usize,
+    name_len: usize
+}
+
+struct IrStrLit {
+    src_start: usize,
+    src_len: usize
+}
+
+struct IrMod {
+    src: *u8,
+    pool: *AstPool,
+    sema: *SemaState,
+    insts: ptr,
+    inst_count: i32,
+    inst_cap: i32,
+    slots: ptr,
+    slot_count: i32,
+    slot_cap: i32,
+    args: ptr,
+    arg_count: i32,
+    arg_cap: i32,
+    funcs: ptr,
+    func_count: i32,
+    func_cap: i32,
+    externs: ptr,
+    extern_count: i32,
+    extern_cap: i32,
+    strs: ptr,
+    str_count: i32,
+    str_cap: i32,
+    sym_to_slot: ptr,
+    label_seq: i32,
+    call_depth: i32,
+    cur_slot_base: i32,
+    cur_epilogue: i32,
+    loop_depth: i32,
+    fold_count: i32,
+    failed: bool
+}
+
+// Loop label stack terpisah agar inisialisasi zero-init Cz-lang bersih
+struct IrLoopStack {
+    starts: [16]i32,
+    ends: [16]i32
+}
+
+struct IrLowerCtx {
+    mod: *IrMod,
+    loops: *IrLoopStack
+}
+
+fn ir_inst_at(m: *IrMod, idx: i32) -> *IrInstr {
+    return ((m.insts as usize) + ((idx as usize) * sizeof(IrInstr))) as *IrInstr
+}
+
+fn ir_slot_at(m: *IrMod, idx: i32) -> *IrSlot {
+    return ((m.slots as usize) + ((idx as usize) * sizeof(IrSlot))) as *IrSlot
+}
+
+fn ir_arg_at(m: *IrMod, idx: i32) -> *i32 {
+    return ((m.args as usize) + ((idx as usize) * sizeof(i32))) as *i32
+}
+
+fn ir_fn_at(m: *IrMod, idx: i32) -> *IrFunc {
+    return ((m.funcs as usize) + ((idx as usize) * sizeof(IrFunc))) as *IrFunc
+}
+
+fn ir_ext_at(m: *IrMod, idx: i32) -> *IrExtern {
+    return ((m.externs as usize) + ((idx as usize) * sizeof(IrExtern))) as *IrExtern
+}
+
+fn ir_str_at(m: *IrMod, idx: i32) -> *IrStrLit {
+    return ((m.strs as usize) + ((idx as usize) * sizeof(IrStrLit))) as *IrStrLit
+}
+
+fn ir_sym_slot_ptr(m: *IrMod, sym_id: i32) -> *i32 {
+    return ((m.sym_to_slot as usize) + ((sym_id as usize) * sizeof(i32))) as *i32
+}
+
+fn ir_new_label(m: *IrMod) -> i32 {
+    m.label_seq += 1
+    return m.label_seq
+}
+
+fn ir_new_slot(m: *IrMod, ty_id: i32) -> i32 {
+    if m.slot_count >= m.slot_cap {
+        m.failed = true
+        return 0
+    }
+    let abs_idx = m.slot_count
+    let sz = sm_ty_at(m.sema, ty_id).size
+    var slot_sz = sz
+    if slot_sz < 8 { slot_sz = 8 }
+    let sl = ir_slot_at(m, abs_idx)
+    sl.ty_id = ty_id
+    sl.size = slot_sz
+    m.slot_count += 1
+    return abs_idx - m.cur_slot_base
+}
+
+fn ir_emit(m: *IrMod, op: i32) -> *IrInstr {
+    if m.inst_count >= m.inst_cap {
+        m.failed = true
+        return ir_inst_at(m, 0)
+    }
+    let ins = ir_inst_at(m, m.inst_count)
+    ins.op = op
+    ins.dst = -1
+    ins.a = -1
+    ins.b = -1
+    ins.ty_id = TY_I64
+    ins.arg_start = 0
+    ins.arg_count = 0
+    ins.imm_val = 0
+    ins.sym_start = 0
+    ins.sym_len = 0
+    m.inst_count += 1
+    return ins
+}
+
+fn ir_add_extern(m: *IrMod, start: usize, len: usize) -> void {
+    var i: i32 = 0
+    while i < m.extern_count {
+        let e = ir_ext_at(m, i)
+        if tk_span_eq2(m.src, e.name_start, e.name_len, start, len) { return }
+        i += 1
+    }
+    if m.extern_count >= m.extern_cap { m.failed = true; return }
+    let ne = ir_ext_at(m, m.extern_count)
+    ne.name_start = start
+    ne.name_len = len
+    m.extern_count += 1
+}
+
+fn ir_add_str(m: *IrMod, start: usize, len: usize) -> i32 {
+    if m.str_count >= m.str_cap { m.failed = true; return 0 }
+    let id = m.str_count
+    let s = ir_str_at(m, id)
+    s.src_start = start
+    s.src_len = len
+    m.str_count += 1
+    return id
+}
+
+fn ir_binop_code(tok_op: i32) -> i32 {
+    if tok_op == TK_PLUS || tok_op == TK_PLUSEQ { return IR_ADD }
+    if tok_op == TK_MINUS || tok_op == TK_MINUSEQ { return IR_SUB }
+    if tok_op == TK_STAR || tok_op == TK_STAREQ { return IR_MUL }
+    if tok_op == TK_SLASH || tok_op == TK_SLASHEQ { return IR_DIV }
+    if tok_op == TK_PERCENT { return IR_MOD }
+    if tok_op == TK_EQEQ { return IR_EQ }
+    if tok_op == TK_NE { return IR_NE }
+    if tok_op == TK_LT { return IR_LT }
+    if tok_op == TK_LE { return IR_LE }
+    if tok_op == TK_GT { return IR_GT }
+    if tok_op == TK_GE { return IR_GE }
+    return IR_NOP
+}
+
+fn ir_lower_addr(ctx: *IrLowerCtx, idx: i32) -> i32 {
+    let m = ctx.mod
+    let n = ast_at(m.pool, idx)
+    let ann = sm_ann_at(m.sema, idx)
+    if n.kind == ND_IDENT {
+        let local_slot = *ir_sym_slot_ptr(m, ann.sym_id)
+        let dst = ir_new_slot(m, TY_PTR)
+        let ins = ir_emit(m, IR_ADDR_LOCAL)
+        ins.dst = dst
+        ins.a = local_slot
+        ins.ty_id = TY_PTR
+        return dst
+    }
+    if n.kind == ND_UNOP && n.op == TK_STAR {
+        return ir_lower_expr(ctx, n.first)
+    }
+    if n.kind == ND_FIELD {
+        var base: i32 = 0
+        if ann.is_auto_deref != 0 {
+            base = ir_lower_expr(ctx, n.first)
+        } else {
+            base = ir_lower_addr(ctx, n.first)
+        }
+        let dst = ir_new_slot(m, TY_PTR)
+        let ins = ir_emit(m, IR_FIELD_ADDR)
+        ins.dst = dst
+        ins.a = base
+        ins.imm_val = ann.field_offset as i64
+        ins.ty_id = TY_PTR
+        return dst
+    }
+    m.failed = true
+    return 0
+}
+
+fn ir_lower_expr(ctx: *IrLowerCtx, idx: i32) -> i32 {
+    let m = ctx.mod
+    let n = ast_at(m.pool, idx)
+    let ann = sm_ann_at(m.sema, idx)
+
+    if n.kind == ND_INT || n.kind == ND_BOOL {
+        let dst = ir_new_slot(m, ann.ty_id)
+        let ins = ir_emit(m, IR_CONST_INT)
+        ins.dst = dst
+        ins.ty_id = ann.ty_id
+        ins.imm_val = n.int_val
+        return dst
+    }
+    if n.kind == ND_NULL {
+        let dst = ir_new_slot(m, TY_PTR)
+        let ins = ir_emit(m, IR_CONST_INT)
+        ins.dst = dst
+        ins.ty_id = TY_PTR
+        ins.imm_val = 0
+        return dst
+    }
+    if n.kind == ND_SIZEOF {
+        let dst = ir_new_slot(m, TY_USIZE)
+        let ins = ir_emit(m, IR_CONST_INT)
+        ins.dst = dst
+        ins.ty_id = TY_USIZE
+        ins.imm_val = ann.const_val
+        return dst
+    }
+    if n.kind == ND_STR {
+        let sid = ir_add_str(m, n.str_start, n.str_len)
+        let dst = ir_new_slot(m, TY_STR)
+        let ins = ir_emit(m, IR_CONST_STR)
+        ins.dst = dst
+        ins.ty_id = TY_STR
+        ins.imm_val = sid as i64
+        return dst
+    }
+    if n.kind == ND_IDENT {
+        if ann.is_const_ref != 0 {
+            let dst = ir_new_slot(m, ann.ty_id)
+            let ins = ir_emit(m, IR_CONST_INT)
+            ins.dst = dst
+            ins.ty_id = ann.ty_id
+            ins.imm_val = ann.const_val
+            return dst
+        }
+        return *ir_sym_slot_ptr(m, ann.sym_id)
+    }
+    if n.kind == ND_CAST {
+        let src_s = ir_lower_expr(ctx, n.first)
+        let dst = ir_new_slot(m, ann.ty_id)
+        let ins = ir_emit(m, IR_COPY)
+        ins.dst = dst
+        ins.a = src_s
+        ins.ty_id = ann.ty_id
+        return dst
+    }
+    if n.kind == ND_UNOP {
+        if n.op == TK_AMP { return ir_lower_addr(ctx, n.first) }
+        if n.op == TK_STAR {
+            let p = ir_lower_expr(ctx, n.first)
+            let dst = ir_new_slot(m, ann.ty_id)
+            let ins = ir_emit(m, IR_LOAD_PTR)
+            ins.dst = dst
+            ins.a = p
+            ins.ty_id = ann.ty_id
+            return dst
+        }
+        let val = ir_lower_expr(ctx, n.first)
+        let dst = ir_new_slot(m, ann.ty_id)
+        var op = IR_NEG
+        if n.op == TK_BANG { op = IR_NOT }
+        let ins = ir_emit(m, op)
+        ins.dst = dst
+        ins.a = val
+        ins.ty_id = ann.ty_id
+        return dst
+    }
+    if n.kind == ND_FIELD {
+        let obj_ty = sm_ann_at(m.sema, n.first).ty_id
+        if obj_ty == TY_STR {
+            let str_s = ir_lower_expr(ctx, n.first)
+            let base = ir_new_slot(m, TY_PTR)
+            let ap = ir_emit(m, IR_ADDR_LOCAL)
+            ap.dst = base
+            ap.a = str_s
+            ap.ty_id = TY_PTR
+            let fp = ir_new_slot(m, TY_PTR)
+            let fa = ir_emit(m, IR_FIELD_ADDR)
+            fa.dst = fp
+            fa.a = base
+            fa.imm_val = ann.field_offset as i64
+            fa.ty_id = TY_PTR
+            let dst = ir_new_slot(m, ann.ty_id)
+            let ld = ir_emit(m, IR_LOAD_PTR)
+            ld.dst = dst
+            ld.a = fp
+            ld.ty_id = ann.ty_id
+            return dst
+        }
+        let addr = ir_lower_addr(ctx, idx)
+        let dst = ir_new_slot(m, ann.ty_id)
+        let ld = ir_emit(m, IR_LOAD_PTR)
+        ld.dst = dst
+        ld.a = addr
+        ld.ty_id = ann.ty_id
+        return dst
+    }
+    if n.kind == ND_STRUCT_LIT {
+        let st_slot = ir_new_slot(m, ann.ty_id)
+        let zs = ir_emit(m, IR_ZERO_SLOT)
+        zs.dst = st_slot
+        zs.ty_id = ann.ty_id
+        var icur = n.first
+        while icur >= 0 {
+            let fi = ast_at(m.pool, icur)
+            let fann = sm_ann_at(m.sema, icur)
+            let fval = ir_lower_expr(ctx, fi.first)
+            let base = ir_new_slot(m, TY_PTR)
+            let ap = ir_emit(m, IR_ADDR_LOCAL)
+            ap.dst = base
+            ap.a = st_slot
+            ap.ty_id = TY_PTR
+            let fp = ir_new_slot(m, TY_PTR)
+            let fa = ir_emit(m, IR_FIELD_ADDR)
+            fa.dst = fp
+            fa.a = base
+            fa.imm_val = fann.field_offset as i64
+            fa.ty_id = TY_PTR
+            let st = ir_emit(m, IR_STORE_PTR)
+            st.a = fp
+            st.b = fval
+            st.ty_id = fann.ty_id
+            icur = fi.next
+        }
+        return st_slot
+    }
+    if n.kind == ND_BINOP {
+        if n.op == TK_AND {
+            let l_false = ir_new_label(m)
+            let l_end = ir_new_label(m)
+            let res = ir_new_slot(m, TY_BOOL)
+            let lv = ir_lower_expr(ctx, n.first)
+            let j1 = ir_emit(m, IR_JZ)
+            j1.a = lv
+            j1.imm_val = l_false as i64
+            let rv = ir_lower_expr(ctx, n.second)
+            let cp = ir_emit(m, IR_COPY)
+            cp.dst = res
+            cp.a = rv
+            cp.ty_id = TY_BOOL
+            let j2 = ir_emit(m, IR_JMP)
+            j2.imm_val = l_end as i64
+            let lf = ir_emit(m, IR_LABEL)
+            lf.imm_val = l_false as i64
+            let cz = ir_emit(m, IR_CONST_INT)
+            cz.dst = res
+            cz.ty_id = TY_BOOL
+            cz.imm_val = 0
+            let le = ir_emit(m, IR_LABEL)
+            le.imm_val = l_end as i64
+            return res
+        }
+        if n.op == TK_OR {
+            let l_true = ir_new_label(m)
+            let l_end = ir_new_label(m)
+            let res = ir_new_slot(m, TY_BOOL)
+            let lv = ir_lower_expr(ctx, n.first)
+            let j1 = ir_emit(m, IR_JNZ)
+            j1.a = lv
+            j1.imm_val = l_true as i64
+            let rv = ir_lower_expr(ctx, n.second)
+            let cp = ir_emit(m, IR_COPY)
+            cp.dst = res
+            cp.a = rv
+            cp.ty_id = TY_BOOL
+            let j2 = ir_emit(m, IR_JMP)
+            j2.imm_val = l_end as i64
+            let lt = ir_emit(m, IR_LABEL)
+            lt.imm_val = l_true as i64
+            let c1 = ir_emit(m, IR_CONST_INT)
+            c1.dst = res
+            c1.ty_id = TY_BOOL
+            c1.imm_val = 1
+            let le = ir_emit(m, IR_LABEL)
+            le.imm_val = l_end as i64
+            return res
+        }
+        let a = ir_lower_expr(ctx, n.first)
+        let b = ir_lower_expr(ctx, n.second)
+        let dst = ir_new_slot(m, ann.ty_id)
+        let ins = ir_emit(m, ir_binop_code(n.op))
+        ins.dst = dst
+        ins.a = a
+        ins.b = b
+        ins.ty_id = ann.ty_id
+        return dst
+    }
+    if n.kind == ND_CALL {
+        let finfo = sm_fn_at(m.sema, ann.fn_id)
+        // Evaluasi seluruh argumen dulu sebelum mengumpulkan indeks slotnya ke daftar datar
+        var ts = IrLoopStack{}
+        let saved_depth = m.call_depth
+        m.call_depth += 1
+        var ac: i32 = 0
+        var acur = n.first
+        while acur >= 0 {
+            if ac >= 8 || saved_depth >= 128 { m.failed = true; m.call_depth -= 1; return 0 }
+            let vs = ir_lower_expr(ctx, acur)
+            ts.starts[ac as usize] = vs
+            ac += 1
+            acur = ast_at(m.pool, acur).next
+        }
+        m.call_depth -= 1
+        let astart = m.arg_count
+        var ai: i32 = 0
+        while ai < ac {
+            if m.arg_count >= m.arg_cap { m.failed = true; return 0 }
+            *ir_arg_at(m, m.arg_count) = ts.starts[ai as usize]
+            m.arg_count += 1
+            ai += 1
+        }
+        var dst: i32 = -1
+        if finfo.ret_ty != TY_VOID { dst = ir_new_slot(m, finfo.ret_ty) }
+        var op = IR_CALL
+        if finfo.is_extern != 0 {
+            op = IR_EXTERN_CALL
+            ir_add_extern(m, finfo.name_start, finfo.name_len)
+        }
+        let call = ir_emit(m, op)
+        call.dst = dst
+        call.arg_start = astart
+        call.arg_count = ac
+        call.ty_id = finfo.ret_ty
+        call.sym_start = finfo.name_start
+        call.sym_len = finfo.name_len
+        if dst < 0 { return 0 }
+        return dst
+    }
+    m.failed = true
+    return 0
+}
+
+fn ir_lower_stmt(ctx: *IrLowerCtx, idx: i32) -> void {
+    let m = ctx.mod
+    if idx < 0 || m.failed { return }
+    let n = ast_at(m.pool, idx)
+    let ann = sm_ann_at(m.sema, idx)
+
+    if n.kind == ND_BLOCK {
+        var cur = n.first
+        while cur >= 0 && !m.failed {
+            ir_lower_stmt(ctx, cur)
+            cur = ast_at(m.pool, cur).next
+        }
+        return
+    }
+    if n.kind == ND_LET || n.kind == ND_VAR {
+        let rhs = ir_lower_expr(ctx, n.first)
+        let lslot = ir_new_slot(m, ann.ty_id)
+        *ir_sym_slot_ptr(m, ann.sym_id) = lslot
+        let cp = ir_emit(m, IR_COPY)
+        cp.dst = lslot
+        cp.a = rhs
+        cp.ty_id = ann.ty_id
+        return
+    }
+    if n.kind == ND_ASSIGN {
+        let lhs_nd = ast_at(m.pool, n.first)
+        let lhs_ann = sm_ann_at(m.sema, n.first)
+        if n.op == TK_EQ {
+            if lhs_nd.kind == ND_IDENT {
+                let rhs = ir_lower_expr(ctx, n.second)
+                let cp = ir_emit(m, IR_COPY)
+                cp.dst = *ir_sym_slot_ptr(m, lhs_ann.sym_id)
+                cp.a = rhs
+                cp.ty_id = lhs_ann.ty_id
+            } else {
+                let addr = ir_lower_addr(ctx, n.first)
+                let rhs = ir_lower_expr(ctx, n.second)
+                let st = ir_emit(m, IR_STORE_PTR)
+                st.a = addr
+                st.b = rhs
+                st.ty_id = lhs_ann.ty_id
+            }
+        } else {
+            let addr = ir_lower_addr(ctx, n.first)
+            let cur_v = ir_new_slot(m, lhs_ann.ty_id)
+            let ld = ir_emit(m, IR_LOAD_PTR)
+            ld.dst = cur_v
+            ld.a = addr
+            ld.ty_id = lhs_ann.ty_id
+            let rhs = ir_lower_expr(ctx, n.second)
+            let nxt_v = ir_new_slot(m, lhs_ann.ty_id)
+            let bin = ir_emit(m, ir_binop_code(n.op))
+            bin.dst = nxt_v
+            bin.a = cur_v
+            bin.b = rhs
+            bin.ty_id = lhs_ann.ty_id
+            let st = ir_emit(m, IR_STORE_PTR)
+            st.a = addr
+            st.b = nxt_v
+            st.ty_id = lhs_ann.ty_id
+        }
+        return
+    }
+    if n.kind == ND_RETURN {
+        var rslot: i32 = -1
+        if n.first >= 0 { rslot = ir_lower_expr(ctx, n.first) }
+        let ret = ir_emit(m, IR_RET)
+        ret.a = rslot
+        ret.imm_val = m.cur_epilogue as i64
+        return
+    }
+    if n.kind == ND_IF {
+        let l_else = ir_new_label(m)
+        let l_end = ir_new_label(m)
+        let cv = ir_lower_expr(ctx, n.first)
+        let jz = ir_emit(m, IR_JZ)
+        jz.a = cv
+        if n.third >= 0 { jz.imm_val = l_else as i64 } else { jz.imm_val = l_end as i64 }
+        ir_lower_stmt(ctx, n.second)
+        if n.third >= 0 {
+            let jmp = ir_emit(m, IR_JMP)
+            jmp.imm_val = l_end as i64
+            let le = ir_emit(m, IR_LABEL)
+            le.imm_val = l_else as i64
+            ir_lower_stmt(ctx, n.third)
+        }
+        let lend = ir_emit(m, IR_LABEL)
+        lend.imm_val = l_end as i64
+        return
+    }
+    if n.kind == ND_WHILE {
+        let l_start = ir_new_label(m)
+        let l_end = ir_new_label(m)
+        let d = m.loop_depth as usize
+        ctx.loops.starts[d] = l_start
+        ctx.loops.ends[d] = l_end
+        m.loop_depth += 1
+        let ls = ir_emit(m, IR_LABEL)
+        ls.imm_val = l_start as i64
+        let cv = ir_lower_expr(ctx, n.first)
+        let jz = ir_emit(m, IR_JZ)
+        jz.a = cv
+        jz.imm_val = l_end as i64
+        ir_lower_stmt(ctx, n.second)
+        let jb = ir_emit(m, IR_JMP)
+        jb.imm_val = l_start as i64
+        let le = ir_emit(m, IR_LABEL)
+        le.imm_val = l_end as i64
+        m.loop_depth -= 1
+        return
+    }
+    if n.kind == ND_BREAK {
+        let jb = ir_emit(m, IR_JMP)
+        jb.imm_val = ctx.loops.ends[(m.loop_depth - 1) as usize] as i64
+        return
+    }
+    if n.kind == ND_CONTINUE {
+        let jc = ir_emit(m, IR_JMP)
+        jc.imm_val = ctx.loops.starts[(m.loop_depth - 1) as usize] as i64
+        return
+    }
+    if n.kind == ND_EXPR_STMT {
+        ir_lower_expr(ctx, n.first)
+        return
+    }
+}
+
+fn ir_opt_const_fold(m: *IrMod) -> void {
+    // Lipat operasi integer konstan di dalam tiap fungsi (IR_CONST_INT op IR_CONST_INT)
+    var fi: i32 = 0
+    while fi < m.func_count {
+        let fn_rec = ir_fn_at(m, fi)
+        var i: i32 = 0
+        while i + 2 < fn_rec.inst_count {
+            let i0 = ir_inst_at(m, fn_rec.inst_start + i)
+            let i1 = ir_inst_at(m, fn_rec.inst_start + i + 1)
+            let i2 = ir_inst_at(m, fn_rec.inst_start + i + 2)
+            if i0.op == IR_CONST_INT && i1.op == IR_CONST_INT &&
+               i2.a == i0.dst && i2.b == i1.dst {
+                let va = i0.imm_val
+                let vb = i1.imm_val
+                var folded = false
+                var out_v: i64 = 0
+                if i2.op == IR_ADD { out_v = va + vb; folded = true }
+                else if i2.op == IR_SUB { out_v = va - vb; folded = true }
+                else if i2.op == IR_MUL { out_v = va * vb; folded = true }
+                else if i2.op == IR_DIV && vb != 0 { out_v = va / vb; folded = true }
+                if folded {
+                    i2.op = IR_CONST_INT
+                    i2.a = -1
+                    i2.b = -1
+                    i2.imm_val = out_v
+                    m.fold_count += 1
+                }
+            }
+            i += 1
+        }
+        fi += 1
+    }
+}
+
+fn ir_lower_program(m: *IrMod, prog_idx: i32) -> bool {
+    var loops = IrLoopStack{}
+    var ctx = IrLowerCtx{ mod: m, loops: &loops }
+    var cur = ast_at(m.pool, prog_idx).first
+    while cur >= 0 && !m.failed {
+        let d = ast_at(m.pool, cur)
+        if d.kind == ND_FN {
+            let fn_id = sm_ann_at(m.sema, cur).fn_id
+            let finfo = sm_fn_at(m.sema, fn_id)
+            m.cur_slot_base = m.slot_count
+            m.cur_epilogue = ir_new_label(m)
+            m.loop_depth = 0
+            let istart = m.inst_count
+
+            // Alokasikan slot parameter terlebih dahulu (0..param_count-1)
+            var pc: i32 = 0
+            var pcur = d.first
+            while pcur >= 0 {
+                let pann = sm_ann_at(m.sema, pcur)
+                let pslot = ir_new_slot(m, pann.ty_id)
+                *ir_sym_slot_ptr(m, pann.sym_id) = pslot
+                pc += 1
+                pcur = ast_at(m.pool, pcur).next
+            }
+            ir_lower_stmt(&ctx, d.second)
+            let ep = ir_emit(m, IR_LABEL)
+            ep.imm_val = m.cur_epilogue as i64
+
+            if m.func_count >= m.func_cap { m.failed = true; return false }
+            let irf = ir_fn_at(m, m.func_count)
+            irf.name_start = d.str_start
+            irf.name_len = d.str_len
+            irf.inst_start = istart
+            irf.inst_count = m.inst_count - istart
+            irf.slot_start = m.cur_slot_base
+            irf.slot_count = m.slot_count - m.cur_slot_base
+            irf.param_count = pc
+            irf.ret_ty = finfo.ret_ty
+            m.func_count += 1
+        }
+        cur = d.next
+    }
+    if m.failed { return false }
+    ir_opt_const_fold(m)
+    return true
+}

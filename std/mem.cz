@@ -1,0 +1,33 @@
+// std/mem.cz — Utilitas memori byte tingkat rendah (zero-dependency)
+
+fn mem_set(dst: *u8, value: u8, count: usize) -> void {
+    var i: usize = 0
+    while i < count {
+        let p = ((dst as usize) + i) as *u8
+        *p = value
+        i += 1
+    }
+}
+
+fn mem_copy(dst: *u8, src: *u8, count: usize) -> void {
+    var i: usize = 0
+    while i < count {
+        let dp = ((dst as usize) + i) as *u8
+        let sp = ((src as usize) + i) as *u8
+        *dp = *sp
+        i += 1
+    }
+}
+
+fn mem_eq(a: *u8, b: *u8, count: usize) -> bool {
+    var i: usize = 0
+    while i < count {
+        let ap = ((a as usize) + i) as *u8
+        let bp = ((b as usize) + i) as *u8
+        if *ap != *bp {
+            return false
+        }
+        i += 1
+    }
+    return true
+}

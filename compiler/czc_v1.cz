@@ -1,0 +1,248 @@
+// compiler/czc_v1.cz — Driver Self-Hosted Compiler Cz-lang (Slice 6.4)
+// Pipeline penuh dalam Cz-lang:
+//   Source -> cz_tokens -> cz_ast -> cz_parser -> cz_sema -> cz_ir (+const fold) -> cz_emit_x64
+// Sekaligus memvalidasi kemurnian *.czi (CZ013 / CZ041) dan diagnostik sema (CZ020 / CZ023 / CZ024).
+
+use std.sys
+use std.fs
+use cz_tokens
+use cz_ast
+use cz_parser
+use cz_czi_parser
+use cz_sema
+use cz_ir
+use cz_emit_x64
+
+const SRC_CAP: usize = 65536
+const TOK_CAP: usize = 8192
+const AST_CAP: usize = 4096
+const ID_CAP: usize = 256
+const TYPE_CAP: usize = 256
+const FIELD_CAP: usize = 1024
+const FN_CAP: usize = 256
+const SYM_CAP: usize = 1024
+const IR_INST_CAP: i32 = 16384
+const IR_SLOT_CAP: i32 = 4096
+const IR_ARG_CAP: i32 = 4096
+const IR_FN_CAP: i32 = 256
+const IR_EXT_CAP: i32 = 128
+const IR_STR_CAP: i32 = 256
+const OUT_CAP: usize = 262144
+
+struct CompilerMem {
+    src: ptr,
+    toks: ptr,
+    ast: ptr,
+    ids: ptr,
+    types: ptr,
+    fields: ptr,
+    fns: ptr,
+    syms: ptr,
+    anns: ptr,
+    ir_insts: ptr,
+    ir_slots: ptr,
+    ir_args: ptr,
+    ir_fns: ptr,
+    ir_exts: ptr,
+    ir_strs: ptr,
+    sym_to_slot: ptr,
+    slot_offs: ptr,
+    out: ptr
+}
+
+fn check_sema_error_case(mem: *CompilerMem, snippet: str, expected_code: i32) -> bool {
+    var tokens = TkList{ items: mem.toks, count: 0, cap: TOK_CAP }
+    if !tk_tokenize(snippet.ptr, snippet.len, &tokens) { return false }
+    var pool = AstPool{ items: mem.ast, count: 0, cap: AST_CAP }
+    let prog = par_parse_program(snippet.ptr, &tokens, &pool)
+    if prog < 0 { return false }
+    var sema = SemaState{
+        src: snippet.ptr,
+        pool: &pool,
+        types: mem.types,
+        type_count: 0,
+        type_cap: TYPE_CAP,
+        fields: mem.fields,
+        field_count: 0,
+        field_cap: FIELD_CAP,
+        fns: mem.fns,
+        fn_count: 0,
+        fn_cap: FN_CAP,
+        syms: mem.syms,
+        sym_count: 0,
+        sym_cap: SYM_CAP,
+        anns: mem.anns,
+        scope_depth: 0,
+        loop_depth: 0,
+        err_code: 0,
+        err_line: 0
+    }
+    let ok = sm_analyze_program(&sema, prog)
+    return !ok && sema.err_code == expected_code
+}
+
+fn main() -> i32 {
+    var mem = CompilerMem{
+        src: sys_alloc(SRC_CAP),
+        toks: sys_alloc(TOK_CAP * sizeof(TkToken)),
+        ast: sys_alloc(AST_CAP * sizeof(AstNode)),
+        ids: sys_alloc(ID_CAP * sizeof(CziIdEntry)),
+        types: sys_alloc(TYPE_CAP * sizeof(SemaType)),
+        fields: sys_alloc(FIELD_CAP * sizeof(SemaField)),
+        fns: sys_alloc(FN_CAP * sizeof(SemaFn)),
+        syms: sys_alloc(SYM_CAP * sizeof(SemaSym)),
+        anns: sys_alloc(AST_CAP * sizeof(NodeAnn)),
+        ir_insts: sys_alloc((IR_INST_CAP as usize) * sizeof(IrInstr)),
+        ir_slots: sys_alloc((IR_SLOT_CAP as usize) * sizeof(IrSlot)),
+        ir_args: sys_alloc((IR_ARG_CAP as usize) * sizeof(i32)),
+        ir_fns: sys_alloc((IR_FN_CAP as usize) * sizeof(IrFunc)),
+        ir_exts: sys_alloc((IR_EXT_CAP as usize) * sizeof(IrExtern)),
+        ir_strs: sys_alloc((IR_STR_CAP as usize) * sizeof(IrStrLit)),
+        sym_to_slot: sys_alloc(SYM_CAP * sizeof(i32)),
+        slot_offs: sys_alloc((IR_SLOT_CAP as usize) * sizeof(i32)),
+        out: sys_alloc(OUT_CAP)
+    }
+
+    if mem.src == null || mem.toks == null || mem.ast == null || mem.ir_insts == null || mem.out == null {
+        sys.println("czc_v1 error: alokasi memori VirtualAlloc gagal")
+        return 10
+    }
+
+    // 1. Validasi kemurnian deklaratif *.czi (positif + CZ013 + CZ041)
+    let ok_czi = fs_read_into("examples/ui_counter/main.czi", mem.src, (SRC_CAP - 1) as u32)
+    var ok_czi_nodes: i32 = 0
+    match ok_czi {
+        Ok(n) => {
+            let r = czi_validate_doc(mem.src as *u8, n as usize, mem.toks, TOK_CAP, mem.ids, ID_CAP)
+            if r.err_code != CZI_OK || r.window_count != 1 {
+                sys.println("czc_v1 error: validasi main.czi gagal code={r.err_code}")
+                return 11
+            }
+            ok_czi_nodes = r.node_count
+        }
+        Err(msg) => { sys.println(msg); return 12 }
+    }
+
+    let bad_czi = "window Bad {{\n    let x = 1\n}}\n"
+    let r_bad = czi_validate_doc(bad_czi.ptr, bad_czi.len, mem.toks, TOK_CAP, mem.ids, ID_CAP)
+    if r_bad.err_code != CZI_ERR_IMPERATIVE {
+        sys.println("czc_v1 error: gagal menolak CZ013")
+        return 13
+    }
+    let dup_czi = "window Dup {{\n    button(id: ok, text: \"A\")\n    button(id: ok, text: \"B\")\n}}\n"
+    let r_dup = czi_validate_doc(dup_czi.ptr, dup_czi.len, mem.toks, TOK_CAP, mem.ids, ID_CAP)
+    if r_dup.err_code != CZI_ERR_DUP_ID {
+        sys.println("czc_v1 error: gagal menolak CZ041")
+        return 14
+    }
+
+    // 2. Uji negatif semantic analyzer (CZ020, CZ023, CZ024)
+    if !check_sema_error_case(&mem, "fn main() -> i32 {{\n    let x = 1\n    x = 2\n    return x\n}}\n", 23) {
+        sys.println("czc_v1 error: gagal menolak mutasi immutable CZ023")
+        return 15
+    }
+    if !check_sema_error_case(&mem, "fn main() -> i32 {{\n    return hilang\n}}\n", 20) {
+        sys.println("czc_v1 error: gagal menolak simbol tak dikenal CZ020")
+        return 16
+    }
+    if !check_sema_error_case(&mem, "fn f(a: i64) -> i64 {{ return a }}\nfn main() -> i32 {{ return f(1, 2) }}\n", 24) {
+        sys.println("czc_v1 error: gagal menolak jumlah argumen CZ024")
+        return 17
+    }
+
+    // 3. Kompilasi penuh build/e2e/v1_in.cz -> Typed IR (+const fold) -> MASM x64
+    var src_len: usize = 0
+    match fs_read_into("build/e2e/v1_in.cz", mem.src, (SRC_CAP - 1) as u32) {
+        Ok(n) => { src_len = n as usize }
+        Err(msg) => { sys.println(msg); return 1 }
+    }
+
+    var tokens = TkList{ items: mem.toks, count: 0, cap: TOK_CAP }
+    if !tk_tokenize(mem.src as *u8, src_len, &tokens) {
+        sys.println("czc_v1 error: tokenisasi gagal")
+        return 2
+    }
+
+    var pool = AstPool{ items: mem.ast, count: 0, cap: AST_CAP }
+    let prog = par_parse_program(mem.src as *u8, &tokens, &pool)
+    if prog < 0 {
+        sys.println("czc_v1 error: parsing AST gagal")
+        return 3
+    }
+
+    var sema = SemaState{
+        src: mem.src as *u8,
+        pool: &pool,
+        types: mem.types,
+        type_count: 0,
+        type_cap: TYPE_CAP,
+        fields: mem.fields,
+        field_count: 0,
+        field_cap: FIELD_CAP,
+        fns: mem.fns,
+        fn_count: 0,
+        fn_cap: FN_CAP,
+        syms: mem.syms,
+        sym_count: 0,
+        sym_cap: SYM_CAP,
+        anns: mem.anns,
+        scope_depth: 0,
+        loop_depth: 0,
+        err_code: 0,
+        err_line: 0
+    }
+    if !sm_analyze_program(&sema, prog) {
+        sys.println("czc_v1 error: sema gagal code=CZ{sema.err_code} line={sema.err_line}")
+        return 4
+    }
+
+    var ir = IrMod{
+        src: mem.src as *u8,
+        pool: &pool,
+        sema: &sema,
+        insts: mem.ir_insts,
+        inst_count: 0,
+        inst_cap: IR_INST_CAP,
+        slots: mem.ir_slots,
+        slot_count: 0,
+        slot_cap: IR_SLOT_CAP,
+        args: mem.ir_args,
+        arg_count: 0,
+        arg_cap: IR_ARG_CAP,
+        funcs: mem.ir_fns,
+        func_count: 0,
+        func_cap: IR_FN_CAP,
+        externs: mem.ir_exts,
+        extern_count: 0,
+        extern_cap: IR_EXT_CAP,
+        strs: mem.ir_strs,
+        str_count: 0,
+        str_cap: IR_STR_CAP,
+        sym_to_slot: mem.sym_to_slot,
+        label_seq: 0,
+        call_depth: 0,
+        cur_slot_base: 0,
+        cur_epilogue: 0,
+        loop_depth: 0,
+        fold_count: 0,
+        failed: false
+    }
+    if !ir_lower_program(&ir, prog) {
+        sys.println("czc_v1 error: IR lowering gagal")
+        return 5
+    }
+
+    var out_buf = EmBuf{ data: mem.out, len: 0, cap: OUT_CAP, overflow: false }
+    if !em_emit_ir_module(&ir, &out_buf, mem.slot_offs, IR_SLOT_CAP) {
+        sys.println("czc_v1 error: emit MASM dari IR gagal")
+        return 6
+    }
+
+    match fs_write_all("build/e2e/v1_out.asm", out_buf.data, out_buf.len as u32) {
+        Ok(_) => {
+            sys.println("CZC_V1_OK:fn={ir.func_count},ir={ir.inst_count},fold={ir.fold_count},ext={ir.extern_count},str={ir.str_count},czi={ok_czi_nodes}")
+            return 0
+        }
+        Err(msg) => { sys.println(msg); return 7 }
+    }
+}

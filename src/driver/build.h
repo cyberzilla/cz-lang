@@ -1,0 +1,39 @@
+#ifndef CZ_DRIVER_BUILD_H
+#define CZ_DRIVER_BUILD_H
+
+#include "../backend/backend.h"
+
+#include <stdbool.h>
+
+typedef enum CliCommand {
+    CMD_BUILD = 0,
+    CMD_RUN,
+    CMD_EMIT_ASM,
+    CMD_TEST,
+    CMD_INIT,
+    CMD_HELP,
+    CMD_VERSION
+} CliCommand;
+
+typedef enum AsmToolChoice {
+    ASM_TOOL_AUTO = 0,
+    ASM_TOOL_NASM,
+    ASM_TOOL_ML64
+} AsmToolChoice;
+
+typedef struct BuildOptions {
+    CliCommand cmd;
+    const char *input_path;
+    const char *out_path;
+    const char *target;
+    bool target_explicit;
+    AsmToolChoice asm_tool;
+    SubsystemKind subsystem;
+    bool mode_explicit;
+    int opt_level; /* 0 = none, 1 = constant folding + DCE (default) */
+    bool opt_explicit;
+} BuildOptions;
+
+int driver_execute(const BuildOptions *opts);
+
+#endif /* CZ_DRIVER_BUILD_H */

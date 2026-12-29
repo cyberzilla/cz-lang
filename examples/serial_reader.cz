@@ -1,0 +1,108 @@
+// Referensi Fase 0 / Target lulus Fase 2-3 (packed struct, defer, Result, match, #if)
+// Catatan: pada implementasi std/device.cz, akses path Win32 memakai CreateFileW
+// dengan konversi UTF-8 -> UTF-16 di dalam pal/win/.
+
+const GENERIC_READ: u32 = 0x80000000
+const OPEN_EXISTING: u32 = 3
+const INVALID_HANDLE: isize = -1
+const STD_OUTPUT_HANDLE: u32 = 0xFFFFFFF5
+
+#if target.os == "windows"
+extern "kernel32.dll" fn CreateFileA(
+    file_name: ptr,
+    desired_access: u32,
+    share_mode: u32,
+    security_attrs: ptr,
+    creation_disposition: u32,
+    flags_and_attrs: u32,
+    template_file: ptr
+) -> ptr
+
+extern "kernel32.dll" fn ReadFile(
+    handle: ptr,
+    buffer: ptr,
+    bytes_to_read: u32,
+    bytes_read: *u32,
+    overlapped: ptr
+) -> bool
+
+extern "kernel32.dll" fn WriteFile(
+    handle: ptr,
+    buffer: ptr,
+    bytes_to_write: u32,
+    bytes_written: *u32,
+    overlapped: ptr
+) -> bool
+
+extern "kernel32.dll" fn GetStdHandle(std_handle: u32) -> ptr
+extern "kernel32.dll" fn CloseHandle(handle: ptr) -> bool
+#endif
+
+packed struct SensorPacket {
+    header: u8,
+    status: u8,
+    nilai: u16,
+    checksum: u8
+}
+
+fn cetak(pesan: str) -> void {
+    let stdout = GetStdHandle(STD_OUTPUT_HANDLE)
+    var tertulis: u32 = 0
+    WriteFile(stdout, pesan.ptr as ptr, pesan.len as u32, &tertulis, null)
+}
+
+fn buka_port(nama_port: str) -> Result<ptr, str> {
+    let handle = CreateFileA(
+        nama_port.ptr as ptr,
+        GENERIC_READ,
+        0,
+        null,
+        OPEN_EXISTING,
+        0,
+        null
+    )
+
+    if handle == (INVALID_HANDLE as ptr) {
+        return Err("Gagal membuka port serial")
+    }
+
+    return Ok(handle)
+}
+
+fn baca_paket(port: ptr) -> Result<SensorPacket, str> {
+    defer CloseHandle(port)
+
+    var pkt = SensorPacket{}
+    var terbaca: u32 = 0
+    let ukuran = sizeof(SensorPacket) as u32
+
+    let ok = ReadFile(port, &pkt as ptr, ukuran, &terbaca, null)
+    if !ok || terbaca < ukuran {
+        return Err("Gagal membaca paket dari perangkat")
+    }
+
+    return Ok(pkt)
+}
+
+fn main() -> u32 {
+    let port_res = buka_port("COM3")
+    match port_res {
+        Ok(port) => {
+            let hasil = baca_paket(port)
+            match hasil {
+                Ok(pkt) => {
+                    cetak("Nilai sensor: {pkt.nilai}\n")
+                    return 0
+                }
+                Err(pesan) => {
+                    cetak("Error: {pesan}\n")
+                    return 2
+                }
+            }
+        }
+        Err(pesan) => {
+            cetak("Error: {pesan}\n")
+            return 1
+        }
+    }
+}

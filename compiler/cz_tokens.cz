@@ -1,0 +1,385 @@
+// compiler/cz_tokens.cz — Tokenizer UTF-8 penuh untuk Self-Hosted Compiler Cz-lang v1.0
+// Mendukung komentar // dan /* ... */ bersarang, literal angka (desimal/hex), string,
+// keyword Cz-lang & *.czi, serta operator multi-karakter.
+
+const TK_EOF: i32 = 0
+const TK_IDENT: i32 = 1
+const TK_INT: i32 = 2
+const TK_STR: i32 = 3
+
+// Operator & tanda baca
+const TK_PLUS: i32 = 10
+const TK_MINUS: i32 = 11
+const TK_STAR: i32 = 12
+const TK_SLASH: i32 = 13
+const TK_PERCENT: i32 = 14
+const TK_EQ: i32 = 15
+const TK_EQEQ: i32 = 16
+const TK_NE: i32 = 17
+const TK_LT: i32 = 18
+const TK_LE: i32 = 19
+const TK_GT: i32 = 20
+const TK_GE: i32 = 21
+const TK_BANG: i32 = 22
+const TK_AND: i32 = 23
+const TK_OR: i32 = 24
+const TK_PLUSEQ: i32 = 25
+const TK_MINUSEQ: i32 = 26
+const TK_STAREQ: i32 = 27
+const TK_SLASHEQ: i32 = 28
+const TK_ARROW: i32 = 29
+const TK_FATARROW: i32 = 30
+const TK_LPAREN: i32 = 31
+const TK_RPAREN: i32 = 32
+const TK_LBRACE: i32 = 33
+const TK_RBRACE: i32 = 34
+const TK_LBRACKET: i32 = 35
+const TK_RBRACKET: i32 = 36
+const TK_COMMA: i32 = 37
+const TK_COLON: i32 = 38
+const TK_SEMI: i32 = 39
+const TK_DOT: i32 = 40
+const TK_AMP: i32 = 41
+const TK_PIPE: i32 = 42
+const TK_DOTDOT: i32 = 43
+const TK_COLOR: i32 = 44
+const TK_UNKNOWN: i32 = 49
+
+// Keywords (selaras SPEC_v0.1.md)
+const TK_KW_FN: i32 = 60
+const TK_KW_LET: i32 = 61
+const TK_KW_VAR: i32 = 62
+const TK_KW_CONST: i32 = 63
+const TK_KW_RETURN: i32 = 64
+const TK_KW_IF: i32 = 65
+const TK_KW_ELSE: i32 = 66
+const TK_KW_WHILE: i32 = 67
+const TK_KW_FOR: i32 = 68
+const TK_KW_IN: i32 = 69
+const TK_KW_BREAK: i32 = 70
+const TK_KW_CONTINUE: i32 = 71
+const TK_KW_TRUE: i32 = 72
+const TK_KW_FALSE: i32 = 73
+const TK_KW_STRUCT: i32 = 74
+const TK_KW_ENUM: i32 = 75
+const TK_KW_MATCH: i32 = 76
+const TK_KW_EXTERN: i32 = 77
+const TK_KW_USE: i32 = 78
+const TK_KW_AS: i32 = 79
+const TK_KW_DEFER: i32 = 80
+const TK_KW_NULL: i32 = 81
+const TK_KW_SIZEOF: i32 = 82
+const TK_KW_WINDOW: i32 = 83
+const TK_KW_COMPONENT: i32 = 84
+
+struct TkToken {
+    kind: i32,
+    line: i32,
+    col: i32,
+    pad: i32,
+    start: usize,
+    len: usize,
+    int_val: i64
+}
+
+struct TkList {
+    items: ptr,
+    count: usize,
+    cap: usize
+}
+
+fn tk_byte(src: *u8, idx: usize) -> u8 {
+    let p = ((src as usize) + idx) as *u8
+    return *p
+}
+
+fn tk_is_alpha(c: u8) -> bool {
+    return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95
+}
+
+fn tk_is_digit(c: u8) -> bool {
+    return c >= 48 && c <= 57
+}
+
+fn tk_is_alnum(c: u8) -> bool {
+    return tk_is_alpha(c) || tk_is_digit(c)
+}
+
+fn tk_hex_val(c: u8) -> i64 {
+    if c >= 48 && c <= 57 { return (c - 48) as i64 }
+    if c >= 65 && c <= 70 { return (c - 55) as i64 }
+    if c >= 97 && c <= 102 { return (c - 87) as i64 }
+    return -1
+}
+
+fn tk_span_eq(src: *u8, start: usize, len: usize, lit: str) -> bool {
+    if len != lit.len { return false }
+    var i: usize = 0
+    while i < len {
+        if tk_byte(src, start + i) != tk_byte(lit.ptr, i) {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+fn tk_span_eq2(src: *u8, a_start: usize, a_len: usize, b_start: usize, b_len: usize) -> bool {
+    if a_len != b_len { return false }
+    var i: usize = 0
+    while i < a_len {
+        if tk_byte(src, a_start + i) != tk_byte(src, b_start + i) {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+fn tk_at(list: *TkList, idx: usize) -> *TkToken {
+    let addr = (list.items as usize) + (idx * sizeof(TkToken))
+    return addr as *TkToken
+}
+
+fn tk_push(list: *TkList, kind: i32, start: usize, len: usize, line: i32, col: i32, int_val: i64) -> bool {
+    if list.count >= list.cap { return false }
+    let t = tk_at(list, list.count)
+    t.kind = kind
+    t.line = line
+    t.col = col
+    t.pad = 0
+    t.start = start
+    t.len = len
+    t.int_val = int_val
+    list.count += 1
+    return true
+}
+
+fn tk_classify_kw(src: *u8, start: usize, len: usize) -> i32 {
+    if tk_span_eq(src, start, len, "fn") { return TK_KW_FN }
+    if tk_span_eq(src, start, len, "let") { return TK_KW_LET }
+    if tk_span_eq(src, start, len, "var") { return TK_KW_VAR }
+    if tk_span_eq(src, start, len, "const") { return TK_KW_CONST }
+    if tk_span_eq(src, start, len, "return") { return TK_KW_RETURN }
+    if tk_span_eq(src, start, len, "if") { return TK_KW_IF }
+    if tk_span_eq(src, start, len, "else") { return TK_KW_ELSE }
+    if tk_span_eq(src, start, len, "while") { return TK_KW_WHILE }
+    if tk_span_eq(src, start, len, "for") { return TK_KW_FOR }
+    if tk_span_eq(src, start, len, "in") { return TK_KW_IN }
+    if tk_span_eq(src, start, len, "break") { return TK_KW_BREAK }
+    if tk_span_eq(src, start, len, "continue") { return TK_KW_CONTINUE }
+    if tk_span_eq(src, start, len, "true") { return TK_KW_TRUE }
+    if tk_span_eq(src, start, len, "false") { return TK_KW_FALSE }
+    if tk_span_eq(src, start, len, "struct") { return TK_KW_STRUCT }
+    if tk_span_eq(src, start, len, "enum") { return TK_KW_ENUM }
+    if tk_span_eq(src, start, len, "match") { return TK_KW_MATCH }
+    if tk_span_eq(src, start, len, "extern") { return TK_KW_EXTERN }
+    if tk_span_eq(src, start, len, "use") { return TK_KW_USE }
+    if tk_span_eq(src, start, len, "as") { return TK_KW_AS }
+    if tk_span_eq(src, start, len, "defer") { return TK_KW_DEFER }
+    if tk_span_eq(src, start, len, "null") { return TK_KW_NULL }
+    if tk_span_eq(src, start, len, "sizeof") { return TK_KW_SIZEOF }
+    if tk_span_eq(src, start, len, "window") { return TK_KW_WINDOW }
+    if tk_span_eq(src, start, len, "component") { return TK_KW_COMPONENT }
+    return TK_IDENT
+}
+
+fn tk_tokenize(src: *u8, len: usize, out: *TkList) -> bool {
+    var i: usize = 0
+    var line: i32 = 1
+    var col: i32 = 1
+
+    while i < len {
+        let c = tk_byte(src, i)
+        if c == 32 || c == 9 || c == 13 {
+            i += 1
+            col += 1
+            continue
+        }
+        if c == 10 {
+            i += 1
+            line += 1
+            col = 1
+            continue
+        }
+        // Komentar baris // ...
+        if c == 47 && (i + 1) < len && tk_byte(src, i + 1) == 47 {
+            i += 2
+            while i < len && tk_byte(src, i) != 10 {
+                i += 1
+            }
+            continue
+        }
+        // Komentar blok bersarang /* ... */
+        if c == 47 && (i + 1) < len && tk_byte(src, i + 1) == 42 {
+            i += 2
+            col += 2
+            var depth: i32 = 1
+            while i < len && depth > 0 {
+                let ch = tk_byte(src, i)
+                if ch == 47 && (i + 1) < len && tk_byte(src, i + 1) == 42 {
+                    depth += 1
+                    i += 2
+                    col += 2
+                } else if ch == 42 && (i + 1) < len && tk_byte(src, i + 1) == 47 {
+                    depth -= 1
+                    i += 2
+                    col += 2
+                } else if ch == 10 {
+                    i += 1
+                    line += 1
+                    col = 1
+                } else {
+                    i += 1
+                    col += 1
+                }
+            }
+            if depth != 0 { return false }
+            continue
+        }
+
+        let start = i
+        let sline = line
+        let scol = col
+
+        // String literal "..."
+        if c == 34 {
+            i += 1
+            col += 1
+            while i < len && tk_byte(src, i) != 34 {
+                let sc = tk_byte(src, i)
+                if sc == 92 && (i + 1) < len {
+                    i += 2
+                    col += 2
+                } else {
+                    if sc == 10 {
+                        line += 1
+                        col = 1
+                    } else {
+                        col += 1
+                    }
+                    i += 1
+                }
+            }
+            if i >= len { return false }
+            i += 1
+            col += 1
+            if !tk_push(out, TK_STR, start + 1, (i - start) - 2, sline, scol, 0) {
+                return false
+            }
+            continue
+        }
+
+        // Identifier / keyword
+        if tk_is_alpha(c) {
+            i += 1
+            col += 1
+            while i < len && tk_is_alnum(tk_byte(src, i)) {
+                i += 1
+                col += 1
+            }
+            let tlen = i - start
+            let kw = tk_classify_kw(src, start, tlen)
+            if !tk_push(out, kw, start, tlen, sline, scol, 0) { return false }
+            continue
+        }
+
+        // Integer literal (desimal atau 0x hex)
+        if tk_is_digit(c) {
+            var val: i64 = 0
+            if c == 48 && (i + 1) < len && (tk_byte(src, i + 1) == 120 || tk_byte(src, i + 1) == 88) {
+                i += 2
+                col += 2
+                while i < len {
+                    let hc = tk_byte(src, i)
+                    if hc == 95 {
+                        i += 1
+                        col += 1
+                        continue
+                    }
+                    let hv = tk_hex_val(hc)
+                    if hv < 0 { break }
+                    val = val * 16 + hv
+                    i += 1
+                    col += 1
+                }
+            } else {
+                while i < len {
+                    let dc = tk_byte(src, i)
+                    if dc == 95 {
+                        i += 1
+                        col += 1
+                        continue
+                    }
+                    if !tk_is_digit(dc) { break }
+                    val = val * 10 + ((dc - 48) as i64)
+                    i += 1
+                    col += 1
+                }
+            }
+            if !tk_push(out, TK_INT, start, i - start, sline, scol, val) { return false }
+            continue
+        }
+
+        // Color literal #RRGGBB / #RRGGBBAA (dipakai oleh *.czi)
+        if c == 35 {
+            i += 1
+            col += 1
+            while i < len && tk_hex_val(tk_byte(src, i)) >= 0 {
+                i += 1
+                col += 1
+            }
+            if !tk_push(out, TK_COLOR, start, i - start, sline, scol, 0) { return false }
+            continue
+        }
+
+        // Operator 2 karakter
+        let has_next = (i + 1) < len
+        var nxt: u8 = 0
+        if has_next { nxt = tk_byte(src, i + 1) }
+
+        var kind: i32 = TK_UNKNOWN
+        var adv: usize = 1
+
+        if c == 61 && nxt == 61 { kind = TK_EQEQ; adv = 2 }
+        else if c == 61 && nxt == 62 { kind = TK_FATARROW; adv = 2 }
+        else if c == 33 && nxt == 61 { kind = TK_NE; adv = 2 }
+        else if c == 60 && nxt == 61 { kind = TK_LE; adv = 2 }
+        else if c == 62 && nxt == 61 { kind = TK_GE; adv = 2 }
+        else if c == 38 && nxt == 38 { kind = TK_AND; adv = 2 }
+        else if c == 124 && nxt == 124 { kind = TK_OR; adv = 2 }
+        else if c == 45 && nxt == 62 { kind = TK_ARROW; adv = 2 }
+        else if c == 43 && nxt == 61 { kind = TK_PLUSEQ; adv = 2 }
+        else if c == 45 && nxt == 61 { kind = TK_MINUSEQ; adv = 2 }
+        else if c == 42 && nxt == 61 { kind = TK_STAREQ; adv = 2 }
+        else if c == 47 && nxt == 61 { kind = TK_SLASHEQ; adv = 2 }
+        else if c == 46 && nxt == 46 { kind = TK_DOTDOT; adv = 2 }
+        else if c == 43 { kind = TK_PLUS }
+        else if c == 45 { kind = TK_MINUS }
+        else if c == 42 { kind = TK_STAR }
+        else if c == 47 { kind = TK_SLASH }
+        else if c == 37 { kind = TK_PERCENT }
+        else if c == 61 { kind = TK_EQ }
+        else if c == 60 { kind = TK_LT }
+        else if c == 62 { kind = TK_GT }
+        else if c == 33 { kind = TK_BANG }
+        else if c == 40 { kind = TK_LPAREN }
+        else if c == 41 { kind = TK_RPAREN }
+        else if c == 123 { kind = TK_LBRACE }
+        else if c == 125 { kind = TK_RBRACE }
+        else if c == 91 { kind = TK_LBRACKET }
+        else if c == 93 { kind = TK_RBRACKET }
+        else if c == 44 { kind = TK_COMMA }
+        else if c == 58 { kind = TK_COLON }
+        else if c == 59 { kind = TK_SEMI }
+        else if c == 46 { kind = TK_DOT }
+        else if c == 38 { kind = TK_AMP }
+        else if c == 124 { kind = TK_PIPE }
+
+        i += adv
+        col += adv as i32
+        if !tk_push(out, kind, start, adv, sline, scol, 0) { return false }
+    }
+
+    return tk_push(out, TK_EOF, len, 0, line, col, 0)
+}

@@ -1,0 +1,529 @@
+// compiler/cz_emit_x64.cz — Zero-CRT Windows x64 MASM Emitter dari Typed TAC IR (Self-Hosted)
+// Mengubah IrMod (netral CPU/OS) menjadi Assembly MS x64 ABI:
+//   - extern <sym>:proc terdeduplikasi + .data UTF-8 string literals
+//   - argumen 0..3 di rcx/rdx/r8/r9, argumen 4+ di stack setelah 32B shadow space
+//   - perataan RSP 16 byte terjamin di setiap call melalui rbx (callee-saved)
+//   - ukuran load/store tepat (byte/word/dword/qword) & salin/nol agregat struct/str
+
+use cz_tokens
+use cz_sema
+use cz_ir
+
+struct EmBuf {
+    data: ptr,
+    len: usize,
+    cap: usize,
+    overflow: bool
+}
+
+struct DigitsBuf {
+    data: [24]u8
+}
+
+struct EmCtx {
+    mod: *IrMod,
+    buf: *EmBuf,
+    slot_offs: ptr,
+    slot_off_cap: i32,
+    failed: bool
+}
+
+fn em_byte(buf: *EmBuf, b: u8) -> void {
+    if buf.len >= buf.cap {
+        buf.overflow = true
+        return
+    }
+    let p = ((buf.data as usize) + buf.len) as *u8
+    *p = b
+    buf.len += 1
+}
+
+fn em_str(buf: *EmBuf, s: str) -> void {
+    var i: usize = 0
+    while i < s.len {
+        em_byte(buf, tk_byte(s.ptr, i))
+        i += 1
+    }
+}
+
+fn em_span(buf: *EmBuf, src: *u8, start: usize, len: usize) -> void {
+    var i: usize = 0
+    while i < len {
+        em_byte(buf, tk_byte(src, start + i))
+        i += 1
+    }
+}
+
+fn em_i64(buf: *EmBuf, val: i64) -> void {
+    var v = val
+    if v == 0 {
+        em_byte(buf, 48)
+        return
+    }
+    var digits = DigitsBuf{}
+    var count: usize = 0
+    var neg = false
+    if v < 0 {
+        neg = true
+        if v == (-9223372036854775807 - 1) {
+            em_str(buf, "-9223372036854775808")
+            return
+        }
+        v = -v
+    }
+    while v > 0 {
+        digits.data[count] = (48 + (v % 10)) as u8
+        v = v / 10
+        count += 1
+    }
+    if neg { em_byte(buf, 45) }
+    while count > 0 {
+        count -= 1
+        em_byte(buf, digits.data[count])
+    }
+}
+
+fn em_nl(buf: *EmBuf) -> void {
+    em_byte(buf, 10)
+}
+
+fn em_align_up_i32(val: i32, align: i32) -> i32 {
+    let r = val % align
+    if r == 0 { return val }
+    return val + (align - r)
+}
+
+fn em_off_ptr(ctx: *EmCtx, slot_idx: i32) -> *i32 {
+    return ((ctx.slot_offs as usize) + ((slot_idx as usize) * sizeof(i32))) as *i32
+}
+
+fn em_off(ctx: *EmCtx, slot_idx: i32) -> i32 {
+    return *em_off_ptr(ctx, slot_idx)
+}
+
+fn em_ty_size(m: *IrMod, ty_id: i32) -> i32 {
+    return sm_ty_at(m.sema, ty_id).size
+}
+
+fn em_is_signed_ty(ty_id: i32) -> bool {
+    return ty_id == TY_I8 || ty_id == TY_I16 || ty_id == TY_I32 ||
+           ty_id == TY_I64 || ty_id == TY_ISIZE
+}
+
+fn em_load_mem_rax(buf: *EmBuf, ptr_reg: str, ty_id: i32, m: *IrMod) -> void {
+    let sz = em_ty_size(m, ty_id)
+    if sz == 1 {
+        if em_is_signed_ty(ty_id) { em_str(buf, "    movsx rax, byte ptr [") }
+        else { em_str(buf, "    movzx rax, byte ptr [") }
+    } else if sz == 2 {
+        if em_is_signed_ty(ty_id) { em_str(buf, "    movsx rax, word ptr [") }
+        else { em_str(buf, "    movzx rax, word ptr [") }
+    } else if sz == 4 {
+        if em_is_signed_ty(ty_id) { em_str(buf, "    movsxd rax, dword ptr [") }
+        else { em_str(buf, "    mov eax, dword ptr [") }
+    } else {
+        em_str(buf, "    mov rax, qword ptr [")
+    }
+    em_str(buf, ptr_reg)
+    em_str(buf, "]\n")
+}
+
+fn em_store_mem_rax(buf: *EmBuf, ptr_reg: str, ty_id: i32, m: *IrMod) -> void {
+    let sz = em_ty_size(m, ty_id)
+    if sz == 1 { em_str(buf, "    mov byte ptr ["); em_str(buf, ptr_reg); em_str(buf, "], al\n") }
+    else if sz == 2 { em_str(buf, "    mov word ptr ["); em_str(buf, ptr_reg); em_str(buf, "], ax\n") }
+    else if sz == 4 { em_str(buf, "    mov dword ptr ["); em_str(buf, ptr_reg); em_str(buf, "], eax\n") }
+    else { em_str(buf, "    mov qword ptr ["); em_str(buf, ptr_reg); em_str(buf, "], rax\n") }
+}
+
+fn em_load_slot_rax(ctx: *EmCtx, slot_idx: i32) -> void {
+    em_str(ctx.buf, "    mov rax, qword ptr [rbp - ")
+    em_i64(ctx.buf, em_off(ctx, slot_idx) as i64)
+    em_str(ctx.buf, "]\n")
+}
+
+fn em_load_slot_rcx(ctx: *EmCtx, slot_idx: i32) -> void {
+    em_str(ctx.buf, "    mov rcx, qword ptr [rbp - ")
+    em_i64(ctx.buf, em_off(ctx, slot_idx) as i64)
+    em_str(ctx.buf, "]\n")
+}
+
+fn em_store_slot_rax(ctx: *EmCtx, slot_idx: i32) -> void {
+    em_str(ctx.buf, "    mov qword ptr [rbp - ")
+    em_i64(ctx.buf, em_off(ctx, slot_idx) as i64)
+    em_str(ctx.buf, "], rax\n")
+}
+
+fn em_decode_str_emit(buf: *EmBuf, src: *u8, start: usize, len: usize) -> usize {
+    // Emit sebagai daftar byte desimal MASM (aman untuk UTF-8 & karakter escape)
+    var i: usize = 0
+    var out_len: usize = 0
+    while i < len {
+        var b = tk_byte(src, start + i)
+        if b == 92 && (i + 1) < len {
+            let nxt = tk_byte(src, start + i + 1)
+            if nxt == 110 { b = 10; i += 2 }
+            else if nxt == 114 { b = 13; i += 2 }
+            else if nxt == 116 { b = 9; i += 2 }
+            else if nxt == 34 { b = 34; i += 2 }
+            else if nxt == 92 { b = 92; i += 2 }
+            else { i += 1 }
+        } else {
+            i += 1
+        }
+        if out_len > 0 { em_str(buf, ",") }
+        em_i64(buf, b as i64)
+        out_len += 1
+    }
+    if out_len == 0 { em_str(buf, "0") }
+    return out_len
+}
+
+fn em_decode_str_len(src: *u8, start: usize, len: usize) -> usize {
+    var i: usize = 0
+    var out_len: usize = 0
+    while i < len {
+        let b = tk_byte(src, start + i)
+        if b == 92 && (i + 1) < len {
+            let nxt = tk_byte(src, start + i + 1)
+            if nxt == 110 || nxt == 114 || nxt == 116 || nxt == 34 || nxt == 92 {
+                i += 2
+            } else {
+                i += 1
+            }
+        } else {
+            i += 1
+        }
+        out_len += 1
+    }
+    return out_len
+}
+
+fn em_emit_copy_agg(ctx: *EmCtx, dst_off: i32, src_off: i32, bytes: i32) -> void {
+    var o: i32 = 0
+    while o < bytes {
+        em_str(ctx.buf, "    mov rax, qword ptr [rbp - ")
+        em_i64(ctx.buf, (src_off - o) as i64)
+        em_str(ctx.buf, "]\n    mov qword ptr [rbp - ")
+        em_i64(ctx.buf, (dst_off - o) as i64)
+        em_str(ctx.buf, "], rax\n")
+        o += 8
+    }
+}
+
+fn em_emit_copy_mem_ptr(ctx: *EmCtx, dst_reg: str, src_reg: str, bytes: i32) -> void {
+    var o: i32 = 0
+    while o < bytes {
+        em_str(ctx.buf, "    mov r10, qword ptr [")
+        em_str(ctx.buf, src_reg)
+        if o > 0 { em_str(ctx.buf, " + "); em_i64(ctx.buf, o as i64) }
+        em_str(ctx.buf, "]\n    mov qword ptr [")
+        em_str(ctx.buf, dst_reg)
+        if o > 0 { em_str(ctx.buf, " + "); em_i64(ctx.buf, o as i64) }
+        em_str(ctx.buf, "], r10\n")
+        o += 8
+    }
+}
+
+fn em_emit_instr(ctx: *EmCtx, ins: *IrInstr) -> void {
+    let m = ctx.mod
+    let b = ctx.buf
+    let op = ins.op
+
+    if op == IR_NOP { return }
+
+    if op == IR_LABEL {
+        em_str(b, "L")
+        em_i64(b, ins.imm_val)
+        em_str(b, ":\n")
+        return
+    }
+    if op == IR_JMP {
+        em_str(b, "    jmp L")
+        em_i64(b, ins.imm_val)
+        em_nl(b)
+        return
+    }
+    if op == IR_JZ {
+        em_load_slot_rax(ctx, ins.a)
+        em_str(b, "    test rax, rax\n    jz L")
+        em_i64(b, ins.imm_val)
+        em_nl(b)
+        return
+    }
+    if op == IR_JNZ {
+        em_load_slot_rax(ctx, ins.a)
+        em_str(b, "    test rax, rax\n    jnz L")
+        em_i64(b, ins.imm_val)
+        em_nl(b)
+        return
+    }
+    if op == IR_RET {
+        if ins.a >= 0 { em_load_slot_rax(ctx, ins.a) }
+        else { em_str(b, "    xor rax, rax\n") }
+        em_str(b, "    jmp L")
+        em_i64(b, ins.imm_val)
+        em_nl(b)
+        return
+    }
+    if op == IR_CONST_INT {
+        em_str(b, "    mov rax, ")
+        em_i64(b, ins.imm_val)
+        em_nl(b)
+        em_store_slot_rax(ctx, ins.dst)
+        return
+    }
+    if op == IR_CONST_STR {
+        let sl = ir_str_at(m, ins.imm_val as i32)
+        let dlen = em_decode_str_len(m.src, sl.src_start, sl.src_len)
+        let doff = em_off(ctx, ins.dst)
+        em_str(b, "    lea rax, cz_str_")
+        em_i64(b, ins.imm_val)
+        em_str(b, "\n    mov qword ptr [rbp - ")
+        em_i64(b, doff as i64)
+        em_str(b, "], rax\n    mov qword ptr [rbp - ")
+        em_i64(b, (doff - 8) as i64)
+        em_str(b, "], ")
+        em_i64(b, dlen as i64)
+        em_nl(b)
+        return
+    }
+    if op == IR_ZERO_SLOT {
+        let sz = em_align_up_i32(em_ty_size(m, ins.ty_id), 8)
+        let doff = em_off(ctx, ins.dst)
+        var o: i32 = 0
+        em_str(b, "    xor rax, rax\n")
+        while o < sz {
+            em_str(b, "    mov qword ptr [rbp - ")
+            em_i64(b, (doff - o) as i64)
+            em_str(b, "], rax\n")
+            o += 8
+        }
+        return
+    }
+    if op == IR_COPY {
+        let sz = em_ty_size(m, ins.ty_id)
+        if sz > 8 {
+            em_emit_copy_agg(ctx, em_off(ctx, ins.dst), em_off(ctx, ins.a), em_align_up_i32(sz, 8))
+        } else {
+            em_load_slot_rax(ctx, ins.a)
+            em_store_slot_rax(ctx, ins.dst)
+        }
+        return
+    }
+    if op == IR_ADDR_LOCAL {
+        em_str(b, "    lea rax, [rbp - ")
+        em_i64(b, em_off(ctx, ins.a) as i64)
+        em_str(b, "]\n")
+        em_store_slot_rax(ctx, ins.dst)
+        return
+    }
+    if op == IR_FIELD_ADDR {
+        em_load_slot_rax(ctx, ins.a)
+        if ins.imm_val > 0 {
+            em_str(b, "    add rax, ")
+            em_i64(b, ins.imm_val)
+            em_nl(b)
+        }
+        em_store_slot_rax(ctx, ins.dst)
+        return
+    }
+    if op == IR_LOAD_PTR {
+        em_load_slot_rcx(ctx, ins.a)
+        let sz = em_ty_size(m, ins.ty_id)
+        if sz > 8 {
+            em_str(b, "    lea rax, [rbp - ")
+            em_i64(b, em_off(ctx, ins.dst) as i64)
+            em_str(b, "]\n")
+            em_emit_copy_mem_ptr(ctx, "rax", "rcx", em_align_up_i32(sz, 8))
+        } else {
+            em_load_mem_rax(b, "rcx", ins.ty_id, m)
+            em_store_slot_rax(ctx, ins.dst)
+        }
+        return
+    }
+    if op == IR_STORE_PTR {
+        em_load_slot_rcx(ctx, ins.a)
+        let sz = em_ty_size(m, ins.ty_id)
+        if sz > 8 {
+            em_str(b, "    lea rax, [rbp - ")
+            em_i64(b, em_off(ctx, ins.b) as i64)
+            em_str(b, "]\n")
+            em_emit_copy_mem_ptr(ctx, "rcx", "rax", em_align_up_i32(sz, 8))
+        } else {
+            em_load_slot_rax(ctx, ins.b)
+            em_store_mem_rax(b, "rcx", ins.ty_id, m)
+        }
+        return
+    }
+    if op == IR_NEG {
+        em_load_slot_rax(ctx, ins.a)
+        em_str(b, "    neg rax\n")
+        em_store_slot_rax(ctx, ins.dst)
+        return
+    }
+    if op == IR_NOT {
+        em_load_slot_rax(ctx, ins.a)
+        em_str(b, "    test rax, rax\n    sete al\n    movzx rax, al\n")
+        em_store_slot_rax(ctx, ins.dst)
+        return
+    }
+    if op == IR_ADD || op == IR_SUB || op == IR_MUL || op == IR_DIV || op == IR_MOD ||
+       op == IR_EQ || op == IR_NE || op == IR_LT || op == IR_LE || op == IR_GT || op == IR_GE {
+        em_load_slot_rax(ctx, ins.a)
+        em_load_slot_rcx(ctx, ins.b)
+        if op == IR_ADD { em_str(b, "    add rax, rcx\n") }
+        else if op == IR_SUB { em_str(b, "    sub rax, rcx\n") }
+        else if op == IR_MUL { em_str(b, "    imul rax, rcx\n") }
+        else if op == IR_DIV { em_str(b, "    cqo\n    idiv rcx\n") }
+        else if op == IR_MOD { em_str(b, "    cqo\n    idiv rcx\n    mov rax, rdx\n") }
+        else if op == IR_EQ { em_str(b, "    cmp rax, rcx\n    sete al\n    movzx rax, al\n") }
+        else if op == IR_NE { em_str(b, "    cmp rax, rcx\n    setne al\n    movzx rax, al\n") }
+        else if op == IR_LT { em_str(b, "    cmp rax, rcx\n    setl al\n    movzx rax, al\n") }
+        else if op == IR_LE { em_str(b, "    cmp rax, rcx\n    setle al\n    movzx rax, al\n") }
+        else if op == IR_GT { em_str(b, "    cmp rax, rcx\n    setg al\n    movzx rax, al\n") }
+        else if op == IR_GE { em_str(b, "    cmp rax, rcx\n    setge al\n    movzx rax, al\n") }
+        em_store_slot_rax(ctx, ins.dst)
+        return
+    }
+    if op == IR_CALL || op == IR_EXTERN_CALL {
+        var stack_args: i32 = 0
+        if ins.arg_count > 4 { stack_args = ins.arg_count - 4 }
+        let out_bytes = em_align_up_i32(32 + stack_args * 8, 16)
+        // Simpan rsp di rbx, sejajarkan 16 byte, lalu siapkan shadow space + arg stack
+        em_str(b, "    push rbx\n    mov rbx, rsp\n    and rsp, -16\n    sub rsp, ")
+        em_i64(b, out_bytes as i64)
+        em_nl(b)
+
+        var ai: i32 = 0
+        while ai < ins.arg_count {
+            let aslot = *ir_arg_at(m, ins.arg_start + ai)
+            em_load_slot_rax(ctx, aslot)
+            if ai == 0 { em_str(b, "    mov rcx, rax\n") }
+            else if ai == 1 { em_str(b, "    mov rdx, rax\n") }
+            else if ai == 2 { em_str(b, "    mov r8, rax\n") }
+            else if ai == 3 { em_str(b, "    mov r9, rax\n") }
+            else {
+                em_str(b, "    mov qword ptr [rsp + ")
+                em_i64(b, (32 + (ai - 4) * 8) as i64)
+                em_str(b, "], rax\n")
+            }
+            ai += 1
+        }
+
+        if op == IR_EXTERN_CALL {
+            em_str(b, "    call ")
+        } else {
+            em_str(b, "    call cz_fn_")
+        }
+        em_span(b, m.src, ins.sym_start, ins.sym_len)
+        em_str(b, "\n    mov rsp, rbx\n    pop rbx\n")
+
+        if ins.dst >= 0 {
+            em_store_slot_rax(ctx, ins.dst)
+        }
+        return
+    }
+    ctx.failed = true
+}
+
+fn em_emit_func(ctx: *EmCtx, fn_idx: i32) -> void {
+    let m = ctx.mod
+    let b = ctx.buf
+    let fn_rec = ir_fn_at(m, fn_idx)
+    if fn_rec.slot_count > ctx.slot_off_cap {
+        ctx.failed = true
+        return
+    }
+
+    // Hitung offset slot lokal dari [rbp - total_bytes] (agar offset+8 tetap naik untuk field)
+    var cur_off: i32 = 0
+    var si: i32 = 0
+    while si < fn_rec.slot_count {
+        let sl = ir_slot_at(m, fn_rec.slot_start + si)
+        let sz = em_align_up_i32(sl.size, 8)
+        cur_off += sz
+        *em_off_ptr(ctx, si) = cur_off
+        si += 1
+    }
+    // entry rsp % 16 == 8 -> push rbp (0) -> push rbx (8) -> frame mod 16 == 8
+    var frame_sz = em_align_up_i32(cur_off, 16) + 8
+
+    em_str(b, "cz_fn_")
+    em_span(b, m.src, fn_rec.name_start, fn_rec.name_len)
+    em_str(b, " proc\n    push rbp\n    push rbx\n    mov rbp, rsp\n    sub rsp, ")
+    em_i64(b, frame_sz as i64)
+    em_nl(b)
+
+    // Spill parameter 0..3 dari rcx/rdx/r8/r9 ke slot lokal 0..param_count-1
+    var pi: i32 = 0
+    while pi < fn_rec.param_count {
+        em_str(b, "    mov qword ptr [rbp - ")
+        em_i64(b, em_off(ctx, pi) as i64)
+        if pi == 0 { em_str(b, "], rcx\n") }
+        else if pi == 1 { em_str(b, "], rdx\n") }
+        else if pi == 2 { em_str(b, "], r8\n") }
+        else if pi == 3 { em_str(b, "], r9\n") }
+        else { ctx.failed = true; return }
+        pi += 1
+    }
+
+    var ii: i32 = 0
+    while ii < fn_rec.inst_count && !ctx.failed {
+        em_emit_instr(ctx, ir_inst_at(m, fn_rec.inst_start + ii))
+        ii += 1
+    }
+
+    em_str(b, "    mov rsp, rbp\n    pop rbx\n    pop rbp\n    ret\ncz_fn_")
+    em_span(b, m.src, fn_rec.name_start, fn_rec.name_len)
+    em_str(b, " endp\n\n")
+}
+
+fn em_emit_ir_module(m: *IrMod, out_buf: *EmBuf, slot_offs_mem: ptr, slot_off_cap: i32) -> bool {
+    var ctx = EmCtx{
+        mod: m,
+        buf: out_buf,
+        slot_offs: slot_offs_mem,
+        slot_off_cap: slot_off_cap,
+        failed: false
+    }
+    let b = out_buf
+
+    em_str(b, "; Generated by czc_v1.exe (Self-Hosted Cz-lang Compiler v0.6-rc4, Typed IR)\n")
+    em_str(b, "extern ExitProcess:proc\n")
+    var ei: i32 = 0
+    while ei < m.extern_count {
+        let ex = ir_ext_at(m, ei)
+        if !tk_span_eq(m.src, ex.name_start, ex.name_len, "ExitProcess") {
+            em_str(b, "extern ")
+            em_span(b, m.src, ex.name_start, ex.name_len)
+            em_str(b, ":proc\n")
+        }
+        ei += 1
+    }
+
+    if m.str_count > 0 {
+        em_str(b, "\n.data\n")
+        var sti: i32 = 0
+        while sti < m.str_count {
+            let sl = ir_str_at(m, sti)
+            em_str(b, "cz_str_")
+            em_i64(b, sti as i64)
+            em_str(b, " db ")
+            em_decode_str_emit(b, m.src, sl.src_start, sl.src_len)
+            em_nl(b)
+            sti += 1
+        }
+    }
+
+    em_str(b, "\n.code\npublic _start\n\n")
+    em_str(b, "_start proc\n    sub rsp, 40\n    call cz_fn_main\n    mov ecx, eax\n    call ExitProcess\n    db 0Fh, 0Bh\n_start endp\n\n")
+
+    var fi: i32 = 0
+    while fi < m.func_count && !ctx.failed {
+        em_emit_func(&ctx, fi)
+        fi += 1
+    }
+    em_str(b, "end\n")
+    return !ctx.failed && !out_buf.overflow
+}

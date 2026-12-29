@@ -1,0 +1,24 @@
+// std/device.cz — Helper framing biner, endianness, dan checksum untuk protokol serial/USB
+
+fn read_u16_le(base: *u8, offset: usize) -> u16 {
+    let p0 = ((base as usize) + offset) as *u8
+    let p1 = ((base as usize) + offset + 1) as *u8
+    return ((*p0 as u16) | ((*p1 as u16) << 8)) as u16
+}
+
+fn read_u16_be(base: *u8, offset: usize) -> u16 {
+    let p0 = ((base as usize) + offset) as *u8
+    let p1 = ((base as usize) + offset + 1) as *u8
+    return (((*p0 as u16) << 8) | (*p1 as u16)) as u16
+}
+
+fn xor_checksum(base: *u8, len: usize) -> u8 {
+    var acc: u8 = 0
+    var i: usize = 0
+    while i < len {
+        let p = ((base as usize) + i) as *u8
+        acc = (acc ^ *p) as u8
+        i += 1
+    }
+    return acc
+}

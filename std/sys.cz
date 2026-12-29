@@ -1,0 +1,77 @@
+// std/sys.cz — Abstraksi sistem dasar lintas OS (console output, waktu monotonik, alokasi OS, exit)
+
+const STD_OUTPUT_HANDLE: u32 = 0xFFFFFFF5
+const MEM_COMMIT_RESERVE: u32 = 0x3000
+const MEM_RELEASE: u32 = 0x8000
+const PAGE_READWRITE: u32 = 0x04
+
+const LINUX_PROT_RW: i32 = 3
+const LINUX_MAP_PRIVATE_ANON: i32 = 34
+
+#if target.os == "windows"
+extern "kernel32.dll" fn GetStdHandle(std_handle: u32) -> ptr
+extern "kernel32.dll" fn WriteFile(h: ptr, buf: ptr, len: u32, written: *u32, ov: ptr) -> bool
+extern "kernel32.dll" fn VirtualAlloc(addr: ptr, size: usize, alloc_type: u32, protect: u32) -> ptr
+extern "kernel32.dll" fn VirtualFree(addr: ptr, size: usize, free_type: u32) -> bool
+extern "kernel32.dll" fn QueryPerformanceCounter(out: *i64) -> bool
+extern "kernel32.dll" fn ExitProcess(code: u32) -> void
+
+fn print(msg: str) -> void {
+    let stdout = GetStdHandle(STD_OUTPUT_HANDLE)
+    var written: u32 = 0
+    WriteFile(stdout, msg.ptr as ptr, msg.len as u32, &written, null)
+}
+
+fn sys_alloc(size: usize) -> ptr {
+    return VirtualAlloc(null, size, MEM_COMMIT_RESERVE, PAGE_READWRITE)
+}
+
+fn sys_free(addr: ptr) -> bool {
+    return VirtualFree(addr, 0, MEM_RELEASE)
+}
+
+fn sys_free_sized(addr: ptr, size: usize) -> bool {
+    return VirtualFree(addr, 0, MEM_RELEASE)
+}
+
+fn sys_ticks() -> i64 {
+    var t: i64 = 0
+    QueryPerformanceCounter(&t)
+    return t
+}
+
+fn sys_exit(code: u32) -> void {
+    ExitProcess(code)
+}
+#elif target.os == "linux"
+extern "linux" fn cz_linux_write(fd: i32, buf: ptr, len: usize) -> isize
+extern "linux" fn cz_linux_mmap(addr: ptr, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> ptr
+extern "linux" fn cz_linux_munmap(addr: ptr, len: usize) -> i32
+extern "linux" fn cz_linux_exit(code: i32) -> void
+
+fn print(msg: str) -> void {
+    cz_linux_write(1, msg.ptr as ptr, msg.len)
+}
+
+fn sys_alloc(size: usize) -> ptr {
+    let p = cz_linux_mmap(null, size, LINUX_PROT_RW, LINUX_MAP_PRIVATE_ANON, -1, 0)
+    let v = p as isize
+    if v < 0 && v >= -4095 {
+        return null
+    }
+    return p
+}
+
+fn sys_free_sized(addr: ptr, size: usize) -> bool {
+    return cz_linux_munmap(addr, size) == 0
+}
+
+fn sys_exit(code: u32) -> void {
+    cz_linux_exit(code as i32)
+}
+#endif
+
+fn println(msg: str) -> void {
+    print(msg)
+    print("\n")
+}

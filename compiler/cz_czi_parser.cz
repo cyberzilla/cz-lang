@@ -1,0 +1,209 @@
+// compiler/cz_czi_parser.cz — Parser Deklaratif Murni *.czi (Self-Hosted)
+// Memvalidasi bahwa file *.czi bebas logika imperatif (CZ013) dan ID kontrol unik (CZ041).
+
+use cz_tokens
+
+const CZI_OK: i32 = 0
+const CZI_ERR_SYNTAX: i32 = 1
+const CZI_ERR_IMPERATIVE: i32 = 13
+const CZI_ERR_DUP_ID: i32 = 41
+
+struct CziIdEntry {
+    start: usize,
+    len: usize
+}
+
+struct CziResult {
+    err_code: i32,
+    err_line: i32,
+    node_count: i32,
+    window_count: i32
+}
+
+struct CziCtx {
+    src: *u8,
+    tokens: *TkList,
+    pos: usize,
+    ids: ptr,
+    id_count: usize,
+    id_cap: usize,
+    res: CziResult
+}
+
+fn czi_id_at(ctx: *CziCtx, idx: usize) -> *CziIdEntry {
+    let addr = (ctx.ids as usize) + (idx * sizeof(CziIdEntry))
+    return addr as *CziIdEntry
+}
+
+fn czi_peek(ctx: *CziCtx) -> *TkToken {
+    return tk_at(ctx.tokens, ctx.pos)
+}
+
+fn czi_is_imperative_kw(kind: i32) -> bool {
+    if kind == TK_KW_FN || kind == TK_KW_LET || kind == TK_KW_VAR { return true }
+    if kind == TK_KW_CONST || kind == TK_KW_RETURN || kind == TK_KW_IF { return true }
+    if kind == TK_KW_ELSE || kind == TK_KW_WHILE || kind == TK_KW_FOR { return true }
+    if kind == TK_KW_MATCH || kind == TK_KW_EXTERN || kind == TK_KW_DEFER { return true }
+    return false
+}
+
+fn czi_fail(ctx: *CziCtx, code: i32, line: i32) -> bool {
+    if ctx.res.err_code == CZI_OK {
+        ctx.res.err_code = code
+        ctx.res.err_line = line
+    }
+    return false
+}
+
+fn czi_register_id(ctx: *CziCtx, start: usize, len: usize, line: i32) -> bool {
+    var i: usize = 0
+    while i < ctx.id_count {
+        let e = czi_id_at(ctx, i)
+        if tk_span_eq2(ctx.src, e.start, e.len, start, len) {
+            return czi_fail(ctx, CZI_ERR_DUP_ID, line)
+        }
+        i += 1
+    }
+    if ctx.id_count >= ctx.id_cap { return czi_fail(ctx, CZI_ERR_SYNTAX, line) }
+    let dst = czi_id_at(ctx, ctx.id_count)
+    dst.start = start
+    dst.len = len
+    ctx.id_count += 1
+    return true
+}
+
+fn czi_parse_value(ctx: *CziCtx) -> bool {
+    let t = czi_peek(ctx)
+    if czi_is_imperative_kw(t.kind) {
+        return czi_fail(ctx, CZI_ERR_IMPERATIVE, t.line)
+    }
+    if t.kind == TK_STR || t.kind == TK_INT || t.kind == TK_IDENT ||
+       t.kind == TK_COLOR || t.kind == TK_KW_TRUE || t.kind == TK_KW_FALSE {
+        ctx.pos += 1
+        return true
+    }
+    if t.kind == TK_MINUS {
+        ctx.pos += 1
+        if czi_peek(ctx).kind != TK_INT { return czi_fail(ctx, CZI_ERR_SYNTAX, t.line) }
+        ctx.pos += 1
+        return true
+    }
+    return czi_fail(ctx, CZI_ERR_SYNTAX, t.line)
+}
+
+fn czi_parse_props(ctx: *CziCtx) -> bool {
+    if czi_peek(ctx).kind != TK_LPAREN { return true }
+    ctx.pos += 1
+    while czi_peek(ctx).kind != TK_RPAREN && czi_peek(ctx).kind != TK_EOF {
+        let key = czi_peek(ctx)
+        if czi_is_imperative_kw(key.kind) {
+            return czi_fail(ctx, CZI_ERR_IMPERATIVE, key.line)
+        }
+        if key.kind != TK_IDENT {
+            return czi_fail(ctx, CZI_ERR_SYNTAX, key.line)
+        }
+        ctx.pos += 1
+        if czi_peek(ctx).kind != TK_COLON {
+            return czi_fail(ctx, CZI_ERR_SYNTAX, key.line)
+        }
+        ctx.pos += 1
+        let val = czi_peek(ctx)
+        if tk_span_eq(ctx.src, key.start, key.len, "id") {
+            if val.kind != TK_IDENT {
+                return czi_fail(ctx, CZI_ERR_SYNTAX, val.line)
+            }
+            if !czi_register_id(ctx, val.start, val.len, val.line) { return false }
+            ctx.pos += 1
+        } else {
+            if !czi_parse_value(ctx) { return false }
+        }
+        if czi_peek(ctx).kind == TK_COMMA {
+            ctx.pos += 1
+        } else if czi_peek(ctx).kind != TK_RPAREN {
+            return czi_fail(ctx, CZI_ERR_SYNTAX, czi_peek(ctx).line)
+        }
+    }
+    if czi_peek(ctx).kind != TK_RPAREN {
+        return czi_fail(ctx, CZI_ERR_SYNTAX, czi_peek(ctx).line)
+    }
+    ctx.pos += 1
+    return true
+}
+
+fn czi_parse_node(ctx: *CziCtx) -> bool {
+    let t = czi_peek(ctx)
+    if czi_is_imperative_kw(t.kind) {
+        return czi_fail(ctx, CZI_ERR_IMPERATIVE, t.line)
+    }
+    if t.kind != TK_IDENT {
+        return czi_fail(ctx, CZI_ERR_SYNTAX, t.line)
+    }
+    ctx.pos += 1
+    ctx.res.node_count += 1
+    if !czi_parse_props(ctx) { return false }
+    if czi_peek(ctx).kind == TK_LBRACE {
+        ctx.pos += 1
+        while czi_peek(ctx).kind != TK_RBRACE && czi_peek(ctx).kind != TK_EOF {
+            if !czi_parse_node(ctx) { return false }
+        }
+        if czi_peek(ctx).kind != TK_RBRACE {
+            return czi_fail(ctx, CZI_ERR_SYNTAX, czi_peek(ctx).line)
+        }
+        ctx.pos += 1
+    }
+    return true
+}
+
+fn czi_validate_doc(src: *u8, src_len: usize, tok_buf: ptr, tok_cap: usize, id_buf: ptr, id_cap: usize) -> CziResult {
+    var tokens = TkList{ items: tok_buf, count: 0, cap: tok_cap }
+    var res = CziResult{ err_code: CZI_OK, err_line: 0, node_count: 0, window_count: 0 }
+    if !tk_tokenize(src, src_len, &tokens) {
+        res.err_code = CZI_ERR_SYNTAX
+        return res
+    }
+    var ctx = CziCtx{
+        src: src,
+        tokens: &tokens,
+        pos: 0,
+        ids: id_buf,
+        id_count: 0,
+        id_cap: id_cap,
+        res: res
+    }
+    while czi_peek(&ctx).kind != TK_EOF {
+        let kw = czi_peek(&ctx)
+        if czi_is_imperative_kw(kw.kind) {
+            czi_fail(&ctx, CZI_ERR_IMPERATIVE, kw.line)
+            return ctx.res
+        }
+        if kw.kind != TK_KW_WINDOW && kw.kind != TK_KW_COMPONENT {
+            czi_fail(&ctx, CZI_ERR_SYNTAX, kw.line)
+            return ctx.res
+        }
+        if kw.kind == TK_KW_WINDOW {
+            ctx.res.window_count += 1
+        }
+        ctx.pos += 1
+        // Nama window/component
+        if czi_peek(&ctx).kind != TK_IDENT {
+            czi_fail(&ctx, CZI_ERR_SYNTAX, czi_peek(&ctx).line)
+            return ctx.res
+        }
+        ctx.pos += 1
+        if !czi_parse_props(&ctx) { return ctx.res }
+        if czi_peek(&ctx).kind != TK_LBRACE {
+            czi_fail(&ctx, CZI_ERR_SYNTAX, czi_peek(&ctx).line)
+            return ctx.res
+        }
+        ctx.pos += 1
+        while czi_peek(&ctx).kind != TK_RBRACE && czi_peek(&ctx).kind != TK_EOF {
+            if !czi_parse_node(&ctx) { return ctx.res }
+        }
+        if czi_peek(&ctx).kind != TK_RBRACE {
+            czi_fail(&ctx, CZI_ERR_SYNTAX, czi_peek(&ctx).line)
+            return ctx.res
+        }
+        ctx.pos += 1
+    }
+    return ctx.res
+}

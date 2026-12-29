@@ -1,0 +1,208 @@
+// compiler/czc_min.cz — Self-Hosted Micro-Compiler Cz-lang (Stage-1 Vertical Slice)
+// Ditulis 100% dalam Cz-lang dan dikompilasi oleh cz.exe menjadi biner native zero-CRT.
+//
+// Kemampuan:
+//   - Membaca file sumber input `build/e2e/stage1_in.cz` melalui std.fs (UTF-16 CreateFileW)
+//   - Mem-parse `fn main() -> i32 { return <expr> }` (dukungan +, -, *, tanda kurung, & literal i64)
+//   - Meng-emit Assembly x86-64 MASM valid (zero-CRT, _start -> ExitProcess) ke `build/e2e/stage1_out.asm`
+//
+// Bukti nyata jalur bootstrap: cz.exe (C11) -> czc_min.exe (Cz-lang) -> stage1_out.exe (native PE64!)
+
+use std.sys
+use std.fs
+
+struct SrcBuf {
+    data: [4096]u8
+}
+
+struct ParserState {
+    ptr: *u8,
+    len: usize,
+    pos: usize,
+    failed: bool
+}
+
+fn p_byte(p: *ParserState, idx: usize) -> u8 {
+    let bp = ((p.ptr as usize) + idx) as *u8
+    return *bp
+}
+
+fn p_skip_ws(p: *ParserState) -> void {
+    while p.pos < p.len {
+        let c = p_byte(p, p.pos)
+        if c == 32 || c == 9 || c == 13 || c == 10 {
+            p.pos += 1
+        } else if c == 47 && (p.pos + 1) < p.len && p_byte(p, p.pos + 1) == 47 {
+            p.pos += 2
+            while p.pos < p.len && p_byte(p, p.pos) != 10 {
+                p.pos += 1
+            }
+        } else {
+            return
+        }
+    }
+}
+
+fn p_is_digit(c: u8) -> bool {
+    return c >= 48 && c <= 57
+}
+
+fn p_is_alpha(c: u8) -> bool {
+    return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95
+}
+
+fn p_match_kw_return(p: *ParserState) -> bool {
+    p_skip_ws(p)
+    // "return" = 114, 101, 116, 117, 114, 110
+    if p.pos + 6 > p.len { return false }
+    if p_byte(p, p.pos) != 114 { return false }
+    if p_byte(p, p.pos + 1) != 101 { return false }
+    if p_byte(p, p.pos + 2) != 116 { return false }
+    if p_byte(p, p.pos + 3) != 117 { return false }
+    if p_byte(p, p.pos + 4) != 114 { return false }
+    if p_byte(p, p.pos + 5) != 110 { return false }
+    if p.pos + 6 < p.len {
+        let nxt = p_byte(p, p.pos + 6)
+        if p_is_alpha(nxt) || p_is_digit(nxt) { return false }
+    }
+    p.pos += 6
+    return true
+}
+
+fn parse_primary(p: *ParserState) -> i64 {
+    p_skip_ws(p)
+    if p.pos >= p.len {
+        p.failed = true
+        return 0
+    }
+    let c = p_byte(p, p.pos)
+    // '(' = 40, ')' = 41
+    if c == 40 {
+        p.pos += 1
+        let val = parse_add(p)
+        p_skip_ws(p)
+        if p.pos >= p.len || p_byte(p, p.pos) != 41 {
+            p.failed = true
+            return 0
+        }
+        p.pos += 1
+        return val
+    }
+    // unary '-' = 45
+    if c == 45 {
+        p.pos += 1
+        return -parse_primary(p)
+    }
+    if !p_is_digit(c) {
+        p.failed = true
+        return 0
+    }
+    var acc: i64 = 0
+    while p.pos < p.len && p_is_digit(p_byte(p, p.pos)) {
+        let d = (p_byte(p, p.pos) - 48) as i64
+        acc = acc * 10 + d
+        p.pos += 1
+    }
+    return acc
+}
+
+fn parse_mul(p: *ParserState) -> i64 {
+    var lhs = parse_primary(p)
+    while !p.failed {
+        p_skip_ws(p)
+        if p.pos >= p.len { break }
+        let op = p_byte(p, p.pos)
+        // '*' = 42, '/' = 47
+        if op == 42 {
+            p.pos += 1
+            let rhs = parse_primary(p)
+            lhs = lhs * rhs
+        } else if op == 47 {
+            p.pos += 1
+            let rhs = parse_primary(p)
+            if rhs == 0 {
+                p.failed = true
+                return 0
+            }
+            lhs = lhs / rhs
+        } else {
+            break
+        }
+    }
+    return lhs
+}
+
+fn parse_add(p: *ParserState) -> i64 {
+    var lhs = parse_mul(p)
+    while !p.failed {
+        p_skip_ws(p)
+        if p.pos >= p.len { break }
+        let op = p_byte(p, p.pos)
+        // '+' = 43, '-' = 45
+        if op == 43 {
+            p.pos += 1
+            let rhs = parse_mul(p)
+            lhs = lhs + rhs
+        } else if op == 45 {
+            p.pos += 1
+            let rhs = parse_mul(p)
+            lhs = lhs - rhs
+        } else {
+            break
+        }
+    }
+    return lhs
+}
+
+fn find_return_expr(p: *ParserState) -> bool {
+    while p.pos < p.len {
+        if p_match_kw_return(p) {
+            return true
+        }
+        p.pos += 1
+    }
+    return false
+}
+
+fn main() -> i32 {
+    var buf = SrcBuf{}
+    let rd = fs_read_into("build/e2e/stage1_in.cz", &buf as ptr, 4095)
+    var src_len: usize = 0
+    match rd {
+        Ok(n) => { src_len = n as usize }
+        Err(msg) => {
+            sys.println(msg)
+            return 1
+        }
+    }
+
+    var ps = ParserState{
+        ptr: &buf as *u8,
+        len: src_len,
+        pos: 0,
+        failed: false
+    }
+    if !find_return_expr(&ps) {
+        sys.println("czc_min error: 'return' tidak ditemukan")
+        return 2
+    }
+    let result_val = parse_add(&ps)
+    if ps.failed {
+        sys.println("czc_min error: ekspresi tidak valid")
+        return 3
+    }
+
+    // Emit valid zero-CRT Windows x64 MASM assembly
+    let asm_out = "; Generated by czc_min.exe (self-hosted Cz-lang compiler slice)\nextern ExitProcess:proc\n.code\npublic _start\n_start proc\n    sub rsp, 40\n    mov ecx, {result_val}\n    call ExitProcess\n    db 0Fh, 0Bh\n_start endp\nend\n"
+    let wr = fs_write_all("build/e2e/stage1_out.asm", asm_out.ptr as ptr, asm_out.len as u32)
+    match wr {
+        Ok(_) => {
+            sys.println("CZC_MIN_OK:val={result_val}")
+            return 0
+        }
+        Err(msg) => {
+            sys.println(msg)
+            return 4
+        }
+    }
+}

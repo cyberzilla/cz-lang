@@ -1,0 +1,21 @@
+const STD_OUTPUT_HANDLE: u32 = 0xFFFFFFF5
+extern "kernel32.dll" fn GetStdHandle(h: u32) -> ptr
+extern "kernel32.dll" fn WriteFile(h: ptr, buf: ptr, len: u32, w: *u32, ov: ptr) -> bool
+
+packed struct Header {
+    magic: u8,
+    version: u8,
+    length: u16
+}
+
+fn cetak(s: str) -> void {
+    let h = GetStdHandle(STD_OUTPUT_HANDLE)
+    var w: u32 = 0
+    WriteFile(h, s.ptr as ptr, s.len as u32, &w, null)
+}
+
+fn main() -> i32 {
+    let hdr = Header{ magic: 0x5A, version: 2, length: 128 }
+    cetak("sz={sizeof(Header)},v={hdr.version},l={hdr.length}\n")
+    return 0
+}

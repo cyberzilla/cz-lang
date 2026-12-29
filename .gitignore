@@ -1,0 +1,15 @@
+# Build & release outputs (Cz-lang)
+build/
+dist/
+*.exe
+*.elf
+*.obj
+*.o
+*.pdb
+*.ilk
+*.lib
+*.exp
+*.asm
+*.s
+*.out
+!pal/**/*.S

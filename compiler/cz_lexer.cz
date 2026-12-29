@@ -1,0 +1,109 @@
+// compiler/cz_lexer.cz — Fondasi Self-Hosting Compiler Cz-lang v1.0 (ditulis dalam Cz-lang sendiri!)
+// Memindai sumber *.cz UTF-8 dan menghitung token identifier, angka, string, dan simbol.
+
+use std.sys
+
+struct LexStats {
+    idents: i64,
+    numbers: i64,
+    strings: i64,
+    lines: i64,
+    total_tokens: i64
+}
+
+fn is_alpha_byte(b: u8) -> bool {
+    if b >= 65 && b <= 90 { return true }
+    if b >= 97 && b <= 122 { return true }
+    return b == 95
+}
+
+fn is_digit_byte(b: u8) -> bool {
+    return b >= 48 && b <= 57
+}
+
+fn is_alnum_byte(b: u8) -> bool {
+    return is_alpha_byte(b) || is_digit_byte(b)
+}
+
+fn byte_at(base: *u8, idx: usize) -> u8 {
+    let p = ((base as usize) + idx) as *u8
+    return *p
+}
+
+fn scan_source(src: str) -> LexStats {
+    var st = LexStats{ idents: 0, numbers: 0, strings: 0, lines: 1, total_tokens: 0 }
+    let base = src.ptr
+    let len = src.len
+    var i: usize = 0
+
+    while i < len {
+        let c = byte_at(base, i)
+        if c == 32 || c == 9 || c == 13 {
+            i += 1
+            continue
+        }
+        if c == 10 {
+            st.lines += 1
+            i += 1
+            continue
+        }
+        // Skip line comment // ...
+        if c == 47 && (i + 1) < len && byte_at(base, i + 1) == 47 {
+            i += 2
+            while i < len && byte_at(base, i) != 10 {
+                i += 1
+            }
+            continue
+        }
+        // String literal "..."
+        if c == 34 {
+            i += 1
+            while i < len && byte_at(base, i) != 34 {
+                if byte_at(base, i) == 92 && (i + 1) < len {
+                    i += 2
+                } else {
+                    i += 1
+                }
+            }
+            if i < len { i += 1 }
+            st.strings += 1
+            st.total_tokens += 1
+            continue
+        }
+        // Identifier
+        if is_alpha_byte(c) {
+            i += 1
+            while i < len && is_alnum_byte(byte_at(base, i)) {
+                i += 1
+            }
+            st.idents += 1
+            st.total_tokens += 1
+            continue
+        }
+        // Number literal
+        if is_digit_byte(c) {
+            i += 1
+            while i < len && (is_alnum_byte(byte_at(base, i)) || byte_at(base, i) == 95) {
+                i += 1
+            }
+            st.numbers += 1
+            st.total_tokens += 1
+            continue
+        }
+        // Operator / delimiter
+        st.total_tokens += 1
+        i += 1
+    }
+    return st
+}
+
+fn main() -> i32 {
+    let sample = "// cz self-host sample\nfn halo(n: i32) -> i32 {{\n    let s = \"cz\"\n    return n + 42\n}}\n"
+    let st = scan_source(sample)
+    if st.idents != 9 { return 1 }
+    if st.numbers != 1 { return 2 }
+    if st.strings != 1 { return 3 }
+    if st.lines < 5 { return 4 }
+    sys.println("SELF_HOST_LEX_OK:tok={st.total_tokens},id={st.idents},num={st.numbers},str={st.strings}")
+    return 0
+}

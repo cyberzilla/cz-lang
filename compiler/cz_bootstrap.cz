@@ -1,0 +1,2514 @@
+// compiler/cz_bootstrap.cz — Self-Hosting Compiler Cz-lang v1.0 (3-Stage Bootstrap)
+// Mengompilasi dirinya sendiri secara penuh:
+//   cz.exe (C11) -> stage1.exe -> stage2.asm/exe -> stage3.asm/exe
+//   dengan jaminan deterministik SHA-256(stage2) == SHA-256(stage3).
+//
+// Pipa arsitektur (tanpa register fisik di frontend/IR):
+//   Source UTF-8 -> Tokenizer -> Flat AST -> Recursive Descent Parser
+//     -> Two-Pass Sema -> Typed Three-Address Code IR (+const fold)
+//     -> MS x64 ABI MASM Emitter (zero-CRT PE64, <=8 argumen, aggregate str/struct)
+
+const CP_UTF8: u32 = 65001
+const STD_OUTPUT_HANDLE: u32 = 0xFFFFFFF5
+const GENERIC_READ: u32 = 0x80000000
+const GENERIC_WRITE: u32 = 0x40000000
+const FILE_SHARE_READ: u32 = 1
+const CREATE_ALWAYS: u32 = 2
+const OPEN_EXISTING: u32 = 3
+const INVALID_HANDLE: isize = -1
+const MEM_COMMIT_RESERVE: u32 = 0x3000
+const PAGE_READWRITE: u32 = 0x04
+
+const SRC_CAP: usize = 262144
+const TOK_CAP: usize = 32768
+const AST_CAP: usize = 16384
+const TYPE_CAP: usize = 512
+const FIELD_CAP: usize = 2048
+const FN_CAP: usize = 512
+const SYM_CAP: usize = 2048
+const IR_INST_CAP: i32 = 65536
+const IR_SLOT_CAP: i32 = 32768
+const IR_ARG_CAP: i32 = 16384
+const IR_FN_CAP: i32 = 512
+const IR_EXT_CAP: i32 = 128
+const IR_STR_CAP: i32 = 1024
+const OUT_CAP: usize = 2097152
+
+extern "kernel32.dll" fn GetStdHandle(std_handle: u32) -> ptr
+extern "kernel32.dll" fn GetCommandLineW() -> ptr
+extern "kernel32.dll" fn WideCharToMultiByte(cp: u32, flags: u32, src: ptr, src_len: i32, dst: ptr, dst_cap: i32, def_ch: ptr, used_def: ptr) -> i32
+extern "kernel32.dll" fn MultiByteToWideChar(cp: u32, flags: u32, src: ptr, src_len: i32, dst: ptr, dst_cap: i32) -> i32
+extern "kernel32.dll" fn CreateFileW(name: ptr, access: u32, share: u32, sec: ptr, disp: u32, flags: u32, tmpl: ptr) -> ptr
+extern "kernel32.dll" fn ReadFile(h: ptr, buf: ptr, n: u32, read: *u32, ov: ptr) -> bool
+extern "kernel32.dll" fn WriteFile(h: ptr, buf: ptr, n: u32, written: *u32, ov: ptr) -> bool
+extern "kernel32.dll" fn CloseHandle(h: ptr) -> bool
+extern "kernel32.dll" fn VirtualAlloc(addr: ptr, size: usize, alloc_type: u32, protect: u32) -> ptr
+
+// ============================= 1. UTILITAS BYTE & IO =============================
+
+fn bt_byte(base: *u8, idx: usize) -> u8 {
+    return *(((base as usize) + idx) as *u8)
+}
+
+fn bt_set_byte(base: *u8, idx: usize, v: u8) -> void {
+    *(((base as usize) + idx) as *u8) = v
+}
+
+fn bt_is_alpha(c: u8) -> bool {
+    return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95
+}
+
+fn bt_is_digit(c: u8) -> bool {
+    return c >= 48 && c <= 57
+}
+
+fn bt_is_alnum(c: u8) -> bool {
+    return bt_is_alpha(c) || bt_is_digit(c)
+}
+
+fn bt_hex_val(c: u8) -> i64 {
+    if c >= 48 && c <= 57 { return (c - 48) as i64 }
+    if c >= 65 && c <= 70 { return (c - 55) as i64 }
+    if c >= 97 && c <= 102 { return (c - 87) as i64 }
+    return -1
+}
+
+fn bt_span_eq(src: *u8, start: usize, len: usize, lit: str) -> bool {
+    if len != lit.len { return false }
+    var i: usize = 0
+    while i < len {
+        if bt_byte(src, start + i) != bt_byte(lit.ptr, i) { return false }
+        i += 1
+    }
+    return true
+}
+
+fn bt_span_eq2(src: *u8, a_start: usize, a_len: usize, b_start: usize, b_len: usize) -> bool {
+    if a_len != b_len { return false }
+    var i: usize = 0
+    while i < a_len {
+        if bt_byte(src, a_start + i) != bt_byte(src, b_start + i) { return false }
+        i += 1
+    }
+    return true
+}
+
+fn bt_print_raw(p: ptr, len: u32) -> void {
+    let h = GetStdHandle(STD_OUTPUT_HANDLE)
+    var w: u32 = 0
+    WriteFile(h, p, len, &w, null)
+}
+
+fn bt_print(s: str) -> void {
+    bt_print_raw(s.ptr as ptr, s.len as u32)
+}
+
+fn bt_print_i64(val: i64, scratch: *u8) -> void {
+    var v = val
+    if v == 0 {
+        bt_print("0")
+        return
+    }
+    var neg = false
+    if v < 0 {
+        neg = true
+        v = -v
+    }
+    var n: usize = 0
+    while v > 0 {
+        bt_set_byte(scratch, n, (48 + (v % 10)) as u8)
+        v = v / 10
+        n += 1
+    }
+    if neg { bt_print("-") }
+    while n > 0 {
+        n -= 1
+        bt_print_raw(((scratch as usize) + n) as ptr, 1)
+    }
+}
+
+fn bt_path_to_w(path_ptr: ptr, path_len: usize, wbuf: ptr) -> bool {
+    let wlen = MultiByteToWideChar(CP_UTF8, 0, path_ptr, path_len as i32, wbuf, 259)
+    if wlen <= 0 { return false }
+    *(((wbuf as usize) + ((wlen as usize) * 2)) as *u16) = 0
+    return true
+}
+
+fn bt_read_file(path_ptr: ptr, path_len: usize, dst: ptr, max_bytes: u32, wbuf: ptr, out_len: *usize) -> bool {
+    if !bt_path_to_w(path_ptr, path_len, wbuf) { return false }
+    let h = CreateFileW(wbuf, GENERIC_READ, FILE_SHARE_READ, null, OPEN_EXISTING, 0, null)
+    if h == (INVALID_HANDLE as ptr) { return false }
+    var total: u32 = 0
+    var ok = true
+    while total < max_bytes {
+        var got: u32 = 0
+        let rd_ok = ReadFile(h, ((dst as usize) + (total as usize)) as ptr, max_bytes - total, &got, null)
+        if !rd_ok { ok = false; break }
+        if got == 0 { break }
+        total += got
+    }
+    CloseHandle(h)
+    *out_len = total as usize
+    return ok
+}
+
+fn bt_write_file(path_ptr: ptr, path_len: usize, data: ptr, len: u32, wbuf: ptr) -> bool {
+    if !bt_path_to_w(path_ptr, path_len, wbuf) { return false }
+    let h = CreateFileW(wbuf, GENERIC_WRITE, 0, null, CREATE_ALWAYS, 0, null)
+    if h == (INVALID_HANDLE as ptr) { return false }
+    var written: u32 = 0
+    let ok = WriteFile(h, data, len, &written, null)
+    CloseHandle(h)
+    return ok && written == len
+}
+
+struct ArgSpan {
+    start: usize,
+    len: usize
+}
+
+fn bt_parse_cli_arg(cmd: *u8, cmd_len: usize, arg_idx: i32, out: *ArgSpan) -> bool {
+    var i: usize = 0
+    var cur: i32 = 0
+    while i < cmd_len {
+        while i < cmd_len && (bt_byte(cmd, i) == 32 || bt_byte(cmd, i) == 9) { i += 1 }
+        if i >= cmd_len { return false }
+        var start = i
+        if bt_byte(cmd, i) == 34 {
+            i += 1
+            start = i
+            while i < cmd_len && bt_byte(cmd, i) != 34 { i += 1 }
+            let len = i - start
+            if i < cmd_len { i += 1 }
+            if cur == arg_idx { out.start = start; out.len = len; return true }
+        } else {
+            while i < cmd_len && bt_byte(cmd, i) != 32 && bt_byte(cmd, i) != 9 { i += 1 }
+            let len = i - start
+            if cur == arg_idx { out.start = start; out.len = len; return true }
+        }
+        cur += 1
+    }
+    return false
+}
+
+// ============================= 2. TOKENIZER =============================
+
+const TK_EOF: i32 = 0
+const TK_IDENT: i32 = 1
+const TK_INT: i32 = 2
+const TK_STR: i32 = 3
+const TK_PLUS: i32 = 10
+const TK_MINUS: i32 = 11
+const TK_STAR: i32 = 12
+const TK_SLASH: i32 = 13
+const TK_PERCENT: i32 = 14
+const TK_EQ: i32 = 15
+const TK_EQEQ: i32 = 16
+const TK_NE: i32 = 17
+const TK_LT: i32 = 18
+const TK_LE: i32 = 19
+const TK_GT: i32 = 20
+const TK_GE: i32 = 21
+const TK_BANG: i32 = 22
+const TK_AND: i32 = 23
+const TK_OR: i32 = 24
+const TK_PLUSEQ: i32 = 25
+const TK_MINUSEQ: i32 = 26
+const TK_STAREQ: i32 = 27
+const TK_SLASHEQ: i32 = 28
+const TK_ARROW: i32 = 29
+const TK_LPAREN: i32 = 31
+const TK_RPAREN: i32 = 32
+const TK_LBRACE: i32 = 33
+const TK_RBRACE: i32 = 34
+const TK_COMMA: i32 = 37
+const TK_COLON: i32 = 38
+const TK_SEMI: i32 = 39
+const TK_DOT: i32 = 40
+const TK_AMP: i32 = 41
+const TK_UNKNOWN: i32 = 49
+const TK_KW_FN: i32 = 60
+const TK_KW_LET: i32 = 61
+const TK_KW_VAR: i32 = 62
+const TK_KW_CONST: i32 = 63
+const TK_KW_RETURN: i32 = 64
+const TK_KW_IF: i32 = 65
+const TK_KW_ELSE: i32 = 66
+const TK_KW_WHILE: i32 = 67
+const TK_KW_BREAK: i32 = 70
+const TK_KW_CONTINUE: i32 = 71
+const TK_KW_TRUE: i32 = 72
+const TK_KW_FALSE: i32 = 73
+const TK_KW_STRUCT: i32 = 74
+const TK_KW_EXTERN: i32 = 77
+const TK_KW_AS: i32 = 79
+const TK_KW_NULL: i32 = 81
+const TK_KW_SIZEOF: i32 = 82
+
+struct Token {
+    kind: i32,
+    line: i32,
+    col: i32,
+    pad: i32,
+    start: usize,
+    len: usize,
+    int_val: i64
+}
+
+struct TokList {
+    items: ptr,
+    count: usize,
+    cap: usize
+}
+
+fn tk_at(list: *TokList, idx: usize) -> *Token {
+    return ((list.items as usize) + (idx * sizeof(Token))) as *Token
+}
+
+fn tk_push(list: *TokList, kind: i32, start: usize, len: usize, line: i32, col: i32, iv: i64) -> bool {
+    if list.count >= list.cap { return false }
+    let t = tk_at(list, list.count)
+    t.kind = kind
+    t.line = line
+    t.col = col
+    t.pad = 0
+    t.start = start
+    t.len = len
+    t.int_val = iv
+    list.count += 1
+    return true
+}
+
+fn tk_kw(src: *u8, start: usize, len: usize) -> i32 {
+    if bt_span_eq(src, start, len, "fn") { return TK_KW_FN }
+    if bt_span_eq(src, start, len, "let") { return TK_KW_LET }
+    if bt_span_eq(src, start, len, "var") { return TK_KW_VAR }
+    if bt_span_eq(src, start, len, "const") { return TK_KW_CONST }
+    if bt_span_eq(src, start, len, "return") { return TK_KW_RETURN }
+    if bt_span_eq(src, start, len, "if") { return TK_KW_IF }
+    if bt_span_eq(src, start, len, "else") { return TK_KW_ELSE }
+    if bt_span_eq(src, start, len, "while") { return TK_KW_WHILE }
+    if bt_span_eq(src, start, len, "break") { return TK_KW_BREAK }
+    if bt_span_eq(src, start, len, "continue") { return TK_KW_CONTINUE }
+    if bt_span_eq(src, start, len, "true") { return TK_KW_TRUE }
+    if bt_span_eq(src, start, len, "false") { return TK_KW_FALSE }
+    if bt_span_eq(src, start, len, "struct") { return TK_KW_STRUCT }
+    if bt_span_eq(src, start, len, "extern") { return TK_KW_EXTERN }
+    if bt_span_eq(src, start, len, "as") { return TK_KW_AS }
+    if bt_span_eq(src, start, len, "null") { return TK_KW_NULL }
+    if bt_span_eq(src, start, len, "sizeof") { return TK_KW_SIZEOF }
+    return TK_IDENT
+}
+
+fn tokenize(src: *u8, len: usize, out: *TokList) -> bool {
+    var i: usize = 0
+    var line: i32 = 1
+    var col: i32 = 1
+    while i < len {
+        let c = bt_byte(src, i)
+        if c == 32 || c == 9 || c == 13 { i += 1; col += 1; continue }
+        if c == 10 { i += 1; line += 1; col = 1; continue }
+        if c == 47 && (i + 1) < len && bt_byte(src, i + 1) == 47 {
+            i += 2
+            while i < len && bt_byte(src, i) != 10 { i += 1 }
+            continue
+        }
+        let start = i
+        let sline = line
+        let scol = col
+        if c == 34 {
+            i += 1; col += 1
+            while i < len && bt_byte(src, i) != 34 {
+                if bt_byte(src, i) == 92 && (i + 1) < len { i += 2; col += 2 }
+                else {
+                    if bt_byte(src, i) == 10 { line += 1; col = 1 } else { col += 1 }
+                    i += 1
+                }
+            }
+            if i >= len { return false }
+            i += 1; col += 1
+            if !tk_push(out, TK_STR, start + 1, (i - start) - 2, sline, scol, 0) { return false }
+            continue
+        }
+        if bt_is_alpha(c) {
+            i += 1; col += 1
+            while i < len && bt_is_alnum(bt_byte(src, i)) { i += 1; col += 1 }
+            let tl = i - start
+            if !tk_push(out, tk_kw(src, start, tl), start, tl, sline, scol, 0) { return false }
+            continue
+        }
+        if bt_is_digit(c) {
+            var val: i64 = 0
+            if c == 48 && (i + 1) < len && (bt_byte(src, i + 1) == 120 || bt_byte(src, i + 1) == 88) {
+                i += 2; col += 2
+                while i < len {
+                    let hc = bt_byte(src, i)
+                    if hc == 95 { i += 1; col += 1; continue }
+                    let hv = bt_hex_val(hc)
+                    if hv < 0 { break }
+                    val = val * 16 + hv
+                    i += 1; col += 1
+                }
+            } else {
+                while i < len {
+                    let dc = bt_byte(src, i)
+                    if dc == 95 { i += 1; col += 1; continue }
+                    if !bt_is_digit(dc) { break }
+                    val = val * 10 + ((dc - 48) as i64)
+                    i += 1; col += 1
+                }
+            }
+            if !tk_push(out, TK_INT, start, i - start, sline, scol, val) { return false }
+            continue
+        }
+        var nxt: u8 = 0
+        if (i + 1) < len { nxt = bt_byte(src, i + 1) }
+        var kind = TK_UNKNOWN
+        var adv: usize = 1
+        if c == 61 && nxt == 61 { kind = TK_EQEQ; adv = 2 }
+        else if c == 33 && nxt == 61 { kind = TK_NE; adv = 2 }
+        else if c == 60 && nxt == 61 { kind = TK_LE; adv = 2 }
+        else if c == 62 && nxt == 61 { kind = TK_GE; adv = 2 }
+        else if c == 38 && nxt == 38 { kind = TK_AND; adv = 2 }
+        else if c == 124 && nxt == 124 { kind = TK_OR; adv = 2 }
+        else if c == 45 && nxt == 62 { kind = TK_ARROW; adv = 2 }
+        else if c == 43 && nxt == 61 { kind = TK_PLUSEQ; adv = 2 }
+        else if c == 45 && nxt == 61 { kind = TK_MINUSEQ; adv = 2 }
+        else if c == 42 && nxt == 61 { kind = TK_STAREQ; adv = 2 }
+        else if c == 47 && nxt == 61 { kind = TK_SLASHEQ; adv = 2 }
+        else if c == 43 { kind = TK_PLUS }
+        else if c == 45 { kind = TK_MINUS }
+        else if c == 42 { kind = TK_STAR }
+        else if c == 47 { kind = TK_SLASH }
+        else if c == 37 { kind = TK_PERCENT }
+        else if c == 61 { kind = TK_EQ }
+        else if c == 60 { kind = TK_LT }
+        else if c == 62 { kind = TK_GT }
+        else if c == 33 { kind = TK_BANG }
+        else if c == 40 { kind = TK_LPAREN }
+        else if c == 41 { kind = TK_RPAREN }
+        else if c == 123 { kind = TK_LBRACE }
+        else if c == 125 { kind = TK_RBRACE }
+        else if c == 44 { kind = TK_COMMA }
+        else if c == 58 { kind = TK_COLON }
+        else if c == 59 { kind = TK_SEMI }
+        else if c == 46 { kind = TK_DOT }
+        else if c == 38 { kind = TK_AMP }
+        i += adv
+        col += adv as i32
+        if !tk_push(out, kind, start, adv, sline, scol, 0) { return false }
+    }
+    return tk_push(out, TK_EOF, len, 0, line, col, 0)
+}
+
+// ============================= 3. AST & PARSER =============================
+
+const ND_PROGRAM: i32 = 1
+const ND_FN: i32 = 2
+const ND_PARAM: i32 = 3
+const ND_BLOCK: i32 = 4
+const ND_LET: i32 = 5
+const ND_VAR: i32 = 6
+const ND_ASSIGN: i32 = 7
+const ND_IF: i32 = 8
+const ND_WHILE: i32 = 9
+const ND_RETURN: i32 = 10
+const ND_BREAK: i32 = 11
+const ND_CONTINUE: i32 = 12
+const ND_EXPR_STMT: i32 = 13
+const ND_CONST: i32 = 14
+const ND_STRUCT: i32 = 15
+const ND_FIELD_DEF: i32 = 16
+const ND_EXTERN_FN: i32 = 17
+const ND_FIELD_INIT: i32 = 18
+const ND_INT: i32 = 20
+const ND_BOOL: i32 = 21
+const ND_IDENT: i32 = 22
+const ND_BINOP: i32 = 23
+const ND_UNOP: i32 = 24
+const ND_CALL: i32 = 25
+const ND_STR: i32 = 26
+const ND_FIELD: i32 = 27
+const ND_STRUCT_LIT: i32 = 28
+const ND_SIZEOF: i32 = 29
+const ND_NULL: i32 = 30
+const ND_CAST: i32 = 31
+
+struct AstNode {
+    kind: i32,
+    op: i32,
+    first: i32,
+    second: i32,
+    third: i32,
+    next: i32,
+    line: i32,
+    col: i32,
+    int_val: i64,
+    str_start: usize,
+    str_len: usize,
+    type_start: usize,
+    type_len: usize,
+    type_ptr_depth: i32
+}
+
+struct AstPool {
+    items: ptr,
+    count: usize,
+    cap: usize
+}
+
+struct TypeRef {
+    start: usize,
+    len: usize,
+    ptr_depth: i32
+}
+
+struct ParCtx {
+    tokens: *TokList,
+    pool: *AstPool,
+    pos: usize,
+    failed: bool,
+    err_line: i32
+}
+
+fn ast_at(pool: *AstPool, idx: i32) -> *AstNode {
+    return ((pool.items as usize) + ((idx as usize) * sizeof(AstNode))) as *AstNode
+}
+
+fn ast_new(pool: *AstPool, kind: i32, line: i32, col: i32) -> i32 {
+    if pool.count >= pool.cap { return -1 }
+    let idx = pool.count as i32
+    let n = ast_at(pool, idx)
+    n.kind = kind; n.op = 0; n.first = -1; n.second = -1; n.third = -1; n.next = -1
+    n.line = line; n.col = col; n.int_val = 0; n.str_start = 0; n.str_len = 0
+    n.type_start = 0; n.type_len = 0; n.type_ptr_depth = 0
+    pool.count += 1
+    return idx
+}
+
+fn ast_append(pool: *AstPool, head: i32, child: i32) -> i32 {
+    if child < 0 { return head }
+    if head < 0 { return child }
+    var cur = head
+    while ast_at(pool, cur).next >= 0 { cur = ast_at(pool, cur).next }
+    ast_at(pool, cur).next = child
+    return head
+}
+
+fn par_peek(p: *ParCtx) -> *Token { return tk_at(p.tokens, p.pos) }
+
+fn par_peek_at(p: *ParCtx, off: usize) -> *Token {
+    let idx = p.pos + off
+    if idx >= p.tokens.count { return tk_at(p.tokens, p.tokens.count - 1) }
+    return tk_at(p.tokens, idx)
+}
+
+fn par_fail(p: *ParCtx, line: i32) -> i32 {
+    if !p.failed { p.failed = true; p.err_line = line }
+    return -1
+}
+
+fn par_expect(p: *ParCtx, kind: i32) -> *Token {
+    let t = par_peek(p)
+    if t.kind != kind { par_fail(p, t.line); return t }
+    p.pos += 1
+    return t
+}
+
+fn par_parse_type(p: *ParCtx, out: *TypeRef) -> void {
+    out.start = 0; out.len = 0; out.ptr_depth = 0
+    while par_peek(p).kind == TK_STAR {
+        out.ptr_depth += 1
+        p.pos += 1
+    }
+    let t = par_peek(p)
+    if t.kind == TK_IDENT {
+        out.start = t.start; out.len = t.len
+        p.pos += 1
+    } else {
+        par_fail(p, t.line)
+    }
+}
+
+fn par_set_type(pool: *AstPool, idx: i32, tr: *TypeRef) -> void {
+    let n = ast_at(pool, idx)
+    n.type_start = tr.start; n.type_len = tr.len; n.type_ptr_depth = tr.ptr_depth
+}
+
+fn par_prec(kind: i32) -> i32 {
+    if kind == TK_OR { return 1 }
+    if kind == TK_AND { return 2 }
+    if kind == TK_EQEQ || kind == TK_NE { return 3 }
+    if kind == TK_LT || kind == TK_LE || kind == TK_GT || kind == TK_GE { return 4 }
+    if kind == TK_PLUS || kind == TK_MINUS { return 5 }
+    if kind == TK_STAR || kind == TK_SLASH || kind == TK_PERCENT { return 6 }
+    return 0
+}
+
+fn par_is_assign(kind: i32) -> bool {
+    return kind == TK_EQ || kind == TK_PLUSEQ || kind == TK_MINUSEQ ||
+           kind == TK_STAREQ || kind == TK_SLASHEQ
+}
+
+fn par_is_struct_lit(p: *ParCtx) -> bool {
+    if par_peek(p).kind != TK_LBRACE { return false }
+    let t1 = par_peek_at(p, 1)
+    if t1.kind == TK_RBRACE { return true }
+    let t2 = par_peek_at(p, 2)
+    return t1.kind == TK_IDENT && t2.kind == TK_COLON
+}
+
+fn par_postfix(p: *ParCtx, base_idx: i32) -> i32 {
+    var lhs = base_idx
+    while !p.failed {
+        let nxt = par_peek(p)
+        if nxt.kind == TK_DOT {
+            p.pos += 1
+            let fld = par_expect(p, TK_IDENT)
+            if p.failed { return -1 }
+            let nd = ast_new(p.pool, ND_FIELD, nxt.line, nxt.col)
+            if nd < 0 { return par_fail(p, nxt.line) }
+            let nf = ast_at(p.pool, nd)
+            nf.first = lhs; nf.str_start = fld.start; nf.str_len = fld.len
+            lhs = nd
+        } else { break }
+    }
+    return lhs
+}
+
+fn par_primary(p: *ParCtx) -> i32 {
+    let t = par_peek(p)
+    if t.kind == TK_INT {
+        p.pos += 1
+        let n = ast_new(p.pool, ND_INT, t.line, t.col)
+        if n < 0 { return par_fail(p, t.line) }
+        ast_at(p.pool, n).int_val = t.int_val
+        return n
+    }
+    if t.kind == TK_STR {
+        p.pos += 1
+        let n = ast_new(p.pool, ND_STR, t.line, t.col)
+        if n < 0 { return par_fail(p, t.line) }
+        let ns = ast_at(p.pool, n)
+        ns.str_start = t.start; ns.str_len = t.len
+        return par_postfix(p, n)
+    }
+    if t.kind == TK_KW_TRUE || t.kind == TK_KW_FALSE {
+        p.pos += 1
+        let n = ast_new(p.pool, ND_BOOL, t.line, t.col)
+        if n < 0 { return par_fail(p, t.line) }
+        if t.kind == TK_KW_TRUE { ast_at(p.pool, n).int_val = 1 }
+        return n
+    }
+    if t.kind == TK_KW_NULL {
+        p.pos += 1
+        return ast_new(p.pool, ND_NULL, t.line, t.col)
+    }
+    if t.kind == TK_KW_SIZEOF {
+        p.pos += 1
+        par_expect(p, TK_LPAREN)
+        var tr = TypeRef{ start: 0, len: 0, ptr_depth: 0 }
+        par_parse_type(p, &tr)
+        par_expect(p, TK_RPAREN)
+        if p.failed { return -1 }
+        let n = ast_new(p.pool, ND_SIZEOF, t.line, t.col)
+        if n < 0 { return par_fail(p, t.line) }
+        par_set_type(p.pool, n, &tr)
+        return n
+    }
+    if t.kind == TK_LPAREN {
+        p.pos += 1
+        let inner = par_expr(p, 1)
+        par_expect(p, TK_RPAREN)
+        return par_postfix(p, inner)
+    }
+    if t.kind == TK_MINUS || t.kind == TK_BANG || t.kind == TK_AMP || t.kind == TK_STAR {
+        p.pos += 1
+        let rhs = par_primary(p)
+        if rhs < 0 { return -1 }
+        let n = ast_new(p.pool, ND_UNOP, t.line, t.col)
+        if n < 0 { return par_fail(p, t.line) }
+        let nu = ast_at(p.pool, n)
+        nu.op = t.kind; nu.first = rhs
+        return n
+    }
+    if t.kind == TK_IDENT {
+        p.pos += 1
+        if par_peek(p).kind == TK_LPAREN {
+            p.pos += 1
+            var head: i32 = -1
+            while par_peek(p).kind != TK_RPAREN && par_peek(p).kind != TK_EOF && !p.failed {
+                let arg = par_expr(p, 1)
+                if arg < 0 { return -1 }
+                head = ast_append(p.pool, head, arg)
+                if par_peek(p).kind == TK_COMMA { p.pos += 1 }
+                else if par_peek(p).kind != TK_RPAREN { return par_fail(p, par_peek(p).line) }
+            }
+            par_expect(p, TK_RPAREN)
+            let c = ast_new(p.pool, ND_CALL, t.line, t.col)
+            if c < 0 { return par_fail(p, t.line) }
+            let nc = ast_at(p.pool, c)
+            nc.str_start = t.start; nc.str_len = t.len; nc.first = head
+            return par_postfix(p, c)
+        }
+        if par_is_struct_lit(p) {
+            p.pos += 1
+            var head: i32 = -1
+            while par_peek(p).kind != TK_RBRACE && par_peek(p).kind != TK_EOF && !p.failed {
+                let fnm = par_expect(p, TK_IDENT)
+                par_expect(p, TK_COLON)
+                let fv = par_expr(p, 1)
+                if fv < 0 { return -1 }
+                let fi = ast_new(p.pool, ND_FIELD_INIT, fnm.line, fnm.col)
+                if fi < 0 { return par_fail(p, fnm.line) }
+                let nfi = ast_at(p.pool, fi)
+                nfi.str_start = fnm.start; nfi.str_len = fnm.len; nfi.first = fv
+                head = ast_append(p.pool, head, fi)
+                if par_peek(p).kind == TK_COMMA { p.pos += 1 }
+            }
+            par_expect(p, TK_RBRACE)
+            let sl = ast_new(p.pool, ND_STRUCT_LIT, t.line, t.col)
+            if sl < 0 { return par_fail(p, t.line) }
+            let nsl = ast_at(p.pool, sl)
+            nsl.str_start = t.start; nsl.str_len = t.len; nsl.first = head
+            return sl
+        }
+        let n = ast_new(p.pool, ND_IDENT, t.line, t.col)
+        if n < 0 { return par_fail(p, t.line) }
+        let ni = ast_at(p.pool, n)
+        ni.str_start = t.start; ni.str_len = t.len
+        return par_postfix(p, n)
+    }
+    return par_fail(p, t.line)
+}
+
+fn par_expr(p: *ParCtx, min_prec: i32) -> i32 {
+    var lhs = par_primary(p)
+    if lhs < 0 { return -1 }
+    while !p.failed {
+        let ot = par_peek(p)
+        if p.pos > 0 {
+            let prev_t = tk_at(p.tokens, p.pos - 1)
+            if ot.line != prev_t.line &&
+               (ot.kind == TK_STAR || ot.kind == TK_MINUS || ot.kind == TK_PLUS || ot.kind == TK_AMP) {
+                break
+            }
+        }
+        if ot.kind == TK_KW_AS {
+            p.pos += 1
+            var tr = TypeRef{ start: 0, len: 0, ptr_depth: 0 }
+            par_parse_type(p, &tr)
+            let cn = ast_new(p.pool, ND_CAST, ot.line, ot.col)
+            if cn < 0 { return par_fail(p, ot.line) }
+            ast_at(p.pool, cn).first = lhs
+            par_set_type(p.pool, cn, &tr)
+            lhs = cn
+            continue
+        }
+        let prec = par_prec(ot.kind)
+        if prec < min_prec { break }
+        p.pos += 1
+        let rhs = par_expr(p, prec + 1)
+        if rhs < 0 { return -1 }
+        let bin = ast_new(p.pool, ND_BINOP, ot.line, ot.col)
+        if bin < 0 { return par_fail(p, ot.line) }
+        let nb = ast_at(p.pool, bin)
+        nb.op = ot.kind; nb.first = lhs; nb.second = rhs
+        lhs = bin
+    }
+    return lhs
+}
+
+fn par_block(p: *ParCtx) -> i32 {
+    let lb = par_expect(p, TK_LBRACE)
+    if p.failed { return -1 }
+    var head: i32 = -1
+    while par_peek(p).kind != TK_RBRACE && par_peek(p).kind != TK_EOF && !p.failed {
+        let st = par_stmt(p)
+        if st < 0 { return -1 }
+        head = ast_append(p.pool, head, st)
+        if par_peek(p).kind == TK_SEMI { p.pos += 1 }
+    }
+    par_expect(p, TK_RBRACE)
+    let blk = ast_new(p.pool, ND_BLOCK, lb.line, lb.col)
+    if blk < 0 { return par_fail(p, lb.line) }
+    ast_at(p.pool, blk).first = head
+    return blk
+}
+
+fn par_stmt(p: *ParCtx) -> i32 {
+    let t = par_peek(p)
+    if t.kind == TK_KW_LET || t.kind == TK_KW_VAR {
+        p.pos += 1
+        let nm = par_expect(p, TK_IDENT)
+        if p.failed { return -1 }
+        var tr = TypeRef{ start: 0, len: 0, ptr_depth: 0 }
+        var has_ty = false
+        if par_peek(p).kind == TK_COLON {
+            p.pos += 1
+            par_parse_type(p, &tr)
+            has_ty = true
+        }
+        par_expect(p, TK_EQ)
+        let init = par_expr(p, 1)
+        if init < 0 { return -1 }
+        var k = ND_LET
+        if t.kind == TK_KW_VAR { k = ND_VAR }
+        let n = ast_new(p.pool, k, t.line, t.col)
+        if n < 0 { return par_fail(p, t.line) }
+        let nl = ast_at(p.pool, n)
+        nl.str_start = nm.start; nl.str_len = nm.len; nl.first = init
+        if has_ty { par_set_type(p.pool, n, &tr) }
+        return n
+    }
+    if t.kind == TK_KW_RETURN {
+        p.pos += 1
+        let n = ast_new(p.pool, ND_RETURN, t.line, t.col)
+        if n < 0 { return par_fail(p, t.line) }
+        let pk = par_peek(p)
+        if pk.kind != TK_RBRACE && pk.kind != TK_SEMI && pk.kind != TK_EOF && pk.line == t.line {
+            let rv = par_expr(p, 1)
+            if rv < 0 { return -1 }
+            ast_at(p.pool, n).first = rv
+        }
+        return n
+    }
+    if t.kind == TK_KW_IF {
+        p.pos += 1
+        let cond = par_expr(p, 1)
+        if cond < 0 { return -1 }
+        let tb = par_block(p)
+        if tb < 0 { return -1 }
+        var eb: i32 = -1
+        if par_peek(p).kind == TK_KW_ELSE {
+            p.pos += 1
+            if par_peek(p).kind == TK_KW_IF { eb = par_stmt(p) } else { eb = par_block(p) }
+            if eb < 0 { return -1 }
+        }
+        let n = ast_new(p.pool, ND_IF, t.line, t.col)
+        if n < 0 { return par_fail(p, t.line) }
+        let ni = ast_at(p.pool, n)
+        ni.first = cond; ni.second = tb; ni.third = eb
+        return n
+    }
+    if t.kind == TK_KW_WHILE {
+        p.pos += 1
+        let cond = par_expr(p, 1)
+        if cond < 0 { return -1 }
+        let bd = par_block(p)
+        if bd < 0 { return -1 }
+        let n = ast_new(p.pool, ND_WHILE, t.line, t.col)
+        if n < 0 { return par_fail(p, t.line) }
+        let nw = ast_at(p.pool, n)
+        nw.first = cond; nw.second = bd
+        return n
+    }
+    if t.kind == TK_KW_BREAK { p.pos += 1; return ast_new(p.pool, ND_BREAK, t.line, t.col) }
+    if t.kind == TK_KW_CONTINUE { p.pos += 1; return ast_new(p.pool, ND_CONTINUE, t.line, t.col) }
+    let lhs = par_expr(p, 1)
+    if lhs < 0 { return -1 }
+    if par_is_assign(par_peek(p).kind) {
+        let op = par_peek(p).kind
+        p.pos += 1
+        let rhs = par_expr(p, 1)
+        if rhs < 0 { return -1 }
+        let n = ast_new(p.pool, ND_ASSIGN, t.line, t.col)
+        if n < 0 { return par_fail(p, t.line) }
+        let na = ast_at(p.pool, n)
+        na.op = op; na.first = lhs; na.second = rhs
+        return n
+    }
+    let es = ast_new(p.pool, ND_EXPR_STMT, t.line, t.col)
+    if es < 0 { return par_fail(p, t.line) }
+    ast_at(p.pool, es).first = lhs
+    return es
+}
+
+fn par_params(p: *ParCtx) -> i32 {
+    par_expect(p, TK_LPAREN)
+    if p.failed { return -1 }
+    var head: i32 = -1
+    while par_peek(p).kind != TK_RPAREN && par_peek(p).kind != TK_EOF && !p.failed {
+        let pn = par_expect(p, TK_IDENT)
+        par_expect(p, TK_COLON)
+        var tr = TypeRef{ start: 0, len: 0, ptr_depth: 0 }
+        par_parse_type(p, &tr)
+        let pr = ast_new(p.pool, ND_PARAM, pn.line, pn.col)
+        if pr < 0 { return par_fail(p, pn.line) }
+        let npr = ast_at(p.pool, pr)
+        npr.str_start = pn.start; npr.str_len = pn.len
+        par_set_type(p.pool, pr, &tr)
+        head = ast_append(p.pool, head, pr)
+        if par_peek(p).kind == TK_COMMA { p.pos += 1 }
+    }
+    par_expect(p, TK_RPAREN)
+    return head
+}
+
+fn par_program(tokens: *TokList, pool: *AstPool, out_err_line: *i32) -> i32 {
+    var ctx = ParCtx{ tokens: tokens, pool: pool, pos: 0, failed: false, err_line: 0 }
+    var head: i32 = -1
+    while par_peek(&ctx).kind != TK_EOF && !ctx.failed {
+        let pk = par_peek(&ctx)
+        var decl: i32 = -1
+        if pk.kind == TK_KW_CONST {
+            ctx.pos += 1
+            let nm = par_expect(&ctx, TK_IDENT)
+            var tr = TypeRef{ start: 0, len: 0, ptr_depth: 0 }
+            var has_ty = false
+            if par_peek(&ctx).kind == TK_COLON { ctx.pos += 1; par_parse_type(&ctx, &tr); has_ty = true }
+            par_expect(&ctx, TK_EQ)
+            let init = par_expr(&ctx, 1)
+            decl = ast_new(pool, ND_CONST, pk.line, pk.col)
+            if decl >= 0 {
+                let nc = ast_at(pool, decl)
+                nc.str_start = nm.start; nc.str_len = nm.len; nc.first = init
+                if has_ty { par_set_type(pool, decl, &tr) }
+            }
+        } else if pk.kind == TK_KW_STRUCT {
+            ctx.pos += 1
+            let nm = par_expect(&ctx, TK_IDENT)
+            par_expect(&ctx, TK_LBRACE)
+            var fh: i32 = -1
+            while par_peek(&ctx).kind != TK_RBRACE && par_peek(&ctx).kind != TK_EOF && !ctx.failed {
+                let fnm = par_expect(&ctx, TK_IDENT)
+                par_expect(&ctx, TK_COLON)
+                var tr = TypeRef{ start: 0, len: 0, ptr_depth: 0 }
+                par_parse_type(&ctx, &tr)
+                let fd = ast_new(pool, ND_FIELD_DEF, fnm.line, fnm.col)
+                if fd >= 0 {
+                    let nfd = ast_at(pool, fd)
+                    nfd.str_start = fnm.start; nfd.str_len = fnm.len
+                    par_set_type(pool, fd, &tr)
+                }
+                fh = ast_append(pool, fh, fd)
+                if par_peek(&ctx).kind == TK_COMMA { ctx.pos += 1 }
+            }
+            par_expect(&ctx, TK_RBRACE)
+            decl = ast_new(pool, ND_STRUCT, pk.line, pk.col)
+            if decl >= 0 {
+                let ns = ast_at(pool, decl)
+                ns.str_start = nm.start; ns.str_len = nm.len; ns.first = fh
+            }
+        } else if pk.kind == TK_KW_EXTERN {
+            ctx.pos += 1
+            par_expect(&ctx, TK_STR)
+            par_expect(&ctx, TK_KW_FN)
+            let nm = par_expect(&ctx, TK_IDENT)
+            let ps = par_params(&ctx)
+            var ret = TypeRef{ start: 0, len: 0, ptr_depth: 0 }
+            if par_peek(&ctx).kind == TK_ARROW { ctx.pos += 1; par_parse_type(&ctx, &ret) }
+            decl = ast_new(pool, ND_EXTERN_FN, pk.line, pk.col)
+            if decl >= 0 {
+                let ne = ast_at(pool, decl)
+                ne.str_start = nm.start; ne.str_len = nm.len; ne.first = ps
+                par_set_type(pool, decl, &ret)
+            }
+        } else if pk.kind == TK_KW_FN {
+            ctx.pos += 1
+            let nm = par_expect(&ctx, TK_IDENT)
+            let ps = par_params(&ctx)
+            var ret = TypeRef{ start: 0, len: 0, ptr_depth: 0 }
+            if par_peek(&ctx).kind == TK_ARROW { ctx.pos += 1; par_parse_type(&ctx, &ret) }
+            let bd = par_block(&ctx)
+            if bd < 0 { *out_err_line = ctx.err_line; return -1 }
+            decl = ast_new(pool, ND_FN, pk.line, pk.col)
+            if decl >= 0 {
+                let nf = ast_at(pool, decl)
+                nf.str_start = nm.start; nf.str_len = nm.len; nf.first = ps; nf.second = bd
+                par_set_type(pool, decl, &ret)
+            }
+        } else {
+            par_fail(&ctx, pk.line)
+        }
+        if decl < 0 || ctx.failed { *out_err_line = ctx.err_line; return -1 }
+        head = ast_append(pool, head, decl)
+    }
+    if ctx.failed { *out_err_line = ctx.err_line; return -1 }
+    let prog = ast_new(pool, ND_PROGRAM, 1, 1)
+    if prog < 0 { return -1 }
+    ast_at(pool, prog).first = head
+    return prog
+}
+
+// ============================= 4. SEMA =============================
+
+const TY_ERROR: i32 = 0
+const TY_VOID: i32 = 1
+const TY_BOOL: i32 = 2
+const TY_I8: i32 = 3
+const TY_U8: i32 = 4
+const TY_I16: i32 = 5
+const TY_U16: i32 = 6
+const TY_I32: i32 = 7
+const TY_U32: i32 = 8
+const TY_I64: i32 = 9
+const TY_U64: i32 = 10
+const TY_ISIZE: i32 = 11
+const TY_USIZE: i32 = 12
+const TY_PTR: i32 = 13
+const TY_STR: i32 = 14
+
+const TYK_PRIM: i32 = 0
+const TYK_PTR: i32 = 1
+const TYK_STRUCT: i32 = 2
+
+const SYM_VAR: i32 = 1
+const SYM_CONST: i32 = 2
+
+struct SemaType {
+    kind: i32,
+    size: i32,
+    align: i32,
+    elem_ty: i32,
+    name_start: usize,
+    name_len: usize,
+    field_start: i32,
+    field_count: i32
+}
+
+struct SemaField {
+    name_start: usize,
+    name_len: usize,
+    ty_id: i32,
+    offset: i32
+}
+
+struct SemaFn {
+    name_start: usize,
+    name_len: usize,
+    param_count: i32,
+    ret_ty: i32,
+    is_extern: i32
+}
+
+struct SemaSym {
+    kind: i32,
+    ty_id: i32,
+    is_mut: i32,
+    scope_depth: i32,
+    name_start: usize,
+    name_len: usize,
+    const_val: i64
+}
+
+struct NodeAnn {
+    ty_id: i32,
+    sym_id: i32,
+    fn_id: i32,
+    field_offset: i32,
+    is_auto_deref: i32,
+    is_const_ref: i32,
+    const_val: i64
+}
+
+struct SemaState {
+    src: *u8,
+    pool: *AstPool,
+    types: ptr,
+    type_count: usize,
+    type_cap: usize,
+    fields: ptr,
+    field_count: usize,
+    field_cap: usize,
+    fns: ptr,
+    fn_count: usize,
+    fn_cap: usize,
+    syms: ptr,
+    sym_count: usize,
+    sym_cap: usize,
+    anns: ptr,
+    scope_depth: i32,
+    loop_depth: i32,
+    err_code: i32,
+    err_line: i32
+}
+
+fn sm_ty_at(s: *SemaState, id: i32) -> *SemaType {
+    return ((s.types as usize) + ((id as usize) * sizeof(SemaType))) as *SemaType
+}
+fn sm_fld_at(s: *SemaState, id: i32) -> *SemaField {
+    return ((s.fields as usize) + ((id as usize) * sizeof(SemaField))) as *SemaField
+}
+fn sm_fn_at(s: *SemaState, id: i32) -> *SemaFn {
+    return ((s.fns as usize) + ((id as usize) * sizeof(SemaFn))) as *SemaFn
+}
+fn sm_sym_at(s: *SemaState, id: i32) -> *SemaSym {
+    return ((s.syms as usize) + ((id as usize) * sizeof(SemaSym))) as *SemaSym
+}
+fn sm_ann_at(s: *SemaState, idx: i32) -> *NodeAnn {
+    return ((s.anns as usize) + ((idx as usize) * sizeof(NodeAnn))) as *NodeAnn
+}
+
+fn sm_err(s: *SemaState, code: i32, line: i32) -> i32 {
+    if s.err_code == 0 { s.err_code = code; s.err_line = line }
+    return TY_ERROR
+}
+
+fn sm_align_up(val: i32, align: i32) -> i32 {
+    if align <= 1 { return val }
+    let r = val % align
+    if r == 0 { return val }
+    return val + (align - r)
+}
+
+fn sm_is_unsigned_ty(ty_id: i32) -> bool {
+    return ty_id == TY_U8 || ty_id == TY_U16 || ty_id == TY_U32 ||
+           ty_id == TY_U64 || ty_id == TY_USIZE || ty_id == TY_PTR || ty_id == TY_BOOL
+}
+
+fn sm_add_prim(s: *SemaState, sz: i32, al: i32) -> void {
+    let t = sm_ty_at(s, s.type_count as i32)
+    t.kind = TYK_PRIM; t.size = sz; t.align = al; t.elem_ty = -1
+    t.name_start = 0; t.name_len = 0; t.field_start = 0; t.field_count = 0
+    s.type_count += 1
+}
+
+fn sm_make_ptr(s: *SemaState, elem_ty: i32) -> i32 {
+    var i: usize = 15
+    while i < s.type_count {
+        let t = sm_ty_at(s, i as i32)
+        if t.kind == TYK_PTR && t.elem_ty == elem_ty { return i as i32 }
+        i += 1
+    }
+    if s.type_count >= s.type_cap { return TY_ERROR }
+    let id = s.type_count as i32
+    let t = sm_ty_at(s, id)
+    t.kind = TYK_PTR; t.size = 8; t.align = 8; t.elem_ty = elem_ty
+    t.name_start = 0; t.name_len = 0; t.field_start = 0; t.field_count = 0
+    s.type_count += 1
+    return id
+}
+
+fn sm_find_type(s: *SemaState, start: usize, len: usize) -> i32 {
+    if len == 0 { return TY_VOID }
+    if bt_span_eq(s.src, start, len, "void") { return TY_VOID }
+    if bt_span_eq(s.src, start, len, "bool") { return TY_BOOL }
+    if bt_span_eq(s.src, start, len, "i8") { return TY_I8 }
+    if bt_span_eq(s.src, start, len, "u8") { return TY_U8 }
+    if bt_span_eq(s.src, start, len, "i16") { return TY_I16 }
+    if bt_span_eq(s.src, start, len, "u16") { return TY_U16 }
+    if bt_span_eq(s.src, start, len, "i32") { return TY_I32 }
+    if bt_span_eq(s.src, start, len, "u32") { return TY_U32 }
+    if bt_span_eq(s.src, start, len, "i64") { return TY_I64 }
+    if bt_span_eq(s.src, start, len, "u64") { return TY_U64 }
+    if bt_span_eq(s.src, start, len, "isize") { return TY_ISIZE }
+    if bt_span_eq(s.src, start, len, "usize") { return TY_USIZE }
+    if bt_span_eq(s.src, start, len, "ptr") { return TY_PTR }
+    if bt_span_eq(s.src, start, len, "str") { return TY_STR }
+    var i: usize = 15
+    while i < s.type_count {
+        let t = sm_ty_at(s, i as i32)
+        if t.kind == TYK_STRUCT && bt_span_eq2(s.src, t.name_start, t.name_len, start, len) { return i as i32 }
+        i += 1
+    }
+    return -1
+}
+
+fn sm_res_ty(s: *SemaState, start: usize, len: usize, pdepth: i32, line: i32) -> i32 {
+    if len == 0 && pdepth == 0 { return TY_VOID }
+    var ty = sm_find_type(s, start, len)
+    if ty < 0 { return sm_err(s, 20, line) }
+    var d: i32 = 0
+    while d < pdepth { ty = sm_make_ptr(s, ty); d += 1 }
+    return ty
+}
+
+fn sm_find_fn(s: *SemaState, start: usize, len: usize) -> i32 {
+    var i: usize = 0
+    while i < s.fn_count {
+        let f = sm_fn_at(s, i as i32)
+        if bt_span_eq2(s.src, f.name_start, f.name_len, start, len) { return i as i32 }
+        i += 1
+    }
+    return -1
+}
+
+fn sm_find_sym(s: *SemaState, start: usize, len: usize) -> i32 {
+    var i = s.sym_count
+    while i > 0 {
+        i -= 1
+        let sym = sm_sym_at(s, i as i32)
+        if bt_span_eq2(s.src, sym.name_start, sym.name_len, start, len) { return i as i32 }
+    }
+    return -1
+}
+
+fn sm_add_sym(s: *SemaState, kind: i32, ty_id: i32, is_mut: i32, start: usize, len: usize, line: i32) -> i32 {
+    var i = s.sym_count
+    while i > 0 {
+        i -= 1
+        let ex = sm_sym_at(s, i as i32)
+        if ex.scope_depth < s.scope_depth { break }
+        if bt_span_eq2(s.src, ex.name_start, ex.name_len, start, len) { sm_err(s, 22, line); return -1 }
+    }
+    if s.sym_count >= s.sym_cap { sm_err(s, 52, line); return -1 }
+    let id = s.sym_count as i32
+    let sym = sm_sym_at(s, id)
+    sym.kind = kind; sym.ty_id = ty_id; sym.is_mut = is_mut; sym.scope_depth = s.scope_depth
+    sym.name_start = start; sym.name_len = len; sym.const_val = 0
+    s.sym_count += 1
+    return id
+}
+
+fn sm_eval_const(s: *SemaState, idx: i32) -> i64 {
+    let n = ast_at(s.pool, idx)
+    if n.kind == ND_INT || n.kind == ND_BOOL { return n.int_val }
+    if n.kind == ND_UNOP && n.op == TK_MINUS { return -sm_eval_const(s, n.first) }
+    if n.kind == ND_BINOP {
+        let a = sm_eval_const(s, n.first)
+        let b = sm_eval_const(s, n.second)
+        if n.op == TK_PLUS { return a + b }
+        if n.op == TK_MINUS { return a - b }
+        if n.op == TK_STAR { return a * b }
+        if n.op == TK_SLASH && b != 0 { return a / b }
+    }
+    if n.kind == ND_IDENT {
+        let sid = sm_find_sym(s, n.str_start, n.str_len)
+        if sid >= 0 && sm_sym_at(s, sid).kind == SYM_CONST { return sm_sym_at(s, sid).const_val }
+    }
+    sm_err(s, 21, n.line)
+    return 0
+}
+
+fn sm_is_lval(s: *SemaState, idx: i32) -> i32 {
+    let n = ast_at(s.pool, idx)
+    if n.kind == ND_IDENT {
+        let sid = sm_ann_at(s, idx).sym_id
+        if sid < 0 { return 0 }
+        let sym = sm_sym_at(s, sid)
+        if sym.kind != SYM_VAR { return 1 }
+        if sym.is_mut != 0 { return 2 }
+        return 1
+    }
+    if n.kind == ND_UNOP && n.op == TK_STAR { return 2 }
+    if n.kind == ND_FIELD {
+        if sm_ann_at(s, idx).is_auto_deref != 0 { return 2 }
+        return sm_is_lval(s, n.first)
+    }
+    return 0
+}
+
+fn sm_check_expr(s: *SemaState, idx: i32) -> i32 {
+    if idx < 0 { return TY_VOID }
+    let n = ast_at(s.pool, idx)
+    let ann = sm_ann_at(s, idx)
+    var ty = TY_ERROR
+    if n.kind == ND_INT { ty = TY_I64 }
+    else if n.kind == ND_BOOL { ty = TY_BOOL }
+    else if n.kind == ND_STR { ty = TY_STR }
+    else if n.kind == ND_NULL { ty = TY_PTR }
+    else if n.kind == ND_SIZEOF {
+        let tt = sm_res_ty(s, n.type_start, n.type_len, n.type_ptr_depth, n.line)
+        ann.const_val = sm_ty_at(s, tt).size as i64
+        ann.is_const_ref = 1
+        ty = TY_USIZE
+    } else if n.kind == ND_IDENT {
+        let sid = sm_find_sym(s, n.str_start, n.str_len)
+        if sid < 0 { ty = sm_err(s, 20, n.line) }
+        else {
+            let sym = sm_sym_at(s, sid)
+            ann.sym_id = sid; ty = sym.ty_id
+            if sym.kind == SYM_CONST { ann.is_const_ref = 1; ann.const_val = sym.const_val }
+        }
+    } else if n.kind == ND_UNOP {
+        let ot = sm_check_expr(s, n.first)
+        if n.op == TK_MINUS { ty = ot }
+        else if n.op == TK_BANG { ty = TY_BOOL }
+        else if n.op == TK_AMP {
+            if sm_is_lval(s, n.first) == 0 { ty = sm_err(s, 31, n.line) }
+            else { ty = sm_make_ptr(s, ot) }
+        } else if n.op == TK_STAR {
+            let ti = sm_ty_at(s, ot)
+            if ti.kind == TYK_PTR { ty = ti.elem_ty } else { ty = sm_err(s, 29, n.line) }
+        }
+    } else if n.kind == ND_CAST {
+        sm_check_expr(s, n.first)
+        ty = sm_res_ty(s, n.type_start, n.type_len, n.type_ptr_depth, n.line)
+    } else if n.kind == ND_BINOP {
+        let lt = sm_check_expr(s, n.first)
+        sm_check_expr(s, n.second)
+        if n.op == TK_EQEQ || n.op == TK_NE || n.op == TK_LT || n.op == TK_LE ||
+           n.op == TK_GT || n.op == TK_GE || n.op == TK_AND || n.op == TK_OR {
+            ty = TY_BOOL
+        } else { ty = lt }
+    } else if n.kind == ND_CALL {
+        let fid = sm_find_fn(s, n.str_start, n.str_len)
+        if fid < 0 { ty = sm_err(s, 20, n.line) }
+        else {
+            let fi = sm_fn_at(s, fid)
+            ann.fn_id = fid
+            var ac: i32 = 0
+            var cur = n.first
+            while cur >= 0 { sm_check_expr(s, cur); ac += 1; cur = ast_at(s.pool, cur).next }
+            if ac != fi.param_count { sm_err(s, 24, n.line) }
+            ty = fi.ret_ty
+        }
+    } else if n.kind == ND_FIELD {
+        let ot = sm_check_expr(s, n.first)
+        if ot == TY_STR {
+            if bt_span_eq(s.src, n.str_start, n.str_len, "ptr") { ann.field_offset = 0; ty = sm_make_ptr(s, TY_U8) }
+            else if bt_span_eq(s.src, n.str_start, n.str_len, "len") { ann.field_offset = 8; ty = TY_USIZE }
+            else { ty = sm_err(s, 32, n.line) }
+        } else {
+            var st_ty = ot
+            let oi = sm_ty_at(s, ot)
+            if oi.kind == TYK_PTR && oi.elem_ty >= 0 && sm_ty_at(s, oi.elem_ty).kind == TYK_STRUCT {
+                st_ty = oi.elem_ty; ann.is_auto_deref = 1
+            }
+            let st = sm_ty_at(s, st_ty)
+            if st.kind != TYK_STRUCT { ty = sm_err(s, 32, n.line) }
+            else {
+                var found: i32 = -1
+                var fi: i32 = 0
+                while fi < st.field_count {
+                    let fld = sm_fld_at(s, st.field_start + fi)
+                    if bt_span_eq2(s.src, fld.name_start, fld.name_len, n.str_start, n.str_len) {
+                        found = st.field_start + fi; break
+                    }
+                    fi += 1
+                }
+                if found < 0 { ty = sm_err(s, 32, n.line) }
+                else { let ff = sm_fld_at(s, found); ann.field_offset = ff.offset; ty = ff.ty_id }
+            }
+        }
+    } else if n.kind == ND_STRUCT_LIT {
+        let st_ty = sm_find_type(s, n.str_start, n.str_len)
+        if st_ty < 0 || sm_ty_at(s, st_ty).kind != TYK_STRUCT { ty = sm_err(s, 20, n.line) }
+        else {
+            let st = sm_ty_at(s, st_ty)
+            var ic = n.first
+            while ic >= 0 {
+                let fin = ast_at(s.pool, ic)
+                sm_check_expr(s, fin.first)
+                var fidx: i32 = -1
+                var fi: i32 = 0
+                while fi < st.field_count {
+                    let fld = sm_fld_at(s, st.field_start + fi)
+                    if bt_span_eq2(s.src, fld.name_start, fld.name_len, fin.str_start, fin.str_len) {
+                        fidx = st.field_start + fi; break
+                    }
+                    fi += 1
+                }
+                if fidx < 0 { sm_err(s, 32, fin.line) }
+                else {
+                    let fann = sm_ann_at(s, ic)
+                    fann.field_offset = sm_fld_at(s, fidx).offset
+                    fann.ty_id = sm_fld_at(s, fidx).ty_id
+                }
+                ic = fin.next
+            }
+            ty = st_ty
+        }
+    }
+    ann.ty_id = ty
+    return ty
+}
+
+fn sm_check_stmt(s: *SemaState, idx: i32) -> void {
+    if idx < 0 { return }
+    let n = ast_at(s.pool, idx)
+    if n.kind == ND_BLOCK {
+        let saved = s.sym_count
+        s.scope_depth += 1
+        var cur = n.first
+        while cur >= 0 { sm_check_stmt(s, cur); cur = ast_at(s.pool, cur).next }
+        s.sym_count = saved
+        s.scope_depth -= 1
+        return
+    }
+    if n.kind == ND_LET || n.kind == ND_VAR {
+        var vty = sm_check_expr(s, n.first)
+        if n.type_len > 0 || n.type_ptr_depth > 0 {
+            vty = sm_res_ty(s, n.type_start, n.type_len, n.type_ptr_depth, n.line)
+        }
+        var im: i32 = 0
+        if n.kind == ND_VAR { im = 1 }
+        let sid = sm_add_sym(s, SYM_VAR, vty, im, n.str_start, n.str_len, n.line)
+        let ann = sm_ann_at(s, idx)
+        ann.sym_id = sid; ann.ty_id = vty
+        return
+    }
+    if n.kind == ND_ASSIGN {
+        sm_check_expr(s, n.first)
+        let lv = sm_is_lval(s, n.first)
+        if lv == 0 { sm_err(s, 31, n.line) } else if lv == 1 { sm_err(s, 23, n.line) }
+        sm_check_expr(s, n.second)
+        return
+    }
+    if n.kind == ND_RETURN { if n.first >= 0 { sm_check_expr(s, n.first) }; return }
+    if n.kind == ND_IF {
+        sm_check_expr(s, n.first)
+        sm_check_stmt(s, n.second)
+        if n.third >= 0 { sm_check_stmt(s, n.third) }
+        return
+    }
+    if n.kind == ND_WHILE {
+        sm_check_expr(s, n.first)
+        s.loop_depth += 1
+        sm_check_stmt(s, n.second)
+        s.loop_depth -= 1
+        return
+    }
+    if n.kind == ND_BREAK || n.kind == ND_CONTINUE {
+        if s.loop_depth <= 0 { sm_err(s, 34, n.line) }
+        return
+    }
+    if n.kind == ND_EXPR_STMT { sm_check_expr(s, n.first); return }
+}
+
+fn sm_analyze(s: *SemaState, prog_idx: i32) -> bool {
+    sm_add_prim(s, 8, 8); sm_add_prim(s, 0, 1); sm_add_prim(s, 1, 1); sm_add_prim(s, 1, 1)
+    sm_add_prim(s, 1, 1); sm_add_prim(s, 2, 2); sm_add_prim(s, 2, 2); sm_add_prim(s, 4, 4)
+    sm_add_prim(s, 4, 4); sm_add_prim(s, 8, 8); sm_add_prim(s, 8, 8); sm_add_prim(s, 8, 8)
+    sm_add_prim(s, 8, 8); sm_add_prim(s, 8, 8); sm_add_prim(s, 16, 8)
+    var ai: usize = 0
+    while ai < s.pool.count {
+        let a = sm_ann_at(s, ai as i32)
+        a.ty_id = TY_VOID; a.sym_id = -1; a.fn_id = -1
+        a.field_offset = 0; a.is_auto_deref = 0; a.is_const_ref = 0; a.const_val = 0
+        ai += 1
+    }
+    let head = ast_at(s.pool, prog_idx).first
+    var cur = head
+    while cur >= 0 {
+        let d = ast_at(s.pool, cur)
+        if d.kind == ND_STRUCT {
+            if sm_find_type(s, d.str_start, d.str_len) >= 0 { sm_err(s, 22, d.line) }
+            else {
+                let tid = s.type_count as i32
+                let st = sm_ty_at(s, tid)
+                st.kind = TYK_STRUCT; st.size = 0; st.align = 1; st.elem_ty = -1
+                st.name_start = d.str_start; st.name_len = d.str_len
+                st.field_start = 0; st.field_count = 0
+                s.type_count += 1
+                sm_ann_at(s, cur).ty_id = tid
+            }
+        }
+        cur = d.next
+    }
+    cur = head
+    while cur >= 0 {
+        let d = ast_at(s.pool, cur)
+        if d.kind == ND_STRUCT {
+            let tid = sm_ann_at(s, cur).ty_id
+            let st = sm_ty_at(s, tid)
+            st.field_start = s.field_count as i32
+            var off: i32 = 0
+            var ma: i32 = 1
+            var fc: i32 = 0
+            var fcur = d.first
+            while fcur >= 0 {
+                let fd = ast_at(s.pool, fcur)
+                let fty = sm_res_ty(s, fd.type_start, fd.type_len, fd.type_ptr_depth, fd.line)
+                let fal = sm_ty_at(s, fty).align
+                let fsz = sm_ty_at(s, fty).size
+                off = sm_align_up(off, fal)
+                let fld = sm_fld_at(s, s.field_count as i32)
+                fld.name_start = fd.str_start; fld.name_len = fd.str_len; fld.ty_id = fty; fld.offset = off
+                s.field_count += 1
+                off += fsz
+                if fal > ma { ma = fal }
+                fc += 1
+                fcur = fd.next
+            }
+            st.field_count = fc; st.align = ma; st.size = sm_align_up(off, ma)
+        }
+        cur = d.next
+    }
+    cur = head
+    while cur >= 0 {
+        let d = ast_at(s.pool, cur)
+        if d.kind == ND_CONST {
+            let cv = sm_eval_const(s, d.first)
+            var cty = TY_I64
+            if d.type_len > 0 || d.type_ptr_depth > 0 {
+                cty = sm_res_ty(s, d.type_start, d.type_len, d.type_ptr_depth, d.line)
+            }
+            let cid = sm_add_sym(s, SYM_CONST, cty, 0, d.str_start, d.str_len, d.line)
+            if cid >= 0 { sm_sym_at(s, cid).const_val = cv }
+        } else if d.kind == ND_FN || d.kind == ND_EXTERN_FN {
+            if sm_find_fn(s, d.str_start, d.str_len) >= 0 { sm_err(s, 22, d.line) }
+            else {
+                let fid = s.fn_count as i32
+                let fr = sm_fn_at(s, fid)
+                fr.name_start = d.str_start; fr.name_len = d.str_len
+                fr.ret_ty = sm_res_ty(s, d.type_start, d.type_len, d.type_ptr_depth, d.line)
+                fr.is_extern = 0
+                if d.kind == ND_EXTERN_FN { fr.is_extern = 1 }
+                var pc: i32 = 0
+                var pcur = d.first
+                while pcur >= 0 { pc += 1; pcur = ast_at(s.pool, pcur).next }
+                fr.param_count = pc
+                s.fn_count += 1
+                sm_ann_at(s, cur).fn_id = fid
+            }
+        }
+        cur = d.next
+    }
+    cur = head
+    while cur >= 0 {
+        let d = ast_at(s.pool, cur)
+        if d.kind == ND_FN {
+            let saved = s.sym_count
+            s.scope_depth = 1; s.loop_depth = 0
+            var pcur = d.first
+            while pcur >= 0 {
+                let pn = ast_at(s.pool, pcur)
+                let pty = sm_res_ty(s, pn.type_start, pn.type_len, pn.type_ptr_depth, pn.line)
+                let sid = sm_add_sym(s, SYM_VAR, pty, 0, pn.str_start, pn.str_len, pn.line)
+                let pann = sm_ann_at(s, pcur)
+                pann.sym_id = sid; pann.ty_id = pty
+                pcur = pn.next
+            }
+            sm_check_stmt(s, d.second)
+            s.sym_count = saved; s.scope_depth = 0
+        }
+        cur = d.next
+    }
+    return s.err_code == 0
+}
+
+// ============================= 5. TYPED TAC IR =============================
+
+const IR_CONST_INT: i32 = 1
+const IR_CONST_STR: i32 = 2
+const IR_COPY: i32 = 3
+const IR_ADD: i32 = 4
+const IR_SUB: i32 = 5
+const IR_MUL: i32 = 6
+const IR_DIV: i32 = 7
+const IR_MOD: i32 = 8
+const IR_NEG: i32 = 9
+const IR_NOT: i32 = 10
+const IR_EQ: i32 = 11
+const IR_NE: i32 = 12
+const IR_LT: i32 = 13
+const IR_LE: i32 = 14
+const IR_GT: i32 = 15
+const IR_GE: i32 = 16
+const IR_LABEL: i32 = 17
+const IR_JMP: i32 = 18
+const IR_JZ: i32 = 19
+const IR_JNZ: i32 = 20
+const IR_RET: i32 = 21
+const IR_CALL: i32 = 22
+const IR_EXTERN_CALL: i32 = 23
+const IR_ADDR_LOCAL: i32 = 24
+const IR_FIELD_ADDR: i32 = 25
+const IR_LOAD_PTR: i32 = 26
+const IR_STORE_PTR: i32 = 27
+const IR_ZERO_SLOT: i32 = 28
+const IR_CAST: i32 = 29
+
+struct IrInstr {
+    op: i32,
+    dst: i32,
+    a: i32,
+    b: i32,
+    ty_id: i32,
+    arg_start: i32,
+    arg_count: i32,
+    is_unsigned: i32,
+    imm_val: i64,
+    sym_start: usize,
+    sym_len: usize
+}
+
+struct IrSlot { ty_id: i32, size: i32 }
+
+struct IrFunc {
+    name_start: usize,
+    name_len: usize,
+    inst_start: i32,
+    inst_count: i32,
+    slot_start: i32,
+    slot_count: i32,
+    param_count: i32,
+    ret_ty: i32
+}
+
+struct IrExtern { name_start: usize, name_len: usize }
+struct IrStrLit { src_start: usize, src_len: usize }
+
+struct IrMod {
+    src: *u8,
+    pool: *AstPool,
+    sema: *SemaState,
+    insts: ptr,
+    inst_count: i32,
+    inst_cap: i32,
+    slots: ptr,
+    slot_count: i32,
+    slot_cap: i32,
+    args: ptr,
+    arg_count: i32,
+    arg_cap: i32,
+    funcs: ptr,
+    func_count: i32,
+    func_cap: i32,
+    externs: ptr,
+    extern_count: i32,
+    extern_cap: i32,
+    strs: ptr,
+    str_count: i32,
+    str_cap: i32,
+    sym_to_slot: ptr,
+    loop_starts: ptr,
+    loop_ends: ptr,
+    call_tmp: ptr,
+    call_depth: i32,
+    label_seq: i32,
+    cur_slot_base: i32,
+    cur_epilogue: i32,
+    loop_depth: i32,
+    fold_count: i32,
+    failed: bool
+}
+
+fn ir_inst_at(m: *IrMod, i: i32) -> *IrInstr { return ((m.insts as usize) + ((i as usize) * sizeof(IrInstr))) as *IrInstr }
+fn ir_slot_at(m: *IrMod, i: i32) -> *IrSlot { return ((m.slots as usize) + ((i as usize) * sizeof(IrSlot))) as *IrSlot }
+fn ir_arg_at(m: *IrMod, i: i32) -> *i32 { return ((m.args as usize) + ((i as usize) * sizeof(i32))) as *i32 }
+fn ir_fn_at(m: *IrMod, i: i32) -> *IrFunc { return ((m.funcs as usize) + ((i as usize) * sizeof(IrFunc))) as *IrFunc }
+fn ir_ext_at(m: *IrMod, i: i32) -> *IrExtern { return ((m.externs as usize) + ((i as usize) * sizeof(IrExtern))) as *IrExtern }
+fn ir_str_at(m: *IrMod, i: i32) -> *IrStrLit { return ((m.strs as usize) + ((i as usize) * sizeof(IrStrLit))) as *IrStrLit }
+fn ir_sym_slot(m: *IrMod, sid: i32) -> *i32 { return ((m.sym_to_slot as usize) + ((sid as usize) * sizeof(i32))) as *i32 }
+fn ir_i32_at(base: ptr, idx: i32) -> *i32 { return ((base as usize) + ((idx as usize) * sizeof(i32))) as *i32 }
+
+fn ir_new_label(m: *IrMod) -> i32 { m.label_seq += 1; return m.label_seq }
+
+fn ir_new_slot(m: *IrMod, ty_id: i32) -> i32 {
+    if m.slot_count >= m.slot_cap { m.failed = true; return 0 }
+    let abs = m.slot_count
+    var sz = sm_ty_at(m.sema, ty_id).size
+    if sz < 8 { sz = 8 }
+    let sl = ir_slot_at(m, abs)
+    sl.ty_id = ty_id; sl.size = sz
+    m.slot_count += 1
+    return abs - m.cur_slot_base
+}
+
+fn ir_emit(m: *IrMod, op: i32) -> *IrInstr {
+    if m.inst_count >= m.inst_cap { m.failed = true; return ir_inst_at(m, 0) }
+    let ins = ir_inst_at(m, m.inst_count)
+    ins.op = op; ins.dst = -1; ins.a = -1; ins.b = -1; ins.ty_id = TY_I64
+    ins.arg_start = 0; ins.arg_count = 0; ins.is_unsigned = 0
+    ins.imm_val = 0; ins.sym_start = 0; ins.sym_len = 0
+    m.inst_count += 1
+    return ins
+}
+
+fn ir_add_extern(m: *IrMod, start: usize, len: usize) -> void {
+    var i: i32 = 0
+    while i < m.extern_count {
+        let e = ir_ext_at(m, i)
+        if bt_span_eq2(m.src, e.name_start, e.name_len, start, len) { return }
+        i += 1
+    }
+    if m.extern_count >= m.extern_cap { m.failed = true; return }
+    let ne = ir_ext_at(m, m.extern_count)
+    ne.name_start = start; ne.name_len = len
+    m.extern_count += 1
+}
+
+fn ir_bin_op(op: i32) -> i32 {
+    if op == TK_PLUS || op == TK_PLUSEQ { return IR_ADD }
+    if op == TK_MINUS || op == TK_MINUSEQ { return IR_SUB }
+    if op == TK_STAR || op == TK_STAREQ { return IR_MUL }
+    if op == TK_SLASH || op == TK_SLASHEQ { return IR_DIV }
+    if op == TK_PERCENT { return IR_MOD }
+    if op == TK_EQEQ { return IR_EQ }
+    if op == TK_NE { return IR_NE }
+    if op == TK_LT { return IR_LT }
+    if op == TK_LE { return IR_LE }
+    if op == TK_GT { return IR_GT }
+    if op == TK_GE { return IR_GE }
+    return 0
+}
+
+fn ir_lower_addr(m: *IrMod, idx: i32) -> i32 {
+    let n = ast_at(m.pool, idx)
+    let ann = sm_ann_at(m.sema, idx)
+    if n.kind == ND_IDENT {
+        let ls = *ir_sym_slot(m, ann.sym_id)
+        let dst = ir_new_slot(m, TY_PTR)
+        let ins = ir_emit(m, IR_ADDR_LOCAL)
+        ins.dst = dst; ins.a = ls; ins.ty_id = TY_PTR
+        return dst
+    }
+    if n.kind == ND_UNOP && n.op == TK_STAR { return ir_lower_expr(m, n.first) }
+    if n.kind == ND_FIELD {
+        var base: i32 = 0
+        if ann.is_auto_deref != 0 { base = ir_lower_expr(m, n.first) }
+        else { base = ir_lower_addr(m, n.first) }
+        let dst = ir_new_slot(m, TY_PTR)
+        let ins = ir_emit(m, IR_FIELD_ADDR)
+        ins.dst = dst; ins.a = base; ins.imm_val = ann.field_offset as i64; ins.ty_id = TY_PTR
+        return dst
+    }
+    m.failed = true
+    return 0
+}
+
+fn ir_lower_expr(m: *IrMod, idx: i32) -> i32 {
+    let n = ast_at(m.pool, idx)
+    let ann = sm_ann_at(m.sema, idx)
+    if n.kind == ND_INT || n.kind == ND_BOOL || n.kind == ND_NULL || n.kind == ND_SIZEOF {
+        let dst = ir_new_slot(m, ann.ty_id)
+        let ins = ir_emit(m, IR_CONST_INT)
+        ins.dst = dst; ins.ty_id = ann.ty_id
+        if n.kind == ND_NULL { ins.imm_val = 0 }
+        else if n.kind == ND_SIZEOF { ins.imm_val = ann.const_val }
+        else { ins.imm_val = n.int_val }
+        return dst
+    }
+    if n.kind == ND_STR {
+        if m.str_count >= m.str_cap { m.failed = true; return 0 }
+        let sid = m.str_count
+        let sl = ir_str_at(m, sid)
+        sl.src_start = n.str_start; sl.src_len = n.str_len
+        m.str_count += 1
+        let dst = ir_new_slot(m, TY_STR)
+        let ins = ir_emit(m, IR_CONST_STR)
+        ins.dst = dst; ins.ty_id = TY_STR; ins.imm_val = sid as i64
+        return dst
+    }
+    if n.kind == ND_IDENT {
+        if ann.is_const_ref != 0 {
+            let dst = ir_new_slot(m, ann.ty_id)
+            let ins = ir_emit(m, IR_CONST_INT)
+            ins.dst = dst; ins.ty_id = ann.ty_id; ins.imm_val = ann.const_val
+            return dst
+        }
+        return *ir_sym_slot(m, ann.sym_id)
+    }
+    if n.kind == ND_CAST {
+        let src_s = ir_lower_expr(m, n.first)
+        let dst = ir_new_slot(m, ann.ty_id)
+        let ins = ir_emit(m, IR_CAST)
+        ins.dst = dst; ins.a = src_s; ins.ty_id = ann.ty_id
+        return dst
+    }
+    if n.kind == ND_UNOP {
+        if n.op == TK_AMP { return ir_lower_addr(m, n.first) }
+        if n.op == TK_STAR {
+            let p = ir_lower_expr(m, n.first)
+            let dst = ir_new_slot(m, ann.ty_id)
+            let ins = ir_emit(m, IR_LOAD_PTR)
+            ins.dst = dst; ins.a = p; ins.ty_id = ann.ty_id
+            return dst
+        }
+        let v = ir_lower_expr(m, n.first)
+        let dst = ir_new_slot(m, ann.ty_id)
+        var op = IR_NEG
+        if n.op == TK_BANG { op = IR_NOT }
+        let ins = ir_emit(m, op)
+        ins.dst = dst; ins.a = v; ins.ty_id = ann.ty_id
+        return dst
+    }
+    if n.kind == ND_FIELD {
+        let obj_ty = sm_ann_at(m.sema, n.first).ty_id
+        if obj_ty == TY_STR {
+            let ss = ir_lower_expr(m, n.first)
+            let bp = ir_new_slot(m, TY_PTR)
+            let ap = ir_emit(m, IR_ADDR_LOCAL)
+            ap.dst = bp; ap.a = ss; ap.ty_id = TY_PTR
+            let fp = ir_new_slot(m, TY_PTR)
+            let fa = ir_emit(m, IR_FIELD_ADDR)
+            fa.dst = fp; fa.a = bp; fa.imm_val = ann.field_offset as i64; fa.ty_id = TY_PTR
+            let dst = ir_new_slot(m, ann.ty_id)
+            let ld = ir_emit(m, IR_LOAD_PTR)
+            ld.dst = dst; ld.a = fp; ld.ty_id = ann.ty_id
+            return dst
+        }
+        let ad = ir_lower_addr(m, idx)
+        let dst = ir_new_slot(m, ann.ty_id)
+        let ld = ir_emit(m, IR_LOAD_PTR)
+        ld.dst = dst; ld.a = ad; ld.ty_id = ann.ty_id
+        return dst
+    }
+    if n.kind == ND_STRUCT_LIT {
+        let ss = ir_new_slot(m, ann.ty_id)
+        let zs = ir_emit(m, IR_ZERO_SLOT)
+        zs.dst = ss; zs.ty_id = ann.ty_id
+        var ic = n.first
+        while ic >= 0 {
+            let fi = ast_at(m.pool, ic)
+            let fann = sm_ann_at(m.sema, ic)
+            let fv = ir_lower_expr(m, fi.first)
+            let bp = ir_new_slot(m, TY_PTR)
+            let ap = ir_emit(m, IR_ADDR_LOCAL)
+            ap.dst = bp; ap.a = ss; ap.ty_id = TY_PTR
+            let fp = ir_new_slot(m, TY_PTR)
+            let fa = ir_emit(m, IR_FIELD_ADDR)
+            fa.dst = fp; fa.a = bp; fa.imm_val = fann.field_offset as i64; fa.ty_id = TY_PTR
+            let st = ir_emit(m, IR_STORE_PTR)
+            st.a = fp; st.b = fv; st.ty_id = fann.ty_id
+            ic = fi.next
+        }
+        return ss
+    }
+    if n.kind == ND_BINOP {
+        if n.op == TK_AND || n.op == TK_OR {
+            let l_short = ir_new_label(m)
+            let l_end = ir_new_label(m)
+            let res = ir_new_slot(m, TY_BOOL)
+            let lv = ir_lower_expr(m, n.first)
+            var jop = IR_JZ
+            var sv: i64 = 0
+            if n.op == TK_OR { jop = IR_JNZ; sv = 1 }
+            let j1 = ir_emit(m, jop)
+            j1.a = lv; j1.imm_val = l_short as i64
+            let rv = ir_lower_expr(m, n.second)
+            let cp = ir_emit(m, IR_COPY)
+            cp.dst = res; cp.a = rv; cp.ty_id = TY_BOOL
+            let j2 = ir_emit(m, IR_JMP)
+            j2.imm_val = l_end as i64
+            let ls = ir_emit(m, IR_LABEL)
+            ls.imm_val = l_short as i64
+            let cs = ir_emit(m, IR_CONST_INT)
+            cs.dst = res; cs.ty_id = TY_BOOL; cs.imm_val = sv
+            let le = ir_emit(m, IR_LABEL)
+            le.imm_val = l_end as i64
+            return res
+        }
+        let lty = sm_ann_at(m.sema, n.first).ty_id
+        let rty = sm_ann_at(m.sema, n.second).ty_id
+        let a = ir_lower_expr(m, n.first)
+        let b = ir_lower_expr(m, n.second)
+        let dst = ir_new_slot(m, ann.ty_id)
+        let ins = ir_emit(m, ir_bin_op(n.op))
+        ins.dst = dst; ins.a = a; ins.b = b; ins.ty_id = ann.ty_id
+        if sm_is_unsigned_ty(lty) || sm_is_unsigned_ty(rty) { ins.is_unsigned = 1 }
+        return dst
+    }
+    if n.kind == ND_CALL {
+        let fi = sm_fn_at(m.sema, ann.fn_id)
+        // Slot call_tmp dikunci oleh call_depth sehingga panggilan bersarang tidak pernah bentrok
+        let saved_idx = m.call_depth
+        if saved_idx >= 128 { m.failed = true; return 0 }
+        m.call_depth += 1
+        var ac: i32 = 0
+        var acur = n.first
+        while acur >= 0 {
+            if ac >= 8 { m.failed = true; m.call_depth -= 1; return 0 }
+            let vs = ir_lower_expr(m, acur)
+            *ir_i32_at(m.call_tmp, (saved_idx * 8) + ac) = vs
+            ac += 1
+            acur = ast_at(m.pool, acur).next
+        }
+        m.call_depth -= 1
+        let real_start = m.arg_count
+        var ai: i32 = 0
+        while ai < ac {
+            if m.arg_count >= m.arg_cap { m.failed = true; return 0 }
+            *ir_arg_at(m, m.arg_count) = *ir_i32_at(m.call_tmp, (saved_idx * 8) + ai)
+            m.arg_count += 1
+            ai += 1
+        }
+        var dst: i32 = -1
+        if fi.ret_ty != TY_VOID { dst = ir_new_slot(m, fi.ret_ty) }
+        var op = IR_CALL
+        if fi.is_extern != 0 { op = IR_EXTERN_CALL; ir_add_extern(m, fi.name_start, fi.name_len) }
+        let c = ir_emit(m, op)
+        c.dst = dst; c.arg_start = real_start; c.arg_count = ac
+        c.ty_id = fi.ret_ty; c.sym_start = fi.name_start; c.sym_len = fi.name_len
+        if dst < 0 { return 0 }
+        return dst
+    }
+    m.failed = true
+    return 0
+}
+
+fn ir_lower_stmt(m: *IrMod, idx: i32) -> void {
+    if idx < 0 || m.failed { return }
+    let n = ast_at(m.pool, idx)
+    let ann = sm_ann_at(m.sema, idx)
+    if n.kind == ND_BLOCK {
+        var cur = n.first
+        while cur >= 0 && !m.failed { ir_lower_stmt(m, cur); cur = ast_at(m.pool, cur).next }
+        return
+    }
+    if n.kind == ND_LET || n.kind == ND_VAR {
+        let rhs = ir_lower_expr(m, n.first)
+        let ls = ir_new_slot(m, ann.ty_id)
+        *ir_sym_slot(m, ann.sym_id) = ls
+        let cp = ir_emit(m, IR_COPY)
+        cp.dst = ls; cp.a = rhs; cp.ty_id = ann.ty_id
+        return
+    }
+    if n.kind == ND_ASSIGN {
+        let ln = ast_at(m.pool, n.first)
+        let la = sm_ann_at(m.sema, n.first)
+        if n.op == TK_EQ {
+            if ln.kind == ND_IDENT {
+                let rhs = ir_lower_expr(m, n.second)
+                let cp = ir_emit(m, IR_COPY)
+                cp.dst = *ir_sym_slot(m, la.sym_id); cp.a = rhs; cp.ty_id = la.ty_id
+            } else {
+                let ad = ir_lower_addr(m, n.first)
+                let rhs = ir_lower_expr(m, n.second)
+                let st = ir_emit(m, IR_STORE_PTR)
+                st.a = ad; st.b = rhs; st.ty_id = la.ty_id
+            }
+        } else {
+            let ad = ir_lower_addr(m, n.first)
+            let cv = ir_new_slot(m, la.ty_id)
+            let ld = ir_emit(m, IR_LOAD_PTR)
+            ld.dst = cv; ld.a = ad; ld.ty_id = la.ty_id
+            let rhs = ir_lower_expr(m, n.second)
+            let nv = ir_new_slot(m, la.ty_id)
+            let bin = ir_emit(m, ir_bin_op(n.op))
+            bin.dst = nv; bin.a = cv; bin.b = rhs; bin.ty_id = la.ty_id
+            let st = ir_emit(m, IR_STORE_PTR)
+            st.a = ad; st.b = nv; st.ty_id = la.ty_id
+        }
+        return
+    }
+    if n.kind == ND_RETURN {
+        var rs: i32 = -1
+        if n.first >= 0 { rs = ir_lower_expr(m, n.first) }
+        let ret = ir_emit(m, IR_RET)
+        ret.a = rs; ret.imm_val = m.cur_epilogue as i64
+        return
+    }
+    if n.kind == ND_IF {
+        let le = ir_new_label(m)
+        let lend = ir_new_label(m)
+        let cv = ir_lower_expr(m, n.first)
+        let jz = ir_emit(m, IR_JZ)
+        jz.a = cv
+        if n.third >= 0 { jz.imm_val = le as i64 } else { jz.imm_val = lend as i64 }
+        ir_lower_stmt(m, n.second)
+        if n.third >= 0 {
+            let j = ir_emit(m, IR_JMP); j.imm_val = lend as i64
+            let ll = ir_emit(m, IR_LABEL); ll.imm_val = le as i64
+            ir_lower_stmt(m, n.third)
+        }
+        let lx = ir_emit(m, IR_LABEL); lx.imm_val = lend as i64
+        return
+    }
+    if n.kind == ND_WHILE {
+        let ls = ir_new_label(m)
+        let lend = ir_new_label(m)
+        *ir_i32_at(m.loop_starts, m.loop_depth) = ls
+        *ir_i32_at(m.loop_ends, m.loop_depth) = lend
+        m.loop_depth += 1
+        let l1 = ir_emit(m, IR_LABEL); l1.imm_val = ls as i64
+        let cv = ir_lower_expr(m, n.first)
+        let jz = ir_emit(m, IR_JZ); jz.a = cv; jz.imm_val = lend as i64
+        ir_lower_stmt(m, n.second)
+        let jb = ir_emit(m, IR_JMP); jb.imm_val = ls as i64
+        let l2 = ir_emit(m, IR_LABEL); l2.imm_val = lend as i64
+        m.loop_depth -= 1
+        return
+    }
+    if n.kind == ND_BREAK {
+        let j = ir_emit(m, IR_JMP); j.imm_val = *ir_i32_at(m.loop_ends, m.loop_depth - 1) as i64
+        return
+    }
+    if n.kind == ND_CONTINUE {
+        let j = ir_emit(m, IR_JMP); j.imm_val = *ir_i32_at(m.loop_starts, m.loop_depth - 1) as i64
+        return
+    }
+    if n.kind == ND_EXPR_STMT { ir_lower_expr(m, n.first); return }
+}
+
+fn ir_fold(m: *IrMod) -> void {
+    var fi: i32 = 0
+    while fi < m.func_count {
+        let fr = ir_fn_at(m, fi)
+        var i: i32 = 0
+        while i + 2 < fr.inst_count {
+            let i0 = ir_inst_at(m, fr.inst_start + i)
+            let i1 = ir_inst_at(m, fr.inst_start + i + 1)
+            let i2 = ir_inst_at(m, fr.inst_start + i + 2)
+            if i0.op == IR_CONST_INT && i1.op == IR_CONST_INT && i2.a == i0.dst && i2.b == i1.dst {
+                let va = i0.imm_val
+                let vb = i1.imm_val
+                var ok = false
+                var ov: i64 = 0
+                if i2.op == IR_ADD { ov = va + vb; ok = true }
+                else if i2.op == IR_SUB { ov = va - vb; ok = true }
+                else if i2.op == IR_MUL { ov = va * vb; ok = true }
+                else if i2.op == IR_DIV && vb != 0 { ov = va / vb; ok = true }
+                if ok {
+                    i2.op = IR_CONST_INT; i2.a = -1; i2.b = -1; i2.imm_val = ov
+                    m.fold_count += 1
+                }
+            }
+            i += 1
+        }
+        fi += 1
+    }
+}
+
+fn ir_lower(m: *IrMod, prog_idx: i32) -> bool {
+    var cur = ast_at(m.pool, prog_idx).first
+    while cur >= 0 && !m.failed {
+        let d = ast_at(m.pool, cur)
+        if d.kind == ND_FN {
+            let fid = sm_ann_at(m.sema, cur).fn_id
+            let fi = sm_fn_at(m.sema, fid)
+            m.cur_slot_base = m.slot_count
+            m.cur_epilogue = ir_new_label(m)
+            m.loop_depth = 0
+            let istart = m.inst_count
+            var pc: i32 = 0
+            var pcur = d.first
+            while pcur >= 0 {
+                let pa = sm_ann_at(m.sema, pcur)
+                let ps = ir_new_slot(m, pa.ty_id)
+                *ir_sym_slot(m, pa.sym_id) = ps
+                pc += 1
+                pcur = ast_at(m.pool, pcur).next
+            }
+            ir_lower_stmt(m, d.second)
+            let ep = ir_emit(m, IR_LABEL); ep.imm_val = m.cur_epilogue as i64
+            if m.func_count >= m.func_cap { m.failed = true; return false }
+            let irf = ir_fn_at(m, m.func_count)
+            irf.name_start = d.str_start; irf.name_len = d.str_len
+            irf.inst_start = istart; irf.inst_count = m.inst_count - istart
+            irf.slot_start = m.cur_slot_base; irf.slot_count = m.slot_count - m.cur_slot_base
+            irf.param_count = pc; irf.ret_ty = fi.ret_ty
+            m.func_count += 1
+        }
+        cur = d.next
+    }
+    if m.failed { return false }
+    ir_fold(m)
+    return true
+}
+
+// ============================= 6. MS x64 EMITTER =============================
+
+struct OutBuf {
+    data: ptr,
+    len: usize,
+    cap: usize,
+    overflow: bool
+}
+
+struct EmCtx {
+    mod: *IrMod,
+    buf: *OutBuf,
+    slot_offs: ptr,
+    digits: ptr,
+    cur_slot_start: i32,
+    failed: bool
+}
+
+fn em_b(buf: *OutBuf, b: u8) -> void {
+    if buf.len >= buf.cap { buf.overflow = true; return }
+    bt_set_byte(buf.data as *u8, buf.len, b)
+    buf.len += 1
+}
+
+fn em_s(buf: *OutBuf, s: str) -> void {
+    var i: usize = 0
+    while i < s.len { em_b(buf, bt_byte(s.ptr, i)); i += 1 }
+}
+
+fn em_sp(buf: *OutBuf, src: *u8, start: usize, len: usize) -> void {
+    var i: usize = 0
+    while i < len { em_b(buf, bt_byte(src, start + i)); i += 1 }
+}
+
+fn em_i(buf: *OutBuf, val: i64, digits: *u8) -> void {
+    var v = val
+    if v == 0 { em_b(buf, 48); return }
+    var neg = false
+    if v < 0 {
+        neg = true
+        if v == (-9223372036854775807 - 1) { em_s(buf, "-9223372036854775808"); return }
+        v = -v
+    }
+    var c: usize = 0
+    while v > 0 { bt_set_byte(digits, c, (48 + (v % 10)) as u8); v = v / 10; c += 1 }
+    if neg { em_b(buf, 45) }
+    while c > 0 { c -= 1; em_b(buf, bt_byte(digits, c)) }
+}
+
+fn em_align(v: i32, a: i32) -> i32 {
+    let r = v % a
+    if r == 0 { return v }
+    return v + (a - r)
+}
+
+fn em_off(ctx: *EmCtx, slot: i32) -> i32 { return *ir_i32_at(ctx.slot_offs, slot) }
+fn em_tsz(m: *IrMod, ty_id: i32) -> i32 { return sm_ty_at(m.sema, ty_id).size }
+
+fn em_ld(ctx: *EmCtx, slot: i32) -> void {
+    em_s(ctx.buf, "    mov rax, qword ptr [rbp - ")
+    em_i(ctx.buf, em_off(ctx, slot) as i64, ctx.digits as *u8)
+    em_s(ctx.buf, "]\n")
+}
+
+fn em_ld_rcx(ctx: *EmCtx, slot: i32) -> void {
+    em_s(ctx.buf, "    mov rcx, qword ptr [rbp - ")
+    em_i(ctx.buf, em_off(ctx, slot) as i64, ctx.digits as *u8)
+    em_s(ctx.buf, "]\n")
+}
+
+fn em_st(ctx: *EmCtx, slot: i32) -> void {
+    em_s(ctx.buf, "    mov qword ptr [rbp - ")
+    em_i(ctx.buf, em_off(ctx, slot) as i64, ctx.digits as *u8)
+    em_s(ctx.buf, "], rax\n")
+}
+
+fn em_norm_rax(ctx: *EmCtx, ty_id: i32) -> void {
+    let b = ctx.buf
+    if ty_id == TY_BOOL { em_s(b, "    test eax, eax\n    setne al\n    movzx rax, al\n") }
+    else if ty_id == TY_U8 { em_s(b, "    movzx rax, al\n") }
+    else if ty_id == TY_I8 { em_s(b, "    movsx rax, al\n") }
+    else if ty_id == TY_U16 { em_s(b, "    movzx rax, ax\n") }
+    else if ty_id == TY_I16 { em_s(b, "    movsx rax, ax\n") }
+    else if ty_id == TY_U32 { em_s(b, "    mov eax, eax\n") }
+    else if ty_id == TY_I32 { em_s(b, "    movsxd rax, eax\n") }
+}
+
+fn em_cpy_mem(ctx: *EmCtx, dst_reg: str, src_reg: str, bytes: i32) -> void {
+    var o: i32 = 0
+    while o < bytes {
+        em_s(ctx.buf, "    mov r10, qword ptr [")
+        em_s(ctx.buf, src_reg)
+        if o > 0 { em_s(ctx.buf, " + "); em_i(ctx.buf, o as i64, ctx.digits as *u8) }
+        em_s(ctx.buf, "]\n    mov qword ptr [")
+        em_s(ctx.buf, dst_reg)
+        if o > 0 { em_s(ctx.buf, " + "); em_i(ctx.buf, o as i64, ctx.digits as *u8) }
+        em_s(ctx.buf, "], r10\n")
+        o += 8
+    }
+}
+
+fn em_emit_str_bytes(ctx: *EmCtx, start: usize, len: usize) -> void {
+    var i: usize = 0
+    var n: usize = 0
+    while i < len {
+        var ch = bt_byte(ctx.mod.src, start + i)
+        if ch == 92 && (i + 1) < len {
+            let nx = bt_byte(ctx.mod.src, start + i + 1)
+            if nx == 110 { ch = 10; i += 2 }
+            else if nx == 114 { ch = 13; i += 2 }
+            else if nx == 116 { ch = 9; i += 2 }
+            else if nx == 34 { ch = 34; i += 2 }
+            else if nx == 92 { ch = 92; i += 2 }
+            else { i += 1 }
+        } else { i += 1 }
+        if n > 0 {
+            if (n % 16) == 0 { em_s(ctx.buf, "\n    db ") }
+            else { em_s(ctx.buf, ",") }
+        }
+        em_i(ctx.buf, ch as i64, ctx.digits as *u8)
+        n += 1
+    }
+    if n == 0 { em_s(ctx.buf, "0") }
+}
+
+fn em_str_dlen(src: *u8, start: usize, len: usize) -> usize {
+    var i: usize = 0
+    var n: usize = 0
+    while i < len {
+        if bt_byte(src, start + i) == 92 && (i + 1) < len {
+            let nx = bt_byte(src, start + i + 1)
+            if nx == 110 || nx == 114 || nx == 116 || nx == 34 || nx == 92 { i += 2 }
+            else { i += 1 }
+        } else { i += 1 }
+        n += 1
+    }
+    return n
+}
+
+fn em_instr(ctx: *EmCtx, ins: *IrInstr) -> void {
+    let m = ctx.mod
+    let b = ctx.buf
+    let d = ctx.digits as *u8
+    let op = ins.op
+    if op == IR_LABEL { em_s(b, "L"); em_i(b, ins.imm_val, d); em_s(b, ":\n"); return }
+    if op == IR_JMP { em_s(b, "    jmp L"); em_i(b, ins.imm_val, d); em_b(b, 10); return }
+    if op == IR_JZ { em_ld(ctx, ins.a); em_s(b, "    test rax, rax\n    jz L"); em_i(b, ins.imm_val, d); em_b(b, 10); return }
+    if op == IR_JNZ { em_ld(ctx, ins.a); em_s(b, "    test rax, rax\n    jnz L"); em_i(b, ins.imm_val, d); em_b(b, 10); return }
+    if op == IR_RET {
+        if ins.a >= 0 { em_ld(ctx, ins.a) } else { em_s(b, "    xor rax, rax\n") }
+        em_s(b, "    jmp L"); em_i(b, ins.imm_val, d); em_b(b, 10); return
+    }
+    if op == IR_CONST_INT {
+        em_s(b, "    mov rax, "); em_i(b, ins.imm_val, d); em_b(b, 10)
+        em_st(ctx, ins.dst); return
+    }
+    if op == IR_CONST_STR {
+        let sl = ir_str_at(m, ins.imm_val as i32)
+        let dl = em_str_dlen(m.src, sl.src_start, sl.src_len)
+        let off = em_off(ctx, ins.dst)
+        em_s(b, "    lea rax, cz_str_"); em_i(b, ins.imm_val, d)
+        em_s(b, "\n    mov qword ptr [rbp - "); em_i(b, off as i64, d)
+        em_s(b, "], rax\n    mov qword ptr [rbp - "); em_i(b, (off - 8) as i64, d)
+        em_s(b, "], "); em_i(b, dl as i64, d); em_b(b, 10); return
+    }
+    if op == IR_ZERO_SLOT {
+        let sz = em_align(em_tsz(m, ins.ty_id), 8)
+        let off = em_off(ctx, ins.dst)
+        var o: i32 = 0
+        em_s(b, "    xor rax, rax\n")
+        while o < sz { em_s(b, "    mov qword ptr [rbp - "); em_i(b, (off - o) as i64, d); em_s(b, "], rax\n"); o += 8 }
+        return
+    }
+    if op == IR_COPY {
+        let sz = em_tsz(m, ins.ty_id)
+        if sz > 8 {
+            let dof = em_off(ctx, ins.dst)
+            let sof = em_off(ctx, ins.a)
+            let al = em_align(sz, 8)
+            var o: i32 = 0
+            while o < al {
+                em_s(b, "    mov rax, qword ptr [rbp - "); em_i(b, (sof - o) as i64, d)
+                em_s(b, "]\n    mov qword ptr [rbp - "); em_i(b, (dof - o) as i64, d); em_s(b, "], rax\n")
+                o += 8
+            }
+        } else { em_ld(ctx, ins.a); em_st(ctx, ins.dst) }
+        return
+    }
+    if op == IR_CAST { em_ld(ctx, ins.a); em_norm_rax(ctx, ins.ty_id); em_st(ctx, ins.dst); return }
+    if op == IR_ADDR_LOCAL {
+        em_s(b, "    lea rax, [rbp - "); em_i(b, em_off(ctx, ins.a) as i64, d); em_s(b, "]\n")
+        em_st(ctx, ins.dst); return
+    }
+    if op == IR_FIELD_ADDR {
+        em_ld(ctx, ins.a)
+        if ins.imm_val > 0 { em_s(b, "    add rax, "); em_i(b, ins.imm_val, d); em_b(b, 10) }
+        em_st(ctx, ins.dst); return
+    }
+    if op == IR_LOAD_PTR {
+        em_ld_rcx(ctx, ins.a)
+        let sz = em_tsz(m, ins.ty_id)
+        if sz > 8 {
+            em_s(b, "    lea rax, [rbp - "); em_i(b, em_off(ctx, ins.dst) as i64, d); em_s(b, "]\n")
+            em_cpy_mem(ctx, "rax", "rcx", em_align(sz, 8))
+        } else {
+            if sz == 1 {
+                if sm_is_unsigned_ty(ins.ty_id) { em_s(b, "    movzx rax, byte ptr [rcx]\n") }
+                else { em_s(b, "    movsx rax, byte ptr [rcx]\n") }
+            } else if sz == 2 {
+                if sm_is_unsigned_ty(ins.ty_id) { em_s(b, "    movzx rax, word ptr [rcx]\n") }
+                else { em_s(b, "    movsx rax, word ptr [rcx]\n") }
+            } else if sz == 4 {
+                if sm_is_unsigned_ty(ins.ty_id) { em_s(b, "    mov eax, dword ptr [rcx]\n") }
+                else { em_s(b, "    movsxd rax, dword ptr [rcx]\n") }
+            } else { em_s(b, "    mov rax, qword ptr [rcx]\n") }
+            em_st(ctx, ins.dst)
+        }
+        return
+    }
+    if op == IR_STORE_PTR {
+        em_ld_rcx(ctx, ins.a)
+        let sz = em_tsz(m, ins.ty_id)
+        if sz > 8 {
+            em_s(b, "    lea rax, [rbp - "); em_i(b, em_off(ctx, ins.b) as i64, d); em_s(b, "]\n")
+            em_cpy_mem(ctx, "rcx", "rax", em_align(sz, 8))
+        } else {
+            em_ld(ctx, ins.b)
+            if sz == 1 { em_s(b, "    mov byte ptr [rcx], al\n") }
+            else if sz == 2 { em_s(b, "    mov word ptr [rcx], ax\n") }
+            else if sz == 4 { em_s(b, "    mov dword ptr [rcx], eax\n") }
+            else { em_s(b, "    mov qword ptr [rcx], rax\n") }
+        }
+        return
+    }
+    if op == IR_NEG { em_ld(ctx, ins.a); em_s(b, "    neg rax\n"); em_st(ctx, ins.dst); return }
+    if op == IR_NOT { em_ld(ctx, ins.a); em_s(b, "    test rax, rax\n    sete al\n    movzx rax, al\n"); em_st(ctx, ins.dst); return }
+    if op >= IR_ADD && op <= IR_GE {
+        em_ld(ctx, ins.a)
+        em_ld_rcx(ctx, ins.b)
+        if op == IR_ADD { em_s(b, "    add rax, rcx\n") }
+        else if op == IR_SUB { em_s(b, "    sub rax, rcx\n") }
+        else if op == IR_MUL { em_s(b, "    imul rax, rcx\n") }
+        else if op == IR_DIV {
+            if ins.is_unsigned != 0 { em_s(b, "    xor rdx, rdx\n    div rcx\n") }
+            else { em_s(b, "    cqo\n    idiv rcx\n") }
+        } else if op == IR_MOD {
+            if ins.is_unsigned != 0 { em_s(b, "    xor rdx, rdx\n    div rcx\n    mov rax, rdx\n") }
+            else { em_s(b, "    cqo\n    idiv rcx\n    mov rax, rdx\n") }
+        } else if op == IR_EQ { em_s(b, "    cmp rax, rcx\n    sete al\n    movzx rax, al\n") }
+        else if op == IR_NE { em_s(b, "    cmp rax, rcx\n    setne al\n    movzx rax, al\n") }
+        else if op == IR_LT {
+            if ins.is_unsigned != 0 { em_s(b, "    cmp rax, rcx\n    setb al\n    movzx rax, al\n") }
+            else { em_s(b, "    cmp rax, rcx\n    setl al\n    movzx rax, al\n") }
+        } else if op == IR_LE {
+            if ins.is_unsigned != 0 { em_s(b, "    cmp rax, rcx\n    setbe al\n    movzx rax, al\n") }
+            else { em_s(b, "    cmp rax, rcx\n    setle al\n    movzx rax, al\n") }
+        } else if op == IR_GT {
+            if ins.is_unsigned != 0 { em_s(b, "    cmp rax, rcx\n    seta al\n    movzx rax, al\n") }
+            else { em_s(b, "    cmp rax, rcx\n    setg al\n    movzx rax, al\n") }
+        } else if op == IR_GE {
+            if ins.is_unsigned != 0 { em_s(b, "    cmp rax, rcx\n    setae al\n    movzx rax, al\n") }
+            else { em_s(b, "    cmp rax, rcx\n    setge al\n    movzx rax, al\n") }
+        }
+        em_st(ctx, ins.dst); return
+    }
+    if op == IR_CALL || op == IR_EXTERN_CALL {
+        var sa: i32 = 0
+        if ins.arg_count > 4 { sa = ins.arg_count - 4 }
+        let out_b = em_align(32 + sa * 8, 16)
+        em_s(b, "    push rbx\n    mov rbx, rsp\n    and rsp, -16\n    sub rsp, ")
+        em_i(b, out_b as i64, d); em_b(b, 10)
+        var ai: i32 = 0
+        while ai < ins.arg_count {
+            let aslot = *ir_arg_at(m, ins.arg_start + ai)
+            let asz = ir_slot_at(m, ctx.cur_slot_start + aslot).size
+            if asz > 8 {
+                em_s(b, "    lea rax, [rbp - "); em_i(b, em_off(ctx, aslot) as i64, d); em_s(b, "]\n")
+            } else {
+                em_ld(ctx, aslot)
+            }
+            if ai == 0 { em_s(b, "    mov rcx, rax\n") }
+            else if ai == 1 { em_s(b, "    mov rdx, rax\n") }
+            else if ai == 2 { em_s(b, "    mov r8, rax\n") }
+            else if ai == 3 { em_s(b, "    mov r9, rax\n") }
+            else { em_s(b, "    mov qword ptr [rsp + "); em_i(b, (32 + (ai - 4) * 8) as i64, d); em_s(b, "], rax\n") }
+            ai += 1
+        }
+        if op == IR_EXTERN_CALL { em_s(b, "    call ") } else { em_s(b, "    call cz_fn_") }
+        em_sp(b, m.src, ins.sym_start, ins.sym_len)
+        em_s(b, "\n    mov rsp, rbx\n    pop rbx\n")
+        if ins.dst >= 0 {
+            if op == IR_EXTERN_CALL { em_norm_rax(ctx, ins.ty_id) }
+            em_st(ctx, ins.dst)
+        }
+        return
+    }
+    ctx.failed = true
+}
+
+fn em_func(ctx: *EmCtx, fi: i32) -> void {
+    let m = ctx.mod
+    let b = ctx.buf
+    let d = ctx.digits as *u8
+    let fr = ir_fn_at(m, fi)
+    ctx.cur_slot_start = fr.slot_start
+    var cur_off: i32 = 0
+    var si: i32 = 0
+    while si < fr.slot_count {
+        let sz = em_align(ir_slot_at(m, fr.slot_start + si).size, 8)
+        cur_off += sz
+        *ir_i32_at(ctx.slot_offs, si) = cur_off
+        si += 1
+    }
+    let fsz = em_align(cur_off, 16) + 8
+    em_s(b, "cz_fn_"); em_sp(b, m.src, fr.name_start, fr.name_len)
+    em_s(b, " proc\n    push rbp\n    mov rbp, rsp\n")
+    // Zero-CRT Windows guard-page probe (__chkstk inline) untuk frame >= 4096 byte
+    if fsz >= 4096 {
+        let lp = ir_new_label(m)
+        em_s(b, "    mov r11, "); em_i(b, fsz as i64, d); em_b(b, 10)
+        em_s(b, "L"); em_i(b, lp as i64, d); em_s(b, ":\n")
+        em_s(b, "    sub rsp, 4096\n    test qword ptr [rsp], rax\n    sub r11, 4096\n    cmp r11, 4096\n    jge L")
+        em_i(b, lp as i64, d); em_b(b, 10)
+        em_s(b, "    sub rsp, r11\n")
+    } else {
+        em_s(b, "    sub rsp, ")
+        em_i(b, fsz as i64, d); em_b(b, 10)
+    }
+
+    // Simpan dulu seluruh argumen register (rcx/rdx/r8/r9) ke stack sebelum salinan agregat menimpa rcx!
+    var sp_i: i32 = 0
+    while sp_i < fr.param_count {
+        if sp_i == 0 { em_s(b, "    mov r11, rcx\n    push r11\n") }
+        else if sp_i == 1 { em_s(b, "    mov r11, rdx\n    push r11\n") }
+        else if sp_i == 2 { em_s(b, "    mov r11, r8\n    push r11\n") }
+        else if sp_i == 3 { em_s(b, "    mov r11, r9\n    push r11\n") }
+        sp_i += 1
+    }
+    var reg_saved: i32 = fr.param_count
+    if reg_saved > 4 { reg_saved = 4 }
+
+    // Spill parameter MS x64 ABI dari slot save sementara (bebas clobber rcx)
+    var pi: i32 = 0
+    while pi < fr.param_count {
+        let ps = ir_slot_at(m, fr.slot_start + pi)
+        if pi < 4 {
+            let pop_off = fsz + (pi + 1) * 8
+            em_s(b, "    mov rcx, qword ptr [rbp - "); em_i(b, pop_off as i64, d); em_s(b, "]\n")
+        } else {
+            em_s(b, "    mov rcx, qword ptr [rbp + "); em_i(b, (48 + (pi - 4) * 8) as i64, d); em_s(b, "]\n")
+        }
+        if ps.size > 8 {
+            em_s(b, "    lea rax, [rbp - "); em_i(b, em_off(ctx, pi) as i64, d); em_s(b, "]\n")
+            em_cpy_mem(ctx, "rax", "rcx", em_align(ps.size, 8))
+        } else {
+            em_s(b, "    mov rax, rcx\n")
+            em_st(ctx, pi)
+        }
+        pi += 1
+    }
+    if reg_saved > 0 {
+        em_s(b, "    add rsp, "); em_i(b, (reg_saved * 8) as i64, d); em_b(b, 10)
+    }
+    var ii: i32 = 0
+    while ii < fr.inst_count && !ctx.failed {
+        let ins = ir_inst_at(m, fr.inst_start + ii)
+        em_instr(ctx, ins)
+        ii += 1
+    }
+    em_s(b, "    mov rsp, rbp\n    pop rbp\n    ret\ncz_fn_")
+    em_sp(b, m.src, fr.name_start, fr.name_len)
+    em_s(b, " endp\n\n")
+}
+
+fn em_module(m: *IrMod, out: *OutBuf, slot_offs: ptr, digits: ptr) -> bool {
+    var ctx = EmCtx{ mod: m, buf: out, slot_offs: slot_offs, digits: digits, cur_slot_start: 0, failed: false }
+    let d = digits as *u8
+    em_s(out, "; Generated by cz_bootstrap (Self-Hosted Cz-lang Compiler v1.0-rc1)\nextern ExitProcess:proc\n")
+    var ei: i32 = 0
+    while ei < m.extern_count {
+        let ex = ir_ext_at(m, ei)
+        if !bt_span_eq(m.src, ex.name_start, ex.name_len, "ExitProcess") {
+            em_s(out, "extern "); em_sp(out, m.src, ex.name_start, ex.name_len); em_s(out, ":proc\n")
+        }
+        ei += 1
+    }
+    if m.str_count > 0 {
+        em_s(out, "\n.data\n")
+        var sti: i32 = 0
+        while sti < m.str_count {
+            let sl = ir_str_at(m, sti)
+            em_s(out, "cz_str_"); em_i(out, sti as i64, d); em_s(out, " db ")
+            em_emit_str_bytes(&ctx, sl.src_start, sl.src_len)
+            em_b(out, 10)
+            sti += 1
+        }
+    }
+    em_s(out, "\n.code\npublic _start\n\n_start proc\n    sub rsp, 40\n    call cz_fn_main\n    mov ecx, eax\n    call ExitProcess\n    db 0Fh, 0Bh\n_start endp\n\n")
+    var fi: i32 = 0
+    while fi < m.func_count && !ctx.failed {
+        let cur_fi = fi
+        em_func(&ctx, cur_fi)
+        fi += 1
+    }
+    em_s(out, "end\n")
+    return !ctx.failed && !out.overflow
+}
+
+// ============================= 7. ENTRY POINT CLI =============================
+
+fn main() -> i32 {
+    let wbuf = VirtualAlloc(null, 2048, MEM_COMMIT_RESERVE, PAGE_READWRITE)
+    let cmd_utf8 = VirtualAlloc(null, 2048, MEM_COMMIT_RESERVE, PAGE_READWRITE)
+    let scratch = VirtualAlloc(null, 64, MEM_COMMIT_RESERVE, PAGE_READWRITE)
+    let src_mem = VirtualAlloc(null, SRC_CAP, MEM_COMMIT_RESERVE, PAGE_READWRITE)
+    let tok_mem = VirtualAlloc(null, TOK_CAP * sizeof(Token), MEM_COMMIT_RESERVE, PAGE_READWRITE)
+    let ast_mem = VirtualAlloc(null, AST_CAP * sizeof(AstNode), MEM_COMMIT_RESERVE, PAGE_READWRITE)
+    let ty_mem = VirtualAlloc(null, TYPE_CAP * sizeof(SemaType), MEM_COMMIT_RESERVE, PAGE_READWRITE)
+    let fld_mem = VirtualAlloc(null, FIELD_CAP * sizeof(SemaField), MEM_COMMIT_RESERVE, PAGE_READWRITE)
+    let fn_mem = VirtualAlloc(null, FN_CAP * sizeof(SemaFn), MEM_COMMIT_RESERVE, PAGE_READWRITE)
+    let sym_mem = VirtualAlloc(null, SYM_CAP * sizeof(SemaSym), MEM_COMMIT_RESERVE, PAGE_READWRITE)
+    let ann_mem = VirtualAlloc(null, AST_CAP * sizeof(NodeAnn), MEM_COMMIT_RESERVE, PAGE_READWRITE)
+    let iri_mem = VirtualAlloc(null, (IR_INST_CAP as usize) * sizeof(IrInstr), MEM_COMMIT_RESERVE, PAGE_READWRITE)
+    let irs_mem = VirtualAlloc(null, (IR_SLOT_CAP as usize) * sizeof(IrSlot), MEM_COMMIT_RESERVE, PAGE_READWRITE)
+    let ira_mem = VirtualAlloc(null, (IR_ARG_CAP as usize) * sizeof(i32), MEM_COMMIT_RESERVE, PAGE_READWRITE)
+    let irf_mem = VirtualAlloc(null, (IR_FN_CAP as usize) * sizeof(IrFunc), MEM_COMMIT_RESERVE, PAGE_READWRITE)
+    let ire_mem = VirtualAlloc(null, (IR_EXT_CAP as usize) * sizeof(IrExtern), MEM_COMMIT_RESERVE, PAGE_READWRITE)
+    let irstr_mem = VirtualAlloc(null, (IR_STR_CAP as usize) * sizeof(IrStrLit), MEM_COMMIT_RESERVE, PAGE_READWRITE)
+    let s2s_mem = VirtualAlloc(null, SYM_CAP * sizeof(i32), MEM_COMMIT_RESERVE, PAGE_READWRITE)
+    let ls_mem = VirtualAlloc(null, 64 * sizeof(i32), MEM_COMMIT_RESERVE, PAGE_READWRITE)
+    let le_mem = VirtualAlloc(null, 64 * sizeof(i32), MEM_COMMIT_RESERVE, PAGE_READWRITE)
+    let ctmp_mem = VirtualAlloc(null, 4096 * 8 * sizeof(i32), MEM_COMMIT_RESERVE, PAGE_READWRITE)
+    let offs_mem = VirtualAlloc(null, (IR_SLOT_CAP as usize) * sizeof(i32), MEM_COMMIT_RESERVE, PAGE_READWRITE)
+    let out_mem = VirtualAlloc(null, OUT_CAP, MEM_COMMIT_RESERVE, PAGE_READWRITE)
+
+    if src_mem == null || tok_mem == null || ast_mem == null || iri_mem == null || out_mem == null {
+        bt_print("cz_bootstrap error: VirtualAlloc gagal\n")
+        return 10
+    }
+
+    let cmdw = GetCommandLineW()
+    let cmd_len_i = WideCharToMultiByte(CP_UTF8, 0, cmdw, -1, cmd_utf8, 2047, null, null)
+    if cmd_len_i <= 1 { bt_print("cz_bootstrap error: GetCommandLineW gagal\n"); return 1 }
+    let cmd_len = (cmd_len_i - 1) as usize
+
+    var in_arg = ArgSpan{ start: 0, len: 0 }
+    var out_arg = ArgSpan{ start: 0, len: 0 }
+    if !bt_parse_cli_arg(cmd_utf8 as *u8, cmd_len, 1, &in_arg) ||
+       !bt_parse_cli_arg(cmd_utf8 as *u8, cmd_len, 2, &out_arg) {
+        bt_print("Pemakaian: cz_bootstrap <input.cz> <output.asm>\n")
+        return 1
+    }
+
+    var src_len: usize = 0
+    let in_ptr = ((cmd_utf8 as usize) + in_arg.start) as ptr
+    if !bt_read_file(in_ptr, in_arg.len, src_mem, (SRC_CAP - 1) as u32, wbuf, &src_len) {
+        bt_print("cz_bootstrap error: gagal membaca input\n")
+        return 2
+    }
+
+    var tokens = TokList{ items: tok_mem, count: 0, cap: TOK_CAP }
+    if !tokenize(src_mem as *u8, src_len, &tokens) {
+        bt_print("cz_bootstrap error: tokenisasi gagal\n")
+        return 3
+    }
+
+    var pool = AstPool{ items: ast_mem, count: 0, cap: AST_CAP }
+    var perr_line: i32 = 0
+    let prog = par_program(&tokens, &pool, &perr_line)
+    if prog < 0 {
+        bt_print("cz_bootstrap error: parse gagal line=")
+        bt_print_i64(perr_line as i64, scratch as *u8)
+        bt_print("\n")
+        return 4
+    }
+
+    var sema = SemaState{
+        src: src_mem as *u8, pool: &pool,
+        types: ty_mem, type_count: 0, type_cap: TYPE_CAP,
+        fields: fld_mem, field_count: 0, field_cap: FIELD_CAP,
+        fns: fn_mem, fn_count: 0, fn_cap: FN_CAP,
+        syms: sym_mem, sym_count: 0, sym_cap: SYM_CAP,
+        anns: ann_mem, scope_depth: 0, loop_depth: 0, err_code: 0, err_line: 0
+    }
+    if !sm_analyze(&sema, prog) {
+        bt_print("cz_bootstrap error: sema CZ")
+        bt_print_i64(sema.err_code as i64, scratch as *u8)
+        bt_print(" line=")
+        bt_print_i64(sema.err_line as i64, scratch as *u8)
+        bt_print("\n")
+        return 5
+    }
+
+    var ir = IrMod{
+        src: src_mem as *u8, pool: &pool, sema: &sema,
+        insts: iri_mem, inst_count: 0, inst_cap: IR_INST_CAP,
+        slots: irs_mem, slot_count: 0, slot_cap: IR_SLOT_CAP,
+        args: ira_mem, arg_count: 0, arg_cap: IR_ARG_CAP,
+        funcs: irf_mem, func_count: 0, func_cap: IR_FN_CAP,
+        externs: ire_mem, extern_count: 0, extern_cap: IR_EXT_CAP,
+        strs: irstr_mem, str_count: 0, str_cap: IR_STR_CAP,
+        sym_to_slot: s2s_mem, loop_starts: ls_mem, loop_ends: le_mem, call_tmp: ctmp_mem,
+        call_depth: 0, label_seq: 0, cur_slot_base: 0, cur_epilogue: 0, loop_depth: 0, fold_count: 0, failed: false
+    }
+    if !ir_lower(&ir, prog) {
+        bt_print("cz_bootstrap error: IR lowering gagal\n")
+        return 6
+    }
+
+    var out_buf = OutBuf{ data: out_mem, len: 0, cap: OUT_CAP, overflow: false }
+    if !em_module(&ir, &out_buf, offs_mem, scratch) {
+        bt_print("cz_bootstrap error: emit x64 gagal\n")
+        return 7
+    }
+
+    let out_ptr = ((cmd_utf8 as usize) + out_arg.start) as ptr
+    if !bt_write_file(out_ptr, out_arg.len, out_buf.data, out_buf.len as u32, wbuf) {
+        bt_print("cz_bootstrap error: gagal menulis output\n")
+        return 8
+    }
+
+    bt_print("BOOT_OK:fn=")
+    bt_print_i64(ir.func_count as i64, scratch as *u8)
+    bt_print(",ir=")
+    bt_print_i64(ir.inst_count as i64, scratch as *u8)
+    bt_print(",fold=")
+    bt_print_i64(ir.fold_count as i64, scratch as *u8)
+    bt_print(",asm=")
+    bt_print_i64(out_buf.len as i64, scratch as *u8)
+    bt_print("\n")
+    return 0
+}

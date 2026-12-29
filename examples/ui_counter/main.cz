@@ -1,0 +1,28 @@
+// Referensi Fase 0 / Target lulus Fase 4 (v0.4)
+// Binding event terpisah dari main.czi; mutasi kontrol & state di-lower ke UI_MARK_DIRTY.
+
+use ui "main.czi"
+
+state count: i64 = 0
+
+on Counter.load {
+    Counter.lblStatus.text = "Siap"
+}
+
+on Counter.btnInc.click {
+    count += 1
+    Counter.lblCount.text = "Nilai: {count}"
+    Counter.lblStatus.text = "Ditambah"
+}
+
+on Counter.btnDec.click {
+    count -= 1
+    Counter.lblCount.text = "Nilai: {count}"
+    Counter.lblStatus.text = "Dikurangi"
+}
+
+on Counter.btnReset.click {
+    count = 0
+    Counter.lblCount.text = "Nilai: {count}"
+    Counter.lblStatus.text = "Direset"
+}

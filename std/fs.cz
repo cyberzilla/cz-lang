@@ -1,0 +1,169 @@
+// std/fs.cz — Baca/tulis file native lintas OS (Windows UTF-16 W APIs & Linux syscalls)
+
+const CP_UTF8: u32 = 65001
+const FS_GENERIC_READ: u32 = 0x80000000
+const FS_GENERIC_WRITE: u32 = 0x40000000
+const FS_FILE_SHARE_READ: u32 = 1
+const FS_CREATE_ALWAYS: u32 = 2
+const FS_OPEN_EXISTING: u32 = 3
+const FS_INVALID_HANDLE: isize = -1
+
+const LINUX_O_RDONLY: i32 = 0
+const LINUX_O_WRONLY_CREAT_TRUNC: i32 = 577
+const LINUX_MODE_0644: i32 = 420
+
+#if target.os == "windows"
+extern "kernel32.dll" fn MultiByteToWideChar(
+    code_page: u32,
+    flags: u32,
+    src: ptr,
+    src_len: i32,
+    dst: ptr,
+    dst_cap: i32
+) -> i32
+
+extern "kernel32.dll" fn CreateFileW(
+    file_name: ptr,
+    desired_access: u32,
+    share_mode: u32,
+    sec: ptr,
+    creation_disp: u32,
+    flags_attrs: u32,
+    tmpl: ptr
+) -> ptr
+
+extern "kernel32.dll" fn ReadFile(h: ptr, buf: ptr, n: u32, read: *u32, ov: ptr) -> bool
+extern "kernel32.dll" fn WriteFile(h: ptr, buf: ptr, n: u32, written: *u32, ov: ptr) -> bool
+extern "kernel32.dll" fn CloseHandle(h: ptr) -> bool
+
+struct WidePathBuf {
+    data: [260]u16
+}
+
+fn utf8_to_utf16_path(path: str, out: *WidePathBuf) -> bool {
+    let wlen = MultiByteToWideChar(
+        CP_UTF8, 0, path.ptr as ptr, path.len as i32,
+        out as ptr, 259
+    )
+    if wlen <= 0 {
+        return false
+    }
+    let nul_ptr = ((out as usize) + ((wlen as usize) * 2)) as *u16
+    *nul_ptr = 0
+    return true
+}
+
+fn fs_write_all(path: str, data: ptr, len: u32) -> Result<u32, str> {
+    var wbuf = WidePathBuf{}
+    if !utf8_to_utf16_path(path, &wbuf) {
+        return Err("Konversi path UTF-8 ke UTF-16 gagal")
+    }
+    let h = CreateFileW(&wbuf as ptr, FS_GENERIC_WRITE, 0, null, FS_CREATE_ALWAYS, 0, null)
+    if h == (FS_INVALID_HANDLE as ptr) {
+        return Err("Gagal membuka file untuk ditulis")
+    }
+    defer CloseHandle(h)
+
+    var written: u32 = 0
+    let ok = WriteFile(h, data, len, &written, null)
+    if !ok || written != len {
+        return Err("Gagal menulis seluruh byte ke file")
+    }
+    return Ok(written)
+}
+
+fn fs_read_into(path: str, dst: ptr, max_bytes: u32) -> Result<u32, str> {
+    var wbuf = WidePathBuf{}
+    if !utf8_to_utf16_path(path, &wbuf) {
+        return Err("Konversi path UTF-8 ke UTF-16 gagal")
+    }
+    let h = CreateFileW(&wbuf as ptr, FS_GENERIC_READ, FS_FILE_SHARE_READ, null, FS_OPEN_EXISTING, 0, null)
+    if h == (FS_INVALID_HANDLE as ptr) {
+        return Err("Gagal membuka file untuk dibaca")
+    }
+    defer CloseHandle(h)
+
+    var got: u32 = 0
+    let ok = ReadFile(h, dst, max_bytes, &got, null)
+    if !ok {
+        return Err("Gagal membaca file")
+    }
+    return Ok(got)
+}
+#elif target.os == "linux"
+extern "linux" fn cz_linux_open(path: ptr, flags: i32, mode: i32) -> i32
+extern "linux" fn cz_linux_read(fd: i32, buf: ptr, len: usize) -> isize
+extern "linux" fn cz_linux_write(fd: i32, buf: ptr, len: usize) -> isize
+extern "linux" fn cz_linux_close(fd: i32) -> i32
+
+struct CPathBuf {
+    data: [512]u8
+}
+
+fn utf8_to_cstr_path(path: str, out: *CPathBuf) -> bool {
+    if path.len == 0 || path.len >= 511 {
+        return false
+    }
+    var i: usize = 0
+    while i < path.len {
+        let sp = ((path.ptr as usize) + i) as *u8
+        let dp = ((out as usize) + i) as *u8
+        *dp = *sp
+        i += 1
+    }
+    let nul = ((out as usize) + path.len) as *u8
+    *nul = 0
+    return true
+}
+
+fn fs_write_all(path: str, data: ptr, len: u32) -> Result<u32, str> {
+    var cbuf = CPathBuf{}
+    if !utf8_to_cstr_path(path, &cbuf) {
+        return Err("Path Linux tidak valid atau terlalu panjang")
+    }
+    let fd = cz_linux_open(&cbuf as ptr, LINUX_O_WRONLY_CREAT_TRUNC, LINUX_MODE_0644)
+    if fd < 0 {
+        return Err("Gagal membuka file untuk ditulis")
+    }
+    defer cz_linux_close(fd)
+
+    var total: usize = 0
+    let want = len as usize
+    while total < want {
+        let chunk = ((data as usize) + total) as ptr
+        let n = cz_linux_write(fd, chunk, want - total)
+        if n <= 0 {
+            return Err("Gagal menulis seluruh byte ke file")
+        }
+        total += n as usize
+    }
+    return Ok(total as u32)
+}
+
+fn fs_read_into(path: str, dst: ptr, max_bytes: u32) -> Result<u32, str> {
+    var cbuf = CPathBuf{}
+    if !utf8_to_cstr_path(path, &cbuf) {
+        return Err("Path Linux tidak valid atau terlalu panjang")
+    }
+    let fd = cz_linux_open(&cbuf as ptr, LINUX_O_RDONLY, 0)
+    if fd < 0 {
+        return Err("Gagal membuka file untuk dibaca")
+    }
+    defer cz_linux_close(fd)
+
+    var total: usize = 0
+    let cap = max_bytes as usize
+    while total < cap {
+        let chunk = ((dst as usize) + total) as ptr
+        let n = cz_linux_read(fd, chunk, cap - total)
+        if n < 0 {
+            return Err("Gagal membaca file")
+        }
+        if n == 0 {
+            break
+        }
+        total += n as usize
+    }
+    return Ok(total as u32)
+}
+#endif

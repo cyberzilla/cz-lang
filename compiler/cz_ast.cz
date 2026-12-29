@@ -1,0 +1,103 @@
+// compiler/cz_ast.cz — Arena-backed Flat AST untuk Self-Hosted Compiler Cz-lang v1.0
+// Seluruh node disimpan dalam array datar (indeks i32, -1 = null) untuk bebas overhead heap.
+
+const ND_NONE: i32 = 0
+const ND_PROGRAM: i32 = 1
+const ND_FN: i32 = 2
+const ND_PARAM: i32 = 3
+const ND_BLOCK: i32 = 4
+const ND_LET: i32 = 5
+const ND_VAR: i32 = 6
+const ND_ASSIGN: i32 = 7
+const ND_IF: i32 = 8
+const ND_WHILE: i32 = 9
+const ND_RETURN: i32 = 10
+const ND_BREAK: i32 = 11
+const ND_CONTINUE: i32 = 12
+const ND_EXPR_STMT: i32 = 13
+
+const ND_CONST: i32 = 14
+const ND_STRUCT: i32 = 15
+const ND_FIELD_DEF: i32 = 16
+const ND_EXTERN_FN: i32 = 17
+const ND_FIELD_INIT: i32 = 18
+
+const ND_INT: i32 = 20
+const ND_BOOL: i32 = 21
+const ND_IDENT: i32 = 22
+const ND_BINOP: i32 = 23
+const ND_UNOP: i32 = 24
+const ND_CALL: i32 = 25
+const ND_STR: i32 = 26
+const ND_FIELD: i32 = 27
+const ND_STRUCT_LIT: i32 = 28
+const ND_SIZEOF: i32 = 29
+const ND_NULL: i32 = 30
+const ND_CAST: i32 = 31
+
+// Referensi tipe ringan yang direkam oleh parser (di-resolve penuh oleh cz_sema.cz)
+// flag_ptr: kedalaman pointer (*T -> 1, **T -> 2)
+struct AstNode {
+    kind: i32,
+    op: i32,
+    first: i32,
+    second: i32,
+    third: i32,
+    next: i32,
+    line: i32,
+    col: i32,
+    int_val: i64,
+    str_start: usize,
+    str_len: usize,
+    type_start: usize,
+    type_len: usize,
+    type_ptr_depth: i32,
+    lib_start: usize,
+    lib_len: usize
+}
+
+struct AstPool {
+    items: ptr,
+    count: usize,
+    cap: usize
+}
+
+fn ast_at(pool: *AstPool, idx: i32) -> *AstNode {
+    let addr = (pool.items as usize) + ((idx as usize) * sizeof(AstNode))
+    return addr as *AstNode
+}
+
+fn ast_new(pool: *AstPool, kind: i32, line: i32, col: i32) -> i32 {
+    if pool.count >= pool.cap { return -1 }
+    let idx = pool.count as i32
+    let n = ast_at(pool, idx)
+    n.kind = kind
+    n.op = 0
+    n.first = -1
+    n.second = -1
+    n.third = -1
+    n.next = -1
+    n.line = line
+    n.col = col
+    n.int_val = 0
+    n.str_start = 0
+    n.str_len = 0
+    n.type_start = 0
+    n.type_len = 0
+    n.type_ptr_depth = 0
+    n.lib_start = 0
+    n.lib_len = 0
+    pool.count += 1
+    return idx
+}
+
+fn ast_append_child(pool: *AstPool, head: i32, child: i32) -> i32 {
+    if child < 0 { return head }
+    if head < 0 { return child }
+    var cur = head
+    while ast_at(pool, cur).next >= 0 {
+        cur = ast_at(pool, cur).next
+    }
+    ast_at(pool, cur).next = child
+    return head
+}

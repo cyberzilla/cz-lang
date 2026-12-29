@@ -1,0 +1,58 @@
+# pal/linux/cz_sys_linux.S — Zero-libc Linux x86-64 syscall shim (SysV AMD64 ABI)
+# Compiled directly by `zig cc -target x86_64-linux-musl -nostdlib` when targeting linux-x64.
+.intel_syntax noprefix
+.text
+
+.globl cz_linux_read
+cz_linux_read:
+    # (rdi = fd, rsi = buf, rdx = len) -> rax = bytes read
+    xor eax, eax        # SYS_read (0)
+    syscall
+    ret
+
+.globl cz_linux_write
+cz_linux_write:
+    # (rdi = fd, rsi = buf, rdx = len) -> rax = bytes written
+    mov eax, 1          # SYS_write (1)
+    syscall
+    ret
+
+.globl cz_linux_open
+cz_linux_open:
+    # (rdi = path, rsi = flags, rdx = mode) -> rax = fd (via SYS_openat AT_FDCWD=-100)
+    mov r10, rdx        # mode -> r10
+    mov rdx, rsi        # flags -> rdx
+    mov rsi, rdi        # path -> rsi
+    mov rdi, -100       # AT_FDCWD
+    mov eax, 257        # SYS_openat (257)
+    syscall
+    ret
+
+.globl cz_linux_close
+cz_linux_close:
+    # (rdi = fd) -> rax = 0 on success
+    mov eax, 3          # SYS_close (3)
+    syscall
+    ret
+
+.globl cz_linux_mmap
+cz_linux_mmap:
+    # (rdi = addr, rsi = len, rdx = prot, rcx = flags, r8 = fd, r9 = off) -> rax = addr
+    mov r10, rcx        # Linux syscall ABI uses r10 instead of rcx
+    mov eax, 9          # SYS_mmap (9)
+    syscall
+    ret
+
+.globl cz_linux_munmap
+cz_linux_munmap:
+    # (rdi = addr, rsi = len) -> rax = 0 on success
+    mov eax, 11         # SYS_munmap (11)
+    syscall
+    ret
+
+.globl cz_linux_exit
+cz_linux_exit:
+    # (rdi = code) -> noreturn
+    mov eax, 60         # SYS_exit (60)
+    syscall
+    ud2

@@ -1,0 +1,10 @@
+// Verifies ir_opt constant folding, branch folding, and DCE preserve semantics.
+fn main() -> i32 {
+    let a: i64 = (2 + 3) * (10 - 4)
+    let dead: i64 = 999 * 888
+    if true {
+        return (a + 12) as i32
+    } else {
+        return dead as i32
+    }
+}

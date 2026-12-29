@@ -1,0 +1,36 @@
+// std/ui.cz — Konstanta tema, node layout, dan struktur kontrak UI deklaratif (*.czi)
+// Selaras 1:1 dengan runtime zero-CRT `pal/win/cz_ui_win.c` (blueprint §4.3).
+
+const UI_NODE_COLUMN: i32 = 1
+const UI_NODE_ROW: i32 = 2
+const UI_NODE_LABEL: i32 = 3
+const UI_NODE_BUTTON: i32 = 4
+
+const UI_COLOR_DEFAULT: u32 = 0xFFFFFFFF
+const UI_COLOR_DARK_BG: u32 = 0x001E1E24
+const UI_COLOR_LIGHT_BG: u32 = 0x00F5F6F8
+const UI_COLOR_ACCENT: u32 = 0x004F8CFF
+
+struct UiSize {
+    width: i32,
+    height: i32
+}
+
+struct UiPadding {
+    all: i32,
+    gap: i32
+}
+
+fn ui_default_window_size() -> UiSize {
+    return UiSize{ width: 480, height: 320 }
+}
+
+fn ui_default_padding() -> UiPadding {
+    return UiPadding{ all: 16, gap: 10 }
+}
+
+fn ui_clamp_dim(val: i32, min_val: i32, max_val: i32) -> i32 {
+    if val < min_val { return min_val }
+    if val > max_val { return max_val }
+    return val
+}
