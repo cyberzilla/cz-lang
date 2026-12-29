@@ -828,6 +828,11 @@ fn main() -> i32 {
                  $a64DynInfo -match 'strlen' -and
                  $a64DynInfo -match 'sqrt' -and
                  $a64DynInfo -match 'NOW') 'v3.0 linux-arm64 direct emits valid dynamic ELF64 (PT_INTERP/NEEDED/R_AARCH64_GLOB_DAT/DF_1_NOW)'
+    $a64LiveOut = (& $wsl.Source -e bash -c "if [ -f `"`$HOME/.local/aarch64-sysroot/lib/ld-linux-aarch64.so.1`" ]; then cp '$wdynA' /tmp/cz_v30_dyn_a64 && chmod +x /tmp/cz_v30_dyn_a64 && qemu-aarch64 -L `"`$HOME/.local/aarch64-sysroot`" /tmp/cz_v30_dyn_a64; else echo NO_SYSROOT; fi" 2>&1 | Out-String).Trim()
+    $a64LiveRc = $LASTEXITCODE
+    if ($a64LiveOut -ne 'NO_SYSROOT') {
+        Assert-True ($a64LiveRc -eq 42 -and $a64LiveOut -eq 'DYN_SO_V28_OK') "v3.0 linux-arm64 dynamic .so FFI runs live in qemu-aarch64 rc=$a64LiveRc out='$a64LiveOut'"
+    }
     $stA64Ph = (& $wsl.Source -e bash -c "readelf -h /tmp/cz_v29_arr_a64 | grep -i 'program headers:'" 2>&1 | Out-String).Trim()
     Assert-True ($LASTEXITCODE -eq 0 -and $stA64Ph -match ':\s*3$') "v3.0 static zero-libc ARM64 ELF64 keeps phnum=3 ('$stA64Ph')"
 }
