@@ -11,6 +11,7 @@ typedef enum CliCommand {
     CMD_EMIT_ASM,
     CMD_TEST,
     CMD_INIT,
+    CMD_PREVIEW,
     CMD_HELP,
     CMD_VERSION
 } CliCommand;
@@ -32,6 +33,7 @@ typedef struct BuildOptions {
     bool mode_explicit;
     int opt_level; /* 0 = none, 1 = constant folding + DCE (default) */
     bool opt_explicit;
+    bool headless_test;
 } BuildOptions;
 
 int driver_execute(const BuildOptions *opts);

@@ -1,4 +1,5 @@
 #include "build.h"
+#include "preview.h"
 
 #include "../common/arena.h"
 #include "../common/diag.h"
@@ -1138,12 +1139,19 @@ int driver_execute(const BuildOptions *opts) {
         return 1;
     }
 
+    bool ok = false;
+    if (eff.cmd == CMD_PREVIEW) {
+        int prc = driver_preview(&eff, eff.input_path);
+        strbuf_destroy(&m_entry); strbuf_destroy(&m_target); strbuf_destroy(&m_out);
+        return prc;
+    }
+
     DiagList diags;
     diag_init(&diags);
     StrBuf out_exe;
     strbuf_init(&out_exe);
 
-    bool ok = compile_internal(&eff, eff.input_path, NULL, &diags, &out_exe);
+    ok = compile_internal(&eff, eff.input_path, NULL, &diags, &out_exe);
     print_diags(&diags);
     int rc = ok ? 0 : 1;
 

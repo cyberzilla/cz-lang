@@ -134,6 +134,13 @@ $manOut = Join-Path $tmpDir 'override_linux.elf'
 & $cz build (Join-Path $projDir 'cz.toml') --target=linux-x64 "--out=$manOut"
 Assert-True ($LASTEXITCODE -eq 0 -and (Test-Path $manOut)) 'cz build cz.toml --target=linux-x64 overrides manifest target'
 
+# 3. Live Previewer (`cz preview --headless-test`) without compiling to .exe
+$pvCziOut = (& $cz preview (Join-Path $root 'examples/ui_counter/main.czi') --headless-test 2>&1 | Out-String).Trim()
+Assert-True ($LASTEXITCODE -eq 0 -and $pvCziOut -match 'PREVIEW_OK:nodes=8,handlers=0' -and $pvCziOut -match 'PREVIEW_WIDGET:lblCount=Nilai: 0') "cz preview main.czi (no build) out='$pvCziOut'"
+
+$pvCzOut = (& $cz preview (Join-Path $root 'examples/ui_counter/main.cz') --headless-test 2>&1 | Out-String).Trim()
+Assert-True ($LASTEXITCODE -eq 0 -and $pvCzOut -match 'PREVIEW_OK:nodes=8,handlers=3' -and $pvCzOut -match 'PREVIEW_WIDGET:lblStatus=Direset') "cz preview main.cz executes state+events without .exe out='$pvCzOut'"
+
 Write-Host "release_e2e tests: $pass passed, $fail failed"
 if ($fail -ne 0) { exit 1 }
 exit 0

@@ -7,6 +7,7 @@ static void print_usage(void) {
     puts("Cz-lang compiler v1.0.0");
     puts("Pemakaian:");
     puts("  cz init [dir]");
+    puts("  cz preview [file.czi|file.cz|cz.toml] [--headless-test]");
     puts("  cz build [file.cz|file.czi|cz.toml] [--target=win-x64|linux-x64|linux-arm64] [--asm=auto|nasm|ml64] [--mode=cli|gui] [--opt=0|1] [--out=<path>]");
     puts("  cz run [file.cz|file.czi|cz.toml] [opsi build]");
     puts("  cz emit-asm [file.cz|file.czi|cz.toml] [--target=win-x64|linux-x64|linux-arm64] [--asm=auto|nasm|ml64] [--opt=0|1] [--out=<path>]");
@@ -45,6 +46,7 @@ int main(int argc, char **argv) {
     else if (strcmp(cmd, "emit-asm") == 0) opts.cmd = CMD_EMIT_ASM;
     else if (strcmp(cmd, "test") == 0)     opts.cmd = CMD_TEST;
     else if (strcmp(cmd, "init") == 0)     opts.cmd = CMD_INIT;
+    else if (strcmp(cmd, "preview") == 0)  opts.cmd = CMD_PREVIEW;
     else {
         fprintf(stderr, "error[CZ072]: subperintah tidak dikenal: %s\n", cmd);
         print_usage();
@@ -62,6 +64,7 @@ int main(int argc, char **argv) {
         else if (strcmp(arg, "--mode=gui") == 0) { opts.subsystem = SUBSYSTEM_WINDOWS; opts.mode_explicit = true; }
         else if (strcmp(arg, "--opt=0") == 0)    { opts.opt_level = 0; opts.opt_explicit = true; }
         else if (strcmp(arg, "--opt=1") == 0)    { opts.opt_level = 1; opts.opt_explicit = true; }
+        else if (strcmp(arg, "--headless-test") == 0) opts.headless_test = true;
         else if (arg[0] == '-') {
             fprintf(stderr, "error[CZ072]: flag tidak dikenal: %s\n", arg);
             return 1;
