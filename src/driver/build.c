@@ -789,7 +789,7 @@ static bool compile_internal(
                      : (is_x86 && is_linux) ? direct_emit_elf32_x86(&ir, opts->opt_level, &dbin, diags_out)
                      : is_x86   ? direct_emit_pe32(&ir, opts->opt_level,
                                                    opts->mode_explicit ? (opts->subsystem == SUBSYSTEM_WINDOWS ? 2u : 3u) : 0u,
-                                                   &dbin, diags_out)
+                                                   opts->aslr, &dbin, &map_buf, diags_out)
                      : is_arm64 ? direct_emit_elf64_arm64(&ir, opts->opt_level, &dbin, diags_out)
                      : is_linux ? direct_emit_elf64_x64(&ir, opts->opt_level, &dbin, diags_out)
                                 : direct_emit_pe64_map(&ir, opts->opt_level,

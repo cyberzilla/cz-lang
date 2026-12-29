@@ -1388,7 +1388,7 @@ bool direct_emit_pe64_map(const IrModule *mod, uint32_t opt_level, uint32_t subs
     db_u32(out, (uint32_t)hdr_size);
     db_u32(out, 0);
     db_u16(out, (uint16_t)((subsystem == 2u || subsystem == 3u) ? subsystem : (has_ui ? 2u : 3u))); /* 2 = WINDOWS_GUI, 3 = WINDOWS_CUI */
-    db_u16(out, 0x0160u);
+    db_u16(out, 0x0160u);          /* HIGH_ENTROPY_VA | DYNAMIC_BASE | NX_COMPAT (RIP-relative, 0 relocs needed) */
     db_u64(out, 0x100000ULL); db_u64(out, 0x1000ULL);
     db_u64(out, 0x100000ULL); db_u64(out, 0x1000ULL);
     db_u32(out, 0); db_u32(out, 16u);

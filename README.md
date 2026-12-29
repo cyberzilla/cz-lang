@@ -1,4 +1,4 @@
-# Cz-lang v5.3.0
+# Cz-lang v5.6.0
 
 **Cz-lang** adalah bahasa pemrograman sistem native *zero-CRT* dengan disiplin dua ekstensi file:
 - `*.cz` — logika, modul, struct/packed struct, enum/match, akses hardware/FFI, event handler, serta fondasi `trait`/`impl`/`async`/`await`/generic `<T>`.
@@ -76,7 +76,7 @@ cd my_app
 .\build\cz.exe test tests/golden
 ```
 
-Opsi utama: `--target=win-x64|win-x86|linux-x64|linux-x86|linux-arm64|wasm32`, `--asm=auto|nasm|ml64|direct`, `--mode=cli|gui`, `--opt=0|1`, `--out=<path>`.
+Opsi utama: `--target=win-x64|win-x86|linux-x64|linux-x86|linux-arm64|wasm32`, `--asm=auto|nasm|ml64|direct`, `--mode=cli|gui`, `--opt=0|1`, `--aslr`, `--out=<path>`. Subperintah tooling: `cz fmt [path] [--check]`, `cz lsp [--self-test]`, `cz pkg <list|add|lock|verify>`.
 
 ## Struktur Direktori
 - `docs/SPEC_v0.1.md` — spesifikasi formal grammar EBNF, keyword, presedensi operator, kode diagnostik `CZxxx`, dan ADR.

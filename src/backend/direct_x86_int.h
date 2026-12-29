@@ -86,6 +86,7 @@ bool x32_emit_module(
     X32FixList *fl,
     size_t *fn_offs,
     size_t **lbl_offs,
+    LineList *lines,
     DiagList *diags
 );
 

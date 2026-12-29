@@ -37,6 +37,7 @@ typedef struct BuildOptions {
     bool mode_explicit;
     int opt_level; /* 0 = none, 1 = constant folding + DCE (default) */
     bool opt_explicit;
+    bool aslr;
     bool headless_test;
 } BuildOptions;
 

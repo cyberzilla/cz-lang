@@ -226,9 +226,17 @@ if (Test-Path $dfExe) {
     Assert-True ($dfRc -eq 0) "direct PE64 float/double executes cleanly exit=$dfRc (expected 0)"
 }
 
-# 8. v2.0 LSP server (`cz lsp --self-test`)
+# 8. v2.0/v5.5 LSP server (`cz lsp --self-test` incl. hover/definition/rename) + `cz fmt`
 $lspOut = (& $cz lsp --self-test 2>&1 | Out-String).Trim()
-Assert-True ($LASTEXITCODE -eq 0 -and $lspOut -eq 'LSP_OK:caps=4,diags=ok,syms=ok,completion=ok') "cz lsp --self-test out='$lspOut' rc=$LASTEXITCODE"
+Assert-True ($LASTEXITCODE -eq 0 -and $lspOut -eq 'LSP_OK:caps=6,diags=ok,syms=ok,completion=ok,hover=ok,definition=ok,rename=ok') "cz lsp --self-test out='$lspOut' rc=$LASTEXITCODE"
+$fmtTest = Join-Path $tmpDir 'v55_fmt.cz'
+"fn demo() -> i32 {`r`nlet x: i32 = 1   `r`n`r`n`r`nreturn x`r`n}`r`n" | Set-Content -Path $fmtTest -NoNewline
+& $cz fmt $fmtTest --check | Out-Null
+Assert-True ($LASTEXITCODE -ne 0) "cz fmt --check flags unformatted file"
+& $cz fmt $fmtTest | Out-Null
+Assert-True ($LASTEXITCODE -eq 0) "cz fmt formats file cleanly"
+& $cz fmt $fmtTest --check | Out-Null
+Assert-True ($LASTEXITCODE -eq 0) "cz fmt is idempotent"
 
 # 9. v2.0 Package Manager (`cz pkg add/list/lock/verify` with pure-C11 SHA-256)
 $pkgProj = Join-Path $tmpDir 'pkg_demo'
@@ -2594,6 +2602,15 @@ fn main() -> i32 {
     & $cz build $v52Tls --target=win-x86 "--out=$v52TlsW"
     $tlOut = if (Test-Path $v52TlsW) { (& $v52TlsW | Out-String).Trim() } else { '' }
     Assert-True ($LASTEXITCODE -eq 0 -and $tlOut -eq 'V52_WIN32_TLS_ABI_OK') "v5.2 win-x86 SChannel/DNS 32-bit struct ABI"
+
+    # v5.6: PE32 --aslr (.reloc + DYNAMIC_BASE|NX_COMPAT) + .cz.map
+    $v56Aslr = Join-Path $tmpDir 'v56_cbd_aslr.exe'
+    & $cz build (Join-Path $root 'examples/crypto_barcode_demo.cz') --target=win-x86 --aslr "--out=$v56Aslr"
+    $v56Out = if (Test-Path $v56Aslr) { (& $v56Aslr | Out-String).Trim() } else { '' }
+    $v56Hdr = if (Test-Path $v56Aslr) {
+        (& python -c "import struct,sys; b=open(sys.argv[1],'rb').read(); pe=struct.unpack_from('<I',b,0x3C)[0]; dc=struct.unpack_from('<H',b,pe+24+70)[0]; rr,rs=struct.unpack_from('<II',b,pe+24+96+5*8); print(f'{dc:04x}|{int(rs>0)}')" $v56Aslr | Out-String).Trim()
+    } else { '' }
+    Assert-True ($v56Out.Contains('CRYPTO_BARCODE_ALL_OK') -and $v56Hdr -eq '0140|1' -and (Test-Path "$v56Aslr.cz.map")) "v5.6 win-x86 PE32 --aslr (.reloc + 0x0140) & .cz.map ('$v56Hdr')"
 
     # Live WSLg Xwayland X0 pixel check (skipped cleanly if /tmp/.X11-unix/X0 absent)
     $hasX0 = (& $wsl.Source -e bash -c "test -S /tmp/.X11-unix/X0 && echo YES || echo NO" 2>$null | Out-String).Trim()

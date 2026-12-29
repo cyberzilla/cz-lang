@@ -289,6 +289,7 @@ bool x32_emit_module(
     X32FixList *fl,
     size_t *fn_offs,
     size_t **lbl_offs,
+    LineList *lines,
     DiagList *diags
 ) {
     (void)diags;
@@ -352,6 +353,7 @@ bool x32_emit_module(
 
         for (uint32_t i = 0; i < fn->instr_count; i++) {
             const IrInstr *in = &fn->instrs[i];
+            if (lines && in->line > 0) line_push(lines, code->len, in->line);
             const Type *dt = (in->dst >= 0 && (uint32_t)in->dst < fn->slot_count) ? fn->slots[in->dst].type : in->type;
             const Type *st = in->src_type ? in->src_type : ((in->a >= 0 && (uint32_t)in->a < fn->slot_count) ? fn->slots[in->a].type : in->type);
             int32_t sd = (in->dst >= 0) ? soff[in->dst] : 0;

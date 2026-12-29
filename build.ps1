@@ -40,6 +40,7 @@ $coreSources = @(
     'src/driver/preview_linux.c',
     'src/driver/design.c',
     'src/driver/lsp.c',
+    'src/driver/fmt.c',
     'src/driver/pkg.c'
 ) | ForEach-Object { Join-Path $root $_ }
 

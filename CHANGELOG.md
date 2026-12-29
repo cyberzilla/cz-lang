@@ -1,5 +1,22 @@
 # Changelog — Cz-lang
 
+## [5.6.0] - 2026-12-30
+
+Rilis **Cz-lang v5.6.0 — `cz fmt`, LSP v2 (`hover`/`definition`/`rename`), PE32 `--aslr` `.reloc` & Debug Symbols (`PE32 .cz.map` / `ELF32 .symtab`)**: menyelesaikan gelombang DX/Tooling (`v5.5.0`) dan Enterprise Hardening/Debug (`v5.6.0`) secara menyeluruh.
+
+### Tooling & Produktivitas Developer
+- **`cz fmt [file.cz|file.czi|dir] [--check]` (`src/driver/fmt.{h,c}`)**: formatter deterministik dan idempoten untuk `*.cz` & `*.czi` (CRLF→LF, trim spasi akhir baris, indentasi 4 spasi berbasis depth `{}` di luar string/char/komentar, kolaps baris kosong berlebih, dan single trailing newline).
+- **LSP v2 (`src/driver/lsp.c`, `cz-lsp 5.5.0`)**: mengimplementasikan `textDocument/hover` (signature deklarasi markdown), `textDocument/definition` (pencarian lintas dokumen terbuka), dan `textDocument/rename` (mengabaikan komentar & string literal). `cz lsp --self-test` kini menguji seluruh 6 kapabilitas (`LSP_OK:caps=6,diags=ok,syms=ok,completion=ok,hover=ok,definition=ok,rename=ok`).
+
+### Enterprise Hardening & Debug Info x86
+- **Opt-in PE32 ASLR (`--aslr`, `src/backend/direct_pe32.c`, `src/driver/build.{h,c}`)**: membangun seksi `.reloc` (`IMAGE_REL_BASED_HIGHLOW`), mengaktifkan `DYNAMIC_BASE | NX_COMPAT` (`0x0140`), dan menjaga default PE32 tetap fixed-base super kecil. (`direct_pe64.c` sudah RIP-relative penuh dengan `HIGH_ENTROPY_VA | DYNAMIC_BASE | NX_COMPAT = 0x0160`.)
+- **Debug Maps & Symbols**:
+  - **`PE32 .cz.map`** (`src/backend/direct_pe32.c` + `LineList` di `src/backend/direct_x86.c`): mencatat `FN` dan `LINE` ke `<out>.cz.map` untuk pemetaan crash address `win-x86`.
+  - **`ELF32 .symtab`/`.strtab`/`.shstrtab`** (`src/backend/direct_elf_x86.c`): terverifikasi lewat `readelf -S -s` (5 section header, seluruh fungsi global `print`/`println`/`main` terindeks).
+
+### Sisa Roadmap (`v5.4.0` & `v6.0.0`)
+- **`v5.4.0`** (Cairo anti-alias di Linux `--direct`) dan **`v6.0.0`** (`win-arm64` PE64 + monomorphization generik/trait/async lintas modul) dijadwalkan pada rilis berikutnya sesuai [improvement_roadmap_v5.3_to_v6.0.md].
+
 ## [5.3.0] - 2026-12-30
 
 Rilis **Cz-lang v5.3.0 — Frontend Modular Split, x86 Register Allocation & Live `win-x86` SChannel TLS/WSS Verification**: membuka ruang pemeliharaan di bawah batas CI `2,200 LOC` dengan memecah `sema.c` dan `parser.c`, menambahkan *linear scan register allocation* 32-bit IA-32 (`ebx`/`esi`/`edi`), serta memverifikasi penuh SChannel TLS/WSS + Host/SNI override + Auto-DNS + EVM ABI secara live di `win-x86`.

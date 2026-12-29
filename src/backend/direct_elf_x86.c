@@ -591,8 +591,9 @@ bool direct_emit_elf32_x86(const IrModule *mod, uint32_t opt_level, DirectBin *o
     free(used_ext);
     if (!ok) goto cleanup;
 
-    ok = x32_emit_module(mod, false, opt_level, &code, &fl, fn_offs, lbl_offs, diags);
-    if (!ok) goto cleanup;
+    LineList lines; memset(&lines, 0, sizeof(lines));
+    ok = x32_emit_module(mod, false, opt_level, &code, &fl, fn_offs, lbl_offs, &lines, diags);
+    if (!ok) { free(lines.items); goto cleanup; }
 
     bool has_dyn = (dt.dyn_cnt > 0);
     uint32_t ph_count = has_dyn ? 5u : 3u;
@@ -767,7 +768,48 @@ bool direct_emit_elf32_x86(const IrModule *mod, uint32_t opt_level, DirectBin *o
     db_pad_to(out, 0x1000u); db_bytes(out, code.data, code.len);
     db_pad_to(out, 0x1000u); if (ro.len > 0) db_bytes(out, ro.data, ro.len);
     db_pad_to(out, 0x1000u); if (rw.len > 0) db_bytes(out, rw.data, rw.len);
-    if (code.oom || ro.oom || rw.oom || fl.oom || out->oom) ok = false;
+    /* Emit compact ELF32 .symtab + .strtab + .shstrtab for debuggers/readelf */
+    DirectBin shstr, symstr, symtab;
+    memset(&shstr, 0, sizeof(shstr)); memset(&symstr, 0, sizeof(symstr)); memset(&symtab, 0, sizeof(symtab));
+    db_u8(&shstr, 0u);
+    uint32_t sh_text_n = (uint32_t)shstr.len; db_bytes(&shstr, ".text\0", 6);
+    uint32_t sh_sym_n  = (uint32_t)shstr.len; db_bytes(&shstr, ".symtab\0", 8);
+    uint32_t sh_str_n  = (uint32_t)shstr.len; db_bytes(&shstr, ".strtab\0", 8);
+    uint32_t sh_sh_n   = (uint32_t)shstr.len; db_bytes(&shstr, ".shstrtab\0", 10);
+    db_u8(&symstr, 0u);
+    db_zeros(&symtab, 16u); /* STN_UNDEF (Elf32_Sym = 16B) */
+    for (uint32_t fi = 0; fi < mod->func_count; fi++) {
+        uint32_t noff = (uint32_t)symstr.len;
+        if (mod->funcs[fi].name.len > 0) db_bytes(&symstr, mod->funcs[fi].name.data, mod->funcs[fi].name.len);
+        db_u8(&symstr, 0u);
+        db_u32(&symtab, noff);
+        db_u32(&symtab, text_va + (uint32_t)fn_offs[fi]);
+        uint32_t fsz = (fi + 1u < mod->func_count) ? (uint32_t)(fn_offs[fi + 1u] - fn_offs[fi]) : (uint32_t)(code.len - fn_offs[fi]);
+        db_u32(&symtab, fsz);
+        db_u8(&symtab, 0x12u); db_u8(&symtab, 0u); db_u16(&symtab, 1u);
+    }
+    db_pad_to(out, 4u);
+    uint32_t symtab_off = (uint32_t)out->len; db_bytes(out, symtab.data, symtab.len);
+    uint32_t symstr_off = (uint32_t)out->len; db_bytes(out, symstr.data, symstr.len);
+    uint32_t shstr_off  = (uint32_t)out->len; db_bytes(out, shstr.data, shstr.len);
+    db_pad_to(out, 4u);
+    uint32_t shoff = (uint32_t)out->len;
+    /* 5 section headers (Elf32_Shdr = 40B): NULL, .text, .symtab, .strtab, .shstrtab */
+    db_zeros(out, 40u);
+    db_u32(out, sh_text_n); db_u32(out, 1u); db_u32(out, 6u); db_u32(out, text_va);
+    db_u32(out, (uint32_t)text_file_off); db_u32(out, (uint32_t)code.len); db_u32(out, 0u); db_u32(out, 0u); db_u32(out, 16u); db_u32(out, 0u);
+    db_u32(out, sh_sym_n); db_u32(out, 2u); db_u32(out, 0u); db_u32(out, 0u);
+    db_u32(out, symtab_off); db_u32(out, (uint32_t)symtab.len); db_u32(out, 3u); db_u32(out, 1u); db_u32(out, 4u); db_u32(out, 16u);
+    db_u32(out, sh_str_n); db_u32(out, 3u); db_u32(out, 0u); db_u32(out, 0u);
+    db_u32(out, symstr_off); db_u32(out, (uint32_t)symstr.len); db_u32(out, 0u); db_u32(out, 0u); db_u32(out, 1u); db_u32(out, 0u);
+    db_u32(out, sh_sh_n); db_u32(out, 3u); db_u32(out, 0u); db_u32(out, 0u);
+    db_u32(out, shstr_off); db_u32(out, (uint32_t)shstr.len); db_u32(out, 0u); db_u32(out, 0u); db_u32(out, 1u); db_u32(out, 0u);
+    patch_u32(out, 32u, shoff);   /* e_shoff */
+    out->data[48] = 5u; out->data[49] = 0u; /* e_shnum = 5 */
+    out->data[50] = 4u; out->data[51] = 0u; /* e_shstrndx = 4 */
+    if (shstr.oom || symstr.oom || symtab.oom || code.oom || ro.oom || rw.oom || fl.oom || out->oom) ok = false;
+    direct_bin_destroy(&shstr); direct_bin_destroy(&symstr); direct_bin_destroy(&symtab);
+    free(lines.items);
     free(str_vas); free(glob_vas); direct_bin_destroy(&ro); direct_bin_destroy(&rw);
 cleanup:
     free(ul.leaves);

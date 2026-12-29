@@ -1,4 +1,5 @@
 #include "driver/build.h"
+#include "driver/fmt.h"
 #include "driver/lsp.h"
 #include "driver/pkg.h"
 
@@ -6,14 +7,15 @@
 #include <string.h>
 
 static void print_usage(void) {
-    puts("Cz-lang compiler v5.3.0");
+    puts("Cz-lang compiler v5.6.0");
     puts("Pemakaian:");
     puts("  cz init [dir]");
     puts("  cz preview [file.czi|file.cz|cz.toml] [--headless-test]");
     puts("  cz design [file.czi|file.cz|cz.toml] [--headless-test]");
+    puts("  cz fmt [file.cz|file.czi|dir] [--check]");
     puts("  cz lsp [--self-test]");
     puts("  cz pkg <list|add <nama> <path>|lock|verify> [--manifest=cz.toml]");
-    puts("  cz build [file.cz|file.czi|cz.toml] [--target=win-x64|win-x86|linux-x64|linux-x86|linux-arm64|wasm32] [--asm=auto|nasm|ml64|direct] [--direct] [--mode=cli|gui] [--opt=0|1] [--out=<path>]");
+    puts("  cz build [file.cz|file.czi|cz.toml] [--target=win-x64|win-x86|linux-x64|linux-x86|linux-arm64|wasm32] [--asm=auto|nasm|ml64|direct] [--direct] [--mode=cli|gui] [--opt=0|1] [--aslr] [--out=<path>]");
     puts("  cz run [file.cz|file.czi|cz.toml] [opsi build]");
     puts("  cz emit-asm [file.cz|file.czi|cz.toml] [--target=win-x64|win-x86|linux-x64|linux-x86|linux-arm64] [--asm=auto|nasm|ml64] [--opt=0|1] [--out=<path>]");
     puts("  cz test [dir] [--opt=0|1]");
@@ -43,12 +45,22 @@ int main(int argc, char **argv) {
         return 0;
     }
     if (strcmp(cmd, "--version") == 0 || strcmp(cmd, "-v") == 0) {
-        puts("cz 5.3.0");
+        puts("cz 5.6.0");
         return 0;
     }
     if (strcmp(cmd, "lsp") == 0) {
         bool st = (argc >= 3 && strcmp(argv[2], "--self-test") == 0);
         return driver_lsp(st);
+    }
+    if (strcmp(cmd, "fmt") == 0) {
+        bool chk = false;
+        const char *fp = NULL;
+        for (int i = 2; i < argc; i++) {
+            if (strcmp(argv[i], "--check") == 0) chk = true;
+            else if (argv[i][0] == '-') { fprintf(stderr, "error[CZ072]: flag tidak dikenal: %s\n", argv[i]); return 1; }
+            else fp = argv[i];
+        }
+        return driver_fmt(fp, chk);
     }
     if (strcmp(cmd, "pkg") == 0) {
         return driver_pkg(argc - 2, (const char *const *)(argv + 2));
@@ -78,6 +90,7 @@ int main(int argc, char **argv) {
         else if (strcmp(arg, "--mode=gui") == 0) { opts.subsystem = SUBSYSTEM_WINDOWS; opts.mode_explicit = true; }
         else if (strcmp(arg, "--opt=0") == 0)    { opts.opt_level = 0; opts.opt_explicit = true; }
         else if (strcmp(arg, "--opt=1") == 0)    { opts.opt_level = 1; opts.opt_explicit = true; }
+        else if (strcmp(arg, "--aslr") == 0)     opts.aslr = true;
         else if (strcmp(arg, "--headless-test") == 0) opts.headless_test = true;
         else if (arg[0] == '-') {
             fprintf(stderr, "error[CZ072]: flag tidak dikenal: %s\n", arg);
