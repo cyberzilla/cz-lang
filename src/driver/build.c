@@ -702,17 +702,13 @@ static bool compile_internal(
 
     if (opts->cmd == CMD_BUILD || opts->cmd == CMD_RUN) {
         if (opts->asm_tool == ASM_TOOL_DIRECT) {
-            if (is_arm64) {
-                SourceSpan sp = { file_view, 1, 1, 0, 1 };
-                diag_error(diags_out, 52, sp, src_view, "--direct saat ini mendukung win-x64 dan linux-x64");
-                goto win_cleanup;
-            }
             if (out_exe_override) { strbuf_clear(out_exe_path); strbuf_push_cstr(out_exe_path, out_exe_override); }
             else if (opts->out_path) { strbuf_clear(out_exe_path); strbuf_push_cstr(out_exe_path, opts->out_path); }
             else derive_path(input_path, is_linux ? ".elf" : ".exe", out_exe_path);
 
             DirectBin dbin;
-            bool dok = is_linux ? direct_emit_elf64_x64(&ir, &dbin, diags_out)
+            bool dok = is_arm64 ? direct_emit_elf64_arm64(&ir, &dbin, diags_out)
+                     : is_linux ? direct_emit_elf64_x64(&ir, &dbin, diags_out)
                                 : direct_emit_pe64(&ir, &dbin, diags_out);
             if (!dok) { direct_bin_destroy(&dbin); goto win_cleanup; }
             if (!write_entire_file(out_exe_path->data, (const char *)dbin.data, dbin.len)) {

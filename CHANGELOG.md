@@ -1,5 +1,20 @@
 # Changelog — Cz-lang
 
+## [2.5.0] - 2026-12-29
+
+Rilis **Cz-lang v2.5.0 — Complete Cross-Target & Self-Hosting Parity**: menutup seluruh tiga catatan cakupan tersisa dari v2.4.0 — contoh `examples/hello.cz` lintas OS (`use std.sys`), emitter langsung ELF64 AArch64 (`--direct --target=linux-arm64`) termasuk GUI X11 `*.czi` zero-`libX11`, serta payload `enum` (tagged union + destructuring `match`) dan validator deklaratif `*.czi` (`CZ013`/`CZ041`) di `compiler/cz_bootstrap.cz`.
+
+### Fitur Utama
+- **Cross-OS `examples/hello.cz` (`examples/hello.cz`)**: beralih dari Win32 `kernel32.dll!WriteFile` langsung ke `use std.sys` + `sys.println("Halo dari Cz-lang!")`, berjalan identik pada Windows (`--direct`, `preview`, NASM/ml64), Linux x86-64 (`--direct`, `preview`), dan Linux AArch64 (`--direct` via `qemu-aarch64`).
+- **Direct ELF64 AArch64 Emitter (`src/backend/direct_emit.{h,c}`, `src/driver/build.c`)**:
+  - `direct_emit_elf64_arm64` menghasilkan static ELF64 `EM_AARCH64 (183)` tiga segmen (`PT_LOAD` RX/R/RW) langsung dari IR tanpa toolchain eksternal.
+  - Mendukung raw syscall `svc #0`, globals, `IR_FMT_*` (signed/unsigned/bool), `f32`/`f64`, AAPCS64 mixed GPR+FP ABI (termasuk stack spill `> 8` argumen), return agregat `sret`, mini-assembler AArch64 (`nop`, `ret`, `svc #0`, `brk #0`, `isb`, `dsb sy`, `dmb sy`, `wfi`, `wfe`, `yield`), serta zero-`libX11` AArch64 X11 GUI `*.czi` (`ui_counter`: `14,024 B`, `ui_form`: `14,032 B`, `main.czi`: `14,016 B`).
+  - Memperbaiki bug `db_pad_to(&rw, 8u)` pada emit ELF64 untuk modul `.czi` murni tanpa global (`rw.len == 0`).
+- **Self-Hosting Payload `enum` & Validator `*.czi` (`compiler/cz_bootstrap.cz`, `tests/verify_bootstrap.ps1`)**:
+  - Payload `enum` (tagged union 24B: tag `i32` di `+0`, payload di `+8`/`+16`, hingga 2 payload scalar/pointer per varian), konstruksi `Enum.Variant(e1, e2)`, dan destructuring `match`.
+  - Validator deklaratif `*.czi` langsung di binary bootstrap (`TK_COLOR` `#rrggbb`/`#rrggbbaa`, penolakan keyword imperatif `CZ013`, penolakan `id:` duplikat `CZ041`).
+  - Kapasitas arena `VirtualAlloc` diperbesar (`TOK_CAP = 65536`, `AST_CAP = 32768`, `IR_INST_CAP = 131072`, `IR_SLOT_CAP = 65536`); 3-stage bootstrap tetap identik bit-for-bit (`stage2 == stage3`).
+
 ## [2.4.0] - 2026-12-29
 
 Rilis **Cz-lang v2.4.0 — Full Cross-Platform Reach**: menutup seluruh 3 area yang tersisa dari v2.3.0 — `cz preview` native di Linux (IR VM + raw syscall + X11 core protocol zero-`libX11`), emitter langsung `--direct --target=linux-x64` untuk GUI X11 `*.czi` (ELF64 ~14 KB tanpa `zig`/`nasm`/`ld`/`cz_ui_x11.c`), serta dukungan `f64` SSE2 end-to-end dengan konverter IEEE-754 integer murni di `compiler/cz_bootstrap.cz`.

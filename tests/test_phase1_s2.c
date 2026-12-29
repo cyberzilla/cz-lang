@@ -20,23 +20,6 @@ static int g_fail = 0;
     } \
 } while (0)
 
-static char *read_file_all(const char *path, size_t *out_len) {
-    FILE *f = fopen(path, "rb");
-    if (!f) return NULL;
-    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return NULL; }
-    long sz = ftell(f);
-    if (sz < 0) { fclose(f); return NULL; }
-    if (fseek(f, 0, SEEK_SET) != 0) { fclose(f); return NULL; }
-    char *buf = (char *)malloc((size_t)sz + 1u);
-    if (!buf) { fclose(f); return NULL; }
-    size_t got = (sz > 0) ? fread(buf, 1, (size_t)sz, f) : 0;
-    fclose(f);
-    if (got != (size_t)sz) { free(buf); return NULL; }
-    buf[got] = '\0';
-    *out_len = got;
-    return buf;
-}
-
 static bool run_frontend(const char *file, const char *src_c, size_t src_len,
                          Arena *arena, DiagList *diags, Program *prog, SemaResult *sema) {
     StrView src = str_view(src_c, src_len);
@@ -83,9 +66,22 @@ static void expect_error_code(const char *src_c, uint16_t code) {
 }
 
 static void test_hello_cz_full_frontend(void) {
-    size_t len = 0;
-    char *raw = read_file_all("examples/hello.cz", &len);
-    CHECK(raw != NULL);
+    /* test_phase1_s2 tests single-file frontend without std.sys module loader. */
+    const char *raw =
+        "const STD_OUTPUT_HANDLE: u32 = 0xFFFFFFF5\n"
+        "extern \"kernel32.dll\" fn GetStdHandle(std_handle: u32) -> ptr\n"
+        "extern \"kernel32.dll\" fn WriteFile(h: ptr, buf: ptr, len: u32, written: *u32, ov: ptr) -> bool\n"
+        "extern \"kernel32.dll\" fn ExitProcess(code: u32) -> void\n"
+        "fn main() -> i32 {\n"
+        "    let h = GetStdHandle(STD_OUTPUT_HANDLE)\n"
+        "    let msg = \"Halo dari Cz-lang!\\n\"\n"
+        "    var written: u32 = 0\n"
+        "    let ok = WriteFile(h, msg.ptr as ptr, msg.len as u32, &written, null)\n"
+        "    if ok { return 0 }\n"
+        "    ExitProcess(1)\n"
+        "    return 1\n"
+        "}\n";
+    size_t len = strlen(raw);
 
     Arena arena;
     DiagList diags;
@@ -96,7 +92,7 @@ static void test_hello_cz_full_frontend(void) {
     memset(&prog, 0, sizeof(prog));
     memset(&sema, 0, sizeof(sema));
 
-    bool ok = run_frontend("examples/hello.cz", raw, len, &arena, &diags, &prog, &sema);
+    bool ok = run_frontend("examples/hello_win32_inline.cz", raw, len, &arena, &diags, &prog, &sema);
     if (!ok || diags.error_count != 0 || diags.warn_count != 0) {
         StrBuf out;
         strbuf_init(&out);
@@ -113,7 +109,6 @@ static void test_hello_cz_full_frontend(void) {
     sema_result_destroy(&sema);
     diag_destroy(&diags);
     arena_destroy(&arena);
-    free(raw);
     g_pass++;
 }
 

@@ -159,6 +159,64 @@ fn main() -> i32 {
             $brc = $LASTEXITCODE
             Assert-True ($brc -eq 0) "stage3-built bw_test.exe exit=$brc (expected 0)"
         }
+
+        # Verify payload enum (unit + 1-payload + 2-payload + match destructuring) in stage3
+        $peIn = 'build/bootstrap/pay_enum.cz'
+        @'
+enum Val {
+    Empty,
+    Num(i32),
+    Pair(i32, i64)
+}
+
+fn eval_val(v: *Val) -> i64 {
+    match *v {
+        Val.Empty => { return 0 }
+        Val.Num(x) => { return x as i64 }
+        Val.Pair(a, b) => { return (a as i64) + b }
+    }
+    return -1
+}
+
+fn main() -> i32 {
+    let v0 = Val.Empty
+    let v1 = Val.Num(42)
+    let v2 = Val.Pair(10, 32)
+    var total: i64 = 0
+    total += eval_val(&v0)
+    total += eval_val(&v1)
+    total += eval_val(&v2)
+    if total == 84 { return 0 }
+    return 1
+}
+'@ | Set-Content -Path $peIn -Encoding utf8NoBOM
+        $peAsm = 'build/bootstrap/pay_enum.asm'
+        $peObj = Join-Path $bootDir 'pay_enum.obj'
+        $peExe = Join-Path $bootDir 'pay_enum.exe'
+        $ope = (& $s3Exe $peIn $peAsm | Out-String).Trim()
+        Assert-True ($LASTEXITCODE -eq 0 -and $ope -match '^BOOT_OK:') "stage3 compiles payload enum test -> out='$ope'"
+        if (Assemble-And-Link (Join-Path $root $peAsm) $peObj $peExe) {
+            & $peExe
+            $prc = $LASTEXITCODE
+            Assert-True ($prc -eq 0) "stage3-built pay_enum.exe exit=$prc (expected 0)"
+        }
+
+        # Verify *.czi declarative validation in stage3 (positive + CZ013 + CZ041)
+        $cziAsm = 'build/bootstrap/czi_ok.asm'
+        $oc1 = (& $s3Exe 'examples/ui_counter/main.czi' $cziAsm | Out-String).Trim()
+        Assert-True ($LASTEXITCODE -eq 0 -and $oc1 -match '^BOOT_CZI_OK:win=1,nodes=') "stage3 validates ui_counter/main.czi out='$oc1'"
+        $oc2 = (& $s3Exe 'examples/ui_form/main.czi' $cziAsm | Out-String).Trim()
+        Assert-True ($LASTEXITCODE -eq 0 -and $oc2 -match '^BOOT_CZI_OK:win=1,nodes=') "stage3 validates ui_form/main.czi out='$oc2'"
+
+        $cziImp = 'build/bootstrap/czi_bad_imp.czi'
+        "window Bad(title: `"x`") {`n  fn nope() {}`n}`n" | Set-Content -Path $cziImp -Encoding utf8NoBOM
+        $oImp = (& $s3Exe $cziImp $cziAsm | Out-String).Trim()
+        Assert-True ($LASTEXITCODE -eq 5 -and $oImp -match 'CZ013') "stage3 rejects imperative .czi with CZ013 out='$oImp'"
+
+        $cziDup = 'build/bootstrap/czi_bad_dup.czi'
+        "window Dup(title: `"x`") {`n  label(id: same, text: `"a`")`n  button(id: same, text: `"b`")`n}`n" | Set-Content -Path $cziDup -Encoding utf8NoBOM
+        $oDup = (& $s3Exe $cziDup $cziAsm | Out-String).Trim()
+        Assert-True ($LASTEXITCODE -eq 5 -and $oDup -match 'CZ041') "stage3 rejects duplicate id .czi with CZ041 out='$oDup'"
     }
 } finally {
     Pop-Location

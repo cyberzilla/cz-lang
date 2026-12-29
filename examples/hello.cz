@@ -1,38 +1,7 @@
-// Referensi Fase 0 / Target lulus Fase 1 (v0.1 CLI murni, Windows x64)
-// Hanya memakai subset v0.1: const, extern, fn, let, var, if, return,
-// i64/u32/u8/usize/bool/str/ptr/*u32/void, .ptr/.len, &x, as.
-
-const STD_OUTPUT_HANDLE: u32 = 0xFFFFFFF5
-
-extern "kernel32.dll" fn GetStdHandle(std_handle: u32) -> ptr
-
-extern "kernel32.dll" fn WriteFile(
-    handle: ptr,
-    buffer: ptr,
-    bytes_to_write: u32,
-    bytes_written: *u32,
-    overlapped: ptr
-) -> bool
-
-extern "kernel32.dll" fn ExitProcess(exit_code: u32) -> void
+// Contoh lintas-OS (win-x64, linux-x64, linux-arm64, --direct, dan cz preview)
+use std.sys
 
 fn main() -> u32 {
-    let stdout = GetStdHandle(STD_OUTPUT_HANDLE)
-    let pesan: str = "Halo dari Cz-lang!\n"
-    var tertulis: u32 = 0
-
-    let ok = WriteFile(
-        stdout,
-        pesan.ptr as ptr,
-        pesan.len as u32,
-        &tertulis,
-        null
-    )
-
-    if !ok {
-        ExitProcess(1)
-    }
-
-    ExitProcess(0)
+    sys.println("Halo dari Cz-lang!")
     return 0
 }

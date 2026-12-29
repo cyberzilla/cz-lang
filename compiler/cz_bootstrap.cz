@@ -19,15 +19,15 @@ const INVALID_HANDLE: isize = -1
 const MEM_COMMIT_RESERVE: u32 = 0x3000
 const PAGE_READWRITE: u32 = 0x04
 
-const SRC_CAP: usize = 262144
-const TOK_CAP: usize = 32768
-const AST_CAP: usize = 16384
+const SRC_CAP: usize = 524288
+const TOK_CAP: usize = 65536
+const AST_CAP: usize = 32768
 const TYPE_CAP: usize = 512
 const FIELD_CAP: usize = 2048
 const FN_CAP: usize = 512
 const SYM_CAP: usize = 2048
-const IR_INST_CAP: i32 = 65536
-const IR_SLOT_CAP: i32 = 32768
+const IR_INST_CAP: i32 = 131072
+const IR_SLOT_CAP: i32 = 65536
 const IR_ARG_CAP: i32 = 16384
 const IR_FN_CAP: i32 = 512
 const IR_EXT_CAP: i32 = 128
@@ -257,6 +257,7 @@ const TK_KW_DEFER: i32 = 85
 const TK_KW_MATCH: i32 = 86
 const TK_DOTDOT: i32 = 47
 const TK_FATARROW: i32 = 48
+const TK_COLOR: i32 = 87
 
 struct Token {
     kind: i32,
@@ -467,6 +468,18 @@ fn tokenize(src: *u8, len: usize, out: *TokList) -> bool {
             if !tk_push(out, TK_INT, start, i - start, sline, scol, val) { return false }
             continue
         }
+        if c == 35 {
+            var hi = i + 1
+            while hi < len && bt_hex_val(bt_byte(src, hi)) >= 0 { hi += 1 }
+            let hl = hi - (i + 1)
+            if hl == 6 || hl == 8 {
+                let tlen = hi - i
+                i = hi
+                col += tlen as i32
+                if !tk_push(out, TK_COLOR, start, tlen, sline, scol, 0) { return false }
+                continue
+            }
+        }
         var nxt: u8 = 0
         if (i + 1) < len { nxt = bt_byte(src, i + 1) }
         var kind = TK_UNKNOWN
@@ -553,6 +566,7 @@ const ND_MATCH_ARM: i32 = 35
 const ND_ENUM: i32 = 36
 const ND_ENUM_VAR: i32 = 37
 const ND_FLOAT: i32 = 38
+const ND_ENUM_CONSTR: i32 = 39
 
 struct AstNode {
     kind: i32,
@@ -696,6 +710,23 @@ fn par_postfix(p: *ParCtx, base_idx: i32) -> i32 {
             let nf = ast_at(p.pool, nd)
             nf.first = lhs; nf.str_start = fld.start; nf.str_len = fld.len
             lhs = nd
+            if par_peek(p).kind == TK_LPAREN {
+                p.pos += 1
+                var ahead: i32 = -1
+                while par_peek(p).kind != TK_RPAREN && par_peek(p).kind != TK_EOF && !p.failed {
+                    let av = par_expr(p, 1)
+                    if av < 0 { return -1 }
+                    ahead = ast_append(p.pool, ahead, av)
+                    if par_peek(p).kind == TK_COMMA { p.pos += 1 }
+                }
+                par_expect(p, TK_RPAREN)
+                if p.failed { return -1 }
+                let cn = ast_new(p.pool, ND_ENUM_CONSTR, nxt.line, nxt.col)
+                if cn < 0 { return par_fail(p, nxt.line) }
+                let ncn = ast_at(p.pool, cn)
+                ncn.first = lhs; ncn.second = ahead
+                lhs = cn
+            }
         } else { break }
     }
     return lhs
@@ -1061,10 +1092,22 @@ fn par_program(tokens: *TokList, pool: *AstPool, src: *u8, out_err_line: *i32) -
             var vh: i32 = -1
             while par_peek(&ctx).kind != TK_RBRACE && par_peek(&ctx).kind != TK_EOF && !ctx.failed {
                 let vn = par_expect(&ctx, TK_IDENT)
+                var ph: i32 = -1
+                if par_peek(&ctx).kind == TK_LPAREN {
+                    ctx.pos += 1
+                    while par_peek(&ctx).kind != TK_RPAREN && par_peek(&ctx).kind != TK_EOF && !ctx.failed {
+                        var tr = TypeRef{ start: 0, len: 0, ptr_depth: 0 }
+                        par_parse_type(&ctx, &tr)
+                        let pn = ast_new(pool, ND_PARAM, vn.line, vn.col)
+                        if pn >= 0 { par_set_type(pool, pn, &tr); ph = ast_append(pool, ph, pn) }
+                        if par_peek(&ctx).kind == TK_COMMA { ctx.pos += 1 }
+                    }
+                    par_expect(&ctx, TK_RPAREN)
+                }
                 let vd = ast_new(pool, ND_ENUM_VAR, vn.line, vn.col)
                 if vd >= 0 {
                     let nv = ast_at(pool, vd)
-                    nv.str_start = vn.start; nv.str_len = vn.len
+                    nv.str_start = vn.start; nv.str_len = vn.len; nv.first = ph
                 }
                 vh = ast_append(pool, vh, vd)
                 if par_peek(&ctx).kind == TK_COMMA { ctx.pos += 1 }
@@ -1183,7 +1226,9 @@ struct SemaField {
     name_start: usize,
     name_len: usize,
     ty_id: i32,
-    offset: i32
+    offset: i32,
+    p1_ty: i32,
+    p2_ty: i32
 }
 
 struct SemaFn {
@@ -1508,6 +1553,41 @@ fn sm_check_expr(s: *SemaState, idx: i32) -> i32 {
                 else { let ff = sm_fld_at(s, found); ann.field_offset = ff.offset; ty = ff.ty_id }
             }
         }
+    } else if n.kind == ND_ENUM_CONSTR {
+        let fn_n = ast_at(s.pool, n.first)
+        if fn_n.kind != ND_FIELD { ty = sm_err(s, 32, n.line) }
+        else {
+            let bn = ast_at(s.pool, fn_n.first)
+            let etid = sm_find_type(s, bn.str_start, bn.str_len)
+            if bn.kind != ND_IDENT || etid < 0 || sm_ty_at(s, etid).kind != TYK_ENUM {
+                ty = sm_err(s, 20, n.line)
+            } else {
+                let et = sm_ty_at(s, etid)
+                var vidx: i32 = -1
+                var vi: i32 = 0
+                while vi < et.field_count {
+                    let vf = sm_fld_at(s, et.field_start + vi)
+                    if bt_span_eq2(s.src, vf.name_start, vf.name_len, fn_n.str_start, fn_n.str_len) {
+                        vidx = vi; break
+                    }
+                    vi += 1
+                }
+                if vidx < 0 { ty = sm_err(s, 20, n.line) }
+                else {
+                    let vf = sm_fld_at(s, et.field_start + vidx)
+                    var exp_c: i32 = 0
+                    if vf.p1_ty != TY_VOID { exp_c += 1 }
+                    if vf.p2_ty != TY_VOID { exp_c += 1 }
+                    var ac: i32 = 0
+                    var acur = n.second
+                    while acur >= 0 { sm_check_expr(s, acur); ac += 1; acur = ast_at(s.pool, acur).next }
+                    if ac != exp_c { sm_err(s, 24, n.line) }
+                    ann.const_val = vidx as i64
+                    ann.field_offset = et.field_start + vidx
+                    ty = etid
+                }
+            }
+        }
     } else if n.kind == ND_STRUCT_LIT {
         let st_ty = sm_find_type(s, n.str_start, n.str_len)
         if st_ty < 0 || sm_ty_at(s, st_ty).kind != TYK_STRUCT { ty = sm_err(s, 20, n.line) }
@@ -1608,8 +1688,58 @@ fn sm_check_stmt(s: *SemaState, idx: i32) -> void {
         var arm = n.second
         while arm >= 0 {
             let am = ast_at(s.pool, arm)
-            if am.op == 0 && am.first >= 0 { sm_check_expr(s, am.first) }
+            let saved = s.sym_count
+            s.scope_depth += 1
+            if am.op == 0 && am.first >= 0 {
+                let pn = ast_at(s.pool, am.first)
+                if pn.kind == ND_ENUM_CONSTR {
+                    let fn_n = ast_at(s.pool, pn.first)
+                    let bn = ast_at(s.pool, fn_n.first)
+                    let etid = sm_find_type(s, bn.str_start, bn.str_len)
+                    if fn_n.kind != ND_FIELD || bn.kind != ND_IDENT || etid < 0 || sm_ty_at(s, etid).kind != TYK_ENUM {
+                        sm_err(s, 20, pn.line)
+                    } else {
+                        let et = sm_ty_at(s, etid)
+                        var vidx: i32 = -1
+                        var vi: i32 = 0
+                        while vi < et.field_count {
+                            let vf = sm_fld_at(s, et.field_start + vi)
+                            if bt_span_eq2(s.src, vf.name_start, vf.name_len, fn_n.str_start, fn_n.str_len) {
+                                vidx = vi; break
+                            }
+                            vi += 1
+                        }
+                        if vidx < 0 { sm_err(s, 20, pn.line) }
+                        else {
+                            let vf = sm_fld_at(s, et.field_start + vidx)
+                            let pann = sm_ann_at(s, am.first)
+                            pann.ty_id = etid; pann.const_val = vidx as i64; pann.field_offset = et.field_start + vidx
+                            var exp_c: i32 = 0
+                            if vf.p1_ty != TY_VOID { exp_c += 1 }
+                            if vf.p2_ty != TY_VOID { exp_c += 1 }
+                            var ac: i32 = 0
+                            var bcur = pn.second
+                            while bcur >= 0 {
+                                let bnd = ast_at(s.pool, bcur)
+                                var bty = vf.p1_ty
+                                if ac == 1 { bty = vf.p2_ty }
+                                if bnd.kind != ND_IDENT { sm_err(s, 31, bnd.line) }
+                                else {
+                                    let bsid = sm_add_sym(s, SYM_VAR, bty, 0, bnd.str_start, bnd.str_len, bnd.line)
+                                    let bann = sm_ann_at(s, bcur)
+                                    bann.sym_id = bsid; bann.ty_id = bty
+                                }
+                                ac += 1
+                                bcur = bnd.next
+                            }
+                            if ac != exp_c { sm_err(s, 24, pn.line) }
+                        }
+                    }
+                } else { sm_check_expr(s, am.first) }
+            }
             sm_check_stmt(s, am.second)
+            s.sym_count = saved
+            s.scope_depth -= 1
             arm = am.next
         }
         return
@@ -1644,19 +1774,9 @@ fn sm_analyze(s: *SemaState, prog_idx: i32) -> bool {
                 let et = sm_ty_at(s, tid)
                 et.kind = TYK_ENUM; et.size = 4; et.align = 4; et.elem_ty = -1
                 et.name_start = d.str_start; et.name_len = d.str_len
-                et.field_start = s.field_count as i32
-                var vc: i32 = 0
-                var vcur = d.first
-                while vcur >= 0 {
-                    let vn = ast_at(s.pool, vcur)
-                    let vf = sm_fld_at(s, s.field_count as i32)
-                    vf.name_start = vn.str_start; vf.name_len = vn.str_len
-                    vf.ty_id = TY_I32; vf.offset = vc
-                    s.field_count += 1; vc += 1
-                    vcur = vn.next
-                }
-                et.field_count = vc
+                et.field_start = 0; et.field_count = 0
                 s.type_count += 1
+                sm_ann_at(s, cur).ty_id = tid
             }
         } else if d.kind == ND_STRUCT {
             if sm_find_type(s, d.str_start, d.str_len) >= 0 { sm_err(s, 22, d.line) }
@@ -1675,7 +1795,35 @@ fn sm_analyze(s: *SemaState, prog_idx: i32) -> bool {
     cur = head
     while cur >= 0 {
         let d = ast_at(s.pool, cur)
-        if d.kind == ND_STRUCT {
+        if d.kind == ND_ENUM {
+            let tid = sm_ann_at(s, cur).ty_id
+            let et = sm_ty_at(s, tid)
+            et.field_start = s.field_count as i32
+            var vc: i32 = 0
+            var has_pay: i32 = 0
+            var vcur = d.first
+            while vcur >= 0 {
+                let vn = ast_at(s.pool, vcur)
+                let vf = sm_fld_at(s, s.field_count as i32)
+                vf.name_start = vn.str_start; vf.name_len = vn.str_len
+                vf.ty_id = TY_I32; vf.offset = vc; vf.p1_ty = TY_VOID; vf.p2_ty = TY_VOID
+                var pc: i32 = 0
+                var pcur = vn.first
+                while pcur >= 0 {
+                    let pn = ast_at(s.pool, pcur)
+                    let pty = sm_res_ty(s, pn.type_start, pn.type_len, pn.type_ptr_depth, pn.line)
+                    if sm_ty_at(s, pty).size > 8 { sm_err(s, 30, pn.line) }
+                    if pc == 0 { vf.p1_ty = pty; has_pay = 1 }
+                    else if pc == 1 { vf.p2_ty = pty }
+                    else { sm_err(s, 24, pn.line) }
+                    pc += 1; pcur = pn.next
+                }
+                s.field_count += 1; vc += 1
+                vcur = vn.next
+            }
+            et.field_count = vc
+            if has_pay != 0 { et.size = 24; et.align = 8 }
+        } else if d.kind == ND_STRUCT {
             let tid = sm_ann_at(s, cur).ty_id
             let st = sm_ty_at(s, tid)
             st.field_start = s.field_count as i32
@@ -1691,6 +1839,7 @@ fn sm_analyze(s: *SemaState, prog_idx: i32) -> bool {
                 off = sm_align_up(off, fal)
                 let fld = sm_fld_at(s, s.field_count as i32)
                 fld.name_start = fd.str_start; fld.name_len = fd.str_len; fld.ty_id = fty; fld.offset = off
+                fld.p1_ty = TY_VOID; fld.p2_ty = TY_VOID
                 s.field_count += 1
                 off += fsz
                 if fal > ma { ma = fal }
@@ -2029,6 +2178,16 @@ fn ir_lower_expr(m: *IrMod, idx: i32) -> i32 {
     }
     if n.kind == ND_FIELD {
         if ann.is_const_ref != 0 {
+            if sm_ty_at(m.sema, ann.ty_id).kind == TYK_ENUM && sm_ty_at(m.sema, ann.ty_id).size > 4 {
+                let ss = ir_new_slot(m, ann.ty_id)
+                let zs = ir_emit(m, IR_ZERO_SLOT); zs.dst = ss; zs.ty_id = ann.ty_id
+                let tv = ir_new_slot(m, TY_I32)
+                let ci = ir_emit(m, IR_CONST_INT); ci.dst = tv; ci.ty_id = TY_I32; ci.imm_val = ann.const_val
+                let bp = ir_new_slot(m, TY_PTR)
+                let ap = ir_emit(m, IR_ADDR_LOCAL); ap.dst = bp; ap.a = ss; ap.ty_id = TY_PTR
+                let st = ir_emit(m, IR_STORE_PTR); st.a = bp; st.b = tv; st.ty_id = TY_I32
+                return ss
+            }
             let dst = ir_new_slot(m, ann.ty_id)
             let ins = ir_emit(m, IR_CONST_INT)
             ins.dst = dst; ins.ty_id = ann.ty_id; ins.imm_val = ann.const_val
@@ -2053,6 +2212,29 @@ fn ir_lower_expr(m: *IrMod, idx: i32) -> i32 {
         let ld = ir_emit(m, IR_LOAD_PTR)
         ld.dst = dst; ld.a = ad; ld.ty_id = ann.ty_id
         return dst
+    }
+    if n.kind == ND_ENUM_CONSTR {
+        let vf = sm_fld_at(m.sema, ann.field_offset)
+        let ss = ir_new_slot(m, ann.ty_id)
+        let zs = ir_emit(m, IR_ZERO_SLOT); zs.dst = ss; zs.ty_id = ann.ty_id
+        let bp = ir_new_slot(m, TY_PTR)
+        let ap = ir_emit(m, IR_ADDR_LOCAL); ap.dst = bp; ap.a = ss; ap.ty_id = TY_PTR
+        let tv = ir_new_slot(m, TY_I32)
+        let ci = ir_emit(m, IR_CONST_INT); ci.dst = tv; ci.ty_id = TY_I32; ci.imm_val = ann.const_val
+        let st = ir_emit(m, IR_STORE_PTR); st.a = bp; st.b = tv; st.ty_id = TY_I32
+        var ai: i32 = 0
+        var acur = n.second
+        while acur >= 0 {
+            var pty = vf.p1_ty
+            var poff: i64 = 8
+            if ai == 1 { pty = vf.p2_ty; poff = 16 }
+            let av = ir_lower_expr(m, acur)
+            let fp = ir_new_slot(m, TY_PTR)
+            let fa = ir_emit(m, IR_FIELD_ADDR); fa.dst = fp; fa.a = bp; fa.imm_val = poff; fa.ty_id = TY_PTR
+            let ps = ir_emit(m, IR_STORE_PTR); ps.a = fp; ps.b = av; ps.ty_id = pty
+            ai += 1; acur = ast_at(m.pool, acur).next
+        }
+        return ss
     }
     if n.kind == ND_STRUCT_LIT {
         let ss = ir_new_slot(m, ann.ty_id)
@@ -2302,16 +2484,52 @@ fn ir_lower_stmt(m: *IrMod, idx: i32) -> void {
     if n.kind == ND_MATCH {
         let sc = ir_lower_expr(m, n.first)
         let sc_ty = sm_ann_at(m.sema, n.first).ty_id
+        let is_pay = sm_ty_at(m.sema, sc_ty).kind == TYK_ENUM && sm_ty_at(m.sema, sc_ty).size > 4
+        var sbp: i32 = -1
+        var sc_cmp = sc
+        var cmp_ty = sc_ty
+        if is_pay {
+            sbp = ir_new_slot(m, TY_PTR)
+            let ap = ir_emit(m, IR_ADDR_LOCAL); ap.dst = sbp; ap.a = sc; ap.ty_id = TY_PTR
+            sc_cmp = ir_new_slot(m, TY_I32)
+            let ld = ir_emit(m, IR_LOAD_PTR); ld.dst = sc_cmp; ld.a = sbp; ld.ty_id = TY_I32
+            cmp_ty = TY_I32
+        }
         let lend = ir_new_label(m)
         var arm = n.second
         while arm >= 0 {
             let am = ast_at(m.pool, arm)
             let lnext = ir_new_label(m)
             if am.op == 0 && am.first >= 0 {
-                let pv = ir_lower_expr(m, am.first)
-                let eq = ir_new_slot(m, TY_BOOL)
-                let ce = ir_emit(m, IR_EQ); ce.dst = eq; ce.a = sc; ce.b = pv; ce.ty_id = sc_ty
-                let jz = ir_emit(m, IR_JZ); jz.a = eq; jz.imm_val = lnext as i64
+                let pn = ast_at(m.pool, am.first)
+                if is_pay {
+                    let pann = sm_ann_at(m.sema, am.first)
+                    let pv = ir_new_slot(m, TY_I32)
+                    let ci = ir_emit(m, IR_CONST_INT); ci.dst = pv; ci.ty_id = TY_I32; ci.imm_val = pann.const_val
+                    let eq = ir_new_slot(m, TY_BOOL)
+                    let ce = ir_emit(m, IR_EQ); ce.dst = eq; ce.a = sc_cmp; ce.b = pv; ce.ty_id = cmp_ty
+                    let jz = ir_emit(m, IR_JZ); jz.a = eq; jz.imm_val = lnext as i64
+                    if pn.kind == ND_ENUM_CONSTR {
+                        var bi: i32 = 0
+                        var bcur = pn.second
+                        while bcur >= 0 {
+                            let bann = sm_ann_at(m.sema, bcur)
+                            var poff: i64 = 8
+                            if bi == 1 { poff = 16 }
+                            let fp = ir_new_slot(m, TY_PTR)
+                            let fa = ir_emit(m, IR_FIELD_ADDR); fa.dst = fp; fa.a = sbp; fa.imm_val = poff; fa.ty_id = TY_PTR
+                            let bv = ir_new_slot(m, bann.ty_id)
+                            let bl = ir_emit(m, IR_LOAD_PTR); bl.dst = bv; bl.a = fp; bl.ty_id = bann.ty_id
+                            *ir_sym_slot(m, bann.sym_id) = bv
+                            bi += 1; bcur = ast_at(m.pool, bcur).next
+                        }
+                    }
+                } else {
+                    let pv = ir_lower_expr(m, am.first)
+                    let eq = ir_new_slot(m, TY_BOOL)
+                    let ce = ir_emit(m, IR_EQ); ce.dst = eq; ce.a = sc_cmp; ce.b = pv; ce.ty_id = cmp_ty
+                    let jz = ir_emit(m, IR_JZ); jz.a = eq; jz.imm_val = lnext as i64
+                }
             }
             ir_lower_stmt(m, am.second)
             let je = ir_emit(m, IR_JMP); je.imm_val = lend as i64
@@ -2884,6 +3102,127 @@ fn em_module(m: *IrMod, out: *OutBuf, slot_offs: ptr, digits: ptr) -> bool {
     return !ctx.failed && !out.overflow
 }
 
+// ============================= 6B. VALIDATOR DEKLARATIF *.CZI =============================
+
+struct CziIdSpan {
+    start: usize,
+    len: usize
+}
+
+struct CziValCtx {
+    src: *u8,
+    tokens: *TokList,
+    pos: usize,
+    ids: ptr,
+    id_count: usize,
+    id_cap: usize,
+    err_code: i32,
+    err_line: i32,
+    node_count: i32,
+    win_count: i32
+}
+
+fn cziv_is_imp(k: i32) -> bool {
+    if k == TK_KW_FN || k == TK_KW_LET || k == TK_KW_VAR || k == TK_KW_CONST { return true }
+    if k == TK_KW_RETURN || k == TK_KW_IF || k == TK_KW_ELSE || k == TK_KW_WHILE { return true }
+    if k == TK_KW_FOR || k == TK_KW_MATCH || k == TK_KW_EXTERN || k == TK_KW_DEFER { return true }
+    return false
+}
+
+fn cziv_fail(ctx: *CziValCtx, code: i32, line: i32) -> bool {
+    if ctx.err_code == 0 { ctx.err_code = code; ctx.err_line = line }
+    return false
+}
+
+fn cziv_reg_id(ctx: *CziValCtx, start: usize, len: usize, line: i32) -> bool {
+    var i: usize = 0
+    while i < ctx.id_count {
+        let e = ((ctx.ids as usize) + (i * sizeof(CziIdSpan))) as *CziIdSpan
+        if bt_span_eq2(ctx.src, e.start, e.len, start, len) { return cziv_fail(ctx, 41, line) }
+        i += 1
+    }
+    if ctx.id_count >= ctx.id_cap { return cziv_fail(ctx, 1, line) }
+    let d = ((ctx.ids as usize) + (ctx.id_count * sizeof(CziIdSpan))) as *CziIdSpan
+    d.start = start; d.len = len; ctx.id_count += 1
+    return true
+}
+
+fn cziv_props(ctx: *CziValCtx) -> bool {
+    if tk_at(ctx.tokens, ctx.pos).kind != TK_LPAREN { return true }
+    ctx.pos += 1
+    while tk_at(ctx.tokens, ctx.pos).kind != TK_RPAREN && tk_at(ctx.tokens, ctx.pos).kind != TK_EOF {
+        let k = tk_at(ctx.tokens, ctx.pos)
+        if cziv_is_imp(k.kind) { return cziv_fail(ctx, 13, k.line) }
+        if k.kind != TK_IDENT { return cziv_fail(ctx, 1, k.line) }
+        ctx.pos += 1
+        if tk_at(ctx.tokens, ctx.pos).kind != TK_COLON { return cziv_fail(ctx, 1, k.line) }
+        ctx.pos += 1
+        let v = tk_at(ctx.tokens, ctx.pos)
+        if cziv_is_imp(v.kind) { return cziv_fail(ctx, 13, v.line) }
+        if bt_span_eq(ctx.src, k.start, k.len, "id") {
+            if v.kind != TK_IDENT { return cziv_fail(ctx, 1, v.line) }
+            if !cziv_reg_id(ctx, v.start, v.len, v.line) { return false }
+            ctx.pos += 1
+        } else if v.kind == TK_STR || v.kind == TK_INT || v.kind == TK_FLOAT ||
+                  v.kind == TK_IDENT || v.kind == TK_COLOR || v.kind == TK_KW_TRUE || v.kind == TK_KW_FALSE {
+            ctx.pos += 1
+        } else if v.kind == TK_MINUS {
+            ctx.pos += 1
+            let nv = tk_at(ctx.tokens, ctx.pos)
+            if nv.kind != TK_INT && nv.kind != TK_FLOAT { return cziv_fail(ctx, 1, v.line) }
+            ctx.pos += 1
+        } else { return cziv_fail(ctx, 1, v.line) }
+        if tk_at(ctx.tokens, ctx.pos).kind == TK_COMMA { ctx.pos += 1 }
+    }
+    if tk_at(ctx.tokens, ctx.pos).kind != TK_RPAREN {
+        return cziv_fail(ctx, 1, tk_at(ctx.tokens, ctx.pos).line)
+    }
+    ctx.pos += 1
+    return true
+}
+
+fn cziv_node(ctx: *CziValCtx, top: bool) -> bool {
+    let t = tk_at(ctx.tokens, ctx.pos)
+    if cziv_is_imp(t.kind) { return cziv_fail(ctx, 13, t.line) }
+    if t.kind != TK_IDENT { return cziv_fail(ctx, 1, t.line) }
+    if top {
+        let is_w = bt_span_eq(ctx.src, t.start, t.len, "window")
+        let is_c = bt_span_eq(ctx.src, t.start, t.len, "component")
+        if !is_w && !is_c { return cziv_fail(ctx, 1, t.line) }
+        ctx.pos += 1
+        let nm = tk_at(ctx.tokens, ctx.pos)
+        if nm.kind != TK_IDENT { return cziv_fail(ctx, 1, nm.line) }
+        ctx.pos += 1
+        if is_w { ctx.win_count += 1 }
+    } else {
+        ctx.pos += 1
+        ctx.node_count += 1
+    }
+    if !cziv_props(ctx) { return false }
+    if tk_at(ctx.tokens, ctx.pos).kind == TK_LBRACE {
+        ctx.pos += 1
+        while tk_at(ctx.tokens, ctx.pos).kind != TK_RBRACE && tk_at(ctx.tokens, ctx.pos).kind != TK_EOF {
+            if !cziv_node(ctx, false) { return false }
+        }
+        if tk_at(ctx.tokens, ctx.pos).kind != TK_RBRACE {
+            return cziv_fail(ctx, 1, tk_at(ctx.tokens, ctx.pos).line)
+        }
+        ctx.pos += 1
+    } else if top {
+        return cziv_fail(ctx, 1, t.line)
+    }
+    return true
+}
+
+fn bt_is_czi_path(buf: *u8, start: usize, len: usize) -> bool {
+    if len < 4 { return false }
+    let c0 = bt_byte(buf, start + len - 4)
+    let c1 = bt_byte(buf, start + len - 3)
+    let c2 = bt_byte(buf, start + len - 2)
+    let c3 = bt_byte(buf, start + len - 1)
+    return c0 == 46 && (c1 == 99 || c1 == 67) && (c2 == 122 || c2 == 90) && (c3 == 105 || c3 == 73)
+}
+
 // ============================= 7. ENTRY POINT CLI =============================
 
 fn main() -> i32 {
@@ -2943,6 +3282,41 @@ fn main() -> i32 {
     if !tokenize(src_mem as *u8, src_len, &tokens) {
         bt_print("cz_bootstrap error: tokenisasi gagal\n")
         return 3
+    }
+
+    if bt_is_czi_path(cmd_utf8 as *u8, in_arg.start, in_arg.len) {
+        let ids_mem = VirtualAlloc(null, 1024 * sizeof(CziIdSpan), MEM_COMMIT_RESERVE, PAGE_READWRITE)
+        var cv = CziValCtx{
+            src: src_mem as *u8, tokens: &tokens, pos: 0,
+            ids: ids_mem, id_count: 0, id_cap: 1024,
+            err_code: 0, err_line: 0, node_count: 0, win_count: 0
+        }
+        while tk_at(&tokens, cv.pos).kind != TK_EOF {
+            if !cziv_node(&cv, true) { break }
+        }
+        if cv.err_code != 0 {
+            bt_print("cz_bootstrap error: czi CZ")
+            if cv.err_code < 10 { bt_print("0") }
+            if cv.err_code < 100 { bt_print("0") }
+            bt_print_i64(cv.err_code as i64, scratch as *u8)
+            bt_print(" line=")
+            bt_print_i64(cv.err_line as i64, scratch as *u8)
+            bt_print("\n")
+            return 5
+        }
+        var czi_out = OutBuf{ data: out_mem, len: 0, cap: OUT_CAP, overflow: false }
+        em_s(&czi_out, "; Validated *.czi by cz_bootstrap\nextern ExitProcess:proc\n.code\npublic _start\n_start proc\n    sub rsp, 40\n    xor ecx, ecx\n    call ExitProcess\n_start endp\nend\n")
+        let out_p = ((cmd_utf8 as usize) + out_arg.start) as ptr
+        if !bt_write_file(out_p, out_arg.len, czi_out.data, czi_out.len as u32, wbuf) {
+            bt_print("cz_bootstrap error: gagal menulis output\n")
+            return 8
+        }
+        bt_print("BOOT_CZI_OK:win=")
+        bt_print_i64(cv.win_count as i64, scratch as *u8)
+        bt_print(",nodes=")
+        bt_print_i64(cv.node_count as i64, scratch as *u8)
+        bt_print("\n")
+        return 0
     }
 
     var pool = AstPool{ items: ast_mem, count: 0, cap: AST_CAP }

@@ -513,6 +513,84 @@ if ($wsl) {
         $liveRc = $LASTEXITCODE
         Assert-True ($liveRc -eq 124) "v2.4 direct ELF64 Linux X11 opens live window in WSLg rc=$liveRc"
     }
+
+    # 20. v2.5.0: Cross-OS examples/hello.cz (Win64 direct + Linux preview + Linux-x64 direct + Linux-arm64 direct)
+    $helloSrc = Join-Path $root 'examples/hello.cz'
+    $hwExe = Join-Path $tmpDir 'hello_v25.exe'
+    & $cz build $helloSrc --direct "--out=$hwExe"
+    $hwo = if (Test-Path $hwExe) { (& $hwExe | Out-String).Trim() } else { '' }
+    Assert-True ($LASTEXITCODE -eq 0 -and $hwo -eq 'Halo dari Cz-lang!') "v2.5 hello.cz win-x64 direct out='$hwo'"
+    $hwp = (& $cz preview $helloSrc --headless-test | Out-String).Trim()
+    Assert-True ($LASTEXITCODE -eq 0 -and $hwp -eq 'Halo dari Cz-lang!') "v2.5 hello.cz win preview out='$hwp'"
+    $hlp = (& $wsl.Source -e bash -c "cd '$wRoot' && /tmp/cz_linux preview examples/hello.cz" 2>&1 | Out-String).Trim()
+    Assert-True ($LASTEXITCODE -eq 0 -and $hlp -eq 'Halo dari Cz-lang!') "v2.5 hello.cz linux preview out='$hlp'"
+    $hxElf = Join-Path $tmpDir 'hello_v25_x64.elf'
+    & $cz build $helloSrc --target=linux-x64 --direct "--out=$hxElf"
+    $whx = Convert-ToWslPath $hxElf
+    $hxo = (& $wsl.Source -e bash -c "cp '$whx' /tmp/cz_v25_hx64.elf && chmod +x /tmp/cz_v25_hx64.elf && /tmp/cz_v25_hx64.elf" 2>&1 | Out-String).Trim()
+    Assert-True ($LASTEXITCODE -eq 0 -and $hxo -eq 'Halo dari Cz-lang!') "v2.5 hello.cz linux-x64 direct out='$hxo'"
+
+    # 21. v2.5.0: Direct ELF64 AArch64 (linux-arm64) CLI + IR_FMT + globals + FP + AAPCS64 + IR_ASM + X11 GUI
+    $haElf = Join-Path $tmpDir 'hello_v25_a64.elf'
+    & $cz build $helloSrc --target=linux-arm64 --direct "--out=$haElf"
+    $wha = Convert-ToWslPath $haElf
+    $hao = (& $wsl.Source -e bash -c "cp '$wha' /tmp/cz_v25_ha64.elf && chmod +x /tmp/cz_v25_ha64.elf && qemu-aarch64 /tmp/cz_v25_ha64.elf" 2>&1 | Out-String).Trim()
+    Assert-True ($LASTEXITCODE -eq 0 -and $hao -eq 'Halo dari Cz-lang!') "v2.5 hello.cz linux-arm64 direct qemu out='$hao'"
+
+    $a64Src = Join-Path $tmpDir 'full_a64_v25.cz'
+    @'
+use std.sys
+const G_BIAS: i64 = 100
+state g_acc: i64 = 7
+struct Pair { a: i64, b: i64 }
+fn make_pair(x: i64, y: i64) -> Pair { return Pair { a: x, b: y } }
+fn mix_abi(a: i32, x: f64, b: i32, y: f64, c: f32) -> f64 {
+    return (a as f64) + x * 2.0 + (b as f64) - y + (c as f64)
+}
+fn many_args(a: i64, b: i64, c: i64, d: i64, e: i64, f: i64, g: i64, h: i64, i: i64, j: i64) -> i64 {
+    return a + b + c + d + e + f + g + h + i * 2 + j * 3
+}
+fn fact(n: i64) -> i64 {
+    if n <= 1 { return 1 }
+    return n * fact(n - 1)
+}
+fn main() -> i32 {
+    asm {
+        nop
+    }
+    g_acc = g_acc + G_BIAS
+    let p = make_pair(12, 30)
+    let ri = mix_abi(3, 1.5, 4, 2.0, 0.5 as f32) as i64
+    let m = many_args(1, 2, 3, 4, 5, 6, 7, 8, 9, 10)
+    let neg: i32 = -42
+    let ok: bool = (ri == 8) && (p.a + p.b == 42) && (fact(5) == 120) && (m == 84)
+    sys.println("g={g_acc} p={p.a + p.b} ri={ri} f5={fact(5)} m={m} neg={neg} ok={ok}")
+    if ok { return 0 }
+    return 1
+}
+'@ | Set-Content -Path $a64Src -Encoding utf8NoBOM
+    $a64Elf = Join-Path $tmpDir 'full_a64_v25.elf'
+    & $cz build $a64Src --target=linux-arm64 --direct "--out=$a64Elf"
+    Assert-True ($LASTEXITCODE -eq 0 -and (Test-Path $a64Elf)) 'v2.5 direct ELF64 AArch64 full program builds'
+    if (Test-Path $a64Elf) {
+        $ab = [System.IO.File]::ReadAllBytes($a64Elf)
+        $em = [System.BitConverter]::ToUInt16($ab, 18)
+        Assert-True ($ab[0] -eq 0x7F -and $ab[1] -eq 0x45 -and $em -eq 183) "v2.5 direct ELF64 AArch64 header EM_AARCH64=$em"
+        $wa64 = Convert-ToWslPath $a64Elf
+        $a64o = (& $wsl.Source -e bash -c "cp '$wa64' /tmp/cz_v25_full_a64.elf && chmod +x /tmp/cz_v25_full_a64.elf && qemu-aarch64 /tmp/cz_v25_full_a64.elf" 2>&1 | Out-String).Trim()
+        Assert-True ($LASTEXITCODE -eq 0 -and $a64o -eq 'g=107 p=42 ri=8 f5=120 m=84 neg=-42 ok=true') "v2.5 direct ELF64 AArch64 qemu out='$a64o'"
+    }
+
+    $a64Ui = Join-Path $tmpDir 'direct_counter_a64.elf'
+    & $cz build (Join-Path $root 'examples/ui_counter/main.cz') --target=linux-arm64 --direct "--out=$a64Ui"
+    $a64Czi = Join-Path $tmpDir 'direct_czi_only_a64.elf'
+    & $cz build (Join-Path $root 'examples/ui_counter/main.czi') --target=linux-arm64 --direct "--out=$a64Czi"
+    Assert-True ((Test-Path $a64Ui) -and (Test-Path $a64Czi)) 'v2.5 direct ELF64 AArch64 X11 GUI (.cz & .czi-only) build'
+    if (Test-Path $a64Ui) {
+        $wau = Convert-ToWslPath $a64Ui
+        $ut = (& $wsl.Source -e bash -c "cp '$wau' /tmp/cz_v25_ui_a64.elf && chmod +x /tmp/cz_v25_ui_a64.elf && timeout 0.7 qemu-aarch64 -strace /tmp/cz_v25_ui_a64.elf 2>&1 | grep -c 'write(3,' || true" 2>&1 | Out-String).Trim()
+        Assert-True ([int]$ut -ge 10) "v2.5 direct ELF64 AArch64 X11 paints live on WSLg write_calls=$ut"
+    }
 }
 
 Write-Host "release_e2e tests: $pass passed, $fail failed"
