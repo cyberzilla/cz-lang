@@ -171,3 +171,139 @@ fn printer_cups_print_file(printer_name: str, file_path: str, title: str) -> i32
     return cupsPrintFile(&pn[0] as ptr, &fp[0] as ptr, &tt[0] as ptr, 0, null)
 }
 #endif
+
+// ======================= EPSON ESC/P (9-pin & 24-pin Dot-Matrix) =======================
+
+fn escp_init(sb: *StrBuf) -> bool {
+    let _1 = strbuf_push_byte(sb, 0x1B)
+    return strbuf_push_byte(sb, 0x40) // ESC @
+}
+
+fn escp_bold(sb: *StrBuf, enabled: bool) -> bool {
+    let _1 = strbuf_push_byte(sb, 0x1B)
+    if enabled { return strbuf_push_byte(sb, 0x45) } // ESC E
+    return strbuf_push_byte(sb, 0x46)               // ESC F
+}
+
+fn escp_condensed(sb: *StrBuf, enabled: bool) -> bool {
+    if enabled { return strbuf_push_byte(sb, 0x0F) } // SI
+    return strbuf_push_byte(sb, 0x12)                // DC2
+}
+
+fn escp_cpi(sb: *StrBuf, cpi: u8) -> bool {
+    let _1 = strbuf_push_byte(sb, 0x1B)
+    if cpi == 12 { return strbuf_push_byte(sb, 0x4D) } // ESC M (12 cpi elite)
+    return strbuf_push_byte(sb, 0x50)                  // ESC P (10 cpi pica)
+}
+
+fn escp_text_line(sb: *StrBuf, text: str) -> bool {
+    let _1 = strbuf_push_str(sb, text)
+    let _2 = strbuf_push_byte(sb, 0x0D)
+    return strbuf_push_byte(sb, 0x0A)
+}
+
+fn escp_form_feed(sb: *StrBuf) -> bool {
+    return strbuf_push_byte(sb, 0x0C) // FF (eject continuous form / tractor sheet)
+}
+
+// 8-pin single-density bit-image band (ESC * 0 nL nH data...)
+fn escp_bit_image_8pin(sb: *StrBuf, cols: *u8, ncols: usize) -> bool {
+    if ncols > 1920 { return false }
+    let _1 = strbuf_push_byte(sb, 0x1B); let _2 = strbuf_push_byte(sb, 0x2A)
+    let _3 = strbuf_push_byte(sb, 0)
+    let _4 = strbuf_push_byte(sb, (ncols & 0xFF) as u8)
+    let _5 = strbuf_push_byte(sb, ((ncols >> 8) & 0xFF) as u8)
+    var i: usize = 0
+    while i < ncols {
+        if !strbuf_push_byte(sb, cols[i]) { return false }
+        i += 1
+    }
+    let _6 = strbuf_push_byte(sb, 0x0D)
+    return strbuf_push_byte(sb, 0x0A)
+}
+
+// ======================= ZEBRA ZPL II (Label Printer) =======================
+
+fn zpl_start(sb: *StrBuf) -> bool { return strbuf_push_str(sb, "^XA\n") > 0 }
+fn zpl_end(sb: *StrBuf) -> bool   { return strbuf_push_str(sb, "^XZ\n") > 0 }
+
+fn zpl_text(sb: *StrBuf, x: u32, y: u32, h: u32, text: str) -> bool {
+    let _1 = strbuf_push_str(sb, "^FO"); let _2 = strbuf_push_u64(sb, x as u64)
+    let _3 = strbuf_push_str(sb, ",");   let _4 = strbuf_push_u64(sb, y as u64)
+    let _5 = strbuf_push_str(sb, "^A0N,"); let _6 = strbuf_push_u64(sb, h as u64)
+    let _7 = strbuf_push_str(sb, ",");     let _8 = strbuf_push_u64(sb, h as u64)
+    let _9 = strbuf_push_str(sb, "^FD");   let _a = strbuf_push_str(sb, text)
+    return strbuf_push_str(sb, "^FS\n") > 0
+}
+
+fn zpl_code128(sb: *StrBuf, x: u32, y: u32, h: u32, data: str) -> bool {
+    let _1 = strbuf_push_str(sb, "^FO"); let _2 = strbuf_push_u64(sb, x as u64)
+    let _3 = strbuf_push_str(sb, ",");   let _4 = strbuf_push_u64(sb, y as u64)
+    let _5 = strbuf_push_str(sb, "^BCN,"); let _6 = strbuf_push_u64(sb, h as u64)
+    let _7 = strbuf_push_str(sb, ",Y,N,N^FD"); let _8 = strbuf_push_str(sb, data)
+    return strbuf_push_str(sb, "^FS\n") > 0
+}
+
+fn zpl_qr(sb: *StrBuf, x: u32, y: u32, mag: u32, data: str) -> bool {
+    let _1 = strbuf_push_str(sb, "^FO"); let _2 = strbuf_push_u64(sb, x as u64)
+    let _3 = strbuf_push_str(sb, ",");   let _4 = strbuf_push_u64(sb, y as u64)
+    let _5 = strbuf_push_str(sb, "^BQN,2,"); let _6 = strbuf_push_u64(sb, mag as u64)
+    let _7 = strbuf_push_str(sb, "^FDLA,");  let _8 = strbuf_push_str(sb, data)
+    return strbuf_push_str(sb, "^FS\n") > 0
+}
+
+fn zpl_datamatrix(sb: *StrBuf, x: u32, y: u32, mod_sz: u32, data: str) -> bool {
+    let _1 = strbuf_push_str(sb, "^FO"); let _2 = strbuf_push_u64(sb, x as u64)
+    let _3 = strbuf_push_str(sb, ",");   let _4 = strbuf_push_u64(sb, y as u64)
+    let _5 = strbuf_push_str(sb, "^BXN,"); let _6 = strbuf_push_u64(sb, mod_sz as u64)
+    let _7 = strbuf_push_str(sb, ",200^FD"); let _8 = strbuf_push_str(sb, data)
+    return strbuf_push_str(sb, "^FS\n") > 0
+}
+
+fn zpl_aztec(sb: *StrBuf, x: u32, y: u32, mag: u32, data: str) -> bool {
+    let _1 = strbuf_push_str(sb, "^FO"); let _2 = strbuf_push_u64(sb, x as u64)
+    let _3 = strbuf_push_str(sb, ",");   let _4 = strbuf_push_u64(sb, y as u64)
+    let _5 = strbuf_push_str(sb, "^BON,"); let _6 = strbuf_push_u64(sb, mag as u64)
+    let _7 = strbuf_push_str(sb, ",N,0,N,1,0^FD"); let _8 = strbuf_push_str(sb, data)
+    return strbuf_push_str(sb, "^FS\n") > 0
+}
+
+// ======================= TSC TSPL (Thermal Label Printer) =======================
+
+fn tspl_begin(sb: *StrBuf, w_mm: u32, h_mm: u32, gap_mm: u32) -> bool {
+    let _1 = strbuf_push_str(sb, "SIZE "); let _2 = strbuf_push_u64(sb, w_mm as u64)
+    let _3 = strbuf_push_str(sb, " mm, "); let _4 = strbuf_push_u64(sb, h_mm as u64)
+    let _5 = strbuf_push_str(sb, " mm\r\nGAP "); let _6 = strbuf_push_u64(sb, gap_mm as u64)
+    return strbuf_push_str(sb, " mm, 0 mm\r\nCLS\r\n") > 0
+}
+
+fn tspl_barcode(sb: *StrBuf, x: u32, y: u32, sym: str, h: u32, data: str) -> bool {
+    let _1 = strbuf_push_str(sb, "BARCODE "); let _2 = strbuf_push_u64(sb, x as u64)
+    let _3 = strbuf_push_str(sb, ","); let _4 = strbuf_push_u64(sb, y as u64)
+    let _5 = strbuf_push_str(sb, ",\""); let _6 = strbuf_push_str(sb, sym)
+    let _7 = strbuf_push_str(sb, "\","); let _8 = strbuf_push_u64(sb, h as u64)
+    let _9 = strbuf_push_str(sb, ",1,0,2,2,\""); let _a = strbuf_push_str(sb, data)
+    return strbuf_push_str(sb, "\"\r\n") > 0
+}
+
+fn tspl_qr(sb: *StrBuf, x: u32, y: u32, cell: u32, data: str) -> bool {
+    let _1 = strbuf_push_str(sb, "QRCODE "); let _2 = strbuf_push_u64(sb, x as u64)
+    let _3 = strbuf_push_str(sb, ","); let _4 = strbuf_push_u64(sb, y as u64)
+    let _5 = strbuf_push_str(sb, ",M,"); let _6 = strbuf_push_u64(sb, cell as u64)
+    let _7 = strbuf_push_str(sb, ",A,0,\""); let _8 = strbuf_push_str(sb, data)
+    return strbuf_push_str(sb, "\"\r\n") > 0
+}
+
+fn tspl_dmatrix(sb: *StrBuf, x: u32, y: u32, w: u32, h: u32, data: str) -> bool {
+    let _1 = strbuf_push_str(sb, "DMATRIX "); let _2 = strbuf_push_u64(sb, x as u64)
+    let _3 = strbuf_push_str(sb, ","); let _4 = strbuf_push_u64(sb, y as u64)
+    let _5 = strbuf_push_str(sb, ","); let _6 = strbuf_push_u64(sb, w as u64)
+    let _7 = strbuf_push_str(sb, ","); let _8 = strbuf_push_u64(sb, h as u64)
+    let _9 = strbuf_push_str(sb, ",\""); let _a = strbuf_push_str(sb, data)
+    return strbuf_push_str(sb, "\"\r\n") > 0
+}
+
+fn tspl_print(sb: *StrBuf, copies: u32) -> bool {
+    let _1 = strbuf_push_str(sb, "PRINT "); let _2 = strbuf_push_u64(sb, copies as u64)
+    return strbuf_push_str(sb, "\r\n") > 0
+}

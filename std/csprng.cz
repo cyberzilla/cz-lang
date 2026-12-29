@@ -1,0 +1,46 @@
+// std/csprng.cz — CSPRNG kriptografis native lintas OS (zero-CRT).
+// Windows 7-11: bcrypt.dll::BCryptGenRandom(BCRYPT_USE_SYSTEM_PREFERRED_RNG)
+// Linux:        /dev/urandom lewat raw syscall cz_linux_open/read/close.
+
+#if target.os == "windows"
+extern "bcrypt.dll" fn BCryptGenRandom(alg: ptr, buf: ptr, len: u32, flags: u32) -> i32
+
+fn csprng_bytes(out: *u8, len: usize) -> bool {
+    if len == 0 { return true }
+    // BCRYPT_USE_SYSTEM_PREFERRED_RNG = 0x2
+    return BCryptGenRandom(null, out as ptr, len as u32, 2) == 0
+}
+#elif target.os == "linux"
+extern "linux" fn cz_linux_open(path: ptr, flags: i32, mode: i32) -> i32
+extern "linux" fn cz_linux_read(fd: i32, buf: ptr, len: usize) -> isize
+extern "linux" fn cz_linux_close(fd: i32) -> i32
+
+fn csprng_bytes(out: *u8, len: usize) -> bool {
+    if len == 0 { return true }
+    let path = "/dev/urandom"
+    let fd = cz_linux_open(path.ptr as ptr, 0, 0)
+    if fd < 0 { return false }
+    var got: usize = 0
+    while got < len {
+        let p = ((out as usize) + got) as ptr
+        let n = cz_linux_read(fd, p, len - got)
+        if n <= 0 { let _c = cz_linux_close(fd); return false }
+        got += n as usize
+    }
+    let _c = cz_linux_close(fd)
+    return true
+}
+#endif
+
+fn csprng_u64(out: *u64) -> bool {
+    var b: [8]u8 = [0; 8]
+    if !csprng_bytes(&b[0], 8) { return false }
+    var v: u64 = 0
+    var i: usize = 0
+    while i < 8 {
+        v = v | ((b[i] as u64) << ((i * 8) as u64))
+        i += 1
+    }
+    *out = v
+    return true
+}

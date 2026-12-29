@@ -1,0 +1,220 @@
+// std/x25519.cz — X25519 ECDH (RFC 7748) & BIP-340 Schnorr Signatures (Bitcoin Taproot)
+// Reuse penuh aritmetika field & grup dari std.ed25519 dan std.secp256k1.
+use std.u256
+use std.crypto
+use std.ed25519
+use std.secp256k1
+
+// ======================= X25519 (RFC 7748 Montgomery Ladder) =======================
+
+fn x25519_cswap(swap: u64, a: *U256, b: *U256) -> void {
+    let mask = (0 as u64) - swap
+    var t = (a.w0 ^ b.w0) & mask; a.w0 = a.w0 ^ t; b.w0 = b.w0 ^ t
+    t = (a.w1 ^ b.w1) & mask; a.w1 = a.w1 ^ t; b.w1 = b.w1 ^ t
+    t = (a.w2 ^ b.w2) & mask; a.w2 = a.w2 ^ t; b.w2 = b.w2 ^ t
+    t = (a.w3 ^ b.w3) & mask; a.w3 = a.w3 ^ t; b.w3 = b.w3 ^ t
+}
+
+fn x25519_scalarmult(scalar32: *u8, u32_in: *u8, out32: *u8) -> void {
+    var k: [32]u8 = [0; 32]
+    var i: usize = 0
+    while i < 32 { k[i] = scalar32[i]; i += 1 }
+    k[0] = (k[0] & 248) as u8
+    k[31] = ((k[31] & 127) | 64) as u8
+
+    var ub: [32]u8 = [0; 32]
+    i = 0
+    while i < 32 { ub[i] = u32_in[i]; i += 1 }
+    ub[31] = (ub[31] & 127) as u8 // RFC 7748: mask MSB of u-coordinate
+    var x1 = U256{}; u256_from_le(&ub[0], &x1)
+    var p = ed_p()
+    while u256_cmp(&x1, &p) >= 0 { let _br = u256_sub(&x1, &p, &x1) }
+
+    var x2 = u256_one(); var z2 = u256_zero()
+    var x3 = x1;         var z3 = u256_one()
+    let a24 = u256_from_u64(121665)
+    var swap: u64 = 0
+
+    var t: i32 = 254
+    while t >= 0 {
+        let bi = t as usize
+        let kt = ((k[bi / 8] >> ((bi & 7) as u8)) & 1) as u64
+        swap = swap ^ kt
+        x25519_cswap(swap, &x2, &x3)
+        x25519_cswap(swap, &z2, &z3)
+        swap = kt
+
+        var A = U256{};  ed_fadd(&x2, &z2, &A)
+        var AA = U256{}; ed_fsqr(&A, &AA)
+        var B = U256{};  ed_fsub(&x2, &z2, &B)
+        var BB = U256{}; ed_fsqr(&B, &BB)
+        var E = U256{};  ed_fsub(&AA, &BB, &E)
+        var C = U256{};  ed_fadd(&x3, &z3, &C)
+        var D = U256{};  ed_fsub(&x3, &z3, &D)
+        var DA = U256{}; ed_fmul(&D, &A, &DA)
+        var CB = U256{}; ed_fmul(&C, &B, &CB)
+        var t1 = U256{}; ed_fadd(&DA, &CB, &t1)
+        ed_fsqr(&t1, &x3)
+        var t2 = U256{}; ed_fsub(&DA, &CB, &t2)
+        var t3 = U256{}; ed_fsqr(&t2, &t3)
+        ed_fmul(&x1, &t3, &z3)
+        ed_fmul(&AA, &BB, &x2)
+        var t4 = U256{}; ed_fmul(&a24, &E, &t4)
+        var t5 = U256{}; ed_fadd(&AA, &t4, &t5)
+        ed_fmul(&E, &t5, &z2)
+        t -= 1
+    }
+    x25519_cswap(swap, &x2, &x3)
+    x25519_cswap(swap, &z2, &z3)
+    var zinv = U256{}; ed_finv(&z2, &zinv)
+    var res = U256{};  ed_fmul(&x2, &zinv, &res)
+    u256_to_le(&res, out32)
+}
+
+fn x25519_pubkey(priv32: *u8, out_pub32: *u8) -> void {
+    var base: [32]u8 = [0; 32]
+    base[0] = 9
+    x25519_scalarmult(priv32, &base[0], out_pub32)
+}
+
+// ======================= BIP-340 SCHNORR (Bitcoin Taproot) =======================
+
+fn bip340_tagged_hash(tag: str, msg: *u8, msg_len: usize, out32: *u8) -> void {
+    var th: [32]u8 = [0; 32]
+    sha256_hash(tag.ptr as *u8, tag.len, &th[0])
+    var ctx = Sha256Ctx{}
+    sha256_init(&ctx)
+    sha256_update(&ctx, &th[0], 32)
+    sha256_update(&ctx, &th[0], 32)
+    sha256_update(&ctx, msg, msg_len)
+    sha256_final(&ctx, out32)
+}
+
+fn bip340_lift_x(x_bytes32: *u8, out_pt: *SecpPoint) -> bool {
+    var x = U256{}; u256_from_be(x_bytes32, &x)
+    var p = secp_p()
+    if u256_cmp(&x, &p) >= 0 { return false }
+    var x2 = U256{}; secp_fsqr(&x, &x2)
+    var x3 = U256{}; secp_fmul(&x2, &x, &x3)
+    let seven = u256_from_u64(7)
+    var c = U256{}; secp_fadd(&x3, &seven, &c)
+    var y = U256{}
+    if !secp_fsqrt(&c, &y) { return false }
+    if (y.w0 & 1) != 0 {
+        let _br = u256_sub(&p, &y, &y)
+    }
+    out_pt.x = x
+    out_pt.y = y
+    out_pt.inf = false
+    return true
+}
+
+fn bip340_pubkey_x(priv32: *u8, out_x32: *u8) -> bool {
+    var pt = SecpPoint{}
+    if !secp_pubkey_from_priv(priv32, &pt) { return false }
+    u256_to_be(&pt.x, out_x32)
+    return true
+}
+
+fn bip340_schnorr_sign(priv32: *u8, msg32: *u8, aux32: *u8, out_sig64: *u8) -> bool {
+    var d0 = U256{}; u256_from_be(priv32, &d0)
+    var n = secp_n()
+    if u256_is_zero(&d0) || u256_cmp(&d0, &n) >= 0 { return false }
+    var g = secp_g()
+    var P = SecpPoint{}
+    secp_mul(&g, &d0, &P)
+    if P.inf { return false }
+    var d = d0
+    if (P.y.w0 & 1) != 0 { let _br = u256_sub(&n, &d0, &d) }
+    var d_be: [32]u8 = [0; 32]; u256_to_be(&d, &d_be[0])
+    var p_be: [32]u8 = [0; 32]; u256_to_be(&P.x, &p_be[0])
+
+    var ha: [32]u8 = [0; 32]
+    bip340_tagged_hash("BIP0340/aux", aux32, 32, &ha[0])
+    var t: [32]u8 = [0; 32]
+    var i: usize = 0
+    while i < 32 { t[i] = (d_be[i] ^ ha[i]) as u8; i += 1 }
+
+    var nbuf: [96]u8 = [0; 96]
+    i = 0
+    while i < 32 {
+        nbuf[i] = t[i]
+        nbuf[32 + i] = p_be[i]
+        nbuf[64 + i] = msg32[i]
+        i += 1
+    }
+    var rand_h: [32]u8 = [0; 32]
+    bip340_tagged_hash("BIP0340/nonce", &nbuf[0], 96, &rand_h[0])
+    var k0 = U256{}; u256_from_be(&rand_h[0], &k0)
+    var k0_red = U256{}; u256_mod_reduce(&k0, &n, &k0_red)
+    if u256_is_zero(&k0_red) { return false }
+    var R = SecpPoint{}
+    secp_mul(&g, &k0_red, &R)
+    if R.inf { return false }
+    var k = k0_red
+    if (R.y.w0 & 1) != 0 { let _br = u256_sub(&n, &k0_red, &k) }
+    var r_be: [32]u8 = [0; 32]; u256_to_be(&R.x, &r_be[0])
+
+    var ebuf: [96]u8 = [0; 96]
+    i = 0
+    while i < 32 {
+        ebuf[i] = r_be[i]
+        ebuf[32 + i] = p_be[i]
+        ebuf[64 + i] = msg32[i]
+        i += 1
+    }
+    var eh: [32]u8 = [0; 32]
+    bip340_tagged_hash("BIP0340/challenge", &ebuf[0], 96, &eh[0])
+    var e = U256{}; u256_from_be(&eh[0], &e)
+    var e_red = U256{}; u256_mod_reduce(&e, &n, &e_red)
+
+    var ed = U256{}; u256_mod_mul(&e_red, &d, &n, &ed)
+    var s = U256{};  u256_mod_add(&k, &ed, &n, &s)
+    var s_be: [32]u8 = [0; 32]; u256_to_be(&s, &s_be[0])
+
+    i = 0
+    while i < 32 {
+        out_sig64[i] = r_be[i]
+        out_sig64[32 + i] = s_be[i]
+        i += 1
+    }
+    return true
+}
+
+fn bip340_schnorr_verify(pub_x32: *u8, msg32: *u8, sig64: *u8) -> bool {
+    var P = SecpPoint{}
+    if !bip340_lift_x(pub_x32, &P) { return false }
+    var r = U256{}; u256_from_be(sig64, &r)
+    var s = U256{}; u256_from_be(((sig64 as usize) + 32) as *u8, &s)
+    var p = secp_p()
+    var n = secp_n()
+    if u256_cmp(&r, &p) >= 0 || u256_cmp(&s, &n) >= 0 { return false }
+
+    var ebuf: [96]u8 = [0; 96]
+    var i: usize = 0
+    while i < 32 {
+        ebuf[i] = sig64[i]
+        ebuf[32 + i] = pub_x32[i]
+        ebuf[64 + i] = msg32[i]
+        i += 1
+    }
+    var eh: [32]u8 = [0; 32]
+    bip340_tagged_hash("BIP0340/challenge", &ebuf[0], 96, &eh[0])
+    var e = U256{}; u256_from_be(&eh[0], &e)
+    var e_red = U256{}; u256_mod_reduce(&e, &n, &e_red)
+
+    // R = s*G - e*P = s*G + (n - e)*P
+    var g = secp_g()
+    var sG = SecpPoint{}; secp_mul(&g, &s, &sG)
+    var neg_e = U256{}; let _br = u256_sub(&n, &e_red, &neg_e)
+    var eP = SecpPoint{}; secp_mul(&P, &neg_e, &eP)
+    var j1 = SecpJac{ x: sG.x, y: sG.y, z: u256_one(), inf: sG.inf }
+    var j2 = SecpJac{ x: eP.x, y: eP.y, z: u256_one(), inf: eP.inf }
+    var jr = SecpJac{}
+    secp_jac_add(&j1, &j2, &jr)
+    if jr.inf { return false }
+    var R = SecpPoint{}
+    secp_jac_to_affine(&jr, &R)
+    if R.inf || (R.y.w0 & 1) != 0 { return false }
+    return u256_eq(&R.x, &r)
+}

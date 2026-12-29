@@ -1,0 +1,159 @@
+// examples/crypto_barcode_demo.cz — Demo kriptografi modern + PQC ML-KEM-768 + barcode/QR/DM/Aztec/ESC-P/ZPL/TSPL.
+use std.sys
+use std.encoding
+use std.crypto
+use std.csprng
+use std.aead
+use std.x25519
+use std.pqc
+use std.barcode
+use std.matrix2d
+use std.printer
+use std.strbuf
+
+fn phex(label: str, data: *u8, len: usize) -> void {
+    var out: [256]u8 = [0; 256]
+    let n = hex_encode(data, len, &out[0], 255)
+    if n >= 0 { sys.println("{label}{str{ ptr: &out[0] as ptr, len: n as usize }}") }
+}
+
+fn main() -> i32 {
+    // 1. CSPRNG OS native (32 random bytes, non-zero)
+    var rnd: [32]u8 = [0; 32]
+    if !csprng_bytes(&rnd[0], 32) { return 1 }
+    var nz = false
+    var i: usize = 0
+    while i < 32 { if rnd[i] != 0 { nz = true }; i += 1 }
+    if !nz { return 2 }
+
+    // 2. SHAKE128/256, BLAKE2b, BLAKE2s, BLAKE3, HKDF-SHA256, scrypt
+    var h32: [32]u8 = [0; 32]
+    shake128_hash("abc".ptr as *u8, 3, &h32[0], 16)
+    phex("SHAKE128_ABC_16:", &h32[0], 16)
+    shake256_hash("abc".ptr as *u8, 3, &h32[0], 16)
+    phex("SHAKE256_ABC_16:", &h32[0], 16)
+    if !blake2b_hash("abc".ptr as *u8, 3, "".ptr as *u8, 0, &h32[0], 32) { return 3 }
+    phex("BLAKE2B_ABC_16:", &h32[0], 16)
+    if !blake2s_hash("abc".ptr as *u8, 3, "".ptr as *u8, 0, &h32[0], 32) { return 4 }
+    phex("BLAKE2S_ABC_16:", &h32[0], 16)
+    blake3_hash("abc".ptr as *u8, 3, &h32[0])
+    phex("BLAKE3_ABC_16:", &h32[0], 16)
+
+    // HKDF-SHA256 RFC 5869 TC1
+    var ikm: [22]u8 = [0x0b; 22]
+    var salt: [13]u8 = [0x00,0x01,0x02,0x03,0x04,0x05,0x06,0x07,0x08,0x09,0x0a,0x0b,0x0c]
+    var info: [10]u8 = [0xf0,0xf1,0xf2,0xf3,0xf4,0xf5,0xf6,0xf7,0xf8,0xf9]
+    var okm: [42]u8 = [0; 42]
+    if !hkdf_sha256(&salt[0], 13, &ikm[0], 22, &info[0], 10, &okm[0], 42) { return 5 }
+    phex("HKDF256_TC1_16:", &okm[0], 16)
+
+    // scrypt RFC 7914 TV1 (N=16, r=1, p=1, "", "")
+    var vbuf: [2048]u8 = [0; 2048]
+    var sc_out: [32]u8 = [0; 32]
+    if !scrypt_derive("".ptr as *u8, 0, "".ptr as *u8, 0, 16, 1, 1, &vbuf[0], 2048, &sc_out[0], 32) { return 6 }
+    phex("SCRYPT_TV1_16:", &sc_out[0], 16)
+
+    // 3. ChaCha20-Poly1305 (RFC 8439 §2.8.2), XChaCha20-Poly1305, AES-256-GCM
+    var ck: [32]u8 = [0; 32]
+    i = 0; while i < 32 { ck[i] = (0x80 + i) as u8; i += 1 }
+    var cn: [12]u8 = [0x07,0x00,0x00,0x00,0x40,0x41,0x42,0x43,0x44,0x45,0x46,0x47]
+    var caad: [12]u8 = [0x50,0x51,0x52,0x53,0xc0,0xc1,0xc2,0xc3,0xc4,0xc5,0xc6,0xc7]
+    let pt = "Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it."
+    var ct: [128]u8 = [0; 128]
+    var pt2: [128]u8 = [0; 128]
+    var tag: [16]u8 = [0; 16]
+    chacha20_poly1305_encrypt(&ck[0], &cn[0], &caad[0], 12, pt.ptr as *u8, pt.len, &ct[0], &tag[0])
+    phex("CCPOLY_TAG:", &tag[0], 16)
+    if !chacha20_poly1305_decrypt(&ck[0], &cn[0], &caad[0], 12, &ct[0], pt.len, &tag[0], &pt2[0]) { return 7 }
+    tag[0] = (tag[0] ^ 1) as u8
+    if chacha20_poly1305_decrypt(&ck[0], &cn[0], &caad[0], 12, &ct[0], pt.len, &tag[0], &pt2[0]) { return 8 }
+
+    var xn: [24]u8 = [1; 24]
+    xchacha20_poly1305_encrypt(&ck[0], &xn[0], &caad[0], 12, pt.ptr as *u8, 24, &ct[0], &tag[0])
+    if !xchacha20_poly1305_decrypt(&ck[0], &xn[0], &caad[0], 12, &ct[0], 24, &tag[0], &pt2[0]) { return 9 }
+
+    // AES-256-GCM (NIST SP 800-38D style roundtrip + exact block check)
+    var ak: [32]u8 = [0; 32]
+    var az: [16]u8 = [0; 16]
+    var ab: [16]u8 = [0; 16]
+    aes256_encrypt_block(&ak[0], &az[0], &ab[0])
+    phex("AES256_ZERO_BLK:", &ab[0], 16)
+    aes256_gcm_encrypt(&ak[0], &cn[0], &caad[0], 12, "secret msg".ptr as *u8, 10, &ct[0], &tag[0])
+    phex("AESGCM_TAG:", &tag[0], 16)
+    if !aes256_gcm_decrypt(&ak[0], &cn[0], &caad[0], 12, &ct[0], 10, &tag[0], &pt2[0]) { return 10 }
+
+    // 4. X25519 RFC 7748 §6.1
+    var a_sk: [32]u8 = [0; 32]; var b_sk: [32]u8 = [0; 32]
+    let _1 = hex_decode("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a".ptr as *u8, 64, &a_sk[0], 32)
+    let _2 = hex_decode("5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb".ptr as *u8, 64, &b_sk[0], 32)
+    var a_pk: [32]u8 = [0; 32]; var b_pk: [32]u8 = [0; 32]
+    var sh1: [32]u8 = [0; 32]; var sh2: [32]u8 = [0; 32]
+    x25519_pubkey(&a_sk[0], &a_pk[0])
+    x25519_pubkey(&b_sk[0], &b_pk[0])
+    x25519_scalarmult(&a_sk[0], &b_pk[0], &sh1[0])
+    x25519_scalarmult(&b_sk[0], &a_pk[0], &sh2[0])
+    if !ct_eq(&sh1[0], &sh2[0], 32) { return 11 }
+    phex("X25519_SHARED_16:", &sh1[0], 16)
+
+    // 5. BIP-340 Schnorr (Bitcoin Taproot) sign + verify
+    var sk3: [32]u8 = [0; 32]; sk3[31] = 3
+    var px: [32]u8 = [0; 32]
+    var msg32: [32]u8 = [0; 32]; var aux32: [32]u8 = [0; 32]
+    var sig64: [64]u8 = [0; 64]
+    if !bip340_pubkey_x(&sk3[0], &px[0]) { return 12 }
+    if !bip340_schnorr_sign(&sk3[0], &msg32[0], &aux32[0], &sig64[0]) { return 13 }
+    if !bip340_schnorr_verify(&px[0], &msg32[0], &sig64[0]) { return 14 }
+    phex("BIP340_SIG_16:", &sig64[0], 16)
+
+    // 6. Post-Quantum ML-KEM-768 (FIPS 203) KeyGen -> Encaps -> Decaps + implicit rejection
+    var d32: [32]u8 = [0x11; 32]
+    var z32: [32]u8 = [0x22; 32]
+    var m32: [32]u8 = [0x33; 32]
+    var ek: [1184]u8 = [0; 1184]
+    var dk: [2400]u8 = [0; 2400]
+    var kem_ct: [1088]u8 = [0; 1088]
+    var ss_e: [32]u8 = [0; 32]
+    var ss_d: [32]u8 = [0; 32]
+    var ss_bad: [32]u8 = [0; 32]
+    mlkem768_keygen(&d32[0], &z32[0], &ek[0], &dk[0])
+    mlkem768_encaps(&ek[0], &m32[0], &kem_ct[0], &ss_e[0])
+    mlkem768_decaps(&dk[0], &kem_ct[0], &ss_d[0])
+    if !ct_eq(&ss_e[0], &ss_d[0], 32) { return 15 }
+    kem_ct[0] = (kem_ct[0] ^ 1) as u8
+    mlkem768_decaps(&dk[0], &kem_ct[0], &ss_bad[0])
+    if ct_eq(&ss_e[0], &ss_bad[0], 32) { return 16 } // implicit rejection must yield distinct key
+    sys.println("MLKEM768_OK")
+
+    // 7. 1D Barcodes + 2D Matrix (QR, Data Matrix, Aztec) + ESC/P, ZPL, TSPL, Raster
+    var b1 = Barcode1D{}
+    if !barcode_code128b("CZ-LANG", &b1) || b1.width == 0 { return 17 }
+    let w128 = b1.width
+    if !barcode_code39("CZ-46", &b1) || b1.width == 0 { return 18 }
+    if !barcode_ean13("4006381333931", &b1) || b1.width != 95 { return 19 }
+    if !barcode_upca("036000291452", &b1) || b1.width != 95 { return 20 }
+    if !barcode_ean8("96385074", &b1) || b1.width != 67 { return 21 }
+    if !barcode_itf14("00012345600012", &b1) || b1.width == 0 { return 22 }
+    if !barcode_codabar("A1234B", &b1) || b1.width == 0 { return 23 }
+    sys.println("BARCODE1D_OK:{w128}")
+
+    var mq = Matrix2D{}; var md = Matrix2D{}; var ma = Matrix2D{}
+    if !qr_encode_m("https://cz-lang.dev", &mq) || mq.size != 25 { return 24 }
+    if !datamatrix_encode("CZ-DM-200", &md) || md.size < 14 { return 25 }
+    if !aztec_compact_encode("CZ-AZTEC", &ma) || ma.size < 15 { return 26 }
+    sys.println("MATRIX2D_OK:{mq.size},{md.size},{ma.size}")
+
+    var sbuf: [8192]u8 = [0; 8192]
+    var sb = strbuf_init(&sbuf[0], 8192)
+    if !escp_init(&sb) || !escp_bold(&sb, true) || !escp_text_line(&sb, "INVOICE") || !escp_form_feed(&sb) { return 27 }
+    let escp_n = sb.len
+    strbuf_clear(&sb)
+    if !zpl_start(&sb) || !zpl_qr(&sb, 10, 10, 4, "CZ") || !zpl_datamatrix(&sb, 10, 120, 4, "DM") || !zpl_aztec(&sb, 120, 10, 4, "AZ") || !zpl_end(&sb) { return 28 }
+    strbuf_clear(&sb)
+    if !tspl_begin(&sb, 50, 30, 2) || !tspl_barcode(&sb, 10, 10, "128", 60, "CZ128") || !tspl_qr(&sb, 10, 80, 4, "CZ") || !tspl_dmatrix(&sb, 100, 80, 40, 40, "DM") || !tspl_print(&sb, 1) { return 29 }
+    strbuf_clear(&sb)
+    if !matrix2d_to_escpos_raster(&mq, 2, &sb) || sb.len <= 8 { return 30 }
+    sys.println("PRINTER_LANGS_OK:{escp_n},{sb.len}")
+
+    sys.println("CRYPTO_BARCODE_ALL_OK")
+    return 0
+}

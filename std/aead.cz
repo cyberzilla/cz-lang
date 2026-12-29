@@ -1,0 +1,448 @@
+// std/aead.cz — Enkripsi terautentikasi modern (AEAD) pure Cz-lang zero-CRT:
+//   - ChaCha20 & HChaCha20 (RFC 8439 / draft-irtf-cfrg-xchacha)
+//   - Poly1305 (RFC 8439 §2.5, radix 2^26 limb)
+//   - ChaCha20-Poly1305 & XChaCha20-Poly1305
+//   - AES-256 (FIPS 197) + GHASH + AES-256-GCM (NIST SP 800-38D)
+use std.crypto
+
+// ======================= CHACHA20 / HCHACHA20 =======================
+
+fn cc_rotl(x: u32, n: u32) -> u32 {
+    return ((x << n) | (x >> (32 - n))) as u32
+}
+
+fn cc_qr(s: *u32, a: usize, b: usize, c: usize, d: usize) -> void {
+    s[a] = (s[a] + s[b]) as u32; s[d] = cc_rotl(s[d] ^ s[a], 16)
+    s[c] = (s[c] + s[d]) as u32; s[b] = cc_rotl(s[b] ^ s[c], 12)
+    s[a] = (s[a] + s[b]) as u32; s[d] = cc_rotl(s[d] ^ s[a], 8)
+    s[c] = (s[c] + s[d]) as u32; s[b] = cc_rotl(s[b] ^ s[c], 7)
+}
+
+fn cc_rounds(w: *u32) -> void {
+    var i: usize = 0
+    while i < 10 {
+        cc_qr(w, 0, 4, 8, 12); cc_qr(w, 1, 5, 9, 13); cc_qr(w, 2, 6, 10, 14); cc_qr(w, 3, 7, 11, 15)
+        cc_qr(w, 0, 5, 10, 15); cc_qr(w, 1, 6, 11, 12); cc_qr(w, 2, 7, 8, 13); cc_qr(w, 3, 4, 9, 14)
+        i += 1
+    }
+}
+
+fn chacha20_block(key32: *u8, counter: u32, nonce12: *u8, out64: *u8) -> void {
+    var st: [16]u32 = [
+        0x61707865, 0x3320646E, 0x79622D32, 0x6B206574,
+        b2s_le32(key32, 0),  b2s_le32(key32, 4),  b2s_le32(key32, 8),  b2s_le32(key32, 12),
+        b2s_le32(key32, 16), b2s_le32(key32, 20), b2s_le32(key32, 24), b2s_le32(key32, 28),
+        counter, b2s_le32(nonce12, 0), b2s_le32(nonce12, 4), b2s_le32(nonce12, 8)
+    ]
+    var w: [16]u32 = st
+    cc_rounds(&w[0])
+    var i: usize = 0
+    while i < 16 { b2s_put_le32(out64, i * 4, (w[i] + st[i]) as u32); i += 1 }
+}
+
+fn hchacha20(key32: *u8, nonce16: *u8, out32: *u8) -> void {
+    var w: [16]u32 = [
+        0x61707865, 0x3320646E, 0x79622D32, 0x6B206574,
+        b2s_le32(key32, 0),  b2s_le32(key32, 4),  b2s_le32(key32, 8),  b2s_le32(key32, 12),
+        b2s_le32(key32, 16), b2s_le32(key32, 20), b2s_le32(key32, 24), b2s_le32(key32, 28),
+        b2s_le32(nonce16, 0), b2s_le32(nonce16, 4), b2s_le32(nonce16, 8), b2s_le32(nonce16, 12)
+    ]
+    cc_rounds(&w[0])
+    b2s_put_le32(out32, 0, w[0]);   b2s_put_le32(out32, 4, w[1])
+    b2s_put_le32(out32, 8, w[2]);   b2s_put_le32(out32, 12, w[3])
+    b2s_put_le32(out32, 16, w[12]); b2s_put_le32(out32, 20, w[13])
+    b2s_put_le32(out32, 24, w[14]); b2s_put_le32(out32, 28, w[15])
+}
+
+fn chacha20_xor(key32: *u8, counter: u32, nonce12: *u8, src: *u8, len: usize, dst: *u8) -> void {
+    var blk: [64]u8 = [0; 64]
+    var pos: usize = 0
+    var ctr = counter
+    while pos < len {
+        chacha20_block(key32, ctr, nonce12, &blk[0])
+        var take = len - pos
+        if take > 64 { take = 64 }
+        var i: usize = 0
+        while i < take { dst[pos + i] = (src[pos + i] ^ blk[i]) as u8; i += 1 }
+        pos += take
+        ctr += 1
+    }
+}
+
+// ======================= POLY1305 (RFC 8439 §2.5, radix 2^26) =======================
+
+struct Poly1305Ctx {
+    r: [5]u64,
+    s: [4]u32,
+    h: [5]u64,
+    buf: [16]u8,
+    left: usize
+}
+
+fn p1305_init(ctx: *Poly1305Ctx, key32: *u8) -> void {
+    ctx.r[0] = (b2s_le32(key32, 0)  & 0x03FFFFFF) as u64
+    ctx.r[1] = (((b2s_le32(key32, 3)  >> 2)  & 0x03FFFF03)) as u64
+    ctx.r[2] = (((b2s_le32(key32, 6)  >> 4)  & 0x03FFC0FF)) as u64
+    ctx.r[3] = (((b2s_le32(key32, 9)  >> 6)  & 0x03F03FFF)) as u64
+    ctx.r[4] = (((b2s_le32(key32, 12) >> 8)  & 0x000FFFFF)) as u64
+    ctx.s[0] = b2s_le32(key32, 16); ctx.s[1] = b2s_le32(key32, 20)
+    ctx.s[2] = b2s_le32(key32, 24); ctx.s[3] = b2s_le32(key32, 28)
+    var i: usize = 0
+    while i < 5 { ctx.h[i] = 0; i += 1 }
+    ctx.left = 0
+}
+
+fn p1305_block(ctx: *Poly1305Ctx, m: *u8, is_final: bool) -> void {
+    var hibit: u64 = 1 << 24
+    if is_final { hibit = 0 }
+    let r0 = ctx.r[0]; let r1 = ctx.r[1]; let r2 = ctx.r[2]; let r3 = ctx.r[3]; let r4 = ctx.r[4]
+    let s1 = r1 * 5; let s2 = r2 * 5; let s3 = r3 * 5; let s4 = r4 * 5
+    var h0 = ctx.h[0] + ((b2s_le32(m, 0)  & 0x03FFFFFF) as u64)
+    var h1 = ctx.h[1] + (((b2s_le32(m, 3)  >> 2) & 0x03FFFFFF) as u64)
+    var h2 = ctx.h[2] + (((b2s_le32(m, 6)  >> 4) & 0x03FFFFFF) as u64)
+    var h3 = ctx.h[3] + (((b2s_le32(m, 9)  >> 6) & 0x03FFFFFF) as u64)
+    var h4 = ctx.h[4] + (((b2s_le32(m, 12) >> 8) as u64) | hibit)
+    var d0 = h0*r0 + h1*s4 + h2*s3 + h3*s2 + h4*s1
+    var d1 = h0*r1 + h1*r0 + h2*s4 + h3*s3 + h4*s2
+    var d2 = h0*r2 + h1*r1 + h2*r0 + h3*s4 + h4*s3
+    var d3 = h0*r3 + h1*r2 + h2*r1 + h3*r0 + h4*s4
+    var d4 = h0*r4 + h1*r3 + h2*r2 + h3*r1 + h4*r0
+    var c = d0 >> 26; h0 = d0 & 0x3FFFFFF; d1 += c
+    c = d1 >> 26; h1 = d1 & 0x3FFFFFF; d2 += c
+    c = d2 >> 26; h2 = d2 & 0x3FFFFFF; d3 += c
+    c = d3 >> 26; h3 = d3 & 0x3FFFFFF; d4 += c
+    c = d4 >> 26; h4 = d4 & 0x3FFFFFF; h0 += c * 5
+    c = h0 >> 26; h0 = h0 & 0x3FFFFFF; h1 += c
+    ctx.h[0] = h0; ctx.h[1] = h1; ctx.h[2] = h2; ctx.h[3] = h3; ctx.h[4] = h4
+}
+
+fn p1305_update(ctx: *Poly1305Ctx, data: *u8, len: usize) -> void {
+    var pos: usize = 0
+    while pos < len {
+        ctx.buf[ctx.left] = data[pos]
+        ctx.left += 1
+        pos += 1
+        if ctx.left == 16 {
+            p1305_block(ctx, &ctx.buf[0], false)
+            ctx.left = 0
+        }
+    }
+}
+
+fn p1305_pad16(ctx: *Poly1305Ctx, n: usize) -> void {
+    let rem = n & 15
+    if rem != 0 {
+        var z: [16]u8 = [0; 16]
+        p1305_update(ctx, &z[0], 16 - rem)
+    }
+}
+
+fn p1305_final(ctx: *Poly1305Ctx, tag16: *u8) -> void {
+    if ctx.left > 0 {
+        var i = ctx.left
+        ctx.buf[i] = 1; i += 1
+        while i < 16 { ctx.buf[i] = 0; i += 1 }
+        p1305_block(ctx, &ctx.buf[0], true)
+    }
+    var h0 = ctx.h[0]; var h1 = ctx.h[1]; var h2 = ctx.h[2]; var h3 = ctx.h[3]; var h4 = ctx.h[4]
+    var c = h1 >> 26; h1 &= 0x3FFFFFF; h2 += c
+    c = h2 >> 26; h2 &= 0x3FFFFFF; h3 += c
+    c = h3 >> 26; h3 &= 0x3FFFFFF; h4 += c
+    c = h4 >> 26; h4 &= 0x3FFFFFF; h0 += c * 5
+    c = h0 >> 26; h0 &= 0x3FFFFFF; h1 += c
+    var g0 = h0 + 5; c = g0 >> 26; g0 &= 0x3FFFFFF
+    var g1 = h1 + c; c = g1 >> 26; g1 &= 0x3FFFFFF
+    var g2 = h2 + c; c = g2 >> 26; g2 &= 0x3FFFFFF
+    var g3 = h3 + c; c = g3 >> 26; g3 &= 0x3FFFFFF
+    var g4 = h4 + c - (1 << 26)
+    let mask = ((g4 >> 63) - 1) as u64
+    g0 &= mask; g1 &= mask; g2 &= mask; g3 &= mask; g4 &= mask
+    let nmask = mask ^ 0xFFFFFFFFFFFFFFFF
+    h0 = (h0 & nmask) | g0; h1 = (h1 & nmask) | g1
+    h2 = (h2 & nmask) | g2; h3 = (h3 & nmask) | g3; h4 = (h4 & nmask) | g4
+    let f0 = ((h0) | (h1 << 26)) & 0xFFFFFFFF
+    let f1 = ((h1 >> 6) | (h2 << 20)) & 0xFFFFFFFF
+    let f2 = ((h2 >> 12) | (h3 << 14)) & 0xFFFFFFFF
+    let f3 = ((h3 >> 18) | (h4 << 8)) & 0xFFFFFFFF
+    var acc = f0 + (ctx.s[0] as u64); b2s_put_le32(tag16, 0, acc as u32)
+    acc = (acc >> 32) + f1 + (ctx.s[1] as u64); b2s_put_le32(tag16, 4, acc as u32)
+    acc = (acc >> 32) + f2 + (ctx.s[2] as u64); b2s_put_le32(tag16, 8, acc as u32)
+    acc = (acc >> 32) + f3 + (ctx.s[3] as u64); b2s_put_le32(tag16, 12, acc as u32)
+}
+
+fn poly1305_mac(key32: *u8, msg: *u8, len: usize, tag16: *u8) -> void {
+    var ctx = Poly1305Ctx{}
+    p1305_init(&ctx, key32)
+    p1305_update(&ctx, msg, len)
+    p1305_final(&ctx, tag16)
+}
+
+// ======================= CHACHA20-POLY1305 & XCHACHA20-POLY1305 =======================
+
+fn cc_poly_tag(key32: *u8, nonce12: *u8, aad: *u8, aad_len: usize, ct: *u8, ct_len: usize, tag16: *u8) -> void {
+    var otk: [64]u8 = [0; 64]
+    chacha20_block(key32, 0, nonce12, &otk[0])
+    var ctx = Poly1305Ctx{}
+    p1305_init(&ctx, &otk[0])
+    p1305_update(&ctx, aad, aad_len)
+    p1305_pad16(&ctx, aad_len)
+    p1305_update(&ctx, ct, ct_len)
+    p1305_pad16(&ctx, ct_len)
+    var lens: [16]u8 = [0; 16]
+    b2b_put_le64(&lens[0], 0, aad_len as u64)
+    b2b_put_le64(&lens[0], 8, ct_len as u64)
+    p1305_update(&ctx, &lens[0], 16)
+    p1305_final(&ctx, tag16)
+}
+
+fn chacha20_poly1305_encrypt(key32: *u8, nonce12: *u8, aad: *u8, aad_len: usize,
+                             pt: *u8, len: usize, ct_out: *u8, tag16: *u8) -> void {
+    chacha20_xor(key32, 1, nonce12, pt, len, ct_out)
+    cc_poly_tag(key32, nonce12, aad, aad_len, ct_out, len, tag16)
+}
+
+fn chacha20_poly1305_decrypt(key32: *u8, nonce12: *u8, aad: *u8, aad_len: usize,
+                             ct: *u8, len: usize, tag16: *u8, pt_out: *u8) -> bool {
+    var expect: [16]u8 = [0; 16]
+    cc_poly_tag(key32, nonce12, aad, aad_len, ct, len, &expect[0])
+    if !ct_eq(&expect[0], tag16, 16) { return false }
+    chacha20_xor(key32, 1, nonce12, ct, len, pt_out)
+    return true
+}
+
+fn xchacha20_poly1305_encrypt(key32: *u8, nonce24: *u8, aad: *u8, aad_len: usize,
+                              pt: *u8, len: usize, ct_out: *u8, tag16: *u8) -> void {
+    var subkey: [32]u8 = [0; 32]
+    hchacha20(key32, nonce24, &subkey[0])
+    var n12: [12]u8 = [0, 0, 0, 0, nonce24[16], nonce24[17], nonce24[18], nonce24[19], nonce24[20], nonce24[21], nonce24[22], nonce24[23]]
+    chacha20_poly1305_encrypt(&subkey[0], &n12[0], aad, aad_len, pt, len, ct_out, tag16)
+}
+
+fn xchacha20_poly1305_decrypt(key32: *u8, nonce24: *u8, aad: *u8, aad_len: usize,
+                              ct: *u8, len: usize, tag16: *u8, pt_out: *u8) -> bool {
+    var subkey: [32]u8 = [0; 32]
+    hchacha20(key32, nonce24, &subkey[0])
+    var n12: [12]u8 = [0, 0, 0, 0, nonce24[16], nonce24[17], nonce24[18], nonce24[19], nonce24[20], nonce24[21], nonce24[22], nonce24[23]]
+    return chacha20_poly1305_decrypt(&subkey[0], &n12[0], aad, aad_len, ct, len, tag16, pt_out)
+}
+
+// ======================= AES-256 (FIPS 197) + GHASH + AES-256-GCM =======================
+
+fn aes_sbox(idx: usize) -> u8 {
+    var t: [256]u8 = [
+        0x63,0x7c,0x77,0x7b,0xf2,0x6b,0x6f,0xc5,0x30,0x01,0x67,0x2b,0xfe,0xd7,0xab,0x76,
+        0xca,0x82,0xc9,0x7d,0xfa,0x59,0x47,0xf0,0xad,0xd4,0xa2,0xaf,0x9c,0xa4,0x72,0xc0,
+        0xb7,0xfd,0x93,0x26,0x36,0x3f,0xf7,0xcc,0x34,0xa5,0xe5,0xf1,0x71,0xd8,0x31,0x15,
+        0x04,0xc7,0x23,0xc3,0x18,0x96,0x05,0x9a,0x07,0x12,0x80,0xe2,0xeb,0x27,0xb2,0x75,
+        0x09,0x83,0x2c,0x1a,0x1b,0x6e,0x5a,0xa0,0x52,0x3b,0xd6,0xb3,0x29,0xe3,0x2f,0x84,
+        0x53,0xd1,0x00,0xed,0x20,0xfc,0xb1,0x5b,0x6a,0xcb,0xbe,0x39,0x4a,0x4c,0x58,0xcf,
+        0xd0,0xef,0xaa,0xfb,0x43,0x4d,0x33,0x85,0x45,0xf9,0x02,0x7f,0x50,0x3c,0x9f,0xa8,
+        0x51,0xa3,0x40,0x8f,0x92,0x9d,0x38,0xf5,0xbc,0xb6,0xda,0x21,0x10,0xff,0xf3,0xd2,
+        0xcd,0x0c,0x13,0xec,0x5f,0x97,0x44,0x17,0xc4,0xa7,0x7e,0x3d,0x64,0x5d,0x19,0x73,
+        0x60,0x81,0x4f,0xdc,0x22,0x2a,0x90,0x88,0x46,0xee,0xb8,0x14,0xde,0x5e,0x0b,0xdb,
+        0xe0,0x32,0x3a,0x0a,0x49,0x06,0x24,0x5c,0xc2,0xd3,0xac,0x62,0x91,0x95,0xe4,0x79,
+        0xe7,0xc8,0x37,0x6d,0x8d,0xd5,0x4e,0xa9,0x6c,0x56,0xf4,0xea,0x65,0x7a,0xae,0x08,
+        0xba,0x78,0x25,0x2e,0x1c,0xa6,0xb4,0xc6,0xe8,0xdd,0x74,0x1f,0x4b,0xbd,0x8b,0x8a,
+        0x70,0x3e,0xb5,0x66,0x48,0x03,0xf6,0x0e,0x61,0x35,0x57,0xb9,0x86,0xc1,0x1d,0x9e,
+        0xe1,0xf8,0x98,0x11,0x69,0xd9,0x8e,0x94,0x9b,0x1e,0x87,0xe9,0xce,0x55,0x28,0xdf,
+        0x8c,0xa1,0x89,0x0d,0xbf,0xe6,0x42,0x68,0x41,0x99,0x2d,0x0f,0xb0,0x54,0xbb,0x16
+    ]
+    return t[idx]
+}
+
+fn aes_xtime(x: u8) -> u8 {
+    let hi = (x & 0x80) != 0
+    var r = ((x as u32) << 1) as u8
+    if hi { r = (r ^ 0x1B) as u8 }
+    return r
+}
+
+fn aes256_expand_key(key32: *u8, rk: *u8) -> void {
+    var rcon: [8]u8 = [0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80]
+    var i: usize = 0
+    while i < 32 { rk[i] = key32[i]; i += 1 }
+    var bytes_gen: usize = 32
+    var rc_i: usize = 0
+    var tmp: [4]u8 = [0; 4]
+    while bytes_gen < 240 {
+        i = 0
+        while i < 4 { tmp[i] = rk[bytes_gen - 4 + i]; i += 1 }
+        if (bytes_gen % 32) == 0 {
+            let t0 = tmp[0]
+            tmp[0] = (aes_sbox(tmp[1] as usize) ^ rcon[rc_i]) as u8
+            tmp[1] = aes_sbox(tmp[2] as usize)
+            tmp[2] = aes_sbox(tmp[3] as usize)
+            tmp[3] = aes_sbox(t0 as usize)
+            rc_i += 1
+        } else if (bytes_gen % 32) == 16 {
+            i = 0
+            while i < 4 { tmp[i] = aes_sbox(tmp[i] as usize); i += 1 }
+        }
+        i = 0
+        while i < 4 {
+            rk[bytes_gen] = (rk[bytes_gen - 32] ^ tmp[i]) as u8
+            bytes_gen += 1
+            i += 1
+        }
+    }
+}
+
+fn aes256_encrypt_block_rk(rk: *u8, inp16: *u8, out16: *u8) -> void {
+    var s: [16]u8 = [0; 16]
+    var i: usize = 0
+    while i < 16 { s[i] = (inp16[i] ^ rk[i]) as u8; i += 1 }
+    var r: usize = 1
+    while r <= 14 {
+        i = 0
+        while i < 16 { s[i] = aes_sbox(s[i] as usize); i += 1 }
+        // ShiftRows
+        var t = s[1]; s[1] = s[5]; s[5] = s[9]; s[9] = s[13]; s[13] = t
+        t = s[2]; s[2] = s[10]; s[10] = t; t = s[6]; s[6] = s[14]; s[14] = t
+        t = s[15]; s[15] = s[11]; s[11] = s[7]; s[7] = s[3]; s[3] = t
+        // MixColumns (skip round 14)
+        if r < 14 {
+            var c: usize = 0
+            while c < 4 {
+                let p = c * 4
+                let a0 = s[p]; let a1 = s[p + 1]; let a2 = s[p + 2]; let a3 = s[p + 3]
+                let x = (a0 ^ a1 ^ a2 ^ a3) as u8
+                s[p]     = (a0 ^ x ^ aes_xtime((a0 ^ a1) as u8)) as u8
+                s[p + 1] = (a1 ^ x ^ aes_xtime((a1 ^ a2) as u8)) as u8
+                s[p + 2] = (a2 ^ x ^ aes_xtime((a2 ^ a3) as u8)) as u8
+                s[p + 3] = (a3 ^ x ^ aes_xtime((a3 ^ a0) as u8)) as u8
+                c += 1
+            }
+        }
+        i = 0
+        while i < 16 { s[i] = (s[i] ^ rk[r * 16 + i]) as u8; i += 1 }
+        r += 1
+    }
+    i = 0
+    while i < 16 { out16[i] = s[i]; i += 1 }
+}
+
+fn aes256_encrypt_block(key32: *u8, inp16: *u8, out16: *u8) -> void {
+    var rk: [240]u8 = [0; 240]
+    aes256_expand_key(key32, &rk[0])
+    aes256_encrypt_block_rk(&rk[0], inp16, out16)
+}
+
+fn ghash_mul(x: *u8, h: *u8, out16: *u8) -> void {
+    var z: [16]u8 = [0; 16]
+    var v: [16]u8 = [0; 16]
+    var i: usize = 0
+    while i < 16 { v[i] = h[i]; i += 1 }
+    var bi: usize = 0
+    while bi < 128 {
+        let bit = ((x[bi / 8] >> ((7 - (bi & 7)) as u8)) & 1) != 0
+        if bit {
+            i = 0
+            while i < 16 { z[i] = (z[i] ^ v[i]) as u8; i += 1 }
+        }
+        let lsb = (v[15] & 1) != 0
+        i = 15
+        while i > 0 {
+            v[i] = (((v[i] as u32) >> 1) | (((v[i - 1] & 1) as u32) << 7)) as u8
+            i -= 1
+        }
+        v[0] = ((v[0] as u32) >> 1) as u8
+        if lsb { v[0] = (v[0] ^ 0xE1) as u8 }
+        bi += 1
+    }
+    i = 0
+    while i < 16 { out16[i] = z[i]; i += 1 }
+}
+
+fn ghash_update(y: *u8, h: *u8, data: *u8, len: usize) -> void {
+    var blk: [16]u8 = [0; 16]
+    var pos: usize = 0
+    while pos < len {
+        var take = len - pos
+        if take > 16 { take = 16 }
+        var i: usize = 0
+        while i < 16 { blk[i] = 0; i += 1 }
+        i = 0
+        while i < take { blk[i] = data[pos + i]; i += 1 }
+        i = 0
+        while i < 16 { y[i] = (y[i] ^ blk[i]) as u8; i += 1 }
+        var ny: [16]u8 = [0; 16]
+        ghash_mul(y, h, &ny[0])
+        i = 0
+        while i < 16 { y[i] = ny[i]; i += 1 }
+        pos += take
+    }
+}
+
+fn aes_gcm_inc32(cb: *u8) -> void {
+    var c = sha256_be32(cb, 12) + 1
+    sha256_put_be32(cb, 12, c)
+}
+
+fn aes_gcm_compute_tag(rk: *u8, h: *u8, j0: *u8, aad: *u8, aad_len: usize, ct: *u8, ct_len: usize, tag16: *u8) -> void {
+    var y: [16]u8 = [0; 16]
+    ghash_update(&y[0], h, aad, aad_len)
+    ghash_update(&y[0], h, ct, ct_len)
+    var lb: [16]u8 = [0; 16]
+    sha512_put_be64(&lb[0], 0, (aad_len as u64) * 8)
+    sha512_put_be64(&lb[0], 8, (ct_len as u64) * 8)
+    ghash_update(&y[0], h, &lb[0], 16)
+    var s: [16]u8 = [0; 16]
+    aes256_encrypt_block_rk(rk, j0, &s[0])
+    var i: usize = 0
+    while i < 16 { tag16[i] = (y[i] ^ s[i]) as u8; i += 1 }
+}
+
+fn aes256_gcm_encrypt(key32: *u8, nonce12: *u8, aad: *u8, aad_len: usize,
+                      pt: *u8, len: usize, ct_out: *u8, tag16: *u8) -> void {
+    var rk: [240]u8 = [0; 240]
+    aes256_expand_key(key32, &rk[0])
+    var zero: [16]u8 = [0; 16]
+    var h: [16]u8 = [0; 16]
+    aes256_encrypt_block_rk(&rk[0], &zero[0], &h[0])
+    var j0: [16]u8 = [0; 16]
+    var i: usize = 0
+    while i < 12 { j0[i] = nonce12[i]; i += 1 }
+    j0[15] = 1
+    var cb: [16]u8 = j0
+    var pos: usize = 0
+    var ks: [16]u8 = [0; 16]
+    while pos < len {
+        aes_gcm_inc32(&cb[0])
+        aes256_encrypt_block_rk(&rk[0], &cb[0], &ks[0])
+        var take = len - pos
+        if take > 16 { take = 16 }
+        i = 0
+        while i < take { ct_out[pos + i] = (pt[pos + i] ^ ks[i]) as u8; i += 1 }
+        pos += take
+    }
+    aes_gcm_compute_tag(&rk[0], &h[0], &j0[0], aad, aad_len, ct_out, len, tag16)
+}
+
+fn aes256_gcm_decrypt(key32: *u8, nonce12: *u8, aad: *u8, aad_len: usize,
+                      ct: *u8, len: usize, tag16: *u8, pt_out: *u8) -> bool {
+    var rk: [240]u8 = [0; 240]
+    aes256_expand_key(key32, &rk[0])
+    var zero: [16]u8 = [0; 16]
+    var h: [16]u8 = [0; 16]
+    aes256_encrypt_block_rk(&rk[0], &zero[0], &h[0])
+    var j0: [16]u8 = [0; 16]
+    var i: usize = 0
+    while i < 12 { j0[i] = nonce12[i]; i += 1 }
+    j0[15] = 1
+    var expect: [16]u8 = [0; 16]
+    aes_gcm_compute_tag(&rk[0], &h[0], &j0[0], aad, aad_len, ct, len, &expect[0])
+    if !ct_eq(&expect[0], tag16, 16) { return false }
+    var cb: [16]u8 = j0
+    var pos: usize = 0
+    var ks: [16]u8 = [0; 16]
+    while pos < len {
+        aes_gcm_inc32(&cb[0])
+        aes256_encrypt_block_rk(&rk[0], &cb[0], &ks[0])
+        var take = len - pos
+        if take > 16 { take = 16 }
+        i = 0
+        while i < take { pt_out[pos + i] = (ct[pos + i] ^ ks[i]) as u8; i += 1 }
+        pos += take
+    }
+    return true
+}

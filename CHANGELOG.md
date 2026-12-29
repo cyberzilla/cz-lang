@@ -1,5 +1,30 @@
 # Changelog — Cz-lang
 
+## [4.6.0] - 2026-12-29
+
+Rilis **Cz-lang v4.6.0 — Modern Cryptography, Post-Quantum ML-KEM-768 (FIPS 203), 1D/2D Barcodes & Dot-Matrix/Label Printer Languages**: memperluas stdlib menjadi **40 modul embedded** (`2,318,900+ B`) murni Cz-lang zero-CRT.
+
+### Kriptografi Modern & Post-Quantum (`std/`)
+- **`std/csprng.cz`**: CSPRNG OS native lintas platform (`bcrypt.dll::BCryptGenRandom` Win7–11 & `/dev/urandom` Linux).
+- **`std/crypto.cz`**: menambah `ct_eq` (constant-time compare), `shake128_hash`/`shake256_hash` (FIPS 202 XOF), `hkdf_sha256`/`hkdf_sha512` (RFC 5869), `blake2b_hash`/`blake2s_hash` (RFC 7693), `blake3_hash` (multi-chunk Merkle tree), `pbkdf2_hmac_sha256`, dan `scrypt_derive` (RFC 7914).
+- **`std/aead.cz`**: `chacha20_block`/`hchacha20`/`chacha20_xor`, `poly1305_mac` (RFC 8439 radix 2^26), `chacha20_poly1305_encrypt`/`decrypt`, `xchacha20_poly1305_encrypt`/`decrypt`, serta `aes256_encrypt_block` (FIPS 197) + `ghash` + `aes256_gcm_encrypt`/`decrypt` (NIST SP 800-38D).
+- **`std/x25519.cz`**: `x25519_scalarmult`/`x25519_pubkey` (RFC 7748 Montgomery ladder dengan `cswap`) dan **`bip340_schnorr_sign`/`verify`** (Bitcoin Taproot).
+- **`std/pqc.cz`**: **ML-KEM-768 (FIPS 203 / Kyber-768)** lengkap (`sha3_512_hash`, NTT/INTT `q=3329`, `mlkem768_keygen`, `mlkem768_encaps`, `mlkem768_decaps` dengan *implicit rejection* constant-time `ct_eq`).
+
+### Barcode 1D, Matrix 2D & Bahasa Printer (`std/`)
+- **`std/barcode.cz`**: generator bitmap 1D murni + SVG (`barcode_code128b`, `barcode_code39`, `barcode_ean13`, `barcode_upca`, `barcode_ean8`, `barcode_itf14`, `barcode_codabar`, `barcode1d_to_svg`).
+- **`std/matrix2d.cz`**: generator 2D murni dengan Reed-Solomon `GF(2^m)` generik (`rs_compute_ecc`), ekspor SVG & raster ESC/POS `GS v 0` (`matrix2d_to_svg`, `matrix2d_to_escpos_raster`):
+  - **QR Code** (ISO/IEC 18004, V1–V6, Byte mode, ECC Level M, auto-mask penalty)
+  - **Data Matrix ECC 200** (ISO/IEC 16022, 10×10–24×24, ASCII encodation, `GF(256)` poly `0x12D`, Utah placement Annex F)
+  - **Aztec Code Compact** (ISO/IEC 24778, Layer 1–4, mode message RS `GF(16)`)
+- **`std/printer.cz`**: menambah **Epson ESC/P** dot-matrix (`escp_init`, `escp_bold`, `escp_condensed`, `escp_cpi`, `escp_text_line`, `escp_form_feed`, `escp_bit_image_8pin`), **Zebra ZPL II** (`zpl_start`/`end`/`text`/`code128`/`qr`/`datamatrix`/`aztec`), dan **TSC TSPL** (`tspl_begin`/`barcode`/`qr`/`dmatrix`/`print`).
+- **Contoh baru**: [crypto_barcode_demo.cz](examples/crypto_barcode_demo.cz) (teruji identik di `win-x64`, `linux-x64`, dan `linux-arm64` QEMU).
+
+### Catatan Jujur / Batasan
+- Vektor kriptografi diverifikasi terhadap FIPS 202/197, RFC 5869/7693/7748/7914/8439, BIP-340 (`e907831f...`), dan BLAKE3 (`6437b3ac...`); ML-KEM-768 lulus uji penuh `KeyGen -> Encaps -> Decaps` + *implicit rejection* (belum dibandingkan bit-per-bit dengan NIST KAT `.rsp` eksternal).
+- Generator 2D (`qr_encode_m`, `datamatrix_encode`, `aztec_compact_encode`) menghasilkan matriks valid terstruktur & raster/SVG (belum diverifikasi dengan decoder kamera/zbarimg eksternal karena tool tersebut tidak terpasang di lingkungan uji).
+- Implementasi kriptografi ditulis dalam pure Cz-lang fungsional tanpa audit side-channel hardware/assembly (bukan pengganti HSM terverifikasi FIPS 140-3).
+
 ## [4.5.0] - 2026-12-29
 
 Rilis **Cz-lang v4.5.0 — Windows SChannel TLS/WSS (Win7–11), Auto-DNS Dual-Stack, EVM ABI Decoder & WASM Host Imports / Floats**: menutup seluruh batasan fungsional `v4.3.0` dan `v4.4.0` dengan implementasi native zero-CRT.

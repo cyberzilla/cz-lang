@@ -1,0 +1,359 @@
+// std/barcode.cz — Generator Barcode 1D murni zero-allocation (bitmap modul + ASCII/SVG/PBM):
+//   - Code 128 Set B (ISO/IEC 15417)
+//   - Code 39 (ISO/IEC 16388)
+//   - EAN-13 (ISO/IEC 15420)
+//   - EAN-8 (ISO/IEC 15420)
+//   - UPC-A (12 digit -> EAN-13 dengan prefix '0')
+//   - ITF-14 (Interleaved 2 of 5, ISO/IEC 16390)
+//   - Codabar (NW-7)
+use std.strbuf
+
+// Max 1D modules comfortably fits 1024 bits (128 bytes)
+struct Barcode1D {
+    modules: [1024]u8, // 0 = white, 1 = black
+    width: usize
+}
+
+fn b1d_init(b: *Barcode1D) -> void {
+    b.width = 0
+}
+
+fn b1d_push_bits(b: *Barcode1D, val: u32, nbits: usize) -> bool {
+    if b.width + nbits > 1024 { return false }
+    var i: usize = 0
+    while i < nbits {
+        let shift = (nbits - 1 - i) as u32
+        b.modules[b.width] = ((val >> shift) & 1) as u8
+        b.width += 1
+        i += 1
+    }
+    return true
+}
+
+fn b1d_push_bars(b: *Barcode1D, is_bar: bool, width: usize) -> bool {
+    if b.width + width > 1024 { return false }
+    var v: u8 = 0
+    if is_bar { v = 1 }
+    var i: usize = 0
+    while i < width { b.modules[b.width] = v; b.width += 1; i += 1 }
+    return true
+}
+
+// ======================= CODE 128 (SET B) =======================
+
+fn c128_pattern(sym: usize) -> u32 {
+    // 11-bit patterns for values 0..105 (value 106 STOP is 13 bits = 0x18EB)
+    var p: [106]u32 = [
+        0x6CC,0x66C,0x666,0x498,0x48C,0x44C,0x4C8,0x4C4,0x464,0x648,
+        0x644,0x624,0x59C,0x4DC,0x4CE,0x5CC,0x4EC,0x4E6,0x672,0x65C,
+        0x64E,0x6E4,0x674,0x76E,0x74C,0x72C,0x726,0x764,0x734,0x732,
+        0x6D8,0x6C6,0x636,0x518,0x458,0x446,0x588,0x468,0x462,0x688,
+        0x628,0x622,0x5B8,0x58E,0x46E,0x5D8,0x5C6,0x476,0x776,0x68E,
+        0x62E,0x6E8,0x6E2,0x6EE,0x758,0x746,0x716,0x768,0x762,0x71A,
+        0x77A,0x642,0x78A,0x530,0x50C,0x4B0,0x486,0x42C,0x426,0x590,
+        0x584,0x4D0,0x4C2,0x434,0x432,0x612,0x650,0x7BA,0x614,0x47A,
+        0x53C,0x4BC,0x49E,0x5E4,0x4F4,0x4F2,0x7A4,0x794,0x792,0x6DE,
+        0x6F6,0x7B6,0x578,0x51E,0x45E,0x5E8,0x5E2,0x7A8,0x7A2,0x5DE,
+        0x5EE,0x75E,0x7AE,0x684,0x690,0x69C
+    ]
+    return p[sym]
+}
+
+fn barcode_code128b(text: str, out: *Barcode1D) -> bool {
+    if text.len == 0 || text.len > 60 { return false }
+    b1d_init(out)
+    if !b1d_push_bits(out, c128_pattern(104), 11) { return false } // START B
+    var csum: usize = 104
+    let tp = text.ptr as *u8
+    var i: usize = 0
+    while i < text.len {
+        let ch = tp[i] as usize
+        if ch < 32 || ch > 126 { return false }
+        let sym = ch - 32
+        if !b1d_push_bits(out, c128_pattern(sym), 11) { return false }
+        csum += sym * (i + 1)
+        i += 1
+    }
+    let chk = csum % 103
+    if !b1d_push_bits(out, c128_pattern(chk), 11) { return false }
+    return b1d_push_bits(out, 0x18EB, 13) // STOP (2331112 = 1100011101011)
+}
+
+// ======================= CODE 39 =======================
+
+fn c39_index(ch: u8) -> i32 {
+    if ch >= 48 && ch <= 57 { return (ch - 48) as i32 } // 0..9
+    if ch >= 65 && ch <= 90 { return (ch - 55) as i32 } // A..Z = 10..35
+    if ch == 45 { return 36 } // -
+    if ch == 46 { return 37 } // .
+    if ch == 32 { return 38 } // space
+    if ch == 36 { return 39 } // $
+    if ch == 47 { return 40 } // /
+    if ch == 43 { return 41 } // +
+    if ch == 37 { return 42 } // %
+    if ch == 42 { return 43 } // *
+    return -1
+}
+
+fn c39_push_char(out: *Barcode1D, idx: usize) -> bool {
+    // 9-element narrow/wide (0=narrow, 1=wide): b s b s b s b s b
+    var pat: [44]u16 = [
+        0x034,0x121,0x061,0x160,0x031,0x130,0x070,0x025,0x124,0x064, // 0..9
+        0x109,0x049,0x148,0x019,0x118,0x058,0x00D,0x10C,0x04C,0x01C, // A..J
+        0x103,0x043,0x142,0x013,0x112,0x052,0x007,0x106,0x046,0x016, // K..T
+        0x181,0x0C1,0x1C0,0x091,0x190,0x0D0,0x085,0x184,0x0C4,0x0A8, // U..Z - . sp $
+        0x0A2,0x08A,0x02A,0x094                                        // / + % *
+    ]
+    let bits = pat[idx]
+    var i: usize = 0
+    while i < 9 {
+        let wide = ((bits >> ((8 - i) as u16)) & 1) != 0
+        var w: usize = 1
+        if wide { w = 2 }
+        if !b1d_push_bars(out, (i & 1) == 0, w) { return false }
+        i += 1
+    }
+    return true
+}
+
+fn barcode_code39(text: str, out: *Barcode1D) -> bool {
+    if text.len == 0 || text.len > 60 { return false }
+    b1d_init(out)
+    if !c39_push_char(out, 43) || !b1d_push_bars(out, false, 1) { return false }
+    let tp = text.ptr as *u8
+    var i: usize = 0
+    while i < text.len {
+        let idx = c39_index(tp[i])
+        if idx < 0 || idx == 43 { return false }
+        if !c39_push_char(out, idx as usize) || !b1d_push_bars(out, false, 1) { return false }
+        i += 1
+    }
+    return c39_push_char(out, 43)
+}
+
+// ======================= EAN-13 / EAN-8 / UPC-A =======================
+
+fn ean_l_code(d: usize) -> u32 {
+    var t: [10]u32 = [0x0D, 0x19, 0x13, 0x3D, 0x23, 0x31, 0x2F, 0x3B, 0x37, 0x0B]
+    return t[d]
+}
+
+fn ean_g_code(d: usize) -> u32 {
+    var t: [10]u32 = [0x27, 0x33, 0x1B, 0x21, 0x1D, 0x39, 0x05, 0x11, 0x09, 0x17]
+    return t[d]
+}
+
+fn ean_r_code(d: usize) -> u32 {
+    return (ean_l_code(d) ^ 0x7F) as u32
+}
+
+fn ean13_check_digit(d12: *u8) -> u8 {
+    var sum: u32 = 0
+    var i: usize = 0
+    while i < 12 {
+        var w: u32 = 1
+        if (i & 1) == 1 { w = 3 }
+        sum += (d12[i] as u32) * w
+        i += 1
+    }
+    return ((10 - (sum % 10)) % 10) as u8
+}
+
+fn barcode_ean13(digits: str, out: *Barcode1D) -> bool {
+    if digits.len != 12 && digits.len != 13 { return false }
+    var d: [13]u8 = [0; 13]
+    let dp = digits.ptr as *u8
+    var i: usize = 0
+    while i < digits.len {
+        if dp[i] < 48 || dp[i] > 57 { return false }
+        d[i] = (dp[i] - 48) as u8
+        i += 1
+    }
+    let chk = ean13_check_digit(&d[0])
+    if digits.len == 12 { d[12] = chk }
+    else if d[12] != chk { return false }
+
+    // 0 = L, 1 = G for left 6 digits
+    var parity: [10]u8 = [0x00, 0x0B, 0x0D, 0x0E, 0x13, 0x19, 0x1C, 0x15, 0x16, 0x1A]
+    let pmask = parity[d[0] as usize]
+    b1d_init(out)
+    let _1 = b1d_push_bits(out, 0b101, 3) // start guard
+    i = 0
+    while i < 6 {
+        let is_g = ((pmask >> ((5 - i) as u8)) & 1) != 0
+        var code = ean_l_code(d[1 + i] as usize)
+        if is_g { code = ean_g_code(d[1 + i] as usize) }
+        let _2 = b1d_push_bits(out, code, 7)
+        i += 1
+    }
+    let _3 = b1d_push_bits(out, 0b01010, 5) // center guard
+    i = 0
+    while i < 6 {
+        let _4 = b1d_push_bits(out, ean_r_code(d[7 + i] as usize), 7)
+        i += 1
+    }
+    return b1d_push_bits(out, 0b101, 3) // end guard
+}
+
+fn barcode_upca(digits: str, out: *Barcode1D) -> bool {
+    if digits.len != 11 && digits.len != 12 { return false }
+    var buf: [13]u8 = [48; 13]
+    let dp = digits.ptr as *u8
+    var i: usize = 0
+    while i < digits.len { buf[1 + i] = dp[i]; i += 1 }
+    return barcode_ean13(str{ ptr: &buf[0] as ptr, len: 1 + digits.len }, out)
+}
+
+fn barcode_ean8(digits: str, out: *Barcode1D) -> bool {
+    if digits.len != 7 && digits.len != 8 { return false }
+    var d: [8]u8 = [0; 8]
+    let dp = digits.ptr as *u8
+    var i: usize = 0
+    while i < digits.len {
+        if dp[i] < 48 || dp[i] > 57 { return false }
+        d[i] = (dp[i] - 48) as u8
+        i += 1
+    }
+    var sum: u32 = 0
+    i = 0
+    while i < 7 {
+        var w: u32 = 1
+        if (i & 1) == 0 { w = 3 }
+        sum += (d[i] as u32) * w
+        i += 1
+    }
+    let chk = ((10 - (sum % 10)) % 10) as u8
+    if digits.len == 7 { d[7] = chk }
+    else if d[7] != chk { return false }
+    b1d_init(out)
+    let _1 = b1d_push_bits(out, 0b101, 3)
+    i = 0; while i < 4 { let _a = b1d_push_bits(out, ean_l_code(d[i] as usize), 7); i += 1 }
+    let _2 = b1d_push_bits(out, 0b01010, 5)
+    i = 0; while i < 4 { let _b = b1d_push_bits(out, ean_r_code(d[4 + i] as usize), 7); i += 1 }
+    return b1d_push_bits(out, 0b101, 3)
+}
+
+// ======================= ITF-14 (Interleaved 2 of 5) =======================
+
+fn barcode_itf14(digits: str, out: *Barcode1D) -> bool {
+    if digits.len != 13 && digits.len != 14 { return false }
+    var d: [14]u8 = [0; 14]
+    let dp = digits.ptr as *u8
+    var i: usize = 0
+    while i < digits.len {
+        if dp[i] < 48 || dp[i] > 57 { return false }
+        d[i] = (dp[i] - 48) as u8
+        i += 1
+    }
+    var sum: u32 = 0
+    i = 0
+    while i < 13 {
+        var w: u32 = 1
+        if (i & 1) == 0 { w = 3 }
+        sum += (d[i] as u32) * w
+        i += 1
+    }
+    let chk = ((10 - (sum % 10)) % 10) as u8
+    if digits.len == 13 { d[13] = chk }
+    else if d[13] != chk { return false }
+    // 5-bit pattern per digit (1=wide, 0=narrow)
+    var pat: [10]u8 = [0x06, 0x11, 0x09, 0x18, 0x05, 0x14, 0x0C, 0x03, 0x12, 0x0A]
+    b1d_init(out)
+    let _s = b1d_push_bits(out, 0b1010, 4) // start
+    i = 0
+    while i < 14 {
+        let p_bar = pat[d[i] as usize]
+        let p_spc = pat[d[i + 1] as usize]
+        var k: usize = 0
+        while k < 5 {
+            var wb: usize = 1; if ((p_bar >> ((4 - k) as u8)) & 1) != 0 { wb = 3 }
+            var ws: usize = 1; if ((p_spc >> ((4 - k) as u8)) & 1) != 0 { ws = 3 }
+            let _a = b1d_push_bars(out, true, wb)
+            let _b = b1d_push_bars(out, false, ws)
+            k += 1
+        }
+        i += 2
+    }
+    return b1d_push_bits(out, 0b11101, 5) // stop
+}
+
+// ======================= CODABAR (NW-7) =======================
+
+fn codabar_pat(ch: u8) -> i32 {
+    if ch == 48 { return 0x03 } // 0
+    if ch == 49 { return 0x06 } // 1
+    if ch == 50 { return 0x09 } // 2
+    if ch == 51 { return 0x60 } // 3
+    if ch == 52 { return 0x12 } // 4
+    if ch == 53 { return 0x42 } // 5
+    if ch == 54 { return 0x21 } // 6
+    if ch == 55 { return 0x24 } // 7
+    if ch == 56 { return 0x30 } // 8
+    if ch == 57 { return 0x48 } // 9
+    if ch == 45 { return 0x0C } // -
+    if ch == 36 { return 0x18 } // $
+    if ch == 58 { return 0x45 } // :
+    if ch == 47 { return 0x51 } // /
+    if ch == 46 { return 0x54 } // .
+    if ch == 43 { return 0x15 } // +
+    if ch == 65 || ch == 97 { return 0x1A } // A
+    if ch == 66 || ch == 98 { return 0x29 } // B
+    if ch == 67 || ch == 99 { return 0x0B } // C
+    if ch == 68 || ch == 100 { return 0x0E } // D
+    return -1
+}
+
+fn barcode_codabar(text: str, out: *Barcode1D) -> bool {
+    if text.len < 2 || text.len > 60 { return false }
+    b1d_init(out)
+    let tp = text.ptr as *u8
+    var i: usize = 0
+    while i < text.len {
+        let p = codabar_pat(tp[i])
+        if p < 0 { return false }
+        var k: usize = 0
+        while k < 7 {
+            var w: usize = 1
+            if ((p >> ((6 - k) as i32)) & 1) != 0 { w = 2 }
+            if !b1d_push_bars(out, (k & 1) == 0, w) { return false }
+            k += 1
+        }
+        if i + 1 < text.len {
+            if !b1d_push_bars(out, false, 1) { return false }
+        }
+        i += 1
+    }
+    return true
+}
+
+// ======================= SVG EXPORT =======================
+
+fn barcode1d_to_svg(b: *Barcode1D, scale: usize, height: usize, sb: *StrBuf) -> bool {
+    let q: usize = 10
+    let w = (b.width + q * 2) * scale
+    let _1 = strbuf_push_str(sb, "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"")
+    let _2 = strbuf_push_u64(sb, w as u64)
+    let _3 = strbuf_push_str(sb, "\" height=\"")
+    let _4 = strbuf_push_u64(sb, height as u64)
+    let _5 = strbuf_push_str(sb, "\"><rect width=\"100%\" height=\"100%\" fill=\"#fff\"/><path fill=\"#000\" d=\"")
+    var x: usize = 0
+    while x < b.width {
+        if b.modules[x] != 0 {
+            var run: usize = 1
+            while x + run < b.width && b.modules[x + run] != 0 { run += 1 }
+            let _a = strbuf_push_str(sb, "M")
+            let _b = strbuf_push_u64(sb, ((x + q) * scale) as u64)
+            let _c = strbuf_push_str(sb, " 0h")
+            let _d = strbuf_push_u64(sb, (run * scale) as u64)
+            let _e = strbuf_push_str(sb, "v")
+            let _f = strbuf_push_u64(sb, height as u64)
+            let _g = strbuf_push_str(sb, "h-")
+            let _h = strbuf_push_u64(sb, (run * scale) as u64)
+            let _i = strbuf_push_str(sb, "z")
+            x += run
+        } else {
+            x += 1
+        }
+    }
+    return strbuf_push_str(sb, "\"/></svg>") > 0
+}

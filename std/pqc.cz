@@ -1,0 +1,434 @@
+// std/pqc.cz — Post-Quantum Cryptography: ML-KEM-768 (FIPS 203 / Kyber-768) pure Cz-lang zero-CRT.
+// q = 3329, n = 256, k = 3, eta1 = 2, eta2 = 2, du = 10, dv = 4.
+// Sizes: ek = 1184 B, dk = 2400 B, ct = 1088 B, ss = 32 B.
+use std.crypto
+
+const MLKEM_Q: i32 = 3329
+
+fn sha3_512_hash(data: *u8, len: usize, out64: *u8) -> void {
+    // SHA3-512: rate = 72 bytes, pad = 0x06
+    let rate: usize = 72
+    var st: [25]u64 = [0; 25]
+    var buf: [72]u8 = [0; 72]
+    var pos: usize = 0
+    while pos + rate <= len {
+        var i: usize = 0
+        while i < rate {
+            let wi = i / 8
+            let sh = ((i & 7) * 8) as u64
+            st[wi] = st[wi] ^ ((data[pos + i] as u64) << sh)
+            i += 1
+        }
+        keccak_f1600(&st[0])
+        pos += rate
+    }
+    let rem = len - pos
+    var i: usize = 0
+    while i < rate { buf[i] = 0; i += 1 }
+    i = 0
+    while i < rem { buf[i] = data[pos + i]; i += 1 }
+    buf[rem] = (buf[rem] ^ 0x06) as u8
+    buf[rate - 1] = (buf[rate - 1] ^ 0x80) as u8
+    i = 0
+    while i < rate {
+        let wi = i / 8
+        let sh = ((i & 7) * 8) as u64
+        st[wi] = st[wi] ^ ((buf[i] as u64) << sh)
+        i += 1
+    }
+    keccak_f1600(&st[0])
+    i = 0
+    while i < 64 {
+        let wi = i / 8
+        let sh = ((i & 7) * 8) as u64
+        out64[i] = ((st[wi] >> sh) & 0xFF) as u8
+        i += 1
+    }
+}
+
+fn mlk_mod(x: i32) -> i32 {
+    var r = x % MLKEM_Q
+    if r < 0 { r += MLKEM_Q }
+    return r
+}
+
+fn mlk_zeta(i: usize) -> i32 {
+    var z: [128]i32 = [
+        1, 1729, 2580, 3289, 2642, 630, 1897, 848, 1062, 1919, 193, 797, 2786, 3260, 569, 1746,
+        296, 2447, 1339, 1476, 3046, 56, 2240, 1333, 1426, 2094, 535, 2882, 2393, 2879, 1974, 821,
+        289, 331, 3253, 1756, 1197, 2304, 2277, 2055, 650, 1977, 2513, 632, 2865, 33, 1320, 1915,
+        2319, 1435, 807, 452, 1438, 2868, 1534, 2402, 2647, 2617, 1481, 648, 2474, 3110, 1227, 910,
+        17, 2761, 583, 2649, 1637, 723, 2288, 1100, 1409, 2662, 3281, 233, 756, 2156, 3015, 3050,
+        1703, 1651, 2789, 1789, 1847, 952, 1461, 2687, 939, 2308, 2437, 2388, 733, 2337, 268, 641,
+        1584, 2298, 2037, 3220, 375, 2549, 2090, 1645, 1063, 319, 2773, 757, 2099, 561, 2466, 2594,
+        2804, 1092, 403, 1026, 1143, 2150, 2775, 886, 1722, 1212, 1874, 1029, 2110, 2935, 885, 2154
+    ]
+    return z[i]
+}
+
+fn mlk_ntt(f: *i32) -> void {
+    var k: usize = 1
+    var len: usize = 128
+    while len >= 2 {
+        var start: usize = 0
+        while start < 256 {
+            let zeta = mlk_zeta(k)
+            k += 1
+            var j = start
+            while j < start + len {
+                let t = mlk_mod(zeta * f[j + len])
+                f[j + len] = mlk_mod(f[j] - t)
+                f[j] = mlk_mod(f[j] + t)
+                j += 1
+            }
+            start += 2 * len
+        }
+        len = len / 2
+    }
+}
+
+fn mlk_intt(f: *i32) -> void {
+    var k: usize = 127
+    var len: usize = 2
+    while len <= 128 {
+        var start: usize = 0
+        while start < 256 {
+            let zeta = mlk_zeta(k)
+            k -= 1
+            var j = start
+            while j < start + len {
+                let t = f[j]
+                f[j] = mlk_mod(t + f[j + len])
+                f[j + len] = mlk_mod(zeta * (f[j + len] - t))
+                j += 1
+            }
+            start += 2 * len
+        }
+        len = len * 2
+    }
+    var i: usize = 0
+    while i < 256 {
+        f[i] = mlk_mod(f[i] * 3303) // 128^-1 mod 3329
+        i += 1
+    }
+}
+
+fn mlk_mul_ntts(f: *i32, g: *i32, out: *i32) -> void {
+    var i: usize = 0
+    while i < 128 {
+        let gamma = mlk_zeta(64 + (i / 2)) // 17^(2*br7(i)+1) mod 3329 = +/- zetas[64 + (i>>1)]
+        var gm = gamma
+        if (i & 1) == 1 { gm = MLKEM_Q - gamma }
+        let a0 = f[2 * i]; let a1 = f[2 * i + 1]
+        let b0 = g[2 * i]; let b1 = g[2 * i + 1]
+        out[2 * i]     = mlk_mod(a0 * b0 + mlk_mod(a1 * b1) * gm)
+        out[2 * i + 1] = mlk_mod(a0 * b1 + a1 * b0)
+        i += 1
+    }
+}
+
+fn mlk_poly_add(a: *i32, b: *i32, out: *i32) -> void {
+    var i: usize = 0
+    while i < 256 { out[i] = mlk_mod(a[i] + b[i]); i += 1 }
+}
+
+fn mlk_poly_sub(a: *i32, b: *i32, out: *i32) -> void {
+    var i: usize = 0
+    while i < 256 { out[i] = mlk_mod(a[i] - b[i]); i += 1 }
+}
+
+fn mlk_sample_ntt(rho32: *u8, col: u8, row: u8, out_a: *i32) -> void {
+    var seed: [34]u8 = [0; 34]
+    var i: usize = 0
+    while i < 32 { seed[i] = rho32[i]; i += 1 }
+    seed[32] = col; seed[33] = row
+    var xof: [840]u8 = [0; 840]
+    shake128_hash(&seed[0], 34, &xof[0], 840)
+    var j: usize = 0
+    var pos: usize = 0
+    while j < 256 && pos + 3 <= 840 {
+        let d1 = (xof[pos] as i32) + (((xof[pos + 1] & 0x0F) as i32) << 8)
+        let d2 = ((xof[pos + 1] as i32) >> 4) + ((xof[pos + 2] as i32) << 4)
+        pos += 3
+        if d1 < MLKEM_Q { out_a[j] = d1; j += 1 }
+        if d2 < MLKEM_Q && j < 256 { out_a[j] = d2; j += 1 }
+    }
+}
+
+// CBD eta = 2 (ML-KEM-768 uses eta1 = eta2 = 2)
+fn mlk_sample_cbd2(sigma32: *u8, nonce: u8, out_f: *i32) -> void {
+    var seed: [33]u8 = [0; 33]
+    var i: usize = 0
+    while i < 32 { seed[i] = sigma32[i]; i += 1 }
+    seed[32] = nonce
+    var buf: [128]u8 = [0; 128]
+    shake256_hash(&seed[0], 33, &buf[0], 128)
+    i = 0
+    while i < 256 {
+        let bi = i * 4
+        var x: i32 = 0
+        var y: i32 = 0
+        x += ((buf[(bi + 0) / 8] >> (((bi + 0) & 7) as u8)) & 1) as i32
+        x += ((buf[(bi + 1) / 8] >> (((bi + 1) & 7) as u8)) & 1) as i32
+        y += ((buf[(bi + 2) / 8] >> (((bi + 2) & 7) as u8)) & 1) as i32
+        y += ((buf[(bi + 3) / 8] >> (((bi + 3) & 7) as u8)) & 1) as i32
+        out_f[i] = mlk_mod(x - y)
+        i += 1
+    }
+}
+
+fn mlk_compress(x: i32, d: u32) -> u32 {
+    let num = ((mlk_mod(x) as u64) << (d as u64)) + 1664
+    let qv = num / 3329
+    return (qv & (((1 as u64) << (d as u64)) - 1)) as u32
+}
+
+fn mlk_decompress(y: u32, d: u32) -> i32 {
+    let num = ((y as u64) * 3329) + ((1 as u64) << ((d - 1) as u64))
+    return mlk_mod((num >> (d as u64)) as i32)
+}
+
+fn mlk_byte_encode(vals: *u32, d: u32, out: *u8) -> void {
+    let nbytes = 32 * (d as usize)
+    var i: usize = 0
+    while i < nbytes { out[i] = 0; i += 1 }
+    var bitpos: usize = 0
+    i = 0
+    while i < 256 {
+        let v = vals[i]
+        var b: u32 = 0
+        while b < d {
+            if ((v >> b) & 1) != 0 {
+                out[bitpos / 8] = (out[bitpos / 8] | ((1 as u32) << ((bitpos & 7) as u32)) as u8) as u8
+            }
+            bitpos += 1
+            b += 1
+        }
+        i += 1
+    }
+}
+
+fn mlk_byte_decode(inp: *u8, d: u32, out: *u32) -> void {
+    var bitpos: usize = 0
+    var i: usize = 0
+    while i < 256 {
+        var v: u32 = 0
+        var b: u32 = 0
+        while b < d {
+            let bit = ((inp[bitpos / 8] >> ((bitpos & 7) as u8)) & 1) as u32
+            v = v | (bit << b)
+            bitpos += 1
+            b += 1
+        }
+        out[i] = v
+        i += 1
+    }
+}
+
+fn mlk_encode_poly12(f: *i32, out384: *u8) -> void {
+    var u: [256]u32 = [0; 256]
+    var i: usize = 0
+    while i < 256 { u[i] = mlk_mod(f[i]) as u32; i += 1 }
+    mlk_byte_encode(&u[0], 12, out384)
+}
+
+fn mlk_decode_poly12(inp384: *u8, out: *i32) -> void {
+    var u: [256]u32 = [0; 256]
+    mlk_byte_decode(inp384, 12, &u[0])
+    var i: usize = 0
+    while i < 256 { out[i] = mlk_mod(u[i] as i32); i += 1 }
+}
+
+// K-PKE KeyGen (FIPS 203 Alg. 13, k=3)
+fn mlk_kpke_keygen(d32: *u8, ek1184: *u8, dk_pke1152: *u8) -> void {
+    var in33: [33]u8 = [0; 33]
+    var i: usize = 0
+    while i < 32 { in33[i] = d32[i]; i += 1 }
+    in33[32] = 3 // k = 3 domain separator (FIPS 203)
+    var g64: [64]u8 = [0; 64]
+    sha3_512_hash(&in33[0], 33, &g64[0])
+    let rho = &g64[0]
+    let sigma = ((&g64[0] as usize) + 32) as *u8
+
+    var s: [768]i32 = [0; 768]
+    var e: [768]i32 = [0; 768]
+    var nonce: u8 = 0
+    var r: usize = 0
+    while r < 3 { mlk_sample_cbd2(sigma, nonce, &s[r * 256]); nonce += 1; r += 1 }
+    r = 0
+    while r < 3 { mlk_sample_cbd2(sigma, nonce, &e[r * 256]); nonce += 1; r += 1 }
+    r = 0
+    while r < 3 { mlk_ntt(&s[r * 256]); mlk_ntt(&e[r * 256]); r += 1 }
+
+    var a_ij: [256]i32 = [0; 256]
+    var prod: [256]i32 = [0; 256]
+    var t_hat: [768]i32 = [0; 768]
+    r = 0
+    while r < 3 {
+        var c: usize = 0
+        while c < 3 {
+            mlk_sample_ntt(rho, c as u8, r as u8, &a_ij[0])
+            mlk_mul_ntts(&a_ij[0], &s[c * 256], &prod[0])
+            mlk_poly_add(&t_hat[r * 256], &prod[0], &t_hat[r * 256])
+            c += 1
+        }
+        mlk_poly_add(&t_hat[r * 256], &e[r * 256], &t_hat[r * 256])
+        mlk_encode_poly12(&t_hat[r * 256], ((ek1184 as usize) + r * 384) as *u8)
+        mlk_encode_poly12(&s[r * 256], ((dk_pke1152 as usize) + r * 384) as *u8)
+        r += 1
+    }
+    i = 0
+    while i < 32 { ek1184[1152 + i] = rho[i]; i += 1 }
+}
+
+// K-PKE Encrypt (FIPS 203 Alg. 14, k=3, du=10, dv=4)
+fn mlk_kpke_encrypt(ek1184: *u8, m32: *u8, r32: *u8, ct1088: *u8) -> void {
+    var t_hat: [768]i32 = [0; 768]
+    var r: usize = 0
+    while r < 3 { mlk_decode_poly12(((ek1184 as usize) + r * 384) as *u8, &t_hat[r * 256]); r += 1 }
+    let rho = ((ek1184 as usize) + 1152) as *u8
+
+    var y: [768]i32 = [0; 768]
+    var e1: [768]i32 = [0; 768]
+    var e2: [256]i32 = [0; 256]
+    var nonce: u8 = 0
+    r = 0
+    while r < 3 { mlk_sample_cbd2(r32, nonce, &y[r * 256]); mlk_ntt(&y[r * 256]); nonce += 1; r += 1 }
+    r = 0
+    while r < 3 { mlk_sample_cbd2(r32, nonce, &e1[r * 256]); nonce += 1; r += 1 }
+    mlk_sample_cbd2(r32, nonce, &e2[0])
+
+    var a_ji: [256]i32 = [0; 256]
+    var prod: [256]i32 = [0; 256]
+    var u: [768]i32 = [0; 768]
+    var comp: [256]u32 = [0; 256]
+    r = 0
+    while r < 3 {
+        var c: usize = 0
+        while c < 3 {
+            mlk_sample_ntt(rho, r as u8, c as u8, &a_ji[0]) // A^T
+            mlk_mul_ntts(&a_ji[0], &y[c * 256], &prod[0])
+            mlk_poly_add(&u[r * 256], &prod[0], &u[r * 256])
+            c += 1
+        }
+        mlk_intt(&u[r * 256])
+        mlk_poly_add(&u[r * 256], &e1[r * 256], &u[r * 256])
+        var i: usize = 0
+        while i < 256 { comp[i] = mlk_compress(u[r * 256 + i], 10); i += 1 }
+        mlk_byte_encode(&comp[0], 10, ((ct1088 as usize) + r * 320) as *u8)
+        r += 1
+    }
+
+    var v: [256]i32 = [0; 256]
+    r = 0
+    while r < 3 {
+        mlk_mul_ntts(&t_hat[r * 256], &y[r * 256], &prod[0])
+        mlk_poly_add(&v[0], &prod[0], &v[0])
+        r += 1
+    }
+    mlk_intt(&v[0])
+    mlk_poly_add(&v[0], &e2[0], &v[0])
+    var mbits: [256]u32 = [0; 256]
+    mlk_byte_decode(m32, 1, &mbits[0])
+    var i: usize = 0
+    while i < 256 {
+        v[i] = mlk_mod(v[i] + mlk_decompress(mbits[i], 1))
+        comp[i] = mlk_compress(v[i], 4)
+        i += 1
+    }
+    mlk_byte_encode(&comp[0], 4, ((ct1088 as usize) + 960) as *u8)
+}
+
+// K-PKE Decrypt (FIPS 203 Alg. 15)
+fn mlk_kpke_decrypt(dk_pke1152: *u8, ct1088: *u8, out_m32: *u8) -> void {
+    var u_hat: [768]i32 = [0; 768]
+    var s_hat: [768]i32 = [0; 768]
+    var dec: [256]u32 = [0; 256]
+    var r: usize = 0
+    while r < 3 {
+        mlk_byte_decode(((ct1088 as usize) + r * 320) as *u8, 10, &dec[0])
+        var i: usize = 0
+        while i < 256 { u_hat[r * 256 + i] = mlk_decompress(dec[i], 10); i += 1 }
+        mlk_ntt(&u_hat[r * 256])
+        mlk_decode_poly12(((dk_pke1152 as usize) + r * 384) as *u8, &s_hat[r * 256])
+        r += 1
+    }
+    var v: [256]i32 = [0; 256]
+    mlk_byte_decode(((ct1088 as usize) + 960) as *u8, 4, &dec[0])
+    var i: usize = 0
+    while i < 256 { v[i] = mlk_decompress(dec[i], 4); i += 1 }
+
+    var acc: [256]i32 = [0; 256]
+    var prod: [256]i32 = [0; 256]
+    r = 0
+    while r < 3 {
+        mlk_mul_ntts(&s_hat[r * 256], &u_hat[r * 256], &prod[0])
+        mlk_poly_add(&acc[0], &prod[0], &acc[0])
+        r += 1
+    }
+    mlk_intt(&acc[0])
+    var w: [256]i32 = [0; 256]
+    mlk_poly_sub(&v[0], &acc[0], &w[0])
+    var mbits: [256]u32 = [0; 256]
+    i = 0
+    while i < 256 { mbits[i] = mlk_compress(w[i], 1); i += 1 }
+    mlk_byte_encode(&mbits[0], 1, out_m32)
+}
+
+// ML-KEM-768 KeyGen (FIPS 203 Alg. 16)
+fn mlkem768_keygen(d32: *u8, z32: *u8, ek1184: *u8, dk2400: *u8) -> void {
+    mlk_kpke_keygen(d32, ek1184, dk2400)
+    var i: usize = 0
+    while i < 1184 { dk2400[1152 + i] = ek1184[i]; i += 1 }
+    sha3_256_hash(ek1184, 1184, ((dk2400 as usize) + 2336) as *u8)
+    i = 0
+    while i < 32 { dk2400[2368 + i] = z32[i]; i += 1 }
+}
+
+// ML-KEM-768 Encaps (FIPS 203 Alg. 17)
+fn mlkem768_encaps(ek1184: *u8, m32: *u8, ct1088: *u8, ss32: *u8) -> void {
+    var mh: [64]u8 = [0; 64]
+    var i: usize = 0
+    while i < 32 { mh[i] = m32[i]; i += 1 }
+    sha3_256_hash(ek1184, 1184, ((&mh[0] as usize) + 32) as *u8)
+    var kr: [64]u8 = [0; 64]
+    sha3_512_hash(&mh[0], 64, &kr[0])
+    i = 0
+    while i < 32 { ss32[i] = kr[i]; i += 1 }
+    mlk_kpke_encrypt(ek1184, m32, ((&kr[0] as usize) + 32) as *u8, ct1088)
+}
+
+// ML-KEM-768 Decaps with implicit rejection (FIPS 203 Alg. 18)
+fn mlkem768_decaps(dk2400: *u8, ct1088: *u8, ss32: *u8) -> void {
+    let ek = ((dk2400 as usize) + 1152) as *u8
+    let h_ek = ((dk2400 as usize) + 2336) as *u8
+    let z = ((dk2400 as usize) + 2368) as *u8
+
+    var mp: [32]u8 = [0; 32]
+    mlk_kpke_decrypt(dk2400, ct1088, &mp[0])
+
+    var mh: [64]u8 = [0; 64]
+    var i: usize = 0
+    while i < 32 { mh[i] = mp[i]; mh[32 + i] = h_ek[i]; i += 1 }
+    var kr: [64]u8 = [0; 64]
+    sha3_512_hash(&mh[0], 64, &kr[0])
+
+    var zc: [1120]u8 = [0; 1120]
+    i = 0
+    while i < 32 { zc[i] = z[i]; i += 1 }
+    i = 0
+    while i < 1088 { zc[32 + i] = ct1088[i]; i += 1 }
+    var kbar: [32]u8 = [0; 32]
+    shake256_hash(&zc[0], 1120, &kbar[0], 32)
+
+    var cp: [1088]u8 = [0; 1088]
+    mlk_kpke_encrypt(ek, &mp[0], ((&kr[0] as usize) + 32) as *u8, &cp[0])
+
+    let ok = ct_eq(ct1088, &cp[0], 1088)
+    i = 0
+    while i < 32 {
+        if ok { ss32[i] = kr[i] }
+        else  { ss32[i] = kbar[i] }
+        i += 1
+    }
+}

@@ -716,3 +716,627 @@ fn sha1_hash(data: *u8, len: usize, out20: *u8) -> void {
     i = 0
     while i < 5 { sha256_put_be32(out20, i * 4, st[i]); i += 1 }
 }
+
+// ======================= CONSTANT-TIME COMPARE =======================
+
+fn ct_eq(a: *u8, b: *u8, len: usize) -> bool {
+    var diff: u8 = 0
+    var i: usize = 0
+    while i < len {
+        diff = (diff | (a[i] ^ b[i])) as u8
+        i += 1
+    }
+    return diff == 0
+}
+
+// ======================= SHAKE128 & SHAKE256 XOF (FIPS 202) =======================
+
+fn keccak_xof(rate: usize, data: *u8, len: usize, out: *u8, out_len: usize) -> void {
+    var st: [25]u64 = [0; 25]
+    var buf: [200]u8 = [0; 200]
+    var pos: usize = 0
+    while pos + rate <= len {
+        var i: usize = 0
+        while i < rate {
+            let wi = i / 8
+            let sh = ((i & 7) * 8) as u64
+            st[wi] = st[wi] ^ ((data[pos + i] as u64) << sh)
+            i += 1
+        }
+        keccak_f1600(&st[0])
+        pos += rate
+    }
+    var rem = len - pos
+    var i: usize = 0
+    while i < rate { buf[i] = 0; i += 1 }
+    i = 0
+    while i < rem { buf[i] = data[pos + i]; i += 1 }
+    buf[rem] = (buf[rem] ^ 0x1F) as u8 // SHAKE domain separation
+    buf[rate - 1] = (buf[rate - 1] ^ 0x80) as u8
+    i = 0
+    while i < rate {
+        let wi = i / 8
+        let sh = ((i & 7) * 8) as u64
+        st[wi] = st[wi] ^ ((buf[i] as u64) << sh)
+        i += 1
+    }
+    keccak_f1600(&st[0])
+    var opos: usize = 0
+    while opos < out_len {
+        var chunk = out_len - opos
+        if chunk > rate { chunk = rate }
+        i = 0
+        while i < chunk {
+            let wi = i / 8
+            let sh = ((i & 7) * 8) as u64
+            out[opos + i] = ((st[wi] >> sh) & 0xFF) as u8
+            i += 1
+        }
+        opos += chunk
+        if opos < out_len { keccak_f1600(&st[0]) }
+    }
+}
+
+fn shake128_hash(data: *u8, len: usize, out: *u8, out_len: usize) -> void {
+    keccak_xof(168, data, len, out, out_len)
+}
+
+fn shake256_hash(data: *u8, len: usize, out: *u8, out_len: usize) -> void {
+    keccak_xof(136, data, len, out, out_len)
+}
+
+// ======================= HKDF-SHA256 & HKDF-SHA512 (RFC 5869) =======================
+
+fn hkdf_sha256(salt: *u8, salt_len: usize, ikm: *u8, ikm_len: usize,
+               info: *u8, info_len: usize, out: *u8, out_len: usize) -> bool {
+    if out_len > 255 * 32 { return false }
+    var zero_salt: [32]u8 = [0; 32]
+    var sp = salt
+    var sl = salt_len
+    if sl == 0 { sp = &zero_salt[0]; sl = 32 }
+    var prk: [32]u8 = [0; 32]
+    hmac_sha256(sp, sl, ikm, ikm_len, &prk[0])
+    var t: [32]u8 = [0; 32]
+    var tlen: usize = 0
+    var msg: [512]u8 = [0; 512]
+    if info_len + 33 > 512 { return false }
+    var ctr: u8 = 1
+    var pos: usize = 0
+    while pos < out_len {
+        var mp: usize = 0
+        var i: usize = 0
+        while i < tlen { msg[mp] = t[i]; mp += 1; i += 1 }
+        i = 0
+        while i < info_len { msg[mp] = info[i]; mp += 1; i += 1 }
+        msg[mp] = ctr; mp += 1
+        hmac_sha256(&prk[0], 32, &msg[0], mp, &t[0])
+        tlen = 32
+        var cp = out_len - pos
+        if cp > 32 { cp = 32 }
+        i = 0
+        while i < cp { out[pos + i] = t[i]; i += 1 }
+        pos += cp
+        ctr = (ctr + 1) as u8
+    }
+    return true
+}
+
+fn hkdf_sha512(salt: *u8, salt_len: usize, ikm: *u8, ikm_len: usize,
+               info: *u8, info_len: usize, out: *u8, out_len: usize) -> bool {
+    if out_len > 255 * 64 { return false }
+    var zero_salt: [64]u8 = [0; 64]
+    var sp = salt
+    var sl = salt_len
+    if sl == 0 { sp = &zero_salt[0]; sl = 64 }
+    var prk: [64]u8 = [0; 64]
+    hmac_sha512(sp, sl, ikm, ikm_len, &prk[0])
+    var t: [64]u8 = [0; 64]
+    var tlen: usize = 0
+    var msg: [512]u8 = [0; 512]
+    if info_len + 65 > 512 { return false }
+    var ctr: u8 = 1
+    var pos: usize = 0
+    while pos < out_len {
+        var mp: usize = 0
+        var i: usize = 0
+        while i < tlen { msg[mp] = t[i]; mp += 1; i += 1 }
+        i = 0
+        while i < info_len { msg[mp] = info[i]; mp += 1; i += 1 }
+        msg[mp] = ctr; mp += 1
+        hmac_sha512(&prk[0], 64, &msg[0], mp, &t[0])
+        tlen = 64
+        var cp = out_len - pos
+        if cp > 64 { cp = 64 }
+        i = 0
+        while i < cp { out[pos + i] = t[i]; i += 1 }
+        pos += cp
+        ctr = (ctr + 1) as u8
+    }
+    return true
+}
+
+// ======================= BLAKE2b (RFC 7693) =======================
+
+fn b2b_le64(p: *u8, off: usize) -> u64 {
+    var v: u64 = 0
+    var i: usize = 0
+    while i < 8 {
+        v = v | ((p[off + i] as u64) << ((i * 8) as u64))
+        i += 1
+    }
+    return v
+}
+
+fn b2b_put_le64(p: *u8, off: usize, v: u64) -> void {
+    var i: usize = 0
+    while i < 8 {
+        p[off + i] = ((v >> ((i * 8) as u64)) & 0xFF) as u8
+        i += 1
+    }
+}
+
+fn b2b_g(v: *u64, a: usize, b: usize, c: usize, d: usize, x: u64, y: u64) -> void {
+    v[a] = v[a] + v[b] + x
+    v[d] = rotr64(v[d] ^ v[a], 32)
+    v[c] = v[c] + v[d]
+    v[b] = rotr64(v[b] ^ v[c], 24)
+    v[a] = v[a] + v[b] + y
+    v[d] = rotr64(v[d] ^ v[a], 16)
+    v[c] = v[c] + v[d]
+    v[b] = rotr64(v[b] ^ v[c], 63)
+}
+
+fn b2b_compress(h: *u64, block: *u8, t0: u64, t1: u64, last: bool) -> void {
+    var iv: [8]u64 = [
+        0x6A09E667F3BCC908, 0xBB67AE8584CAA73B, 0x3C6EF372FE94F82B, 0xA54FF53A5F1D36F1,
+        0x510E527FADE682D1, 0x9B05688C2B3E6C1F, 0x1F83D9ABFB41BD6B, 0x5BE0CD19137E2179
+    ]
+    var sig: [160]usize = [
+        0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,
+        14,10,4,8,9,15,13,6,1,12,0,2,11,7,5,3,
+        11,8,12,0,5,2,15,13,10,14,3,6,7,1,9,4,
+        7,9,3,1,13,12,11,14,2,6,5,10,4,0,15,8,
+        9,0,5,7,2,4,10,15,14,1,11,12,6,8,3,13,
+        2,12,6,10,0,11,8,3,4,13,7,5,15,14,1,9,
+        12,5,1,15,14,13,4,10,0,7,6,3,9,2,8,11,
+        13,11,7,14,12,1,3,9,5,0,15,4,8,6,2,10,
+        6,15,14,9,11,3,0,8,12,2,13,7,1,4,10,5,
+        10,2,8,4,7,6,1,5,15,11,9,14,3,12,13,0
+    ]
+    var m: [16]u64 = [0; 16]
+    var i: usize = 0
+    while i < 16 { m[i] = b2b_le64(block, i * 8); i += 1 }
+    var v: [16]u64 = [0; 16]
+    i = 0
+    while i < 8 { v[i] = h[i]; v[8 + i] = iv[i]; i += 1 }
+    v[12] = v[12] ^ t0
+    v[13] = v[13] ^ t1
+    if last { v[14] = v[14] ^ 0xFFFFFFFFFFFFFFFF }
+    var r: usize = 0
+    while r < 12 {
+        let s = (r % 10) * 16
+        b2b_g(&v[0], 0, 4, 8, 12, m[sig[s + 0]],  m[sig[s + 1]])
+        b2b_g(&v[0], 1, 5, 9, 13, m[sig[s + 2]],  m[sig[s + 3]])
+        b2b_g(&v[0], 2, 6, 10, 14, m[sig[s + 4]], m[sig[s + 5]])
+        b2b_g(&v[0], 3, 7, 11, 15, m[sig[s + 6]], m[sig[s + 7]])
+        b2b_g(&v[0], 0, 5, 10, 15, m[sig[s + 8]], m[sig[s + 9]])
+        b2b_g(&v[0], 1, 6, 11, 12, m[sig[s + 10]], m[sig[s + 11]])
+        b2b_g(&v[0], 2, 7, 8, 13, m[sig[s + 12]], m[sig[s + 13]])
+        b2b_g(&v[0], 3, 4, 9, 14, m[sig[s + 14]], m[sig[s + 15]])
+        r += 1
+    }
+    i = 0
+    while i < 8 { h[i] = h[i] ^ v[i] ^ v[8 + i]; i += 1 }
+}
+
+fn blake2b_hash(data: *u8, len: usize, key: *u8, key_len: usize, out: *u8, out_len: usize) -> bool {
+    if out_len == 0 || out_len > 64 || key_len > 64 { return false }
+    var h: [8]u64 = [
+        0x6A09E667F3BCC908, 0xBB67AE8584CAA73B, 0x3C6EF372FE94F82B, 0xA54FF53A5F1D36F1,
+        0x510E527FADE682D1, 0x9B05688C2B3E6C1F, 0x1F83D9ABFB41BD6B, 0x5BE0CD19137E2179
+    ]
+    h[0] = h[0] ^ (0x01010000 | ((key_len as u64) << 8) | (out_len as u64))
+    var buf: [128]u8 = [0; 128]
+    var bpos: usize = 0
+    var t0: u64 = 0
+    if key_len > 0 {
+        var i: usize = 0
+        while i < key_len { buf[i] = key[i]; i += 1 }
+        bpos = 128
+    }
+    var pos: usize = 0
+    while pos < len {
+        if bpos == 128 {
+            t0 += 128
+            b2b_compress(&h[0], &buf[0], t0, 0, false)
+            bpos = 0
+        }
+        buf[bpos] = data[pos]
+        bpos += 1
+        pos += 1
+    }
+    t0 += bpos as u64
+    var i: usize = bpos
+    while i < 128 { buf[i] = 0; i += 1 }
+    b2b_compress(&h[0], &buf[0], t0, 0, true)
+    var raw: [64]u8 = [0; 64]
+    i = 0
+    while i < 8 { b2b_put_le64(&raw[0], i * 8, h[i]); i += 1 }
+    i = 0
+    while i < out_len { out[i] = raw[i]; i += 1 }
+    return true
+}
+
+// ======================= BLAKE2s (RFC 7693) =======================
+
+fn b2s_le32(p: *u8, off: usize) -> u32 {
+    return (p[off] as u32) | ((p[off + 1] as u32) << 8) | ((p[off + 2] as u32) << 16) | ((p[off + 3] as u32) << 24)
+}
+
+fn b2s_put_le32(p: *u8, off: usize, v: u32) -> void {
+    p[off] = (v & 0xFF) as u8; p[off + 1] = ((v >> 8) & 0xFF) as u8
+    p[off + 2] = ((v >> 16) & 0xFF) as u8; p[off + 3] = ((v >> 24) & 0xFF) as u8
+}
+
+fn b2s_g(v: *u32, a: usize, b: usize, c: usize, d: usize, x: u32, y: u32) -> void {
+    v[a] = (v[a] + v[b] + x) as u32
+    v[d] = sha256_rotr(v[d] ^ v[a], 16)
+    v[c] = (v[c] + v[d]) as u32
+    v[b] = sha256_rotr(v[b] ^ v[c], 12)
+    v[a] = (v[a] + v[b] + y) as u32
+    v[d] = sha256_rotr(v[d] ^ v[a], 8)
+    v[c] = (v[c] + v[d]) as u32
+    v[b] = sha256_rotr(v[b] ^ v[c], 7)
+}
+
+fn b2s_compress(h: *u32, block: *u8, t0: u32, t1: u32, last: bool) -> void {
+    var iv: [8]u32 = [
+        0x6A09E667, 0xBB67AE85, 0x3C6EF372, 0xA54FF53A,
+        0x510E527F, 0x9B05688C, 0x1F83D9AB, 0x5BE0CD19
+    ]
+    var sig: [160]usize = [
+        0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,
+        14,10,4,8,9,15,13,6,1,12,0,2,11,7,5,3,
+        11,8,12,0,5,2,15,13,10,14,3,6,7,1,9,4,
+        7,9,3,1,13,12,11,14,2,6,5,10,4,0,15,8,
+        9,0,5,7,2,4,10,15,14,1,11,12,6,8,3,13,
+        2,12,6,10,0,11,8,3,4,13,7,5,15,14,1,9,
+        12,5,1,15,14,13,4,10,0,7,6,3,9,2,8,11,
+        13,11,7,14,12,1,3,9,5,0,15,4,8,6,2,10,
+        6,15,14,9,11,3,0,8,12,2,13,7,1,4,10,5,
+        10,2,8,4,7,6,1,5,15,11,9,14,3,12,13,0
+    ]
+    var m: [16]u32 = [0; 16]
+    var i: usize = 0
+    while i < 16 { m[i] = b2s_le32(block, i * 4); i += 1 }
+    var v: [16]u32 = [0; 16]
+    i = 0
+    while i < 8 { v[i] = h[i]; v[8 + i] = iv[i]; i += 1 }
+    v[12] = v[12] ^ t0
+    v[13] = v[13] ^ t1
+    if last { v[14] = v[14] ^ 0xFFFFFFFF }
+    var r: usize = 0
+    while r < 10 {
+        let s = r * 16
+        b2s_g(&v[0], 0, 4, 8, 12, m[sig[s + 0]],  m[sig[s + 1]])
+        b2s_g(&v[0], 1, 5, 9, 13, m[sig[s + 2]],  m[sig[s + 3]])
+        b2s_g(&v[0], 2, 6, 10, 14, m[sig[s + 4]], m[sig[s + 5]])
+        b2s_g(&v[0], 3, 7, 11, 15, m[sig[s + 6]], m[sig[s + 7]])
+        b2s_g(&v[0], 0, 5, 10, 15, m[sig[s + 8]], m[sig[s + 9]])
+        b2s_g(&v[0], 1, 6, 11, 12, m[sig[s + 10]], m[sig[s + 11]])
+        b2s_g(&v[0], 2, 7, 8, 13, m[sig[s + 12]], m[sig[s + 13]])
+        b2s_g(&v[0], 3, 4, 9, 14, m[sig[s + 14]], m[sig[s + 15]])
+        r += 1
+    }
+    i = 0
+    while i < 8 { h[i] = h[i] ^ v[i] ^ v[8 + i]; i += 1 }
+}
+
+fn blake2s_hash(data: *u8, len: usize, key: *u8, key_len: usize, out: *u8, out_len: usize) -> bool {
+    if out_len == 0 || out_len > 32 || key_len > 32 { return false }
+    var h: [8]u32 = [
+        0x6A09E667, 0xBB67AE85, 0x3C6EF372, 0xA54FF53A,
+        0x510E527F, 0x9B05688C, 0x1F83D9AB, 0x5BE0CD19
+    ]
+    h[0] = h[0] ^ (0x01010000 | ((key_len as u32) << 8) | (out_len as u32))
+    var buf: [64]u8 = [0; 64]
+    var bpos: usize = 0
+    var t0: u32 = 0
+    if key_len > 0 {
+        var i: usize = 0
+        while i < key_len { buf[i] = key[i]; i += 1 }
+        bpos = 64
+    }
+    var pos: usize = 0
+    while pos < len {
+        if bpos == 64 {
+            t0 = (t0 + 64) as u32
+            b2s_compress(&h[0], &buf[0], t0, 0, false)
+            bpos = 0
+        }
+        buf[bpos] = data[pos]
+        bpos += 1
+        pos += 1
+    }
+    t0 = (t0 + (bpos as u32)) as u32
+    var i: usize = bpos
+    while i < 64 { buf[i] = 0; i += 1 }
+    b2s_compress(&h[0], &buf[0], t0, 0, true)
+    var raw: [32]u8 = [0; 32]
+    i = 0
+    while i < 8 { b2s_put_le32(&raw[0], i * 4, h[i]); i += 1 }
+    i = 0
+    while i < out_len { out[i] = raw[i]; i += 1 }
+    return true
+}
+
+// ======================= BLAKE3 (Official spec, multi-chunk Merkle) =======================
+
+fn b3_permute(m: *u32) -> void {
+    var p: [16]usize = [2,6,3,10,7,0,4,13,1,11,12,5,9,14,15,8]
+    var tmp: [16]u32 = [0; 16]
+    var i: usize = 0
+    while i < 16 { tmp[i] = m[p[i]]; i += 1 }
+    i = 0
+    while i < 16 { m[i] = tmp[i]; i += 1 }
+}
+
+fn b3_compress(cv: *u32, block: *u8, block_len: u32, counter: u64, flags: u32, out16: *u32) -> void {
+    var m: [16]u32 = [0; 16]
+    var i: usize = 0
+    while i < 16 { m[i] = b2s_le32(block, i * 4); i += 1 }
+    var s: [16]u32 = [
+        cv[0], cv[1], cv[2], cv[3], cv[4], cv[5], cv[6], cv[7],
+        0x6A09E667, 0xBB67AE85, 0x3C6EF372, 0xA54FF53A,
+        (counter & 0xFFFFFFFF) as u32, ((counter >> 32) & 0xFFFFFFFF) as u32,
+        block_len, flags
+    ]
+    var r: usize = 0
+    while r < 7 {
+        b2s_g(&s[0], 0, 4, 8, 12, m[0], m[1]); b2s_g(&s[0], 1, 5, 9, 13, m[2], m[3])
+        b2s_g(&s[0], 2, 6, 10, 14, m[4], m[5]); b2s_g(&s[0], 3, 7, 11, 15, m[6], m[7])
+        b2s_g(&s[0], 0, 5, 10, 15, m[8], m[9]); b2s_g(&s[0], 1, 6, 11, 12, m[10], m[11])
+        b2s_g(&s[0], 2, 7, 8, 13, m[12], m[13]); b2s_g(&s[0], 3, 4, 9, 14, m[14], m[15])
+        if r < 6 { b3_permute(&m[0]) }
+        r += 1
+    }
+    i = 0
+    while i < 8 {
+        out16[i] = s[i] ^ s[8 + i]
+        out16[8 + i] = s[8 + i] ^ cv[i]
+        i += 1
+    }
+}
+
+fn b3_chunk_cv(data: *u8, len: usize, chunk_idx: u64, is_root: bool, out_cv: *u32) -> void {
+    var cv: [8]u32 = [
+        0x6A09E667, 0xBB67AE85, 0x3C6EF372, 0xA54FF53A,
+        0x510E527F, 0x9B05688C, 0x1F83D9AB, 0x5BE0CD19
+    ]
+    var out16: [16]u32 = [0; 16]
+    var blk: [64]u8 = [0; 64]
+    var pos: usize = 0
+    var blk_idx: usize = 0
+    while pos < len || (len == 0 && blk_idx == 0) {
+        var take = len - pos
+        if take > 64 { take = 64 }
+        var i: usize = 0
+        while i < 64 { blk[i] = 0; i += 1 }
+        i = 0
+        while i < take { blk[i] = data[pos + i]; i += 1 }
+        var fl: u32 = 0
+        if blk_idx == 0 { fl = fl | 1 } // CHUNK_START
+        let is_end = (pos + take >= len)
+        if is_end { fl = fl | 2 }       // CHUNK_END
+        if is_end && is_root { fl = fl | 8 } // ROOT
+        b3_compress(&cv[0], &blk[0], take as u32, chunk_idx, fl, &out16[0])
+        i = 0
+        while i < 8 { cv[i] = out16[i]; i += 1 }
+        pos += take
+        blk_idx += 1
+        if len == 0 { break }
+    }
+    var i: usize = 0
+    while i < 8 { out_cv[i] = cv[i]; i += 1 }
+}
+
+fn blake3_hash(data: *u8, len: usize, out32: *u8) -> void {
+    var cv_out: [8]u32 = [0; 8]
+    if len <= 1024 {
+        b3_chunk_cv(data, len, 0, true, &cv_out[0])
+        var i: usize = 0
+        while i < 8 { b2s_put_le32(out32, i * 4, cv_out[i]); i += 1 }
+        return
+    }
+    var iv: [8]u32 = [
+        0x6A09E667, 0xBB67AE85, 0x3C6EF372, 0xA54FF53A,
+        0x510E527F, 0x9B05688C, 0x1F83D9AB, 0x5BE0CD19
+    ]
+    var stack: [432]u32 = [0; 432] // up to 54 * 8 u32
+    var sp: usize = 0
+    var pos: usize = 0
+    var chunk_idx: u64 = 0
+    while pos < len {
+        var clen = len - pos
+        if clen > 1024 { clen = 1024 }
+        var new_cv: [8]u32 = [0; 8]
+        b3_chunk_cv(((data as usize) + pos) as *u8, clen, chunk_idx, false, &new_cv[0])
+        pos += clen
+        var total = chunk_idx + 1
+        var is_last_chunk = (pos >= len)
+        if !is_last_chunk {
+            while (total & 1) == 0 && sp > 0 {
+                sp -= 1
+                var pblk: [64]u8 = [0; 64]
+                var i: usize = 0
+                while i < 8 {
+                    b2s_put_le32(&pblk[0], i * 4, stack[sp * 8 + i])
+                    b2s_put_le32(&pblk[0], 32 + i * 4, new_cv[i])
+                    i += 1
+                }
+                var out16: [16]u32 = [0; 16]
+                b3_compress(&iv[0], &pblk[0], 64, 0, 4, &out16[0]) // PARENT
+                i = 0
+                while i < 8 { new_cv[i] = out16[i]; i += 1 }
+                total = total >> 1
+            }
+            var i: usize = 0
+            while i < 8 { stack[sp * 8 + i] = new_cv[i]; i += 1 }
+            sp += 1
+        } else {
+            while sp > 0 {
+                sp -= 1
+                var pblk: [64]u8 = [0; 64]
+                var i: usize = 0
+                while i < 8 {
+                    b2s_put_le32(&pblk[0], i * 4, stack[sp * 8 + i])
+                    b2s_put_le32(&pblk[0], 32 + i * 4, new_cv[i])
+                    i += 1
+                }
+                var fl: u32 = 4 // PARENT
+                if sp == 0 { fl = fl | 8 } // ROOT
+                var out16: [16]u32 = [0; 16]
+                b3_compress(&iv[0], &pblk[0], 64, 0, fl, &out16[0])
+                i = 0
+                while i < 8 { new_cv[i] = out16[i]; i += 1 }
+            }
+            cv_out = new_cv
+        }
+        chunk_idx += 1
+    }
+    var i: usize = 0
+    while i < 8 { b2s_put_le32(out32, i * 4, cv_out[i]); i += 1 }
+}
+
+// ======================= SCRYPT (RFC 7914, r=1..8, p=1..4) =======================
+
+fn pbkdf2_hmac_sha256(pass: *u8, pass_len: usize, salt: *u8, salt_len: usize,
+                      iters: u32, out: *u8, out_len: usize) -> bool {
+    var sb: [512]u8 = [0; 512]
+    if salt_len + 4 > 512 { return false }
+    var blk: u32 = 1
+    var pos: usize = 0
+    while pos < out_len {
+        var i: usize = 0
+        while i < salt_len { sb[i] = salt[i]; i += 1 }
+        sb[salt_len]     = ((blk >> 24) & 0xFF) as u8
+        sb[salt_len + 1] = ((blk >> 16) & 0xFF) as u8
+        sb[salt_len + 2] = ((blk >> 8) & 0xFF) as u8
+        sb[salt_len + 3] = (blk & 0xFF) as u8
+        var u: [32]u8 = [0; 32]
+        var t: [32]u8 = [0; 32]
+        hmac_sha256(pass, pass_len, &sb[0], salt_len + 4, &u[0])
+        i = 0
+        while i < 32 { t[i] = u[i]; i += 1 }
+        var r: u32 = 1
+        while r < iters {
+            var nu: [32]u8 = [0; 32]
+            hmac_sha256(pass, pass_len, &u[0], 32, &nu[0])
+            i = 0
+            while i < 32 { u[i] = nu[i]; t[i] = (t[i] ^ nu[i]) as u8; i += 1 }
+            r += 1
+        }
+        var cp = out_len - pos
+        if cp > 32 { cp = 32 }
+        i = 0
+        while i < cp { out[pos + i] = t[i]; i += 1 }
+        pos += cp
+        blk += 1
+    }
+    return true
+}
+
+fn sc_rotl(x: u32, n: u32) -> u32 {
+    return ((x << n) | (x >> (32 - n))) as u32
+}
+
+fn sc_salsa20_8(b: *u32) -> void {
+    var x: [16]u32 = [0; 16]
+    var i: usize = 0
+    while i < 16 { x[i] = b[i]; i += 1 }
+    i = 0
+    while i < 4 {
+        x[4]  = x[4]  ^ sc_rotl((x[0]  + x[12]) as u32, 7);  x[8]  = x[8]  ^ sc_rotl((x[4]  + x[0]) as u32, 9)
+        x[12] = x[12] ^ sc_rotl((x[8]  + x[4]) as u32, 13);  x[0]  = x[0]  ^ sc_rotl((x[12] + x[8]) as u32, 18)
+        x[9]  = x[9]  ^ sc_rotl((x[5]  + x[1]) as u32, 7);   x[13] = x[13] ^ sc_rotl((x[9]  + x[5]) as u32, 9)
+        x[1]  = x[1]  ^ sc_rotl((x[13] + x[9]) as u32, 13);  x[5]  = x[5]  ^ sc_rotl((x[1]  + x[13]) as u32, 18)
+        x[14] = x[14] ^ sc_rotl((x[10] + x[6]) as u32, 7);   x[2]  = x[2]  ^ sc_rotl((x[14] + x[10]) as u32, 9)
+        x[6]  = x[6]  ^ sc_rotl((x[2]  + x[14]) as u32, 13); x[10] = x[10] ^ sc_rotl((x[6]  + x[2]) as u32, 18)
+        x[3]  = x[3]  ^ sc_rotl((x[15] + x[11]) as u32, 7);  x[7]  = x[7]  ^ sc_rotl((x[3]  + x[15]) as u32, 9)
+        x[11] = x[11] ^ sc_rotl((x[7]  + x[3]) as u32, 13);  x[15] = x[15] ^ sc_rotl((x[11] + x[7]) as u32, 18)
+        x[1]  = x[1]  ^ sc_rotl((x[0]  + x[3]) as u32, 7);   x[2]  = x[2]  ^ sc_rotl((x[1]  + x[0]) as u32, 9)
+        x[3]  = x[3]  ^ sc_rotl((x[2]  + x[1]) as u32, 13);  x[0]  = x[0]  ^ sc_rotl((x[3]  + x[2]) as u32, 18)
+        x[6]  = x[6]  ^ sc_rotl((x[5]  + x[4]) as u32, 7);   x[7]  = x[7]  ^ sc_rotl((x[6]  + x[5]) as u32, 9)
+        x[4]  = x[4]  ^ sc_rotl((x[7]  + x[6]) as u32, 13);  x[5]  = x[5]  ^ sc_rotl((x[4]  + x[7]) as u32, 18)
+        x[11] = x[11] ^ sc_rotl((x[10] + x[9]) as u32, 7);   x[8]  = x[8]  ^ sc_rotl((x[11] + x[10]) as u32, 9)
+        x[9]  = x[9]  ^ sc_rotl((x[8]  + x[11]) as u32, 13); x[10] = x[10] ^ sc_rotl((x[9]  + x[8]) as u32, 18)
+        x[12] = x[12] ^ sc_rotl((x[15] + x[14]) as u32, 7);  x[13] = x[13] ^ sc_rotl((x[12] + x[15]) as u32, 9)
+        x[14] = x[14] ^ sc_rotl((x[13] + x[12]) as u32, 13); x[15] = x[15] ^ sc_rotl((x[14] + x[13]) as u32, 18)
+        i += 1
+    }
+    i = 0
+    while i < 16 { b[i] = (b[i] + x[i]) as u32; i += 1 }
+}
+
+fn sc_blockmix(b: *u32, y: *u32, r: usize) -> void {
+    var x: [16]u32 = [0; 16]
+    let nblocks = 2 * r
+    var i: usize = 0
+    while i < 16 { x[i] = b[(nblocks - 1) * 16 + i]; i += 1 }
+    var bi: usize = 0
+    while bi < nblocks {
+        i = 0
+        while i < 16 { x[i] = x[i] ^ b[bi * 16 + i]; i += 1 }
+        sc_salsa20_8(&x[0])
+        var dst_blk = bi / 2
+        if (bi & 1) == 1 { dst_blk = r + bi / 2 }
+        i = 0
+        while i < 16 { y[dst_blk * 16 + i] = x[i]; i += 1 }
+        bi += 1
+    }
+}
+
+// Scrypt KDF (RFC 7914). Caller provides scratch buffer V of size N * r * 128 bytes.
+fn scrypt_derive(pass: *u8, pass_len: usize, salt: *u8, salt_len: usize,
+                 n_cost: usize, r: usize, p: usize,
+                 scratch_v: *u8, scratch_cap: usize,
+                 out: *u8, out_len: usize) -> bool {
+    let blen = 128 * r
+    let bwords = 32 * r
+    if n_cost < 2 || (n_cost & (n_cost - 1)) != 0 || r == 0 || r > 8 || p == 0 || p > 4 { return false }
+    if scratch_cap < n_cost * blen || blen * p > 4096 { return false }
+    var bbytes: [4096]u8 = [0; 4096]
+    if !pbkdf2_hmac_sha256(pass, pass_len, salt, salt_len, 1, &bbytes[0], blen * p) { return false }
+    var x: [256]u32 = [0; 256]
+    var y: [256]u32 = [0; 256]
+    let vwords = scratch_v as *u32
+    var pi: usize = 0
+    while pi < p {
+        let base = pi * blen
+        var i: usize = 0
+        while i < bwords { x[i] = b2s_le32(&bbytes[0], base + i * 4); i += 1 }
+        var step: usize = 0
+        while step < n_cost {
+            i = 0
+            while i < bwords { vwords[step * bwords + i] = x[i]; i += 1 }
+            sc_blockmix(&x[0], &y[0], r)
+            i = 0
+            while i < bwords { x[i] = y[i]; i += 1 }
+            step += 1
+        }
+        step = 0
+        while step < n_cost {
+            let j = (x[(2 * r - 1) * 16] as usize) & (n_cost - 1)
+            i = 0
+            while i < bwords { x[i] = x[i] ^ vwords[j * bwords + i]; i += 1 }
+            sc_blockmix(&x[0], &y[0], r)
+            i = 0
+            while i < bwords { x[i] = y[i]; i += 1 }
+            step += 1
+        }
+        i = 0
+        while i < bwords { b2s_put_le32(&bbytes[0], base + i * 4, x[i]); i += 1 }
+        pi += 1
+    }
+    return pbkdf2_hmac_sha256(pass, pass_len, &bbytes[0], blen * p, 1, out, out_len)
+}

@@ -2294,6 +2294,46 @@ with tempfile.TemporaryDirectory() as td:
     $wV45Elf = Convert-ToWslPath $v45Elf
     $v45LinOut = (& $wsl.Source -e bash -c "chmod +x '$wV45Elf' && python3 '$wV45Py' '$wV45Elf'" 2>&1 | Out-String).Trim()
     Assert-True ($LASTEXITCODE -eq 0 -and $v45LinOut.Contains('rpc.cz.local') -and $v45LinOut.Contains('V45_OK')) "v4.5 OpenSSL WSS/ping/Host + DNS + ABI decoder + URL RPC (linux-x64)"
+
+    # v4.6: Modern crypto (SHAKE, BLAKE2/3, HKDF, scrypt, ChaCha20-Poly1305, AES-256-GCM, X25519, BIP-340, ML-KEM-768) + 1D/2D barcodes + ESC/P, ZPL, TSPL
+    $cbWinExe = Join-Path $tmpDir 'cb_v46.exe'
+    $cbX64Elf = Join-Path $tmpDir 'cb_v46_x64'
+    $cbArmElf = Join-Path $tmpDir 'cb_v46_arm64'
+    & $cz build (Join-Path $root 'examples\crypto_barcode_demo.cz') "--out=$cbWinExe"
+    & $cz build (Join-Path $root 'examples\crypto_barcode_demo.cz') --target=linux-x64 "--out=$cbX64Elf"
+    & $cz build (Join-Path $root 'examples\crypto_barcode_demo.cz') --target=linux-arm64 "--out=$cbArmElf"
+    $cbWinOut = if (Test-Path $cbWinExe) { (& $cbWinExe | Out-String).Trim() } else { '' }
+    $wCbX64 = Convert-ToWslPath $cbX64Elf
+    $wCbArm = Convert-ToWslPath $cbArmElf
+    $cbX64Out = (& $wsl.Source -e bash -c "chmod +x '$wCbX64' && timeout 20 '$wCbX64'" 2>&1 | Out-String).Trim()
+    $cbArmOut = (& $wsl.Source -e bash -c "chmod +x '$wCbArm' && timeout 40 qemu-aarch64 '$wCbArm'" 2>&1 | Out-String).Trim()
+    $cbChecks = @(
+        'SHAKE128_ABC_16:5881092dd818bf5cf8a3ddb793fbcba7',
+        'SHAKE256_ABC_16:483366601360a8771c6863080cc4114d',
+        'BLAKE2B_ABC_16:bddd813c634239723171ef3fee98579b',
+        'BLAKE2S_ABC_16:508c5e8c327c14e2e1a72ba34eeb452f',
+        'BLAKE3_ABC_16:6437b3ac38465133ffb63b75273a8db5',
+        'HKDF256_TC1_16:3cb25f25faacd57a90434f64d0362f2a',
+        'SCRYPT_TV1_16:77d6576238657b203b19ca42c18a0497',
+        'CCPOLY_TAG:1ae10b594f09e26a7e902ecbd0600691',
+        'AES256_ZERO_BLK:dc95c078a2408989ad48a21492842087',
+        'X25519_SHARED_16:4a5d9d5ba4ce2de1728e3bf480350f25',
+        'BIP340_SIG_16:e907831f80848d1069a5371b40241036',
+        'MLKEM768_OK',
+        'BARCODE1D_OK:112',
+        'MATRIX2D_OK:25,14,19',
+        'PRINTER_LANGS_OK:14,358',
+        'CRYPTO_BARCODE_ALL_OK'
+    )
+    $cbWinOk = $true; $cbX64Ok = $true; $cbArmOk = $true
+    foreach ($ln in $cbChecks) {
+        if (-not $cbWinOut.Contains($ln)) { $cbWinOk = $false }
+        if (-not $cbX64Out.Contains($ln)) { $cbX64Ok = $false }
+        if (-not $cbArmOut.Contains($ln)) { $cbArmOk = $false }
+    }
+    Assert-True $cbWinOk "v4.6 modern crypto + PQC + 1D/2D barcodes + ESC/P/ZPL/TSPL (win-x64)"
+    Assert-True $cbX64Ok "v4.6 modern crypto + PQC + 1D/2D barcodes + ESC/P/ZPL/TSPL (linux-x64)"
+    Assert-True $cbArmOk "v4.6 modern crypto + PQC + 1D/2D barcodes + ESC/P/ZPL/TSPL (linux-arm64 QEMU)"
 }
 
 Write-Host "release_e2e tests: $pass passed, $fail failed"
