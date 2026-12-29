@@ -1,0 +1,27 @@
+// examples/net_diag/echo_srv.cz — Server echo TCP loopback nyata (zero-CRT, Windows & Linux)
+use std.sys
+use std.net
+
+fn main() -> i32 {
+    if !net_init() { return 1 }
+    let srv = net_tcp_listen(4545, 4)
+    if srv < 0 {
+        sys.println("echo_srv: bind gagal di port 4545")
+        return 2
+    }
+    sys.println("ECHO_SRV_READY:4545")
+    let cli = net_tcp_accept(srv)
+    if cli < 0 {
+        net_tcp_close(srv)
+        return 3
+    }
+    var buf: [64]u8 = [0; 64]
+    let n = net_tcp_recv(cli, &buf[0] as ptr, 64)
+    if n > 0 {
+        let _ = net_tcp_send(cli, &buf[0] as ptr, n as usize)
+    }
+    net_tcp_close(cli)
+    net_tcp_close(srv)
+    sys.println("ECHO_SRV_DONE")
+    return 0
+}

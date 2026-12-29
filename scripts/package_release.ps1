@@ -1,7 +1,7 @@
 param(
     [ValidateSet('auto', 'zig', 'msvc')]
     [string]$Compiler = 'msvc',
-    [string]$Version = '2.8.0',
+    [string]$Version = '2.9.0',
     [switch]$SkipSmokeTest
 )
 

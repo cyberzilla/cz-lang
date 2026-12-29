@@ -1,5 +1,20 @@
 # Changelog — Cz-lang
 
+## [2.9.0] - 2026-12-29
+
+Rilis **Cz-lang v2.9.0 — Ergonomic Buffers, Interactive GUI Controls, Timers & Real-World NetDiag**: menambal seluruh temuan ergonomi dan paritas runtime saat membangun aplikasi jaringan nyata pertama (`examples/net_diag/`).
+
+### Fitur Utama
+- **Array Literals & Raw Pointer Indexing (`src/frontend/{ast.h,parser.c,lower_v2.c,sema.c}`, `src/ir/ir_gen.c`)**:
+  - Mendukung literal array `[e0, e1, ...]` dan sintaks pengulangan `[val; N]` (optimasi zero-init otomatis untuk `[0; N]`).
+  - Mendukung indexing baca/tulis pada pointer bertipe `*T` (`buf[i]`), menghilangkan kebutuhan wrapper struct untuk buffer stack/FFI.
+- **Interaksi Penuh Widget Lanjutan, `.value`, `.change` & `Window.timer`**:
+  - Frontend/IR: `Window.widget.value` (`IR_UI_GET_VALUE`, `IR_UI_SET_VALUE`), event `on Window.widget.change`, serta `on Window.timer` dengan atribut `tick: <ms>` pada `window`.
+  - `pal/win/cz_ui_win.c` & `pal/linux/cz_ui_x11.c`: drag `slider`, segmen `tab` (`|`), pilih mouse/panah `list` (`|`), edit multiline `Enter` pada `textarea`, plus **`cz_linux_poll`** (`SYS_poll=7` x86-64 / `SYS_ppoll=73` AArch64) untuk event loop timer X11 zero-libc.
+  - `src/driver/preview.c`: interaksi penuh Windows (`WM_TIMER`) & Linux (`poll()`), serta perbaikan `lvm_call_extern()` agar menyambungkan syscall `socket`, `connect`, `bind`, `listen`, `accept`, `clock_gettime`, `nanosleep`, dan `poll`.
+  - `src/backend/{direct_emit.c,emit_x64_win.c,emit_x64_linux.c,emit_arm64.c}`: paritas `tick:`, `SetTimer`/`WM_TIMER`/`SYS_poll`/`SYS_ppoll`, hit-test `slider`/`tab`/`list`/`textarea`, dan `Enter` → `\n` pada `KeyPress`/`WM_CHAR`.
+- **Aplikasi Referensi Nyata `examples/net_diag/`**: `main.czi`, `main.cz`, dan `echo_srv.cz` — utilitas TCP loopback + Hex Inspector zero-CRT (lulus loopback live Windows & Linux WSL, build `win-x64`, `linux-x64`, `linux-arm64`).
+
 ## [2.8.0] - 2026-12-29
 
 Rilis **Cz-lang v2.8.0 — Dynamic `.so` FFI, Complete Widget Suite & Native `linux-arm64` Distribution**: menutup seluruh tiga catatan tersisa dari v2.7.0 — pemuatan dinamis `.so` pada ELF64 x86-64 `--direct` tanpa `ld`/`gcc`/`zig`, penambahan widget `textarea`, `tab`, dan `list` sekaligus sinkronisasi penuh ke `cz design`, serta paket rilis native `linux-arm64.tar.gz` terverifikasi `qemu-aarch64`.

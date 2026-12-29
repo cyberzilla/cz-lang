@@ -244,6 +244,14 @@ static Expr *clone_expr(Arena *a, const Expr *e, const TSubst *sub) {
                 }
             }
             break;
+        case EXPR_ARRAY_LIT:
+            if (e->as.array_lit.elem_count > 0) {
+                c->as.array_lit.elems = (Expr **)arena_alloc(a, e->as.array_lit.elem_count * sizeof(Expr *), 8u);
+                for (size_t i = 0; i < e->as.array_lit.elem_count; i++) {
+                    c->as.array_lit.elems[i] = clone_expr(a, e->as.array_lit.elems[i], sub);
+                }
+            }
+            break;
         default: break;
     }
     return c;
@@ -409,6 +417,9 @@ static void rewrite_expr(LowerV2Ctx *c, Expr *e) {
             break;
         case EXPR_STRUCT_LIT:
             for (size_t i = 0; i < e->as.struct_lit.item_count; i++) rewrite_expr(c, e->as.struct_lit.items[i].value);
+            break;
+        case EXPR_ARRAY_LIT:
+            for (size_t i = 0; i < e->as.array_lit.elem_count; i++) rewrite_expr(c, e->as.array_lit.elems[i]);
             break;
         case EXPR_CALL: {
             for (size_t i = 0; i < e->as.call.arg_count; i++) rewrite_expr(c, e->as.call.args[i].value);
@@ -643,6 +654,11 @@ static void hoist_rewrite_expr(Arena *a, Expr **ep, const StrView *hoisted, size
         case EXPR_STRUCT_LIT:
             for (size_t i = 0; i < e->as.struct_lit.item_count; i++) {
                 hoist_rewrite_expr(a, &e->as.struct_lit.items[i].value, hoisted, hcount, f_param);
+            }
+            break;
+        case EXPR_ARRAY_LIT:
+            for (size_t i = 0; i < e->as.array_lit.elem_count; i++) {
+                hoist_rewrite_expr(a, &e->as.array_lit.elems[i], hoisted, hcount, f_param);
             }
             break;
         case EXPR_CALL:

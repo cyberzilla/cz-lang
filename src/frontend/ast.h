@@ -49,6 +49,7 @@ typedef enum ExprKind {
     EXPR_INDEX,
     EXPR_SIZEOF,
     EXPR_STRUCT_LIT,
+    EXPR_ARRAY_LIT,
     EXPR_AWAIT
 } ExprKind;
 
@@ -142,6 +143,8 @@ struct Expr {
             StrView field;
             uint32_t field_offset; /* populated by sema for TY_STRUCT */
             bool is_enum_unit;     /* populated by sema for Enum.UnitVariant */
+            bool is_ui_value;      /* populated by sema for Window.id.value */
+            int32_t ui_widget_id;  /* valid when is_ui_value == true */
         } field;
 
         struct {
@@ -159,6 +162,13 @@ struct Expr {
             StructInitItem *items;
             size_t item_count;
         } struct_lit;
+
+        struct {
+            Expr **elems;
+            size_t elem_count;
+            bool is_repeat;
+            uint32_t repeat_count;
+        } array_lit;
     } as;
 };
 
@@ -285,7 +295,8 @@ struct Stmt {
             TokenKind op; /* TOK_ASSIGN or compound assign */
             Expr *target;
             Expr *value;
-            int32_t ui_widget_id; /* >= 0 when assigning Window.id.text */
+            int32_t ui_widget_id; /* >= 0 when assigning Window.id.text/.value */
+            bool ui_is_value;     /* false = .text, true = .value */
         } assign;
 
         struct {

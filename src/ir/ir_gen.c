@@ -95,6 +95,8 @@ const char *ir_op_name(IrOp op) {
         case IR_STORE_GLOBAL:   return "STORE_GLOBAL";
         case IR_ADDR_GLOBAL:    return "ADDR_GLOBAL";
         case IR_UI_SET_TEXT:    return "UI_SET_TEXT";
+        case IR_UI_SET_VALUE:   return "UI_SET_VALUE";
+        case IR_UI_GET_VALUE:   return "UI_GET_VALUE";
         case IR_UI_MARK_DIRTY:  return "UI_MARK_DIRTY";
         case IR_ASM:            return "ASM";
         case IR_FMT_BEGIN:      return "FMT_BEGIN";
@@ -464,6 +466,8 @@ static int32_t lower_addr_of_lvalue(IrGenCtx *ctx, const Expr *target) {
         int32_t base = -1;
         if (obj_t->kind == TY_ARRAY) {
             base = lower_addr_of_lvalue(ctx, target->as.index.object);
+        } else if (obj_t->kind == TY_TYPED_PTR) {
+            base = lower_expr(ctx, target->as.index.object);
         } else {
             int32_t sl = lower_expr(ctx, target->as.index.object);
             base = new_slot(ctx->cur_fn, ctx->sema->ty_ptr, false, 0);
@@ -693,6 +697,14 @@ static int32_t lower_expr(IrGenCtx *ctx, const Expr *e) {
             if (e->as.field.is_enum_unit && e->variant_index >= 0) {
                 return emit_enum_construct(ctx, e->resolved_type, e->variant_index, NULL, 0);
             }
+            if (e->as.field.is_ui_value) {
+                int32_t dst = new_slot(fn, ctx->sema->ty_i64, false, 0);
+                IrInstr *gv = emit(fn, IR_UI_GET_VALUE);
+                gv->dst = dst;
+                gv->type = ctx->sema->ty_i64;
+                gv->imm_u64 = (uint64_t)e->as.field.ui_widget_id;
+                return dst;
+            }
             const Type *obj_t = e->as.field.object->resolved_type;
             if (obj_t->kind == TY_STR || obj_t->kind == TY_SLICE) {
                 int32_t obj = lower_expr(ctx, e->as.field.object);
@@ -715,6 +727,41 @@ static int32_t lower_expr(IrGenCtx *ctx, const Expr *e) {
             int32_t dst = new_slot(fn, e->resolved_type, false, 0);
             IrInstr *ld = emit(fn, IR_LOAD);
             ld->dst = dst; ld->a = addr; ld->type = e->resolved_type; ld->src_type = e->resolved_type;
+            return dst;
+        }
+        case EXPR_ARRAY_LIT: {
+            Type *at = e->resolved_type;
+            int32_t dst = new_slot(fn, at, false, 0);
+            IrInstr *z = emit(fn, IR_ZERO_MEM);
+            z->dst = dst; z->type = at; z->imm_u64 = (uint64_t)at->size;
+            if (e->as.array_lit.is_repeat && e->as.array_lit.elem_count == 1u &&
+                e->as.array_lit.elems[0]->kind == EXPR_INT &&
+                str_eq_cstr(e->as.array_lit.elems[0]->as.int_lit.raw, "0")) {
+                return dst; /* Already zero-initialized! */
+            }
+            int32_t base = new_slot(fn, ctx->sema->ty_ptr, false, 0);
+            IrInstr *ad = emit(fn, IR_ADDR_OF);
+            ad->dst = base; ad->a = dst; ad->type = ctx->sema->ty_ptr;
+            uint64_t esz = (uint64_t)at->elem->size;
+            if (e->as.array_lit.is_repeat) {
+                int32_t val = lower_expr(ctx, e->as.array_lit.elems[0]);
+                for (uint32_t i = 0; i < e->as.array_lit.repeat_count; i++) {
+                    int32_t ep = new_slot(fn, ctx->sema->ty_ptr, false, 0);
+                    IrInstr *fp = emit(fn, IR_FIELD_PTR);
+                    fp->dst = ep; fp->a = base; fp->imm_u64 = (uint64_t)i * esz; fp->type = ctx->sema->ty_ptr;
+                    IrInstr *st = emit(fn, IR_STORE);
+                    st->a = ep; st->b = val; st->src_type = at->elem;
+                }
+            } else {
+                for (size_t i = 0; i < e->as.array_lit.elem_count; i++) {
+                    int32_t val = lower_expr(ctx, e->as.array_lit.elems[i]);
+                    int32_t ep = new_slot(fn, ctx->sema->ty_ptr, false, 0);
+                    IrInstr *fp = emit(fn, IR_FIELD_PTR);
+                    fp->dst = ep; fp->a = base; fp->imm_u64 = (uint64_t)i * esz; fp->type = ctx->sema->ty_ptr;
+                    IrInstr *st = emit(fn, IR_STORE);
+                    st->a = ep; st->b = val; st->src_type = at->elem;
+                }
+            }
             return dst;
         }
         case EXPR_INDEX: {
@@ -1049,9 +1096,9 @@ static void lower_stmt(IrGenCtx *ctx, const Stmt *s) {
         case STMT_ASSIGN: {
             if (s->as.assign.ui_widget_id >= 0) {
                 int32_t sv = lower_expr(ctx, s->as.assign.value);
-                IrInstr *stxt = emit(fn, IR_UI_SET_TEXT);
-                stxt->a = sv;
-                stxt->imm_u64 = (uint64_t)s->as.assign.ui_widget_id;
+                IrInstr *ui_op = emit(fn, s->as.assign.ui_is_value ? IR_UI_SET_VALUE : IR_UI_SET_TEXT);
+                ui_op->a = sv;
+                ui_op->imm_u64 = (uint64_t)s->as.assign.ui_widget_id;
                 IrInstr *dirty = emit(fn, IR_UI_MARK_DIRTY);
                 dirty->imm_u64 = (uint64_t)s->as.assign.ui_widget_id;
                 break;

@@ -967,6 +967,18 @@ static bool emit_function(
                 break;
             }
 
+            case IR_UI_SET_VALUE:
+                emit_load_slot(out, d, "rdx", fn, offsets, ra, ins->a);
+                strbuf_push_fmt(out, "    mov ecx, %llu\n", (unsigned long long)ins->imm_u64);
+                strbuf_push_cstr(out, "    call cz_ui_set_value\n");
+                break;
+
+            case IR_UI_GET_VALUE:
+                strbuf_push_fmt(out, "    mov ecx, %llu\n", (unsigned long long)ins->imm_u64);
+                strbuf_push_cstr(out, "    call cz_ui_get_value\n");
+                emit_store_slot_rax(out, d, fn, offsets, ra, ins->dst);
+                break;
+
             case IR_UI_MARK_DIRTY:
                 strbuf_push_fmt(out, "    mov ecx, %llu\n", (unsigned long long)ins->imm_u64);
                 strbuf_push_cstr(out, "    call cz_ui_mark_dirty\n");
@@ -1035,6 +1047,11 @@ static void flatten_czi(
     else if (str_eq_cstr(n->kind, "button"))   f.kind = 4;
     else if (str_eq_cstr(n->kind, "input"))    f.kind = 5;
     else if (str_eq_cstr(n->kind, "checkbox")) f.kind = 6;
+    else if (str_eq_cstr(n->kind, "progress")) f.kind = 7;
+    else if (str_eq_cstr(n->kind, "slider"))   f.kind = 8;
+    else if (str_eq_cstr(n->kind, "textarea")) f.kind = 9;
+    else if (str_eq_cstr(n->kind, "tab"))      f.kind = 10;
+    else if (str_eq_cstr(n->kind, "list"))     f.kind = 11;
     else                                       f.kind = 1;
 
     f.parent_idx = parent_idx;
@@ -1045,6 +1062,7 @@ static void flatten_czi(
     if ((p = czi_find_prop(n->props, n->prop_count, "padding")) && p->kind == CZI_VAL_INT) f.padding = (int32_t)p->int_val;
     if ((p = czi_find_prop(n->props, n->prop_count, "gap")) && p->kind == CZI_VAL_INT) f.gap = (int32_t)p->int_val;
     if ((p = czi_find_prop(n->props, n->prop_count, "size")) && p->kind == CZI_VAL_INT) f.font_size = (int32_t)p->int_val;
+    if ((p = czi_find_prop(n->props, n->prop_count, "value")) && p->kind == CZI_VAL_INT) f.font_size = (int32_t)p->int_val;
     if ((p = czi_find_prop(n->props, n->prop_count, "weight")) && str_eq_cstr(p->str_val, "bold")) f.font_bold = 1;
     if ((p = czi_find_prop(n->props, n->prop_count, "color")) && p->kind == CZI_VAL_COLOR) f.color_rgb = p->color_rgba;
     if ((p = czi_find_prop(n->props, n->prop_count, "text")) && p->kind == CZI_VAL_STRING) f.text = p->str_val;
@@ -1135,7 +1153,7 @@ static void emit_ui_descriptors(StrBuf *out, const IrModule *mod, const Win64Dia
 
     int32_t load_idx = -1;
     for (uint32_t fi = 0; fi < mod->func_count; fi++) {
-        if (mod->funcs[fi].is_event && mod->funcs[fi].event_widget_id < 0) {
+        if (mod->funcs[fi].is_event && mod->funcs[fi].event_widget_id == -1) {
             load_idx = (int32_t)fi;
             break;
         }
@@ -1169,10 +1187,16 @@ bool emit_x64_win(const IrModule *mod, const BackendOpts *opts, StrBuf *out_asm,
         if (d.is_masm) {
             strbuf_push_cstr(out_asm, "extern cz_ui_run:proc\n");
             strbuf_push_cstr(out_asm, "extern cz_ui_set_text:proc\n");
+            strbuf_push_cstr(out_asm, "extern cz_ui_set_value:proc\n");
+            strbuf_push_cstr(out_asm, "extern cz_ui_get_value:proc\n");
+            strbuf_push_cstr(out_asm, "extern cz_ui_set_timer:proc\n");
             strbuf_push_cstr(out_asm, "extern cz_ui_mark_dirty:proc\n");
         } else {
             strbuf_push_cstr(out_asm, "extern cz_ui_run\n");
             strbuf_push_cstr(out_asm, "extern cz_ui_set_text\n");
+            strbuf_push_cstr(out_asm, "extern cz_ui_set_value\n");
+            strbuf_push_cstr(out_asm, "extern cz_ui_get_value\n");
+            strbuf_push_cstr(out_asm, "extern cz_ui_set_timer\n");
             strbuf_push_cstr(out_asm, "extern cz_ui_mark_dirty\n");
         }
     }
@@ -1219,6 +1243,22 @@ bool emit_x64_win(const IrModule *mod, const BackendOpts *opts, StrBuf *out_asm,
         if (d.is_masm) strbuf_push_cstr(out_asm, "public _start\n_start proc\n");
         else           strbuf_push_cstr(out_asm, "global _start\n_start:\n");
         strbuf_push_cstr(out_asm, "    sub rsp, 40\n");
+        for (uint32_t fi = 0; fi < mod->func_count; fi++) {
+            if (mod->funcs[fi].is_event && mod->funcs[fi].event_widget_id == -2) {
+                int32_t tick_ms = 250;
+                for (size_t wi = 0; wi < mod->ui_doc->decl_count; wi++) {
+                    if (!mod->ui_doc->decls[wi]->is_component) {
+                        const CziProp *tp = czi_find_prop(mod->ui_doc->decls[wi]->props, mod->ui_doc->decls[wi]->prop_count, "tick");
+                        if (tp && tp->int_val >= 16) tick_ms = (int32_t)tp->int_val;
+                        break;
+                    }
+                }
+                if (d.is_masm) strbuf_push_fmt(out_asm, "    lea rcx, cz_ev_%u\n", fi);
+                else           strbuf_push_fmt(out_asm, "    lea rcx, [rel cz_ev_%u]\n", fi);
+                strbuf_push_fmt(out_asm, "    mov edx, %d\n    call cz_ui_set_timer\n", tick_ms);
+                break;
+            }
+        }
         if (d.is_masm) strbuf_push_cstr(out_asm, "    lea rcx, cz_ui_win_0\n");
         else           strbuf_push_cstr(out_asm, "    lea rcx, [rel cz_ui_win_0]\n");
         strbuf_push_cstr(out_asm, "    call cz_ui_run\n");

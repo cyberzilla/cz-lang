@@ -73,6 +73,7 @@ typedef struct PvNode {
     int32_t font_size;
     int32_t font_bold;
     int32_t checked;
+    int32_t value;
     uint32_t color_rgb;
     int32_t event_fn_idx;
     char id_name[64];
@@ -111,6 +112,8 @@ typedef struct PvProgram {
     int32_t height;
     int32_t dark_theme;
     int32_t on_load_fn_idx;
+    int32_t on_timer_fn_idx;
+    int32_t tick_ms;
     PvNode *nodes;
     int32_t node_count;
     int32_t node_cap;
@@ -139,6 +142,7 @@ typedef struct PvCtx {
     int32_t hover_idx;
     int32_t press_idx;
     int32_t focus_idx;
+    int32_t drag_slider;
     int32_t tracking_mouse;
     bool has_error;
 } PvCtx;
@@ -389,6 +393,7 @@ static void pv_flatten_czi_node(PvProgram *p, const CziNode *cn, int32_t parent_
     if ((pr = czi_find_prop(cn->props, cn->prop_count, "padding")) != NULL) n->padding = (int32_t)pr->int_val;
     if ((pr = czi_find_prop(cn->props, cn->prop_count, "gap")) != NULL)     n->gap = (int32_t)pr->int_val;
     if ((pr = czi_find_prop(cn->props, cn->prop_count, "size")) != NULL)    n->font_size = (int32_t)pr->int_val;
+    if ((pr = czi_find_prop(cn->props, cn->prop_count, "value")) != NULL)   n->value = (int32_t)pr->int_val;
     if ((pr = czi_find_prop(cn->props, cn->prop_count, "weight")) != NULL && str_eq_cstr(pr->str_val, "bold")) n->font_bold = 1;
     if ((pr = czi_find_prop(cn->props, cn->prop_count, "color")) != NULL)   n->color_rgb = pr->color_rgba & 0x00FFFFFFu;
     if ((pr = czi_find_prop(cn->props, cn->prop_count, "text")) != NULL)    pv_copy_cstr(n->text, sizeof(n->text), pr->str_val.data, pr->str_val.len);
@@ -486,6 +491,8 @@ static PvProgram *pv_load_program(const char *input_path, int opt_level, DiagLis
     if (!p) return NULL;
     arena_init(&p->arena, 64u * 1024u);
     p->on_load_fn_idx = -1;
+    p->on_timer_fn_idx = -1;
+    p->tick_ms = 250;
     p->width = 400;
     p->height = 260;
     p->dark_theme = 1;
@@ -589,6 +596,7 @@ static PvProgram *pv_load_program(const char *input_path, int opt_level, DiagLis
             }
             if ((pr = czi_find_prop(wd->props, wd->prop_count, "width")) != NULL && pr->int_val > 100)  p->width = (int32_t)pr->int_val;
             if ((pr = czi_find_prop(wd->props, wd->prop_count, "height")) != NULL && pr->int_val > 80)  p->height = (int32_t)pr->int_val;
+            if ((pr = czi_find_prop(wd->props, wd->prop_count, "tick")) != NULL && pr->int_val >= 16)   p->tick_ms = (int32_t)pr->int_val;
             if ((pr = czi_find_prop(wd->props, wd->prop_count, "theme")) != NULL && str_eq_cstr(pr->str_val, "light")) p->dark_theme = 0;
             for (size_t c = 0; c < wd->child_count; c++) {
                 pv_flatten_czi_node(p, wd->children[c], -1);
@@ -599,8 +607,10 @@ static PvProgram *pv_load_program(const char *input_path, int opt_level, DiagLis
         for (uint32_t f = 0; f < p->ir.func_count; f++) {
             const IrFunc *fn = &p->ir.funcs[f];
             if (!fn->is_event) continue;
-            if (fn->event_widget_id < 0) {
+            if (fn->event_widget_id == -1) {
                 p->on_load_fn_idx = (int32_t)f;
+            } else if (fn->event_widget_id == -2) {
+                p->on_timer_fn_idx = (int32_t)f;
             } else {
                 for (int32_t n = 0; n < p->node_count; n++) {
                     if (p->nodes[n].widget_id == fn->event_widget_id) {
@@ -1063,6 +1073,24 @@ static uint64_t vm_exec_func(
                 }
                 break;
             }
+            case IR_UI_SET_VALUE: {
+                int32_t idx = pv_find_widget(p, (int32_t)ins->imm_u64);
+                if (idx >= 0) {
+                    int64_t v = (int64_t)vm_read_scalar(mem + offs[ins->a], ins->src_type);
+                    p->nodes[idx].value = (int32_t)v;
+                    if (p->nodes[idx].kind == PV_NODE_CHECKBOX) p->nodes[idx].checked = v ? 1 : 0;
+                }
+                break;
+            }
+            case IR_UI_GET_VALUE: {
+                int32_t idx = pv_find_widget(p, (int32_t)ins->imm_u64);
+                int64_t v = 0;
+                if (idx >= 0) {
+                    v = (p->nodes[idx].kind == PV_NODE_CHECKBOX) ? (p->nodes[idx].checked ? 1 : 0) : (int64_t)p->nodes[idx].value;
+                }
+                vm_write_scalar(mem + offs[ins->dst], ins->type, (uint64_t)v);
+                break;
+            }
             case IR_UI_MARK_DIRTY:
                 if (ctx->hwnd) {
                     int32_t idx = pv_find_widget(p, (int32_t)ins->imm_u64);
@@ -1181,12 +1209,34 @@ static void pv_relayout(PvCtx *ctx) {
     }
 }
 
+static int32_t pv_clamp(int32_t v, int32_t lo, int32_t hi) { return v < lo ? lo : (v > hi ? hi : v); }
+static int32_t pv_split_cnt(const char *s) {
+    if (!s || !s[0]) return 1;
+    int32_t cnt = 1;
+    for (size_t i = 0; s[i]; i++) if (s[i] == '|' || s[i] == '\n') cnt++;
+    return cnt;
+}
+static int32_t pv_split_get(const char *s, int32_t idx, const char **out_p) {
+    int32_t cur = 0; size_t st = 0, i = 0;
+    for (;;) {
+        char c = s[i];
+        if (c == '|' || c == '\n' || c == '\0') {
+            if (cur == idx) { *out_p = s + st; return (int32_t)(i - st); }
+            if (c == '\0') break;
+            cur++; st = i + 1u;
+        }
+        i++;
+    }
+    *out_p = s; return 0;
+}
+
 static int32_t pv_hit_interactive(const PvCtx *ctx, int x, int y) {
     if (!ctx || !ctx->prog) return -1;
     POINT pt = { x, y };
     for (int32_t i = 0; i < ctx->prog->node_count; i++) {
         int32_t k = ctx->prog->nodes[i].kind;
-        if ((k == PV_NODE_BUTTON || k == PV_NODE_INPUT || k == PV_NODE_CHECKBOX) &&
+        if ((k == PV_NODE_BUTTON || k == PV_NODE_INPUT || k == PV_NODE_CHECKBOX ||
+             k == PV_NODE_SLIDER || k == PV_NODE_TEXTAREA || k == PV_NODE_TAB || k == PV_NODE_LIST) &&
             PtInRect(&ctx->prog->nodes[i].rect, pt)) {
             return i;
         }
@@ -1368,7 +1418,7 @@ static void pv_paint(PvCtx *ctx, HWND hwnd) {
             DrawTextW(hdc, wbuf, wl, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
             SelectObject(hdc, oldf); DeleteObject(font);
         } else if (n->kind == PV_NODE_PROGRESS) {
-            int32_t pct = (n->font_size >= 0 && n->font_size <= 100) ? n->font_size : 50;
+            int32_t pct = pv_clamp(n->value, 0, 100);
             HBRUSH tb = CreateSolidBrush(dark ? RGB(30, 41, 59) : RGB(226, 232, 240));
             HBRUSH fb = CreateSolidBrush(btn_press);
             RECT tr = { r.left, r.top + 3, r.right, r.bottom - 3 };
@@ -1377,7 +1427,7 @@ static void pv_paint(PvCtx *ctx, HWND hwnd) {
             if (fw > 0) { RECT fr = { tr.left + 2, tr.top + 2, tr.left + 2 + fw, tr.bottom - 2 }; FillRect(hdc, &fr, fb); }
             DeleteObject(tb); DeleteObject(fb);
         } else if (n->kind == PV_NODE_SLIDER) {
-            int32_t pct = (n->font_size >= 0 && n->font_size <= 100) ? n->font_size : 50;
+            int32_t pct = pv_clamp(n->value, 0, 100);
             int32_t cy = (r.top + r.bottom) / 2;
             RECT tr = { r.left + 6, cy - 3, r.right - 6, cy + 3 };
             HBRUSH tb = CreateSolidBrush(dark ? RGB(51, 65, 85) : RGB(203, 213, 225));
@@ -1390,43 +1440,63 @@ static void pv_paint(PvCtx *ctx, HWND hwnd) {
             DeleteObject(tb); DeleteObject(ab);
         } else if (n->kind == PV_NODE_TEXTAREA || n->kind == PV_NODE_LIST) {
             HBRUSH bgb = CreateSolidBrush(dark ? RGB(15, 23, 42) : RGB(255, 255, 255));
-            HPEN bp = CreatePen(PS_SOLID, 1, btn_border);
+            HPEN bp = CreatePen(PS_SOLID, 1, (i == ctx->focus_idx) ? btn_press : btn_border);
             HBRUSH ob = (HBRUSH)SelectObject(hdc, bgb); HPEN op = (HPEN)SelectObject(hdc, bp);
             RoundRect(hdc, r.left, r.top, r.right, r.bottom, 4, 4);
             SelectObject(hdc, ob); SelectObject(hdc, op);
-            if (n->kind == PV_NODE_LIST) {
-                HPEN dp = CreatePen(PS_SOLID, 1, dark ? RGB(30, 41, 59) : RGB(226, 232, 240));
-                HPEN odp = (HPEN)SelectObject(hdc, dp);
-                for (int32_t ly = r.top + 22; ly < r.bottom - 4; ly += 22) {
-                    MoveToEx(hdc, r.left + 2, ly, NULL); LineTo(hdc, r.right - 2, ly);
-                }
-                SelectObject(hdc, odp); DeleteObject(dp);
-            }
-            RECT tr = { r.left + 8, r.top + 5, r.right - 8, r.bottom - 4 };
             HFONT font = CreateFontW(-MulDiv(11, dpi_y, 72), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
                                      DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
                                      CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
             HFONT oldf = (HFONT)SelectObject(hdc, font);
-            SetTextColor(hdc, fg_col);
-            wchar_t wbuf[PV_TEXT_CAP]; int wl = pv_utf8_to_wide(n->text, wbuf, PV_TEXT_CAP);
-            DrawTextW(hdc, wbuf, wl, &tr, DT_LEFT | DT_TOP | DT_WORDBREAK);
+            if (n->kind == PV_NODE_LIST) {
+                int32_t cnt = pv_split_cnt(n->text);
+                int32_t sel = pv_clamp(n->value, 0, cnt > 0 ? cnt - 1 : 0);
+                for (int32_t li = 0; li < cnt && r.top + 3 + li * 20 < r.bottom - 3; li++) {
+                    RECT lr = { r.left + 3, r.top + 3 + li * 20, r.right - 3, r.top + 3 + (li + 1) * 20 };
+                    if (lr.bottom > r.bottom - 2) lr.bottom = r.bottom - 2;
+                    if (li == sel) {
+                        HBRUSH sb = CreateSolidBrush(btn_press); FillRect(hdc, &lr, sb); DeleteObject(sb);
+                        SetTextColor(hdc, RGB(255, 255, 255));
+                    } else {
+                        SetTextColor(hdc, fg_col);
+                    }
+                    const char *sp = NULL; int32_t sl = pv_split_get(n->text, li, &sp);
+                    char tmp[PV_TEXT_CAP]; pv_copy_cstr(tmp, sizeof(tmp), sp, (size_t)sl);
+                    RECT tr = { lr.left + 6, lr.top, lr.right - 4, lr.bottom };
+                    wchar_t wbuf[PV_TEXT_CAP]; int wl = pv_utf8_to_wide(tmp, wbuf, PV_TEXT_CAP);
+                    DrawTextW(hdc, wbuf, wl, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+                }
+            } else {
+                RECT tr = { r.left + 8, r.top + 5, r.right - 8, r.bottom - 4 };
+                SetTextColor(hdc, fg_col);
+                wchar_t wbuf[PV_TEXT_CAP]; int wl = pv_utf8_to_wide(n->text, wbuf, PV_TEXT_CAP);
+                DrawTextW(hdc, wbuf, wl, &tr, DT_LEFT | DT_TOP | DT_WORDBREAK);
+            }
             SelectObject(hdc, oldf); DeleteObject(font);
             DeleteObject(bgb); DeleteObject(bp);
         } else if (n->kind == PV_NODE_TAB) {
-            HBRUSH tb = CreateSolidBrush(dark ? RGB(30, 41, 59) : RGB(241, 245, 249));
-            HBRUSH ab = CreateSolidBrush(btn_press);
-            FillRect(hdc, &r, tb);
-            RECT ul = { r.left, r.bottom - 2, r.right, r.bottom }; FillRect(hdc, &ul, ab);
-            RECT tr = { r.left + 8, r.top, r.right - 8, r.bottom - 2 };
+            int32_t cnt = pv_split_cnt(n->text);
+            int32_t sel = pv_clamp(n->value, 0, cnt > 0 ? cnt - 1 : 0);
+            int32_t tw = (r.right - r.left) / (cnt > 0 ? cnt : 1);
             HFONT font = CreateFontW(-MulDiv(11, dpi_y, 72), 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
                                      DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
                                      CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
             HFONT oldf = (HFONT)SelectObject(hdc, font);
-            SetTextColor(hdc, fg_col);
-            wchar_t wbuf[PV_TEXT_CAP]; int wl = pv_utf8_to_wide(n->text, wbuf, PV_TEXT_CAP);
-            DrawTextW(hdc, wbuf, wl, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+            for (int32_t ti = 0; ti < cnt; ti++) {
+                RECT tr = { r.left + ti * tw, r.top, (ti == cnt - 1) ? r.right : (r.left + (ti + 1) * tw), r.bottom };
+                HBRUSH tb = CreateSolidBrush((ti == sel) ? (dark ? RGB(30, 58, 138) : RGB(219, 234, 254)) : (dark ? RGB(30, 41, 59) : RGB(241, 245, 249)));
+                FillRect(hdc, &tr, tb); DeleteObject(tb);
+                if (ti == sel) {
+                    HBRUSH ab = CreateSolidBrush(btn_press);
+                    RECT ul = { tr.left, tr.bottom - 2, tr.right, tr.bottom }; FillRect(hdc, &ul, ab); DeleteObject(ab);
+                }
+                const char *sp = NULL; int32_t sl = pv_split_get(n->text, ti, &sp);
+                char tmp[PV_TEXT_CAP]; pv_copy_cstr(tmp, sizeof(tmp), sp, (size_t)sl);
+                SetTextColor(hdc, fg_col);
+                wchar_t wbuf[PV_TEXT_CAP]; int wl = pv_utf8_to_wide(tmp, wbuf, PV_TEXT_CAP);
+                DrawTextW(hdc, wbuf, wl, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+            }
             SelectObject(hdc, oldf); DeleteObject(font);
-            DeleteObject(tb); DeleteObject(ab);
         }
     }
     EndPaint(hwnd, &ps);
@@ -1437,9 +1507,22 @@ static LRESULT CALLBACK pv_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
         case WM_TIMER:
             if (wp == PV_TIMER_ID) pv_check_hot_reload(ctx);
+            else if (wp == 2 && ctx->prog && ctx->prog->on_timer_fn_idx >= 0) {
+                vm_exec_func(ctx, (uint32_t)ctx->prog->on_timer_fn_idx, NULL, 0, NULL, 0);
+                if (ctx->prog->exit_requested) PostQuitMessage(ctx->prog->exit_code);
+            }
             return 0;
         case WM_KEYDOWN:
             if (wp == VK_F5) pv_try_reload(ctx);
+            else if (ctx->focus_idx >= 0 && ctx->prog && ctx->prog->nodes[ctx->focus_idx].kind == PV_NODE_LIST) {
+                PvNode *ln = &ctx->prog->nodes[ctx->focus_idx];
+                int32_t cnt = pv_split_cnt(ln->text);
+                if (wp == VK_UP && ln->value > 0) ln->value--;
+                else if (wp == VK_DOWN && ln->value + 1 < cnt) ln->value++;
+                else return 0;
+                InvalidateRect(hwnd, &ln->rect, FALSE);
+                if (ln->event_fn_idx >= 0) vm_exec_func(ctx, (uint32_t)ln->event_fn_idx, NULL, 0, NULL, 0);
+            }
             return 0;
         case WM_SIZE:
             pv_relayout(ctx);
@@ -1451,6 +1534,14 @@ static LRESULT CALLBACK pv_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_ERASEBKGND:
             return 1;
         case WM_MOUSEMOVE: {
+            if (ctx->drag_slider >= 0 && ctx->prog) {
+                RECT r = ctx->prog->nodes[ctx->drag_slider].rect;
+                int32_t tw = (r.right - r.left) - 12;
+                int x = (int)(short)LOWORD(lp);
+                ctx->prog->nodes[ctx->drag_slider].value = tw > 0 ? pv_clamp(((x - (r.left + 6)) * 100) / tw, 0, 100) : 0;
+                InvalidateRect(hwnd, &r, FALSE);
+                return 0;
+            }
             if (!ctx->tracking_mouse) {
                 TRACKMOUSEEVENT tme = { sizeof(tme), TME_LEAVE, hwnd, 0 };
                 TrackMouseEvent(&tme);
@@ -1474,21 +1565,48 @@ static LRESULT CALLBACK pv_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             return 0;
         case WM_LBUTTONDOWN: {
-            int32_t hit = pv_hit_interactive(ctx, (int)(short)LOWORD(lp), (int)(short)HIWORD(lp));
+            int x = (int)(short)LOWORD(lp), y = (int)(short)HIWORD(lp);
+            int32_t hit = pv_hit_interactive(ctx, x, y);
             int32_t old_f = ctx->focus_idx;
-            ctx->focus_idx = (hit >= 0 && ctx->prog->nodes[hit].kind == PV_NODE_INPUT) ? hit : -1;
+            ctx->focus_idx = (hit >= 0 && (ctx->prog->nodes[hit].kind == PV_NODE_INPUT ||
+                                           ctx->prog->nodes[hit].kind == PV_NODE_TEXTAREA ||
+                                           ctx->prog->nodes[hit].kind == PV_NODE_LIST)) ? hit : -1;
             if (old_f != ctx->focus_idx) {
                 if (old_f >= 0) InvalidateRect(hwnd, &ctx->prog->nodes[old_f].rect, FALSE);
                 if (ctx->focus_idx >= 0) InvalidateRect(hwnd, &ctx->prog->nodes[ctx->focus_idx].rect, FALSE);
             }
-            if (hit >= 0 && (ctx->prog->nodes[hit].kind == PV_NODE_BUTTON || ctx->prog->nodes[hit].kind == PV_NODE_CHECKBOX)) {
-                ctx->press_idx = hit;
-                SetCapture(hwnd);
-                InvalidateRect(hwnd, &ctx->prog->nodes[hit].rect, FALSE);
+            if (hit >= 0) {
+                PvNode *hn = &ctx->prog->nodes[hit];
+                if (hn->kind == PV_NODE_SLIDER) {
+                    ctx->drag_slider = hit; SetCapture(hwnd);
+                    int32_t tw = (hn->rect.right - hn->rect.left) - 12;
+                    hn->value = tw > 0 ? pv_clamp(((x - (hn->rect.left + 6)) * 100) / tw, 0, 100) : 0;
+                    InvalidateRect(hwnd, &hn->rect, FALSE);
+                } else if (hn->kind == PV_NODE_TAB) {
+                    int32_t cnt = pv_split_cnt(hn->text), w = hn->rect.right - hn->rect.left;
+                    if (w > 0 && cnt > 0) hn->value = pv_clamp(((x - hn->rect.left) * cnt) / w, 0, cnt - 1);
+                    InvalidateRect(hwnd, &hn->rect, FALSE);
+                    if (hn->event_fn_idx >= 0) vm_exec_func(ctx, (uint32_t)hn->event_fn_idx, NULL, 0, NULL, 0);
+                } else if (hn->kind == PV_NODE_LIST) {
+                    int32_t cnt = pv_split_cnt(hn->text);
+                    hn->value = pv_clamp((y - hn->rect.top - 3) / 20, 0, cnt > 0 ? cnt - 1 : 0);
+                    InvalidateRect(hwnd, &hn->rect, FALSE);
+                    if (hn->event_fn_idx >= 0) vm_exec_func(ctx, (uint32_t)hn->event_fn_idx, NULL, 0, NULL, 0);
+                } else if (hn->kind == PV_NODE_BUTTON || hn->kind == PV_NODE_CHECKBOX) {
+                    ctx->press_idx = hit; SetCapture(hwnd);
+                    InvalidateRect(hwnd, &hn->rect, FALSE);
+                }
             }
             return 0;
         }
         case WM_LBUTTONUP: {
+            if (ctx->drag_slider >= 0 && ctx->prog) {
+                int32_t si = ctx->drag_slider; ctx->drag_slider = -1; ReleaseCapture();
+                InvalidateRect(hwnd, &ctx->prog->nodes[si].rect, FALSE);
+                if (ctx->prog->nodes[si].event_fn_idx >= 0)
+                    vm_exec_func(ctx, (uint32_t)ctx->prog->nodes[si].event_fn_idx, NULL, 0, NULL, 0);
+                return 0;
+            }
             int32_t pressed = ctx->press_idx;
             ctx->press_idx = -1;
             ReleaseCapture();
@@ -1509,7 +1627,9 @@ static LRESULT CALLBACK pv_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         case WM_CHAR:
-            if (ctx->focus_idx >= 0 && ctx->prog && ctx->prog->nodes[ctx->focus_idx].kind == PV_NODE_INPUT) {
+            if (ctx->focus_idx >= 0 && ctx->prog &&
+                (ctx->prog->nodes[ctx->focus_idx].kind == PV_NODE_INPUT ||
+                 ctx->prog->nodes[ctx->focus_idx].kind == PV_NODE_TEXTAREA)) {
                 char *buf = ctx->prog->nodes[ctx->focus_idx].text;
                 size_t len = strlen(buf);
                 unsigned int ch = (unsigned int)wp;
@@ -1517,6 +1637,9 @@ static LRESULT CALLBACK pv_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     while (len > 0 && (((unsigned char)buf[len - 1u]) & 0xC0u) == 0x80u) len--;
                     if (len > 0) len--;
                     buf[len] = '\0';
+                    InvalidateRect(hwnd, &ctx->prog->nodes[ctx->focus_idx].rect, FALSE);
+                } else if (ch == 13u && ctx->prog->nodes[ctx->focus_idx].kind == PV_NODE_TEXTAREA && len + 1u < PV_TEXT_CAP) {
+                    buf[len++] = '\n'; buf[len] = '\0';
                     InvalidateRect(hwnd, &ctx->prog->nodes[ctx->focus_idx].rect, FALSE);
                 } else if (ch >= 32u && ch < 127u && len + 1u < PV_TEXT_CAP) {
                     buf[len++] = (char)ch;
@@ -1527,6 +1650,7 @@ static LRESULT CALLBACK pv_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         case WM_DESTROY:
             KillTimer(hwnd, PV_TIMER_ID);
+            KillTimer(hwnd, 2);
             PostQuitMessage(0);
             return 0;
     }
@@ -1556,6 +1680,7 @@ int driver_preview(const BuildOptions *opts, const char *input_path) {
     ctx.hover_idx = -1;
     ctx.press_idx = -1;
     ctx.focus_idx = -1;
+    ctx.drag_slider = -1;
     g_pv = &ctx;
 
     /* Pure CLI mode (no *.czi): execute fn main() directly in memory with live Win32 FFI! */
@@ -1569,6 +1694,7 @@ int driver_preview(const BuildOptions *opts, const char *input_path) {
 
     if (opts->headless_test) {
         if (prog->on_load_fn_idx >= 0) vm_exec_func(&ctx, (uint32_t)prog->on_load_fn_idx, NULL, 0, NULL, 0);
+        if (prog->on_timer_fn_idx >= 0) vm_exec_func(&ctx, (uint32_t)prog->on_timer_fn_idx, NULL, 0, NULL, 0);
         int32_t fired = 0;
         for (int32_t i = 0; i < prog->node_count; i++) {
             int32_t k = prog->nodes[i].kind;
@@ -1581,6 +1707,10 @@ int driver_preview(const BuildOptions *opts, const char *input_path) {
         for (int32_t i = 0; i < prog->node_count; i++) {
             if (prog->nodes[i].id_name[0] != '\0') {
                 printf("PREVIEW_WIDGET:%s=%s\n", prog->nodes[i].id_name, prog->nodes[i].text);
+                int32_t k = prog->nodes[i].kind;
+                if (k == PV_NODE_PROGRESS || k == PV_NODE_SLIDER || k == PV_NODE_TAB || k == PV_NODE_LIST) {
+                    printf("PREVIEW_VAL:%s=%d\n", prog->nodes[i].id_name, prog->nodes[i].value);
+                }
             }
         }
         printf("PREVIEW_OK:nodes=%d,handlers=%d\n", prog->node_count, fired);
@@ -1618,6 +1748,7 @@ int driver_preview(const BuildOptions *opts, const char *input_path) {
     if (prog->on_load_fn_idx >= 0) vm_exec_func(&ctx, (uint32_t)prog->on_load_fn_idx, NULL, 0, NULL, 0);
     pv_update_title(&ctx);
     SetTimer(ctx.hwnd, PV_TIMER_ID, PV_POLL_MS, NULL);
+    if (prog->on_timer_fn_idx >= 0) SetTimer(ctx.hwnd, 2, (UINT)(prog->tick_ms >= 16 ? prog->tick_ms : 250), NULL);
     ShowWindow(ctx.hwnd, SW_SHOW);
     UpdateWindow(ctx.hwnd);
     fprintf(stderr, "[cz preview] live preview + FFI aktif (tanpa compile ke .exe, auto hot-reload / F5): %s\n", input_path);
@@ -1636,10 +1767,13 @@ int driver_preview(const BuildOptions *opts, const char *input_path) {
 
 #else
 #include <fcntl.h>
+#include <netinet/in.h>
+#include <poll.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
+#include <time.h>
 #include <unistd.h>
 
 /* Portable Linux Live Previewer: full IR VM + raw syscall shim + zero-libX11 X11 GUI + --headless-test. */
@@ -1658,7 +1792,7 @@ int driver_preview(const BuildOptions *opts, const char *input_path) {
 
 typedef struct LpRect { int32_t left, top, right, bottom; } LpRect;
 typedef struct LpNode {
-    int32_t kind, parent_idx, widget_id, padding, gap, font_size, font_bold, checked;
+    int32_t kind, parent_idx, widget_id, padding, gap, font_size, font_bold, checked, value;
     uint32_t color_rgb;
     int32_t event_fn_idx;
     char id_name[64];
@@ -1675,7 +1809,7 @@ typedef struct LpProg {
     CziDoc ui_doc;
     bool has_ui;
     char title[LP_TEXT_CAP];
-    int32_t width, height, dark_theme, on_load_fn_idx;
+    int32_t width, height, dark_theme, on_load_fn_idx, on_timer_fn_idx, tick_ms;
     LpNode *nodes; int32_t node_count, node_cap;
     uint8_t *global_mem; size_t *global_offs;
     char *fmt_buf; size_t fmt_pos, fmt_cap;
@@ -1686,7 +1820,7 @@ typedef struct LpCtx {
     LpProg *prog;
     int fd;
     uint32_t win_id, gc_id, wm_proto, wm_del;
-    int32_t win_w, win_h, hover_idx, press_idx, focus_idx;
+    int32_t win_w, win_h, hover_idx, press_idx, focus_idx, drag_slider;
     uint8_t min_kc, max_kc, ksyms_per_kc;
     uint32_t keymap[256 * 2];
 } LpCtx;
@@ -1840,6 +1974,7 @@ static void lp_flatten_czi(LpProg *p, const CziNode *n, int32_t parent) {
     if ((pr = czi_find_prop(n->props, n->prop_count, "padding"))) nd->padding = (int32_t)pr->int_val;
     if ((pr = czi_find_prop(n->props, n->prop_count, "gap"))) nd->gap = (int32_t)pr->int_val;
     if ((pr = czi_find_prop(n->props, n->prop_count, "size"))) nd->font_size = (int32_t)pr->int_val;
+    if ((pr = czi_find_prop(n->props, n->prop_count, "value"))) nd->value = (int32_t)pr->int_val;
     if ((pr = czi_find_prop(n->props, n->prop_count, "weight")) && str_eq_cstr(pr->str_val, "bold")) nd->font_bold = 1;
     if ((pr = czi_find_prop(n->props, n->prop_count, "color")) && pr->kind == CZI_VAL_COLOR) nd->color_rgb = pr->color_rgba;
     if ((pr = czi_find_prop(n->props, n->prop_count, "checked")) && pr->kind == CZI_VAL_BOOL && pr->bool_val) nd->checked = 1;
@@ -1856,7 +1991,7 @@ static void lp_prog_destroy(LpProg *p) {
 static LpProg *lp_load(const char *path, int opt_level, DiagList *diags) {
     LpProg *p = (LpProg *)calloc(1, sizeof(LpProg)); if (!p) return NULL;
     arena_init(&p->arena, 65536u);
-    p->width = 400; p->height = 260; p->dark_theme = 1; p->on_load_fn_idx = -1;
+    p->width = 400; p->height = 260; p->dark_theme = 1; p->on_load_fn_idx = -1; p->on_timer_fn_idx = -1; p->tick_ms = 250;
     p->fmt_cap = 16384u; p->fmt_buf = (char *)calloc(p->fmt_cap, 1u);
     LpDeclVec dv = {0}; const CziDoc *ui_ptr = NULL; StrView sv = str_view("", 0);
     if (str_ends_with(str_from_cstr(path), str_from_cstr(".czi"))) {
@@ -1918,13 +2053,15 @@ static LpProg *lp_load(const char *path, int opt_level, DiagList *diags) {
             else lp_copy(p->title, sizeof(p->title), wd->name.data, wd->name.len);
             if ((pr = czi_find_prop(wd->props, wd->prop_count, "width")) && pr->int_val > 100) p->width = (int32_t)pr->int_val;
             if ((pr = czi_find_prop(wd->props, wd->prop_count, "height")) && pr->int_val > 80) p->height = (int32_t)pr->int_val;
+            if ((pr = czi_find_prop(wd->props, wd->prop_count, "tick")) && pr->int_val >= 16) p->tick_ms = (int32_t)pr->int_val;
             if ((pr = czi_find_prop(wd->props, wd->prop_count, "theme")) && str_eq_cstr(pr->str_val, "light")) p->dark_theme = 0;
             for (size_t c = 0; c < wd->child_count; c++) lp_flatten_czi(p, wd->children[c], -1);
             break;
         }
         for (uint32_t f = 0; f < p->ir.func_count; f++) {
             const IrFunc *fn = &p->ir.funcs[f]; if (!fn->is_event) continue;
-            if (fn->event_widget_id < 0) p->on_load_fn_idx = (int32_t)f;
+            if (fn->event_widget_id == -1) p->on_load_fn_idx = (int32_t)f;
+            else if (fn->event_widget_id == -2) p->on_timer_fn_idx = (int32_t)f;
             else for (int32_t n = 0; n < p->node_count; n++) {
                 if (p->nodes[n].widget_id == fn->event_widget_id) { p->nodes[n].event_fn_idx = (int32_t)f; break; }
             }
@@ -1976,6 +2113,14 @@ static uint64_t lvm_call_extern(LpProg *p, const IrInstr *ins, uint8_t *mem, con
     if (str_eq_cstr(sn, "cz_linux_close"))  return (uint64_t)close((int)a[0]);
     if (str_eq_cstr(sn, "cz_linux_mmap"))   return (uint64_t)(uintptr_t)mmap((void *)(uintptr_t)a[0], (size_t)a[1], (int)a[2], (int)a[3], (int)a[4], (off_t)a[5]);
     if (str_eq_cstr(sn, "cz_linux_munmap")) return (uint64_t)munmap((void *)(uintptr_t)a[0], (size_t)a[1]);
+    if (str_eq_cstr(sn, "cz_linux_socket"))  return (uint64_t)socket((int)a[0], (int)a[1], (int)a[2]);
+    if (str_eq_cstr(sn, "cz_linux_connect")) return (uint64_t)connect((int)a[0], (const struct sockaddr *)(uintptr_t)a[1], (socklen_t)a[2]);
+    if (str_eq_cstr(sn, "cz_linux_bind"))    return (uint64_t)bind((int)a[0], (const struct sockaddr *)(uintptr_t)a[1], (socklen_t)a[2]);
+    if (str_eq_cstr(sn, "cz_linux_listen"))  return (uint64_t)listen((int)a[0], (int)a[1]);
+    if (str_eq_cstr(sn, "cz_linux_accept"))  return (uint64_t)accept((int)a[0], (struct sockaddr *)(uintptr_t)a[1], (socklen_t *)(uintptr_t)a[2]);
+    if (str_eq_cstr(sn, "cz_linux_clock_gettime")) return (uint64_t)clock_gettime((clockid_t)a[0], (struct timespec *)(uintptr_t)a[1]);
+    if (str_eq_cstr(sn, "cz_linux_nanosleep"))     return (uint64_t)nanosleep((const struct timespec *)(uintptr_t)a[0], (struct timespec *)(uintptr_t)a[1]);
+    if (str_eq_cstr(sn, "cz_linux_poll"))          return (uint64_t)poll((struct pollfd *)(uintptr_t)a[0], (nfds_t)a[1], (int)a[2]);
     if (str_eq_cstr(sn, "cz_linux_exit"))   { p->exit_requested = true; p->exit_code = (int)(int32_t)a[0]; return 0; }
     return 0;
 }
@@ -2116,6 +2261,25 @@ static uint64_t lvm_exec(LpCtx *ctx, uint32_t fn_idx, const uint8_t **args, uint
                 for (int32_t i = 0; i < p->node_count; i++) if (p->nodes[i].widget_id == wid) { lp_copy(p->nodes[i].text, LP_TEXT_CAP, sp, (size_t)sl); break; }
                 break;
             }
+            case IR_UI_SET_VALUE: {
+                int32_t wid = (int32_t)ins->imm_u64;
+                int64_t v = (int64_t)lvm_rd(mem + offs[ins->a], ins->src_type);
+                for (int32_t i = 0; i < p->node_count; i++) if (p->nodes[i].widget_id == wid) {
+                    p->nodes[i].value = (int32_t)v;
+                    if (p->nodes[i].kind == LP_CHECKBOX) p->nodes[i].checked = v ? 1 : 0;
+                    break;
+                }
+                break;
+            }
+            case IR_UI_GET_VALUE: {
+                int32_t wid = (int32_t)ins->imm_u64; int64_t v = 0;
+                for (int32_t i = 0; i < p->node_count; i++) if (p->nodes[i].widget_id == wid) {
+                    v = (p->nodes[i].kind == LP_CHECKBOX) ? (p->nodes[i].checked ? 1 : 0) : (int64_t)p->nodes[i].value;
+                    break;
+                }
+                lvm_wr(mem + offs[ins->dst], ins->type, (uint64_t)v);
+                break;
+            }
             case IR_UI_MARK_DIRTY: if (ctx->fd >= 0) lp_paint(ctx); break;
             case IR_CALL: {
                 const uint8_t **ca = ins->arg_count ? (const uint8_t **)malloc(ins->arg_count * sizeof(const uint8_t *)) : NULL;
@@ -2184,6 +2348,26 @@ static void lpx_text(const LpCtx *c, int32_t x, int32_t y, const char *s, uint32
     lpx_u32(req + 4, c->win_id); lpx_u32(req + 8, c->gc_id); lpx_i16(req + 12, x); lpx_i16(req + 14, y);
     memcpy(req + 16, s, len); (void)lpx_wr(c->fd, req, total);
 }
+static int32_t lp_clamp(int32_t v, int32_t lo, int32_t hi) { return v < lo ? lo : (v > hi ? hi : v); }
+static int32_t lp_split_cnt(const char *s) {
+    if (!s || !s[0]) return 1;
+    int32_t cnt = 1;
+    for (size_t i = 0; s[i]; i++) if (s[i] == '|' || s[i] == '\n') cnt++;
+    return cnt;
+}
+static int32_t lp_split_get(const char *s, int32_t idx, const char **out_p) {
+    int32_t cur = 0; size_t st = 0, i = 0;
+    for (;;) {
+        char c = s[i];
+        if (c == '|' || c == '\n' || c == '\0') {
+            if (cur == idx) { *out_p = s + st; return (int32_t)(i - st); }
+            if (c == '\0') break;
+            cur++; st = i + 1u;
+        }
+        i++;
+    }
+    *out_p = s; return 0;
+}
 static int32_t lp_measure_h(const LpProg *p, int32_t idx) {
     const LpNode *n = &p->nodes[idx];
     if (n->kind == LP_LABEL) return (n->font_size > 0 ? n->font_size : 14) + 12;
@@ -2251,13 +2435,13 @@ static void lp_paint(LpCtx *c) {
             if (n->checked) lpx_fill(c, r.left + 6, cy - 4, 8, 8, 0xFFFFFFu);
             lpx_text(c, r.left + 26, cy + 4, n->text, fg, bg);
         } else if (n->kind == LP_PROGRESS) {
-            int32_t pct = (n->font_size >= 0 && n->font_size <= 100) ? n->font_size : 50;
+            int32_t pct = lp_clamp(n->value, 0, 100);
             lpx_fill(c, r.left, r.top + 3, w, h - 6, bbg);
             lpx_rect(c, r.left, r.top + 3, w, h - 6, brd);
             int32_t fw = ((w - 4) * pct) / 100;
             if (fw > 0) lpx_fill(c, r.left + 2, r.top + 5, fw, h - 10, acc);
         } else if (n->kind == LP_SLIDER) {
-            int32_t pct = (n->font_size >= 0 && n->font_size <= 100) ? n->font_size : 50;
+            int32_t pct = lp_clamp(n->value, 0, 100);
             int32_t cy = r.top + h / 2, tw = w > 12 ? (w - 12) : w;
             int32_t kx = r.left + 6 + (tw * pct) / 100;
             lpx_fill(c, r.left + 6, cy - 3, tw, 6, brd);
@@ -2266,14 +2450,28 @@ static void lp_paint(LpCtx *c) {
         } else if (n->kind == LP_TEXTAREA || n->kind == LP_LIST) {
             uint32_t f = dark ? 0x0F172Au : 0xFFFFFFu;
             lpx_fill(c, r.left, r.top, w, h, f); lpx_rect(c, r.left, r.top, w, h, (i == c->focus_idx) ? acc : brd);
-            if (n->kind == LP_LIST) {
-                for (int32_t ly = r.top + 22; ly < r.bottom - 4; ly += 22) lpx_fill(c, r.left + 2, ly, w - 4, 1, brd);
+            int32_t cnt = lp_split_cnt(n->text), sel = lp_clamp(n->value, 0, cnt > 0 ? cnt - 1 : 0);
+            for (int32_t li = 0; li < cnt && r.top + 3 + li * 20 < r.bottom - 4; li++) {
+                const char *sp = NULL; int32_t sl = lp_split_get(n->text, li, &sp);
+                char tmp[LP_TEXT_CAP]; lp_copy(tmp, sizeof(tmp), sp, (size_t)sl);
+                uint32_t rbg = f, rfg = fg;
+                if (n->kind == LP_LIST && li == sel) {
+                    lpx_fill(c, r.left + 2, r.top + 2 + li * 20, w - 4, 19, acc);
+                    rbg = acc; rfg = 0xFFFFFFu;
+                }
+                lpx_text(c, r.left + 8, r.top + 16 + li * 20, tmp, rfg, rbg);
             }
-            lpx_text(c, r.left + 8, r.top + 16, n->text, fg, f);
         } else if (n->kind == LP_TAB) {
-            lpx_fill(c, r.left, r.top, w, h, bbg);
-            lpx_fill(c, r.left, r.bottom - 2, w, 2, acc);
-            lpx_text(c, r.left + 8, r.top + h / 2 + 4, n->text, fg, bbg);
+            int32_t cnt = lp_split_cnt(n->text), sel = lp_clamp(n->value, 0, cnt > 0 ? cnt - 1 : 0);
+            int32_t tw = w / (cnt > 0 ? cnt : 1);
+            for (int32_t ti = 0; ti < cnt; ti++) {
+                uint32_t tf = (ti == sel) ? (dark ? 0x1E3A8Au : 0xDBEAFEu) : bbg;
+                lpx_fill(c, r.left + ti * tw, r.top, tw, h, tf);
+                if (ti == sel) lpx_fill(c, r.left + ti * tw, r.bottom - 2, tw, 2, acc);
+                const char *sp = NULL; int32_t sl = lp_split_get(n->text, ti, &sp);
+                char tmp[LP_TEXT_CAP]; lp_copy(tmp, sizeof(tmp), sp, (size_t)sl);
+                lpx_text(c, r.left + ti * tw + 8, r.top + h / 2 + 4, tmp, fg, tf);
+            }
         }
     }
 }
@@ -2318,7 +2516,7 @@ int driver_preview(const BuildOptions *opts, const char *input_path) {
     diag_destroy(&diags);
 
     LpCtx ctx; memset(&ctx, 0, sizeof(ctx));
-    ctx.prog = prog; ctx.fd = -1; ctx.hover_idx = -1; ctx.press_idx = -1; ctx.focus_idx = -1;
+    ctx.prog = prog; ctx.fd = -1; ctx.hover_idx = -1; ctx.press_idx = -1; ctx.focus_idx = -1; ctx.drag_slider = -1;
 
     if (!prog->has_ui) {
         uint64_t rv = lvm_exec(&ctx, (uint32_t)prog->ir.main_func_index, NULL, 0, NULL, 0);
@@ -2327,6 +2525,7 @@ int driver_preview(const BuildOptions *opts, const char *input_path) {
     }
     if (opts && opts->headless_test) {
         if (prog->on_load_fn_idx >= 0) lvm_exec(&ctx, (uint32_t)prog->on_load_fn_idx, NULL, 0, NULL, 0);
+        if (prog->on_timer_fn_idx >= 0) lvm_exec(&ctx, (uint32_t)prog->on_timer_fn_idx, NULL, 0, NULL, 0);
         int32_t fired = 0;
         for (int32_t i = 0; i < prog->node_count; i++) {
             int32_t k = prog->nodes[i].kind;
@@ -2337,7 +2536,12 @@ int driver_preview(const BuildOptions *opts, const char *input_path) {
             }
         }
         for (int32_t i = 0; i < prog->node_count; i++) {
-            if (prog->nodes[i].id_name[0]) printf("PREVIEW_WIDGET:%s=%s\n", prog->nodes[i].id_name, prog->nodes[i].text);
+            if (prog->nodes[i].id_name[0]) {
+                printf("PREVIEW_WIDGET:%s=%s\n", prog->nodes[i].id_name, prog->nodes[i].text);
+                int32_t k = prog->nodes[i].kind;
+                if (k == LP_PROGRESS || k == LP_SLIDER || k == LP_TAB || k == LP_LIST)
+                    printf("PREVIEW_VAL:%s=%d\n", prog->nodes[i].id_name, prog->nodes[i].value);
+            }
         }
         printf("PREVIEW_OK:platform=linux,nodes=%d,handlers=%d\n", prog->node_count, fired);
         int rc = prog->exit_requested ? prog->exit_code : 0;
@@ -2418,35 +2622,80 @@ int driver_preview(const BuildOptions *opts, const char *input_path) {
     uint8_t mw[8] = { 8, 0, 2, 0 }; lpx_u32(mw + 4, ctx.win_id); (void)lpx_wr(ctx.fd, mw, sizeof(mw));
 
     uint8_t ev[32];
-    while (!prog->exit_requested && lpx_rd(ctx.fd, ev, sizeof(ev))) {
+    while (!prog->exit_requested) {
+        if (prog->on_timer_fn_idx >= 0) {
+            struct pollfd pfd = { ctx.fd, POLLIN, 0 };
+            int prc = poll(&pfd, 1, prog->tick_ms >= 16 ? prog->tick_ms : 250);
+            if (prc == 0) { lvm_exec(&ctx, (uint32_t)prog->on_timer_fn_idx, NULL, 0, NULL, 0); continue; }
+            if (prc < 0) break;
+        }
+        if (!lpx_rd(ctx.fd, ev, sizeof(ev))) break;
         uint8_t ty = ev[0] & 0x7Fu;
         if (ty == 12) lp_paint(&ctx);
         else if (ty == 22) { ctx.win_w = (int32_t)lpx_g16(ev + 20); ctx.win_h = (int32_t)lpx_g16(ev + 22); lp_relayout(&ctx); lp_paint(&ctx); }
         else if (ty == 33 && lpx_g32(ev + 12) == ctx.wm_del) break;
-        else if (ty == 4) {
+        else if (ty == 6 && ctx.drag_slider >= 0) {
+            int32_t mx = (int16_t)lpx_g16(ev + 24); LpRect r = prog->nodes[ctx.drag_slider].rect;
+            int32_t tw = (r.right - r.left) - 12;
+            prog->nodes[ctx.drag_slider].value = tw > 0 ? lp_clamp(((mx - (r.left + 6)) * 100) / tw, 0, 100) : 0;
+            lp_paint(&ctx);
+        } else if (ty == 4) {
             int32_t mx = (int16_t)lpx_g16(ev + 24), my = (int16_t)lpx_g16(ev + 26);
             ctx.press_idx = -1; ctx.focus_idx = -1;
             for (int32_t i = 0; i < prog->node_count; i++) {
                 int32_t k = prog->nodes[i].kind; LpRect r = prog->nodes[i].rect;
-                if ((k == LP_BUTTON || k == LP_INPUT || k == LP_CHECKBOX) && mx >= r.left && mx < r.right && my >= r.top && my < r.bottom) {
-                    ctx.press_idx = i; if (k == LP_INPUT) ctx.focus_idx = i; break;
+                if ((k == LP_BUTTON || k == LP_INPUT || k == LP_CHECKBOX || k == LP_SLIDER ||
+                     k == LP_TEXTAREA || k == LP_TAB || k == LP_LIST) &&
+                    mx >= r.left && mx < r.right && my >= r.top && my < r.bottom) {
+                    if (k == LP_SLIDER) {
+                        ctx.drag_slider = i;
+                        int32_t tw = (r.right - r.left) - 12;
+                        prog->nodes[i].value = tw > 0 ? lp_clamp(((mx - (r.left + 6)) * 100) / tw, 0, 100) : 0;
+                    } else if (k == LP_TAB) {
+                        int32_t cnt = lp_split_cnt(prog->nodes[i].text), w = r.right - r.left;
+                        if (w > 0 && cnt > 0) prog->nodes[i].value = lp_clamp(((mx - r.left) * cnt) / w, 0, cnt - 1);
+                        if (prog->nodes[i].event_fn_idx >= 0) lvm_exec(&ctx, (uint32_t)prog->nodes[i].event_fn_idx, NULL, 0, NULL, 0);
+                    } else if (k == LP_LIST) {
+                        int32_t cnt = lp_split_cnt(prog->nodes[i].text);
+                        prog->nodes[i].value = lp_clamp((my - r.top - 3) / 20, 0, cnt > 0 ? cnt - 1 : 0);
+                        ctx.focus_idx = i;
+                        if (prog->nodes[i].event_fn_idx >= 0) lvm_exec(&ctx, (uint32_t)prog->nodes[i].event_fn_idx, NULL, 0, NULL, 0);
+                    } else {
+                        ctx.press_idx = i;
+                        if (k == LP_INPUT || k == LP_TEXTAREA) ctx.focus_idx = i;
+                    }
+                    break;
                 }
             }
             lp_paint(&ctx);
         } else if (ty == 5) {
+            if (ctx.drag_slider >= 0) {
+                int32_t si = ctx.drag_slider; ctx.drag_slider = -1;
+                if (prog->nodes[si].event_fn_idx >= 0) lvm_exec(&ctx, (uint32_t)prog->nodes[si].event_fn_idx, NULL, 0, NULL, 0);
+                lp_paint(&ctx); continue;
+            }
             int32_t pr = ctx.press_idx; ctx.press_idx = -1;
             if (pr >= 0) {
                 if (prog->nodes[pr].kind == LP_CHECKBOX) prog->nodes[pr].checked = !prog->nodes[pr].checked;
                 if (prog->nodes[pr].event_fn_idx >= 0) lvm_exec(&ctx, (uint32_t)prog->nodes[pr].event_fn_idx, NULL, 0, NULL, 0);
             }
             lp_paint(&ctx);
-        } else if (ty == 2 && ctx.focus_idx >= 0 && prog->nodes[ctx.focus_idx].kind == LP_INPUT) {
+        } else if (ty == 2 && ctx.focus_idx >= 0) {
             uint8_t kc = ev[1]; uint16_t st = lpx_g16(ev + 28);
             uint32_t ks = (st & 1u) ? ctx.keymap[(size_t)kc * 2u + 1u] : ctx.keymap[(size_t)kc * 2u];
-            char *b = prog->nodes[ctx.focus_idx].text; size_t bl = strlen(b);
-            if (ks == 0xFF08u && bl > 0) b[bl - 1u] = '\0';
-            else if (ks >= 0x20u && ks <= 0x7Eu && bl + 1u < LP_TEXT_CAP) { b[bl] = (char)ks; b[bl + 1u] = '\0'; }
-            lp_paint(&ctx);
+            if (prog->nodes[ctx.focus_idx].kind == LP_LIST) {
+                int32_t cnt = lp_split_cnt(prog->nodes[ctx.focus_idx].text);
+                if (ks == 0xFF52u && prog->nodes[ctx.focus_idx].value > 0) prog->nodes[ctx.focus_idx].value--;
+                else if (ks == 0xFF54u && prog->nodes[ctx.focus_idx].value + 1 < cnt) prog->nodes[ctx.focus_idx].value++;
+                if (prog->nodes[ctx.focus_idx].event_fn_idx >= 0) lvm_exec(&ctx, (uint32_t)prog->nodes[ctx.focus_idx].event_fn_idx, NULL, 0, NULL, 0);
+                lp_paint(&ctx);
+            } else if (prog->nodes[ctx.focus_idx].kind == LP_INPUT || prog->nodes[ctx.focus_idx].kind == LP_TEXTAREA) {
+                char *b = prog->nodes[ctx.focus_idx].text; size_t bl = strlen(b);
+                if (ks == 0xFF08u && bl > 0) b[bl - 1u] = '\0';
+                else if (ks == 0xFF0Du && prog->nodes[ctx.focus_idx].kind == LP_TEXTAREA && bl + 1u < LP_TEXT_CAP) { b[bl] = '\n'; b[bl + 1u] = '\0'; }
+                else if (ks >= 0x20u && ks <= 0x7Eu && bl + 1u < LP_TEXT_CAP) { b[bl] = (char)ks; b[bl + 1u] = '\0'; }
+                lp_paint(&ctx);
+            }
         }
     }
     int rc = prog->exit_code;

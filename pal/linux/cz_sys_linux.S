@@ -99,6 +99,13 @@ cz_linux_nanosleep:
     syscall
     ret
 
+.globl cz_linux_poll
+cz_linux_poll:
+    # (rdi = pollfd*, rsi = nfds, rdx = timeout_ms) -> rax = ready count
+    mov eax, 7          # SYS_poll (7)
+    syscall
+    ret
+
 .globl cz_linux_exit
 cz_linux_exit:
     # (rdi = code) -> noreturn

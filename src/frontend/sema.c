@@ -709,8 +709,9 @@ static bool is_lvalue(const SemaCtx *ctx, const Expr *e, bool *out_mutable) {
         }
     }
     if (e->kind == EXPR_INDEX && e->as.index.object && e->as.index.object->resolved_type) {
-        if (e->as.index.object->resolved_type->kind == TY_SLICE) { *out_mutable = true; return true; }
-        if (e->as.index.object->resolved_type->kind == TY_ARRAY) {
+        TypeKind ik = e->as.index.object->resolved_type->kind;
+        if (ik == TY_SLICE || ik == TY_TYPED_PTR) { *out_mutable = true; return true; }
+        if (ik == TY_ARRAY) {
             return is_lvalue(ctx, e->as.index.object, out_mutable);
         }
     }
@@ -1223,17 +1224,43 @@ static Type *check_expr(SemaCtx *ctx, Expr *e, Type *expected) {
         case EXPR_CALL:
             t = check_call(ctx, e, expected);
             break;
+        case EXPR_ARRAY_LIT: {
+            Type *exp_elem = (expected && expected->kind == TY_ARRAY) ? expected->elem : NULL;
+            if (e->as.array_lit.elem_count == 0) { t = ctx->res->ty_error; break; }
+            Type *elem_t = check_expr(ctx, e->as.array_lit.elems[0], exp_elem);
+            if (exp_elem && elem_t->kind != TY_ERROR && !type_assignable(exp_elem, elem_t)) {
+                diag_error(ctx->diags, 21, e->as.array_lit.elems[0]->span, ctx->source_text,
+                           "tipe elemen array literal tidak cocok");
+            }
+            Type *use_elem = exp_elem ? exp_elem : elem_t;
+            uint32_t total_len = e->as.array_lit.is_repeat ? e->as.array_lit.repeat_count : (uint32_t)e->as.array_lit.elem_count;
+            if (e->as.array_lit.is_repeat && (total_len == 0 || total_len > 65536u)) {
+                diag_error(ctx->diags, 21, e->span, ctx->source_text,
+                           "jumlah elemen array harus di antara 1..65536");
+                t = ctx->res->ty_error;
+                break;
+            }
+            for (size_t i = 1; i < e->as.array_lit.elem_count; i++) {
+                Type *et = check_expr(ctx, e->as.array_lit.elems[i], use_elem);
+                if (use_elem->kind != TY_ERROR && et->kind != TY_ERROR && !type_assignable(use_elem, et)) {
+                    diag_error(ctx->diags, 21, e->as.array_lit.elems[i]->span, ctx->source_text,
+                               "tipe elemen array literal tidak seragam");
+                }
+            }
+            t = (use_elem->kind == TY_ERROR) ? ctx->res->ty_error : make_array_type(ctx, use_elem, total_len);
+            break;
+        }
         case EXPR_INDEX: {
             Type *obj_t = check_expr(ctx, e->as.index.object, NULL);
             Type *idx_t = check_expr(ctx, e->as.index.index, ctx->res->ty_usize);
             if (obj_t->kind == TY_ERROR) t = ctx->res->ty_error;
-            else if (obj_t->kind != TY_ARRAY && obj_t->kind != TY_SLICE) {
-                diag_error(ctx->diags, 29, e->span, ctx->source_text, "operator '[]' hanya valid pada array/slice");
+            else if (obj_t->kind != TY_ARRAY && obj_t->kind != TY_SLICE && obj_t->kind != TY_TYPED_PTR) {
+                diag_error(ctx->diags, 29, e->span, ctx->source_text, "operator '[]' hanya valid pada array/slice/pointer");
                 t = ctx->res->ty_error;
             } else {
                 if (idx_t->kind != TY_ERROR && !type_is_int(idx_t)) {
                     diag_error(ctx->diags, 21, e->as.index.index->span, ctx->source_text,
-                               "indeks array/slice harus integer");
+                               "indeks array/slice/pointer harus integer");
                 }
                 t = obj_t->elem;
             }
@@ -1264,6 +1291,21 @@ static Type *check_expr(SemaCtx *ctx, Expr *e, Type *expected) {
                         e->variant_index = vidx;
                         t = et;
                     }
+                    break;
+                }
+            }
+            /* Check Window.widget_id.value (runtime integer read) */
+            if (ctx->ui_doc && e->as.field.object && e->as.field.object->kind == EXPR_FIELD &&
+                e->as.field.object->as.field.object &&
+                e->as.field.object->as.field.object->kind == EXPR_IDENT &&
+                str_eq_cstr(e->as.field.field, "value")) {
+                StrView win_name = e->as.field.object->as.field.object->as.ident.name;
+                StrView wid_name = e->as.field.object->as.field.field;
+                const CziNode *wn = czi_find_widget(ctx->ui_doc, win_name, wid_name);
+                if (wn) {
+                    e->as.field.is_ui_value = true;
+                    e->as.field.ui_widget_id = wn->widget_id;
+                    t = ctx->res->ty_i64;
                     break;
                 }
             }
@@ -1696,10 +1738,22 @@ static bool check_stmt(SemaCtx *ctx, Stmt *s) {
                             diag_error(ctx->diags, 43, s->span, ctx->source_text,
                                        "properti UI hanya mendukung assignment '='");
                         }
-                        if (!str_eq_cstr(prop_name, "text")) {
+                        bool is_text = str_eq_cstr(prop_name, "text");
+                        bool is_val  = str_eq_cstr(prop_name, "value");
+                        if (!is_text && !is_val) {
                             diag_error(ctx->diags, 43, s->span, ctx->source_text,
-                                       "properti UI '%.*s' tidak dikenal (gunakan 'text')",
+                                       "properti UI '%.*s' tidak dikenal (gunakan 'text' atau 'value')",
                                        (int)prop_name.len, prop_name.data);
+                        }
+                        if (is_val) {
+                            Type *rt = check_expr(ctx, s->as.assign.value, ctx->res->ty_i64);
+                            if (rt->kind != TY_ERROR && !type_is_int(rt) && rt->kind != TY_BOOL) {
+                                diag_error(ctx->diags, 43, s->as.assign.value->span, ctx->source_text,
+                                           "properti '.value' membutuhkan nilai integer atau bool");
+                            }
+                            s->as.assign.ui_widget_id = wn->widget_id;
+                            s->as.assign.ui_is_value = true;
+                            return false;
                         }
                         Type *rt = check_expr(ctx, s->as.assign.value, ctx->res->ty_str);
                         if (rt->kind != TY_ERROR && rt->kind != TY_STR) {
@@ -1707,6 +1761,7 @@ static bool check_stmt(SemaCtx *ctx, Stmt *s) {
                                        "properti '.text' membutuhkan nilai bertipe 'str'");
                         }
                         s->as.assign.ui_widget_id = wn->widget_id;
+                        s->as.assign.ui_is_value = false;
                         return false;
                     }
                     /* If left side matches a known window name, report CZ042 clearly. */
@@ -1979,9 +2034,13 @@ bool sema_analyze_with_ui(Program *program, const CziDoc *ui_doc, StrView source
                        "window '%.*s' tidak ditemukan pada file *.czi",
                        (int)d->as.event_decl.window_name.len, d->as.event_decl.window_name.data);
         } else if (d->as.event_decl.widget_id.len == 0) {
-            if (!str_eq_cstr(d->as.event_decl.event_name, "load")) {
+            if (str_eq_cstr(d->as.event_decl.event_name, "load")) {
+                d->as.event_decl.resolved_widget_id = -1;
+            } else if (str_eq_cstr(d->as.event_decl.event_name, "timer")) {
+                d->as.event_decl.resolved_widget_id = -2;
+            } else {
                 diag_error(diags, 42, d->span, source_text,
-                           "event window '%.*s' tidak dikenal (gunakan 'load')",
+                           "event window '%.*s' tidak dikenal (gunakan 'load' atau 'timer')",
                            (int)d->as.event_decl.event_name.len, d->as.event_decl.event_name.data);
             }
         } else {
@@ -1991,9 +2050,10 @@ bool sema_analyze_with_ui(Program *program, const CziDoc *ui_doc, StrView source
                            "kontrol '%.*s' tidak ditemukan pada window '%.*s'",
                            (int)d->as.event_decl.widget_id.len, d->as.event_decl.widget_id.data,
                            (int)d->as.event_decl.window_name.len, d->as.event_decl.window_name.data);
-            } else if (!str_eq_cstr(d->as.event_decl.event_name, "click")) {
+            } else if (!str_eq_cstr(d->as.event_decl.event_name, "click") &&
+                       !str_eq_cstr(d->as.event_decl.event_name, "change")) {
                 diag_error(diags, 42, d->span, source_text,
-                           "event kontrol '%.*s' tidak dikenal (gunakan 'click')",
+                           "event kontrol '%.*s' tidak dikenal (gunakan 'click' atau 'change')",
                            (int)d->as.event_decl.event_name.len, d->as.event_decl.event_name.data);
             } else {
                 d->as.event_decl.resolved_widget_id = wn->widget_id;

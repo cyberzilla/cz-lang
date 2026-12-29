@@ -861,6 +861,70 @@ static Expr *parse_primary(Parser *p) {
             e->as.sizeof_expr.target = target;
             return e;
         }
+        case TOK_LBRACKET: {
+            SourceSpan sp = t->span;
+            advance(p);
+            if (check(p, TOK_RBRACKET)) {
+                err_at(p, 12, t->span, "array literal tidak boleh kosong");
+                advance(p);
+                return NULL;
+            }
+            bool prev_allow = p->allow_struct_lit;
+            p->allow_struct_lit = true;
+            Expr *first = parse_expr_bp(p, 0);
+            if (match(p, TOK_SEMI)) {
+                const Token *cnt_tok = expect(p, TOK_INT, 12, "diharapkan jumlah elemen integer setelah ';'");
+                expect(p, TOK_RBRACKET, 11, "diharapkan ']' penutup array literal");
+                p->allow_struct_lit = prev_allow;
+                uint64_t rcnt = 0;
+                if (cnt_tok) {
+                    for (size_t ci = 0; ci < cnt_tok->lexeme.len; ci++) {
+                        char ch = cnt_tok->lexeme.data[ci];
+                        if (ch == '_') continue;
+                        if (ch >= '0' && ch <= '9') rcnt = rcnt * 10u + (uint64_t)(ch - '0');
+                        else { err_at(p, 12, cnt_tok->span, "jumlah elemen array harus desimal"); break; }
+                    }
+                }
+                Expr *e = alloc_expr(p, EXPR_ARRAY_LIT, sp);
+                e->as.array_lit.is_repeat = true;
+                e->as.array_lit.repeat_count = (uint32_t)rcnt;
+                e->as.array_lit.elem_count = first ? 1u : 0u;
+                if (first) {
+                    e->as.array_lit.elems = (Expr **)arena_alloc(p->arena, sizeof(Expr *), 8u);
+                    if (e->as.array_lit.elems) e->as.array_lit.elems[0] = first;
+                }
+                return e;
+            }
+            Expr **tmp = NULL;
+            size_t cnt = 0, cap = 0;
+            if (first) {
+                cap = 4u;
+                tmp = (Expr **)malloc(cap * sizeof(Expr *));
+                if (tmp) tmp[cnt++] = first;
+            }
+            while (match(p, TOK_COMMA)) {
+                if (check(p, TOK_RBRACKET)) break;
+                Expr *el = parse_expr_bp(p, 0);
+                if (!el) break;
+                if (cnt == cap) {
+                    size_t nc = cap ? cap * 2u : 4u;
+                    Expr **g = (Expr **)realloc(tmp, nc * sizeof(Expr *));
+                    if (!g) break;
+                    tmp = g; cap = nc;
+                }
+                tmp[cnt++] = el;
+            }
+            expect(p, TOK_RBRACKET, 11, "diharapkan ']' penutup array literal");
+            p->allow_struct_lit = prev_allow;
+            Expr *e = alloc_expr(p, EXPR_ARRAY_LIT, sp);
+            e->as.array_lit.elem_count = cnt;
+            if (cnt > 0 && tmp) {
+                e->as.array_lit.elems = (Expr **)arena_alloc(p->arena, cnt * sizeof(Expr *), 8u);
+                if (e->as.array_lit.elems) memcpy(e->as.array_lit.elems, tmp, cnt * sizeof(Expr *));
+            }
+            free(tmp);
+            return e;
+        }
         case TOK_LPAREN: {
             advance(p);
             bool prev_allow = p->allow_struct_lit;

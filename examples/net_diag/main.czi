@@ -1,0 +1,19 @@
+window NetDiag(title: "Cz NetDiag - TCP & Hex Inspector", width: 580, height: 470, theme: dark, tick: 250) {
+    column(padding: 16, gap: 8) {
+        label(id: lblTitle, text: "Cz-lang NetDiag (TCP Loopback + Hex Inspector)", size: 16, weight: bold)
+        tab(id: tabs, text: "Monitor|Hex Dump|Stats", value: 0)
+        label(id: lblPanel, text: "Mode: Monitor jaringan & timer aktif", color: #38bdf8)
+        row(gap: 8) {
+            input(id: inpPort, text: "4545")
+            button(id: btnPing, text: "TCP Ping")
+            button(id: btnClear, text: "Reset")
+        }
+        label(id: lblThresh, text: "Sampling / Load Threshold: 40%", color: #94a3b8)
+        slider(id: sldLoad, value: 40)
+        progress(id: prgLoad, value: 40)
+        checkbox(id: chkAuto, text: "Auto-poll timer aktif", checked: true)
+        list(id: lstLog, text: "Siap|Target: 127.0.0.1:4545|Jalankan echo_srv.cz untuk probe live", value: 0)
+        textarea(id: taHex, text: "HEX: 43 5A 50 49 4E 47 (CZPING)")
+        label(id: lblStatus, text: "Status: Idle | RTT: - | OK: 0 | Fail: 0", color: #e2e8f0)
+    }
+}

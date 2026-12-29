@@ -1,0 +1,115 @@
+// examples/net_diag/main.cz — Utilitas nyata TCP Loopback Diagnostic & Hex Inspector
+use ui "main.czi"
+use std.net
+use std.time
+use std.math
+
+state tick_count: i64 = 0
+state ping_ok: i64 = 0
+state ping_fail: i64 = 0
+state last_rtt_us: i64 = 0
+state last_csum: i64 = 0
+
+fn xor_checksum(buf: *u8, len: usize) -> i64 {
+    var acc: u8 = 0
+    var i: usize = 0
+    while i < len {
+        acc = (acc ^ buf[i]) as u8
+        i += 1
+    }
+    return acc as i64
+}
+
+fn tcp_probe_localhost() -> bool {
+    if !net_init() { return false }
+    let s = net_tcp_open()
+    if s < 0 { return false }
+    if !net_tcp_connect(s, 127, 0, 0, 1, 4545) {
+        net_tcp_close(s)
+        return false
+    }
+    let payload: str = "CZPING"
+    let t0 = time_now_us()
+    let sent = net_tcp_send(s, payload.ptr as ptr, payload.len)
+    if sent != 6 {
+        net_tcp_close(s)
+        return false
+    }
+    var rx: [16]u8 = [0; 16]
+    let got = net_tcp_recv(s, &rx[0] as ptr, 16)
+    let t1 = time_now_us()
+    net_tcp_close(s)
+    if got <= 0 { return false }
+    last_rtt_us = t1 - t0
+    if last_rtt_us < 0 { last_rtt_us = 0 }
+    last_csum = xor_checksum(&rx[0], got as usize)
+    return got == 6 && rx[0] == 67 && rx[1] == 90 && rx[5] == 71
+}
+
+fn refresh_status() -> void {
+    let pct = clamp_i64(NetDiag.sldLoad.value, 0, 100)
+    NetDiag.lblThresh.text = "Sampling / Load Threshold: {pct}%"
+    NetDiag.lblStatus.text = "Ticks: {tick_count} | RTT: {last_rtt_us} us | CSum: {last_csum} | OK: {ping_ok} | Fail: {ping_fail}"
+}
+
+on NetDiag.load {
+    NetDiag.prgLoad.value = NetDiag.sldLoad.value
+    refresh_status()
+}
+
+on NetDiag.timer {
+    if NetDiag.chkAuto.value != 0 {
+        tick_count += 1
+        let lim = clamp_i64(NetDiag.sldLoad.value, 10, 100)
+        let phase = (tick_count * 10) % (lim + 1)
+        NetDiag.prgLoad.value = phase
+        refresh_status()
+    }
+}
+
+on NetDiag.tabs.change {
+    let tab_idx = NetDiag.tabs.value
+    if tab_idx == 0 {
+        NetDiag.lblPanel.text = "Mode: Monitor jaringan & timer aktif"
+    } else if tab_idx == 1 {
+        NetDiag.lblPanel.text = "Mode: Hex Dump (payload CZPING = 43 5A 50 49 4E 47, csum={last_csum})"
+    } else {
+        NetDiag.lblPanel.text = "Mode: Statistik | Total probe: {ping_ok + ping_fail} | Tick: {tick_count}"
+    }
+}
+
+on NetDiag.sldLoad.change {
+    NetDiag.prgLoad.value = NetDiag.sldLoad.value
+    refresh_status()
+}
+
+on NetDiag.lstLog.change {
+    let row_idx = NetDiag.lstLog.value
+    NetDiag.lblPanel.text = "Log dipilih: baris #{row_idx}"
+}
+
+on NetDiag.btnPing.click {
+    if tcp_probe_localhost() {
+        ping_ok += 1
+        NetDiag.prgLoad.value = 100
+        NetDiag.lstLog.text = "TCP ECHO OK rtt={last_rtt_us}us|Checksum XOR={last_csum}|Payload: CZPING (6B)"
+        NetDiag.taHex.text = "OK 127.0.0.1:4545\nTX: 43 5A 50 49 4E 47\nRX: 43 5A 50 49 4E 47 (csum={last_csum})"
+    } else {
+        ping_fail += 1
+        NetDiag.prgLoad.value = 15
+        NetDiag.lstLog.text = "OFFLINE 127.0.0.1:4545|Jalankan examples/net_diag/echo_srv.cz|Checksum lokal: 67"
+        NetDiag.taHex.text = "OFFLINE: tidak ada listener di 127.0.0.1:4545\nTX: 43 5A 50 49 4E 47 (CZPING)"
+    }
+    refresh_status()
+}
+
+on NetDiag.btnClear.click {
+    tick_count = 0
+    ping_ok = 0
+    ping_fail = 0
+    last_rtt_us = 0
+    last_csum = 0
+    NetDiag.prgLoad.value = 0
+    NetDiag.lstLog.text = "Dibersihkan|Target: 127.0.0.1:4545|Siap uji ulang"
+    refresh_status()
+}

@@ -1,4 +1,4 @@
-param([string]$Version = '2.8.0')
+param([string]$Version = '2.9.0')
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
 $dist = Join-Path $root 'dist'

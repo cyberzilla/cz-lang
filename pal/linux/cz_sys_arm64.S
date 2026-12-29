@@ -92,6 +92,26 @@ cz_linux_nanosleep:
     svc #0
     ret
 
+.globl cz_linux_poll
+cz_linux_poll:
+    // (x0 = pollfd*, x1 = nfds, w2 = timeout_ms) -> x0 = ready count via SYS_ppoll (73)
+    sub sp, sp, #16
+    sxtw x9, w2
+    mov x10, #1000
+    sdiv x11, x9, x10
+    msub x12, x11, x10, x9
+    movz x13, #0x4240
+    movk x13, #0x000F, lsl #16   // 1_000_000
+    mul x12, x12, x13
+    stp x11, x12, [sp]
+    mov x2, sp
+    mov x3, xzr
+    mov x4, #8
+    mov x8, #73         // SYS_ppoll
+    svc #0
+    add sp, sp, #16
+    ret
+
 .globl cz_linux_exit
 cz_linux_exit:
     // (x0 = code) -> noreturn

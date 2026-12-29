@@ -17,6 +17,7 @@ extern int64_t cz_linux_write(int64_t fd, const void *buf, uint64_t len);
 extern int64_t cz_linux_close(int64_t fd);
 extern int64_t cz_linux_socket(int64_t domain, int64_t type, int64_t protocol);
 extern int64_t cz_linux_connect(int64_t fd, const void *addr, uint64_t addrlen);
+extern int64_t cz_linux_poll(void *fds, uint64_t nfds, int32_t timeout_ms);
 
 #define CZ_UI_COLUMN   1
 #define CZ_UI_ROW      2
@@ -82,7 +83,32 @@ static const CzUiWindowDesc *g_win;
 static CzRect g_rects[CZ_UI_MAX_NODES];
 static char g_texts[CZ_UI_MAX_NODES][CZ_UI_TEXT_CAP];
 static int32_t g_checked[CZ_UI_MAX_NODES];
+static int32_t g_values[CZ_UI_MAX_NODES];
+static int32_t g_drag_slider = -1;
+static CzUiCallback g_timer_cb = NULL;
+static int32_t g_timer_ms = 250;
 static int32_t g_hover_idx;
+
+static int32_t cz_clamp(int32_t v, int32_t lo, int32_t hi) { return v < lo ? lo : (v > hi ? hi : v); }
+static int32_t cz_split_count(const char *s, char sep) {
+    if (!s || !s[0]) return 1;
+    int32_t cnt = 1;
+    for (size_t i = 0; s[i]; i++) if (s[i] == sep || (sep == '|' && s[i] == '\n')) cnt++;
+    return cnt;
+}
+static int32_t cz_split_slice(const char *s, char sep, int32_t idx, const char **out_p) {
+    int32_t cur = 0; size_t st = 0, i = 0;
+    for (;;) {
+        char c = s[i];
+        if (c == sep || (sep == '|' && c == '\n') || c == '\0') {
+            if (cur == idx) { *out_p = s + st; return (int32_t)(i - st); }
+            if (c == '\0') break;
+            cur++; st = i + 1u;
+        }
+        i++;
+    }
+    *out_p = s; return 0;
+}
 static int32_t g_press_idx;
 static int32_t g_focus_idx;
 static uint8_t g_min_kc;
@@ -303,7 +329,8 @@ static int32_t hit_test(int32_t x, int32_t y) {
     for (int32_t i = 0; i < g_win->node_count && i < CZ_UI_MAX_NODES; i++) {
         int32_t k = g_win->nodes[i].kind;
         CzRect r = g_rects[i];
-        if ((k == CZ_UI_BUTTON || k == CZ_UI_INPUT || k == CZ_UI_CHECKBOX) &&
+        if ((k == CZ_UI_BUTTON || k == CZ_UI_INPUT || k == CZ_UI_CHECKBOX ||
+             k == CZ_UI_SLIDER || k == CZ_UI_TEXTAREA || k == CZ_UI_TAB || k == CZ_UI_LIST) &&
             x >= r.left && x < r.right && y >= r.top && y < r.bottom) {
             return i;
         }
@@ -353,13 +380,13 @@ static void paint_ui(void) {
             }
             x_draw_text(r.left + 26, cy + 4, g_texts[i], fg, bg);
         } else if (n->kind == CZ_UI_PROGRESS) {
-            int32_t pct = (n->font_size >= 0 && n->font_size <= 100) ? n->font_size : 50;
+            int32_t pct = cz_clamp(g_values[i], 0, 100);
             x_fill_rect(r.left, r.top + 3, w, h - 6, btn_bg);
             x_draw_rect(r.left, r.top + 3, w, h - 6, border);
             int32_t fw = ((w - 4) * pct) / 100;
             if (fw > 0) x_fill_rect(r.left + 2, r.top + 5, fw, h - 10, accent);
         } else if (n->kind == CZ_UI_SLIDER) {
-            int32_t pct = (n->font_size >= 0 && n->font_size <= 100) ? n->font_size : 50;
+            int32_t pct = cz_clamp(g_values[i], 0, 100);
             int32_t cy = r.top + h / 2;
             int32_t tw = w > 12 ? (w - 12) : w;
             int32_t kx = r.left + 6 + (tw * pct) / 100;
@@ -370,16 +397,30 @@ static void paint_ui(void) {
             uint32_t fill = dark ? 0x0F172Au : 0xFFFFFFu;
             x_fill_rect(r.left, r.top, w, h, fill);
             x_draw_rect(r.left, r.top, w, h, (i == g_focus_idx) ? accent : border);
-            if (n->kind == CZ_UI_LIST) {
-                for (int32_t ly = r.top + 22; ly < r.bottom - 4; ly += 22) {
-                    x_fill_rect(r.left + 2, ly, w - 4, 1, border);
+            int32_t cnt = cz_split_count(g_texts[i], '|');
+            int32_t sel = cz_clamp(g_values[i], 0, cnt > 0 ? cnt - 1 : 0);
+            for (int32_t li = 0; li < cnt && r.top + 3 + li * 20 < r.bottom - 4; li++) {
+                const char *sp = NULL; int32_t sl = cz_split_slice(g_texts[i], '|', li, &sp);
+                char tmp[CZ_UI_TEXT_CAP]; cz_copy_text(tmp, sp, (size_t)sl);
+                uint32_t rbg = fill, rfg = fg;
+                if (n->kind == CZ_UI_LIST && li == sel) {
+                    x_fill_rect(r.left + 2, r.top + 2 + li * 20, w - 4, 19, accent);
+                    rbg = accent; rfg = 0xFFFFFFu;
                 }
+                x_draw_text(r.left + 8, r.top + 16 + li * 20, tmp, rfg, rbg);
             }
-            x_draw_text(r.left + 8, r.top + 16, g_texts[i], fg, fill);
         } else if (n->kind == CZ_UI_TAB) {
-            x_fill_rect(r.left, r.top, w, h, btn_bg);
-            x_fill_rect(r.left, r.bottom - 2, w, 2, accent);
-            x_draw_text(r.left + 8, r.top + (h / 2) + 4, g_texts[i], fg, btn_bg);
+            int32_t cnt = cz_split_count(g_texts[i], '|');
+            int32_t sel = cz_clamp(g_values[i], 0, cnt > 0 ? cnt - 1 : 0);
+            int32_t tw = w / (cnt > 0 ? cnt : 1);
+            for (int32_t ti = 0; ti < cnt; ti++) {
+                uint32_t tfill = (ti == sel) ? (dark ? 0x1E3A8Au : 0xDBEAFEu) : btn_bg;
+                x_fill_rect(r.left + ti * tw, r.top, tw, h, tfill);
+                if (ti == sel) x_fill_rect(r.left + ti * tw, r.bottom - 2, tw, 2, accent);
+                const char *sp = NULL; int32_t sl = cz_split_slice(g_texts[i], '|', ti, &sp);
+                char tmp[CZ_UI_TEXT_CAP]; cz_copy_text(tmp, sp, (size_t)sl);
+                x_draw_text(r.left + ti * tw + 8, r.top + (h / 2) + 4, tmp, fg, tfill);
+            }
         }
     }
 }
@@ -388,6 +429,25 @@ void cz_ui_set_text(int32_t widget_id, const char *utf8_ptr, uint64_t utf8_len) 
     int32_t idx = find_node_by_widget_id(widget_id);
     if (idx < 0) return;
     cz_copy_text(g_texts[idx], utf8_ptr, (size_t)utf8_len);
+}
+
+void cz_ui_set_value(int32_t widget_id, int64_t val) {
+    int32_t idx = find_node_by_widget_id(widget_id);
+    if (idx < 0) return;
+    g_values[idx] = (int32_t)val;
+    if (g_win && g_win->nodes[idx].kind == CZ_UI_CHECKBOX) g_checked[idx] = val ? 1 : 0;
+}
+
+int64_t cz_ui_get_value(int32_t widget_id) {
+    int32_t idx = find_node_by_widget_id(widget_id);
+    if (idx < 0) return 0;
+    if (g_win && g_win->nodes[idx].kind == CZ_UI_CHECKBOX) return g_checked[idx] ? 1 : 0;
+    return (int64_t)g_values[idx];
+}
+
+void cz_ui_set_timer(CzUiCallback cb, int32_t interval_ms) {
+    g_timer_cb = cb;
+    g_timer_ms = interval_ms > 10 ? interval_ms : 250;
 }
 
 void cz_ui_mark_dirty(int32_t widget_id) {
@@ -475,6 +535,9 @@ int32_t cz_ui_run(const CzUiWindowDesc *desc) {
     cz_zero(g_checked, sizeof(g_checked));
     for (int32_t i = 0; i < desc->node_count && i < CZ_UI_MAX_NODES; i++) {
         cz_copy_text(g_texts[i], desc->nodes[i].text_utf8, cz_len(desc->nodes[i].text_utf8));
+        int32_t k = desc->nodes[i].kind;
+        g_values[i] = (k == CZ_UI_PROGRESS || k == CZ_UI_SLIDER || k == CZ_UI_TAB || k == CZ_UI_LIST)
+            ? desc->nodes[i].font_size : 0;
     }
 
     g_fd = cz_linux_socket(1, 1, 0); /* AF_UNIX, SOCK_STREAM */
@@ -579,7 +642,15 @@ int32_t cz_ui_run(const CzUiWindowDesc *desc) {
     paint_ui();
 
     uint8_t ev[32];
-    while (x_read_all(ev, sizeof(ev))) {
+    for (;;) {
+        if (g_timer_cb) {
+            struct { int32_t fd; int16_t events; int16_t revents; } pfd;
+            pfd.fd = (int32_t)g_fd; pfd.events = 1; pfd.revents = 0; /* POLLIN */
+            int64_t prc = cz_linux_poll(&pfd, 1u, g_timer_ms > 10 ? g_timer_ms : 250);
+            if (prc == 0) { g_timer_cb(); continue; }
+            if (prc < 0) break;
+        }
+        if (!x_read_all(ev, sizeof(ev))) break;
         uint8_t et = ev[0] & 0x7Fu;
         if (et == 12) { /* Expose */
             paint_ui();
@@ -588,16 +659,48 @@ int32_t cz_ui_run(const CzUiWindowDesc *desc) {
             int32_t nh = (int32_t)get_u16(ev + 22);
             if (nw > 0 && nh > 0) { g_win_w = nw; g_win_h = nh; relayout(); paint_ui(); }
         } else if (et == 6) { /* MotionNotify */
-            int32_t hit = hit_test((int16_t)get_u16(ev + 24), (int16_t)get_u16(ev + 26));
-            if (hit != g_hover_idx) { g_hover_idx = hit; paint_ui(); }
+            int32_t mx = (int16_t)get_u16(ev + 24);
+            if (g_drag_slider >= 0) {
+                int32_t tw = (g_rects[g_drag_slider].right - g_rects[g_drag_slider].left) - 12;
+                g_values[g_drag_slider] = tw > 0 ? cz_clamp(((mx - (g_rects[g_drag_slider].left + 6)) * 100) / tw, 0, 100) : 0;
+                paint_ui();
+            } else {
+                int32_t hit = hit_test(mx, (int16_t)get_u16(ev + 26));
+                if (hit != g_hover_idx) { g_hover_idx = hit; paint_ui(); }
+            }
         } else if (et == 4) { /* ButtonPress */
-            int32_t hit = hit_test((int16_t)get_u16(ev + 24), (int16_t)get_u16(ev + 26));
-            g_focus_idx = (hit >= 0 && g_win->nodes[hit].kind == CZ_UI_INPUT) ? hit : -1;
-            if (hit >= 0 && (g_win->nodes[hit].kind == CZ_UI_BUTTON || g_win->nodes[hit].kind == CZ_UI_CHECKBOX)) {
-                g_press_idx = hit;
+            int32_t mx = (int16_t)get_u16(ev + 24), my = (int16_t)get_u16(ev + 26);
+            int32_t hit = hit_test(mx, my);
+            g_focus_idx = (hit >= 0 && (g_win->nodes[hit].kind == CZ_UI_INPUT ||
+                                        g_win->nodes[hit].kind == CZ_UI_TEXTAREA ||
+                                        g_win->nodes[hit].kind == CZ_UI_LIST)) ? hit : -1;
+            if (hit >= 0) {
+                int32_t k = g_win->nodes[hit].kind;
+                if (k == CZ_UI_SLIDER) {
+                    g_drag_slider = hit;
+                    int32_t tw = (g_rects[hit].right - g_rects[hit].left) - 12;
+                    g_values[hit] = tw > 0 ? cz_clamp(((mx - (g_rects[hit].left + 6)) * 100) / tw, 0, 100) : 0;
+                } else if (k == CZ_UI_TAB) {
+                    int32_t cnt = cz_split_count(g_texts[hit], '|');
+                    int32_t w = g_rects[hit].right - g_rects[hit].left;
+                    if (w > 0 && cnt > 0) g_values[hit] = cz_clamp(((mx - g_rects[hit].left) * cnt) / w, 0, cnt - 1);
+                    if (g_win->nodes[hit].on_click) g_win->nodes[hit].on_click();
+                } else if (k == CZ_UI_LIST) {
+                    int32_t cnt = cz_split_count(g_texts[hit], '|');
+                    g_values[hit] = cz_clamp((my - g_rects[hit].top - 3) / 20, 0, cnt > 0 ? cnt - 1 : 0);
+                    if (g_win->nodes[hit].on_click) g_win->nodes[hit].on_click();
+                } else if (k == CZ_UI_BUTTON || k == CZ_UI_CHECKBOX) {
+                    g_press_idx = hit;
+                }
             }
             paint_ui();
         } else if (et == 5) { /* ButtonRelease */
+            if (g_drag_slider >= 0) {
+                int32_t si = g_drag_slider; g_drag_slider = -1;
+                if (g_win->nodes[si].on_click) g_win->nodes[si].on_click();
+                paint_ui();
+                continue;
+            }
             int32_t pressed = g_press_idx;
             g_press_idx = -1;
             int32_t hit = hit_test((int16_t)get_u16(ev + 24), (int16_t)get_u16(ev + 26));
@@ -614,15 +717,26 @@ int32_t cz_ui_run(const CzUiWindowDesc *desc) {
             int shift = (state & 1u) ? 1 : 0;
             uint32_t ks = (kc >= g_min_kc && kc <= g_max_kc)
                 ? g_keymap[(size_t)(kc - g_min_kc) * 2u + (size_t)shift] : 0;
-            char *buf = g_texts[g_focus_idx];
-            size_t len = cz_len(buf);
-            if (ks == 0xFF08u && len > 0) { /* BackSpace */
-                buf[--len] = '\0';
+            if (g_win->nodes[g_focus_idx].kind == CZ_UI_LIST) {
+                int32_t cnt = cz_split_count(g_texts[g_focus_idx], '|');
+                if (ks == 0xFF52u && g_values[g_focus_idx] > 0) g_values[g_focus_idx]--;
+                else if (ks == 0xFF54u && g_values[g_focus_idx] + 1 < cnt) g_values[g_focus_idx]++;
+                if (g_win->nodes[g_focus_idx].on_click) g_win->nodes[g_focus_idx].on_click();
                 paint_ui();
-            } else if (ks >= 32u && ks < 127u && len + 1u < CZ_UI_TEXT_CAP) {
-                buf[len++] = (char)ks;
-                buf[len] = '\0';
-                paint_ui();
+            } else {
+                char *buf = g_texts[g_focus_idx];
+                size_t len = cz_len(buf);
+                if (ks == 0xFF08u && len > 0) { /* BackSpace */
+                    buf[--len] = '\0';
+                    paint_ui();
+                } else if (ks == 0xFF0Du && g_win->nodes[g_focus_idx].kind == CZ_UI_TEXTAREA && len + 1u < CZ_UI_TEXT_CAP) {
+                    buf[len++] = '\n'; buf[len] = '\0';
+                    paint_ui();
+                } else if (ks >= 32u && ks < 127u && len + 1u < CZ_UI_TEXT_CAP) {
+                    buf[len++] = (char)ks;
+                    buf[len] = '\0';
+                    paint_ui();
+                }
             }
         }
     }

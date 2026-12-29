@@ -86,8 +86,10 @@ typedef enum IrOp {
     IR_STORE_GLOBAL,   /* global[sym_index] = a */
     IR_ADDR_GLOBAL,    /* dst = &global[sym_index] */
 
-    /* Declarative UI lowering (Fase 4) */
+    /* Declarative UI lowering (Fase 4 + v2.9 interactive widgets/timer) */
     IR_UI_SET_TEXT,    /* cz_ui_set_text(imm_u64 = widget_id, a = str slot) */
+    IR_UI_SET_VALUE,   /* cz_ui_set_value(imm_u64 = widget_id, a = int slot) */
+    IR_UI_GET_VALUE,   /* dst = cz_ui_get_value(imm_u64 = widget_id) */
     IR_UI_MARK_DIRTY,  /* cz_ui_mark_dirty(imm_u64 = widget_id) */
 
     /* Inline assembly (Fase 3) */
@@ -134,7 +136,7 @@ typedef struct IrFunc {
     Type *ret_type;
     bool is_main;
     bool is_event;
-    int32_t event_widget_id; /* -1 for window.load, >= 0 for widget.click */
+    int32_t event_widget_id; /* -1 for window.load, -2 for window.timer, >= 0 for widget click/change */
     uint32_t param_count;
     IrSlot *slots;
     uint32_t slot_count;

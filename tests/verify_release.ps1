@@ -749,6 +749,67 @@ window WidgetDemo(title: "v2.8 Widgets", width: 420, height: 420, theme: "dark")
     & $cz build $w28Czi --target=linux-x64 "--out=$w28X64"
     & $cz build $w28Czi --target=linux-arm64 "--out=$w28A64"
     Assert-True ((Test-Path $w28Exe) -and (Test-Path $w28X64) -and (Test-Path $w28A64)) 'v2.8 widget demo builds win-x64, linux-x64, linux-arm64'
+
+    # 25. v2.9.0: Array literals ([e0,...] & [0; N]), pointer indexing (p[i]), NetDiag TCP loopback + widgets/timer
+    $arrSrc = Join-Path $tmpDir 'arr_ptr_v29.cz'
+    @'
+use std.sys
+
+fn sum_ptr(p: *i32, n: usize) -> i32 {
+    var acc: i32 = 0
+    var i: usize = 0
+    while i < n {
+        acc += p[i]
+        i += 1
+    }
+    return acc
+}
+
+fn main() -> i32 {
+    var a: [4]i32 = [10, 20, 30, 40]
+    var z: [8]u8 = [0; 8]
+    z[3] = 7
+    let p: *i32 = &a[0]
+    p[1] = 25
+    let s = sum_ptr(p, 4)
+    if s == 105 && z[0] == 0 && z[3] == 7 {
+        sys.println("ARR_PTR_V29_OK")
+        return 0
+    }
+    return 1
+}
+'@ | Set-Content -Path $arrSrc -Encoding utf8NoBOM
+    $arrWin = Join-Path $tmpDir 'arr_ptr_v29.exe'
+    & $cz build $arrSrc "--out=$arrWin"
+    $awOut = if (Test-Path $arrWin) { (& $arrWin | Out-String).Trim() } else { '' }
+    Assert-True ($LASTEXITCODE -eq 0 -and $awOut -eq 'ARR_PTR_V29_OK') "v2.9 array literals + ptr index win-x64 out='$awOut'"
+    $arrLnx = Join-Path $tmpDir 'arr_ptr_v29_x64.elf'
+    & $cz build $arrSrc --target=linux-x64 "--out=$arrLnx"
+    $warr = Convert-ToWslPath $arrLnx
+    $alOut = (& $wsl.Source -e bash -c "cp '$warr' /tmp/cz_v29_arr && chmod +x /tmp/cz_v29_arr && /tmp/cz_v29_arr" 2>&1 | Out-String).Trim()
+    Assert-True ($LASTEXITCODE -eq 0 -and $alOut -eq 'ARR_PTR_V29_OK') "v2.9 array literals + ptr index linux-x64 out='$alOut'"
+    $arrA64 = Join-Path $tmpDir 'arr_ptr_v29_a64.elf'
+    & $cz build $arrSrc --target=linux-arm64 "--out=$arrA64"
+    $warrA = Convert-ToWslPath $arrA64
+    $aaOut = (& $wsl.Source -e bash -c "cp '$warrA' /tmp/cz_v29_arr_a64 && chmod +x /tmp/cz_v29_arr_a64 && qemu-aarch64 /tmp/cz_v29_arr_a64" 2>&1 | Out-String).Trim()
+    Assert-True ($LASTEXITCODE -eq 0 -and $aaOut -eq 'ARR_PTR_V29_OK') "v2.9 array literals + ptr index linux-arm64 qemu out='$aaOut'"
+
+    $ndSrvWin = Join-Path $tmpDir 'nd_echo_srv.exe'
+    $ndGuiWin = Join-Path $tmpDir 'nd_gui.exe'
+    $ndGuiX64 = Join-Path $tmpDir 'nd_gui_x64.elf'
+    $ndGuiA64 = Join-Path $tmpDir 'nd_gui_a64.elf'
+    & $cz build (Join-Path $root 'examples/net_diag/echo_srv.cz') "--out=$ndSrvWin"
+    & $cz build (Join-Path $root 'examples/net_diag/main.cz') "--out=$ndGuiWin"
+    & $cz build (Join-Path $root 'examples/net_diag/main.cz') --target=linux-x64 "--out=$ndGuiX64"
+    & $cz build (Join-Path $root 'examples/net_diag/main.cz') --target=linux-arm64 "--out=$ndGuiA64"
+    Assert-True ((Test-Path $ndSrvWin) -and (Test-Path $ndGuiWin) -and (Test-Path $ndGuiX64) -and (Test-Path $ndGuiA64)) 'v2.9 net_diag builds win-x64, linux-x64, linux-arm64'
+
+    $ndProc = Start-Process -FilePath $ndSrvWin -PassThru -NoNewWindow -RedirectStandardOutput (Join-Path $tmpDir 'nd_srv.out') -RedirectStandardError (Join-Path $tmpDir 'nd_srv.err')
+    Start-Sleep -Milliseconds 300
+    $ndPvOut = (& $cz preview (Join-Path $root 'examples/net_diag/main.cz') --headless-test | Out-String).Trim()
+    if (-not $ndProc.HasExited) { $ndProc.WaitForExit(3000) | Out-Null }
+    if (-not $ndProc.HasExited) { $ndProc.Kill() }
+    Assert-True ($ndPvOut -match 'csum=9' -and $ndPvOut -match 'PREVIEW_OK:nodes=15,handlers=2') "v2.9 net_diag live Windows TCP loopback out='$ndPvOut'"
 }
 
 Write-Host "release_e2e tests: $pass passed, $fail failed"
