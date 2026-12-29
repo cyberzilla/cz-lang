@@ -1,4 +1,5 @@
 #include "direct_internal.h"
+#include "../common/ui_theme.h"
 
 typedef struct DllGroup {
     char name[64];
@@ -9,6 +10,7 @@ typedef struct DllGroup {
 enum SysIatId {
     SIAT_EXIT_PROCESS = 0,
     SIAT_GET_MODULE_HANDLE_A,
+    SIAT_MULTI_BYTE_TO_WIDE_CHAR,
     SIAT_LOAD_CURSOR_A,
     SIAT_REGISTER_CLASS_EX_A,
     SIAT_CREATE_WINDOW_EX_A,
@@ -25,32 +27,81 @@ enum SysIatId {
     SIAT_DRAW_TEXT_A,
     SIAT_GET_CLIENT_RECT,
     SIAT_INVALIDATE_RECT,
+    SIAT_SET_TIMER,
+    SIAT_SET_PROCESS_DPI_AWARE,
     SIAT_CREATE_SOLID_BRUSH,
     SIAT_DELETE_OBJECT,
     SIAT_SET_BK_MODE,
     SIAT_SET_TEXT_COLOR,
-    SIAT_SET_TIMER,
+    SIAT_CREATE_COMPAT_DC,
+    SIAT_CREATE_COMPAT_BMP,
+    SIAT_SELECT_OBJECT,
+    SIAT_BIT_BLT,
+    SIAT_DELETE_DC,
+    /* GDI+ Flat C API (gdiplus.dll, ships natively on Windows 7-11) */
+    SIAT_GDIP_STARTUP,
+    SIAT_GDIP_CREATE_FROM_HDC,
+    SIAT_GDIP_DELETE_GRAPHICS,
+    SIAT_GDIP_SET_SMOOTHING,
+    SIAT_GDIP_SET_TEXT_HINT,
+    SIAT_GDIP_CLEAR,
+    SIAT_GDIP_CREATE_SOLID_FILL,
+    SIAT_GDIP_DELETE_BRUSH,
+    SIAT_GDIP_CREATE_PEN1,
+    SIAT_GDIP_SET_PEN_SCAP,
+    SIAT_GDIP_SET_PEN_ECAP,
+    SIAT_GDIP_SET_PEN_JOIN,
+    SIAT_GDIP_DELETE_PEN,
+    SIAT_GDIP_CREATE_PATH,
+    SIAT_GDIP_DELETE_PATH,
+    SIAT_GDIP_ADD_ARC,
+    SIAT_GDIP_CLOSE_FIG,
+    SIAT_GDIP_FILL_PATH,
+    SIAT_GDIP_DRAW_PATH,
+    SIAT_GDIP_FILL_RECT,
+    SIAT_GDIP_FILL_ELLIPSE,
+    SIAT_GDIP_DRAW_ELLIPSE,
+    SIAT_GDIP_DRAW_LINE,
+    SIAT_GDIP_CREATE_FAMILY,
+    SIAT_GDIP_CREATE_FONT,
+    SIAT_GDIP_DELETE_FONT,
+    SIAT_GDIP_CREATE_FMT,
+    SIAT_GDIP_SET_FMT_ALIGN,
+    SIAT_GDIP_SET_FMT_VALIGN,
+    SIAT_GDIP_DRAW_STRING,
     SIAT_COUNT
 };
 
 static const char *const SIAT_DLL[SIAT_COUNT] = {
-    "kernel32.dll", "kernel32.dll",
+    "kernel32.dll", "kernel32.dll", "kernel32.dll",
     "user32.dll", "user32.dll", "user32.dll", "user32.dll", "user32.dll",
     "user32.dll", "user32.dll", "user32.dll", "user32.dll", "user32.dll",
     "user32.dll", "user32.dll", "user32.dll", "user32.dll", "user32.dll",
-    "user32.dll",
+    "user32.dll", "user32.dll", "user32.dll",
     "gdi32.dll", "gdi32.dll", "gdi32.dll", "gdi32.dll",
-    "user32.dll"
+    "gdi32.dll", "gdi32.dll", "gdi32.dll", "gdi32.dll", "gdi32.dll",
+    "gdiplus.dll", "gdiplus.dll", "gdiplus.dll", "gdiplus.dll", "gdiplus.dll",
+    "gdiplus.dll", "gdiplus.dll", "gdiplus.dll", "gdiplus.dll", "gdiplus.dll",
+    "gdiplus.dll", "gdiplus.dll", "gdiplus.dll", "gdiplus.dll", "gdiplus.dll",
+    "gdiplus.dll", "gdiplus.dll", "gdiplus.dll", "gdiplus.dll", "gdiplus.dll",
+    "gdiplus.dll", "gdiplus.dll", "gdiplus.dll", "gdiplus.dll", "gdiplus.dll",
+    "gdiplus.dll", "gdiplus.dll", "gdiplus.dll", "gdiplus.dll", "gdiplus.dll"
 };
 
 static const char *const SIAT_SYM[SIAT_COUNT] = {
-    "ExitProcess", "GetModuleHandleA",
+    "ExitProcess", "GetModuleHandleA", "MultiByteToWideChar",
     "LoadCursorA", "RegisterClassExA", "CreateWindowExA", "ShowWindow", "UpdateWindow",
     "GetMessageA", "TranslateMessage", "DispatchMessageA", "DefWindowProcA", "PostQuitMessage",
     "BeginPaint", "EndPaint", "FillRect", "DrawTextA", "GetClientRect",
-    "InvalidateRect",
+    "InvalidateRect", "SetTimer", "SetProcessDPIAware",
     "CreateSolidBrush", "DeleteObject", "SetBkMode", "SetTextColor",
-    "SetTimer"
+    "CreateCompatibleDC", "CreateCompatibleBitmap", "SelectObject", "BitBlt", "DeleteDC",
+    "GdiplusStartup", "GdipCreateFromHDC", "GdipDeleteGraphics", "GdipSetSmoothingMode", "GdipSetTextRenderingHint",
+    "GdipGraphicsClear", "GdipCreateSolidFill", "GdipDeleteBrush", "GdipCreatePen1", "GdipSetPenStartCap",
+    "GdipSetPenEndCap", "GdipSetPenLineJoin", "GdipDeletePen", "GdipCreatePath", "GdipDeletePath",
+    "GdipAddPathArc", "GdipClosePathFigure", "GdipFillPath", "GdipDrawPath", "GdipFillRectangle",
+    "GdipFillEllipse", "GdipDrawEllipse", "GdipDrawLine", "GdipCreateFontFamilyFromName", "GdipCreateFont",
+    "GdipDeleteFont", "GdipCreateStringFormat", "GdipSetStringFormatAlign", "GdipSetStringFormatLineAlign", "GdipDrawString"
 };
 
 static uint32_t sys_iat_tag(uint32_t id) { return UINT32_MAX - 1u - id; }
@@ -69,11 +120,169 @@ static void add_dll_sym(DllGroup *groups, uint32_t *group_count, const char *dll
     }
 }
 
+static void emit_direct_pe_gdip_helpers(DirectBin *c, FixList *fixes, size_t *rr_off_out, size_t *txt_off_out) {
+    /*
+     * Helper 1: pe_round_rect(rcx=gr, rdx=int[4]{x,y,w,h}, r8d=radius, r9d=fill_argb,
+     *                         [rsp+0x28]=border_argb, [rsp+0x30]=border_w_i32)
+     * Uses GDI+ path arcs (SmoothingModeAntiAlias=4 set on gr).
+     */
+    *rr_off_out = c->len;
+    db_bytes(c, "\x55\x48\x89\xE5\x53\x41\x54\x41\x55\x41\x56\x41\x57", 13);
+    db_bytes(c, "\x48\x83\xEC\x78", 4); /* 6 pushes (48B) + ret (8B) = 56B; +120B = 176B (16B aligned!) */
+    db_bytes(c, "\x49\x89\xCC", 3);     /* r12 = gr */
+    db_bytes(c, "\x49\x89\xD5", 3);     /* r13 = rect_i4 */
+    db_bytes(c, "\x45\x89\xC6", 3);     /* r14d = radius */
+    db_bytes(c, "\x45\x89\xCF", 3);     /* r15d = fill_argb */
+    /* r = min(r, w/2, h/2) */
+    db_bytes(c, "\x41\x8B\x45\x08\xD1\xF8\x44\x39\xF0", 9); /* eax=w/2; cmp eax, r14d */
+    size_t r1 = db_jcc_rel32(c, 0x8D); db_bytes(c, "\x41\x89\xC6", 3); db_patch_here(c, r1);
+    db_bytes(c, "\x41\x8B\x45\x0C\xD1\xF8\x44\x39\xF0", 9); /* eax=h/2; cmp eax, r14d */
+    size_t r2 = db_jcc_rel32(c, 0x8D); db_bytes(c, "\x41\x89\xC6", 3); db_patch_here(c, r2);
+    /* GdipCreatePath(0, &path at [rbp-56]) */
+    db_bytes(c, "\x48\xC7\x45\xC8\x00\x00\x00\x00", 8);
+    db_bytes(c, "\x31\xC9\x48\x8D\x55\xC8", 6);
+    db_call_iat_fix(c, fixes, SIAT_GDIP_CREATE_PATH);
+    db_bytes(c, "\x48\x8B\x5D\xC8", 4); /* rbx = path */
+    db_bytes(c, "\x48\x85\xDB", 3);
+    size_t rr_done = db_jcc_rel32(c, 0x84);
+    /* d = r*2 in xmm4; x=xmm5, y=xmm6, w=xmm7 */
+    db_bytes(c, "\x43\x8D\x04\x36\xF3\x0F\x2A\xE0", 8);             /* cvtsi2ss xmm4, 2*r */
+    db_bytes(c, "\xF3\x41\x0F\x2A\x6D\x00", 6);                     /* cvtsi2ss xmm5, [r13+0] x */
+    db_bytes(c, "\xF3\x41\x0F\x2A\x75\x04", 6);                     /* cvtsi2ss xmm6, [r13+4] y */
+    db_bytes(c, "\xF3\x41\x0F\x2A\x7D\x08", 6);                     /* cvtsi2ss xmm7, [r13+8] w */
+    db_bytes(c, "\xF3\x41\x0F\x2A\x45\x0C", 6);                     /* cvtsi2ss xmm0, [r13+12] h */
+    db_bytes(c, "\xF3\x0F\x11\x45\xBC", 5);                         /* [rbp-68] = h */
+    db_bytes(c, "\xB8\x00\x00\xB4\x42\x66\x0F\x6E\xC0\xF3\x0F\x11\x45\xB8", 14); /* [rbp-72] = 90.0f */
+    /* Arc 1: (x, y, d, d, 180.0f, 90.0f) */
+    db_bytes(c, "\x48\x89\xD9\x0F\x28\xCD\x0F\x28\xD6\x0F\x28\xDC", 12); /* rcx=path, xmm1=x, xmm2=y, xmm3=d */
+    db_bytes(c, "\xF3\x0F\x11\x64\x24\x20", 6);                         /* [rsp+20]=d */
+    db_bytes(c, "\xC7\x44\x24\x28\x00\x00\x34\x43", 8);                 /* [rsp+28]=180.0f */
+    db_bytes(c, "\xC7\x44\x24\x30\x00\x00\xB4\x42", 8);                 /* [rsp+30]=90.0f */
+    db_call_iat_fix(c, fixes, SIAT_GDIP_ADD_ARC);
+    /* Arc 2: (x+w-d, y, d, d, 270.0f, 90.0f) */
+    db_bytes(c, "\x48\x89\xD9\x0F\x28\xCD\xF3\x0F\x58\xCF\xF3\x0F\x5C\xCC\x0F\x28\xD6\x0F\x28\xDC", 20);
+    db_bytes(c, "\xF3\x0F\x11\x64\x24\x20", 6);
+    db_bytes(c, "\xC7\x44\x24\x28\x00\x00\x87\x43", 8);                 /* 270.0f */
+    db_bytes(c, "\xC7\x44\x24\x30\x00\x00\xB4\x42", 8);                 /* 90.0f */
+    db_call_iat_fix(c, fixes, SIAT_GDIP_ADD_ARC);
+    /* Arc 3: (x+w-d, y+h-d, d, d, 0.0f, 90.0f) */
+    db_bytes(c, "\x48\x89\xD9\x0F\x28\xCD\xF3\x0F\x58\xCF\xF3\x0F\x5C\xCC", 14);
+    db_bytes(c, "\x0F\x28\xD6\xF3\x0F\x58\x55\xBC\xF3\x0F\x5C\xD4\x0F\x28\xDC", 15);
+    db_bytes(c, "\xF3\x0F\x11\x64\x24\x20", 6);
+    db_bytes(c, "\xC7\x44\x24\x28\x00\x00\x00\x00", 8);                 /* 0.0f */
+    db_bytes(c, "\xC7\x44\x24\x30\x00\x00\xB4\x42", 8);                 /* 90.0f */
+    db_call_iat_fix(c, fixes, SIAT_GDIP_ADD_ARC);
+    /* Arc 4: (x, y+h-d, d, d, 90.0f, 90.0f) */
+    db_bytes(c, "\x48\x89\xD9\x0F\x28\xCD", 6);
+    db_bytes(c, "\x0F\x28\xD6\xF3\x0F\x58\x55\xBC\xF3\x0F\x5C\xD4\x0F\x28\xDC", 15);
+    db_bytes(c, "\xF3\x0F\x11\x64\x24\x20", 6);
+    db_bytes(c, "\xC7\x44\x24\x28\x00\x00\xB4\x42", 8);                 /* 90.0f */
+    db_bytes(c, "\xC7\x44\x24\x30\x00\x00\xB4\x42", 8);                 /* 90.0f */
+    db_call_iat_fix(c, fixes, SIAT_GDIP_ADD_ARC);
+    /* GdipClosePathFigure(path) */
+    db_bytes(c, "\x48\x89\xD9", 3);
+    db_call_iat_fix(c, fixes, SIAT_GDIP_CLOSE_FIG);
+    /* Fill if (fill_argb >> 24) != 0 */
+    db_bytes(c, "\x41\xF7\xC7\x00\x00\x00\xFF", 7);
+    size_t rr_nofill = db_jcc_rel32(c, 0x84);
+    db_bytes(c, "\x48\xC7\x45\xC0\x00\x00\x00\x00", 8);
+    db_bytes(c, "\x44\x89\xF9\x48\x8D\x55\xC0", 7);
+    db_call_iat_fix(c, fixes, SIAT_GDIP_CREATE_SOLID_FILL);
+    db_bytes(c, "\x48\x8B\x55\xC0\x48\x85\xD2", 7);
+    size_t rr_nbf = db_jcc_rel32(c, 0x84);
+    db_bytes(c, "\x4C\x89\xE1\x49\x89\xD8", 6); /* rcx=gr, rdx=br, r8=path */
+    db_call_iat_fix(c, fixes, SIAT_GDIP_FILL_PATH);
+    db_bytes(c, "\x48\x8B\x4D\xC0", 4);
+    db_call_iat_fix(c, fixes, SIAT_GDIP_DELETE_BRUSH);
+    db_patch_here(c, rr_nbf);
+    db_patch_here(c, rr_nofill);
+    /* Stroke if border_w ([rbp+0x38]) > 0 && (border_argb ([rbp+0x30]) >> 24) != 0 */
+    db_bytes(c, "\x8B\x45\x38\x85\xC0", 5);
+    size_t rr_nob1 = db_jcc_rel32(c, 0x8E);
+    db_bytes(c, "\x8B\x4D\x30\xF7\xC1\x00\x00\x00\xFF", 9);
+    size_t rr_nob2 = db_jcc_rel32(c, 0x84);
+    db_bytes(c, "\x48\xC7\x45\xC0\x00\x00\x00\x00", 8);
+    db_bytes(c, "\xF3\x0F\x2A\xC8\x41\xB8\x02\x00\x00\x00\x4C\x8D\x4D\xC0", 14); /* ecx=argb, xmm1=bw, r8d=2(UnitPixel), r9=&pen */
+    db_call_iat_fix(c, fixes, SIAT_GDIP_CREATE_PEN1);
+    db_bytes(c, "\x48\x8B\x55\xC0\x48\x85\xD2", 7);
+    size_t rr_npn = db_jcc_rel32(c, 0x84);
+    db_bytes(c, "\x4C\x89\xE1\x49\x89\xD8", 6);
+    db_call_iat_fix(c, fixes, SIAT_GDIP_DRAW_PATH);
+    db_bytes(c, "\x48\x8B\x4D\xC0", 4);
+    db_call_iat_fix(c, fixes, SIAT_GDIP_DELETE_PEN);
+    db_patch_here(c, rr_npn);
+    db_patch_here(c, rr_nob1);
+    db_patch_here(c, rr_nob2);
+    db_bytes(c, "\x48\x89\xD9", 3);
+    db_call_iat_fix(c, fixes, SIAT_GDIP_DELETE_PATH);
+    db_patch_here(c, rr_done);
+    db_bytes(c, "\x48\x83\xC4\x78\x41\x5F\x41\x5E\x41\x5D\x41\x5C\x5B\x5D\xC3", 15);
+
+    /*
+     * Helper 2: pe_draw_text(rcx=gr, rdx=utf8_cstr, r8=int[4]{x,y,w,h}, r9d=argb,
+     *                        [rsp+0x28]=font, [rsp+0x30]=fmt)
+     */
+    *txt_off_out = c->len;
+    db_bytes(c, "\x55\x48\x89\xE5\x53\x41\x54\x41\x55\x41\x56", 11);
+    db_bytes(c, "\x48\x81\xEC\x70\x04\x00\x00", 7); /* 5 pushes (40B) + ret (8B) = 48B; +1136B = 1184B (16B aligned!) */
+    db_bytes(c, "\x49\x89\xCC", 3); /* r12 = gr */
+    db_bytes(c, "\x49\x89\xD5", 3); /* r13 = utf8 */
+    db_bytes(c, "\x4D\x89\xC6", 3); /* r14 = rect_i4 */
+    db_bytes(c, "\x45\x89\xCF", 3); /* r15d = argb */
+    /* MultiByteToWideChar(CP_UTF8=65001, 0, utf8, -1, wbuf=[rbp-1056], 512) -> eax=wlen */
+    db_bytes(c, "\xB9\xE9\xFD\x00\x00\x31\xD2\x4D\x89\xE8\x41\xB9\xFF\xFF\xFF\xFF", 16);
+    db_bytes(c, "\x48\x8D\x85", 3); db_u32(c, (uint32_t)-1056);
+    db_bytes(c, "\x48\x89\x44\x24\x20\xC7\x44\x24\x28\x00\x02\x00\x00", 13);
+    db_call_iat_fix(c, fixes, SIAT_MULTI_BYTE_TO_WIDE_CHAR);
+    db_bytes(c, "\x83\xF8\x01", 3);
+    size_t tx_done = db_jcc_rel32(c, 0x8E); /* <= 1 (empty + NUL) */
+    db_bytes(c, "\x8D\x58\xFF", 3); /* ebx = wlen - 1 */
+    /* RectF at [rbp-32] */
+    db_bytes(c, "\xF3\x41\x0F\x2A\x06\xF3\x0F\x11\x45\xE0", 10);
+    db_bytes(c, "\xF3\x41\x0F\x2A\x46\x04\xF3\x0F\x11\x45\xE4", 11);
+    db_bytes(c, "\xF3\x41\x0F\x2A\x46\x08\xF3\x0F\x11\x45\xE8", 11);
+    db_bytes(c, "\xF3\x41\x0F\x2A\x46\x0C\xF3\x0F\x11\x45\xEC", 11);
+    /* brush at [rbp-40] */
+    db_bytes(c, "\x48\xC7\x45\xD8\x00\x00\x00\x00", 8);
+    db_bytes(c, "\x44\x89\xF9\x48\x8D\x55\xD8", 7);
+    db_call_iat_fix(c, fixes, SIAT_GDIP_CREATE_SOLID_FILL);
+    db_bytes(c, "\x48\x8B\x45\xD8\x48\x85\xC0", 7);
+    size_t tx_nb = db_jcc_rel32(c, 0x84);
+    /* GdipDrawString(gr, wbuf, wlen, font, &rf, fmt, brush) */
+    db_bytes(c, "\x4C\x89\xE1", 3);
+    db_bytes(c, "\x48\x8D\x95", 3); db_u32(c, (uint32_t)-1056);
+    db_bytes(c, "\x41\x89\xD8", 3);
+    db_bytes(c, "\x4C\x8B\x4D\x30", 4);                         /* r9 = font ([rbp+0x30] -> Wait: 4 pushes+ret=40! 5th arg is [rbp+0x30]? NO, rbp=entry_rsp-8, so 5th=[rbp+0x30], 6th=[rbp+0x38] -> OK!) */
+    /* WAIT: check exact stack offset! entry_rsp has ret at [entry_rsp], shadow 0x20, 5th at [entry_rsp+0x28].
+       In pe_draw_text: push rbp (rbp = entry_rsp - 8). So 5th=[rbp+0x30], 6th=[rbp+0x38]. Wait—what about r12..r14 pushes? They are BELOW rbp!
+       So [rbp+0x30]=font, [rbp+0x38]=fmt is CORRECT. Skip if font==NULL! */
+    db_bytes(c, "\x4D\x85\xC9", 3); size_t tx_nf = db_jcc_rel32(c, 0x84);
+    db_bytes(c, "\x48\x8D\x45\xE0\x48\x89\x44\x24\x20", 9);     /* [rsp+20] = &rf */
+    db_bytes(c, "\x48\x8B\x45\x38\x48\x89\x44\x24\x28", 9);     /* [rsp+28] = fmt ([rbp+0x38]) */
+    db_bytes(c, "\x48\x8B\x45\xD8\x48\x89\x44\x24\x30", 9);     /* [rsp+30] = brush */
+    db_call_iat_fix(c, fixes, SIAT_GDIP_DRAW_STRING);
+    db_patch_here(c, tx_nf);
+    db_bytes(c, "\x48\x8B\x4D\xD8", 4);
+    db_call_iat_fix(c, fixes, SIAT_GDIP_DELETE_BRUSH);
+    db_patch_here(c, tx_nb);
+    db_patch_here(c, tx_done);
+    db_bytes(c, "\x48\x81\xC4\x70\x04\x00\x00\x41\x5E\x41\x5D\x41\x5C\x5B\x5D\xC3", 16);
+}
+
 static void emit_direct_ui_stubs(DirectBin *c, FixList *fixes, const DirectUiLayout *ul, UiStubOffs *out) {
-    uint32_t bg_col = ul->dark ? rgb_to_cref(0x0F172Au) : rgb_to_cref(0xF1F5F9u);
-    uint32_t btn_col = ul->dark ? rgb_to_cref(0x334155u) : rgb_to_cref(0xCBD5E1u);
-    uint32_t inp_col = ul->dark ? rgb_to_cref(0x1E293Bu) : rgb_to_cref(0xFFFFFFu);
-    uint32_t acc_col = rgb_to_cref(0x38BDF8u);
+    uint32_t bg_rgb    = ul->dark ? CZ_UI_BG_DARK      : CZ_UI_BG_LIGHT;
+    uint32_t fg_rgb    = ul->dark ? CZ_UI_FG_DARK      : CZ_UI_FG_LIGHT;
+    uint32_t btn_rgb   = ul->dark ? CZ_UI_BTN_BG_DARK  : CZ_UI_BTN_BG_LIGHT;
+    uint32_t inp_rgb   = ul->dark ? CZ_UI_INP_BG_DARK  : CZ_UI_INP_BG_LIGHT;
+    uint32_t brd_rgb   = ul->dark ? CZ_UI_BORDER_DARK  : CZ_UI_BORDER_LIGHT;
+    uint32_t tab_act   = ul->dark ? CZ_UI_TAB_ACT_DARK : CZ_UI_TAB_ACT_LIGHT;
+    uint32_t tab_idl   = ul->dark ? CZ_UI_BAR_DARK     : CZ_UI_TAB_IDLE_LIGHT;
+    uint32_t acc_rgb   = CZ_UI_ACCENT;
+    uint32_t bg_col    = rgb_to_cref(bg_rgb);
+    uint32_t acc_argb  = CZ_UI_ARGB(acc_rgb);
+    uint32_t wht_argb  = CZ_UI_ARGB(CZ_UI_ACCENT_TEXT);
+    size_t rr_off = 0, tx_off = 0;
+    emit_direct_pe_gdip_helpers(c, fixes, &rr_off, &tx_off);
 
     /* cz_ui_set_text(ecx=wid, rdx=ptr, r8=len) */
     out->set_text_off = c->len;
@@ -189,209 +398,341 @@ static void emit_direct_ui_stubs(DirectBin *c, FixList *fixes, const DirectUiLay
     db_bytes(c, "\x31\xC0\x48\x83\xC4\x28\xC3", 7);
 
     db_patch_here(c, wp_not_des);
+    db_bytes(c, "\x81\xFA\x14\x00\x00\x00", 6); /* WM_ERASEBKGND -> return 1 (avoid flicker) */
+    size_t wp_not_ebg = db_jcc_rel32(c, 0x85);
+    db_bytes(c, "\xB8\x01\x00\x00\x00\xC3", 6);
+
+    db_patch_here(c, wp_not_ebg);
     db_bytes(c, "\x81\xFA\x0F\x00\x00\x00", 6); /* WM_PAINT */
     size_t wp_not_pnt = db_jcc_rel32(c, 0x85);
-    /* prologue: 5 pushes + sub rsp, 200 (16B aligned) */
+    /* prologue: 6 pushes (48B) + ret (8B) = 56B; sub rsp, 0x158 (344B) -> 400B total = 16B aligned! */
     db_bytes(c, "\x55\x48\x89\xE5\x53\x41\x54\x41\x55\x41\x56\x41\x57", 13);
-    db_bytes(c, "\x48\x81\xEC\xC8\x00\x00\x00", 7);
-    db_bytes(c, "\x48\x89\xCB", 3);                         /* mov rbx, rcx (hwnd) */
-    db_bytes(c, "\x48\x8D\x95", 3); db_u32(c, (uint32_t)-120); /* lea rdx, [rbp-120] (ps) */
+    db_bytes(c, "\x48\x81\xEC\x58\x01\x00\x00", 7);
+    db_bytes(c, "\x48\x89\xCB", 3);                                 /* mov rbx, rcx (hwnd) */
+    db_bytes(c, "\x48\x8D\x95", 3); db_u32(c, (uint32_t)-120);      /* ps [rbp-120] */
     db_call_iat_fix(c, fixes, SIAT_BEGIN_PAINT);
-    db_bytes(c, "\x49\x89\xC4", 3);                         /* mov r12, rax (hdc) */
-    db_bytes(c, "\x48\x89\xD9", 3);                         /* mov rcx, rbx */
-    db_bytes(c, "\x48\x8D\x95", 3); db_u32(c, (uint32_t)-136); /* lea rdx, [rbp-136] (rc) */
+    db_bytes(c, "\x48\x89\x85", 3); db_u32(c, (uint32_t)-176);      /* [rbp-176] = screen hdc */
+    db_bytes(c, "\x49\x89\xC4", 3);                                 /* r12 = dst hdc */
+    db_bytes(c, "\x48\x89\xD9", 3);
+    db_bytes(c, "\x48\x8D\x95", 3); db_u32(c, (uint32_t)-136);      /* client rc [rbp-136] */
     db_call_iat_fix(c, fixes, SIAT_GET_CLIENT_RECT);
+    /* Double-buffer offscreen DC/bitmap if cw>0 && ch>0 */
+    db_bytes(c, "\x48\xC7\x85", 3); db_u32(c, (uint32_t)-184); db_u32(c, 0); /* memdc */
+    db_bytes(c, "\x48\xC7\x85", 3); db_u32(c, (uint32_t)-192); db_u32(c, 0); /* membmp */
+    db_bytes(c, "\x48\xC7\x85", 3); db_u32(c, (uint32_t)-200); db_u32(c, 0); /* oldbmp */
+    db_bytes(c, "\x8B\x85", 2); db_u32(c, (uint32_t)-128);
+    db_bytes(c, "\x2B\x85", 2); db_u32(c, (uint32_t)-136);
+    db_bytes(c, "\x89\x85", 2); db_u32(c, (uint32_t)-204);          /* cw */
+    db_bytes(c, "\x8B\x85", 2); db_u32(c, (uint32_t)-124);
+    db_bytes(c, "\x2B\x85", 2); db_u32(c, (uint32_t)-132);
+    db_bytes(c, "\x89\x85", 2); db_u32(c, (uint32_t)-208);          /* ch */
+    db_bytes(c, "\x83\xBD", 2); db_u32(c, (uint32_t)-204); db_u8(c, 0); size_t db_s1 = db_jcc_rel32(c, 0x8E);
+    db_bytes(c, "\x83\xBD", 2); db_u32(c, (uint32_t)-208); db_u8(c, 0); size_t db_s2 = db_jcc_rel32(c, 0x8E);
+    db_bytes(c, "\x4C\x89\xE1", 3);
+    db_call_iat_fix(c, fixes, SIAT_CREATE_COMPAT_DC);
+    db_bytes(c, "\x48\x85\xC0", 3); size_t db_s3 = db_jcc_rel32(c, 0x84);
+    db_bytes(c, "\x48\x89\x85", 3); db_u32(c, (uint32_t)-184);
+    db_bytes(c, "\x4C\x89\xE1\x8B\x95", 5); db_u32(c, (uint32_t)-204);
+    db_bytes(c, "\x44\x8B\x85", 3); db_u32(c, (uint32_t)-208);
+    db_call_iat_fix(c, fixes, SIAT_CREATE_COMPAT_BMP);
+    db_bytes(c, "\x48\x85\xC0", 3); size_t db_s4 = db_jcc_rel32(c, 0x84);
+    db_bytes(c, "\x48\x89\x85", 3); db_u32(c, (uint32_t)-192);
+    db_bytes(c, "\x48\x8B\x8D", 3); db_u32(c, (uint32_t)-184);
+    db_bytes(c, "\x48\x89\xC2", 3);
+    db_call_iat_fix(c, fixes, SIAT_SELECT_OBJECT);
+    db_bytes(c, "\x48\x89\x85", 3); db_u32(c, (uint32_t)-200);
+    db_bytes(c, "\x4C\x8B\xA5", 3); db_u32(c, (uint32_t)-184);      /* r12 = memdc */
+    db_patch_here(c, db_s1); db_patch_here(c, db_s2); db_patch_here(c, db_s3); db_patch_here(c, db_s4);
+
+    /* GDI+ Graphics from dst HDC ([rbp-216] = gr) */
+    db_bytes(c, "\x48\xC7\x85", 3); db_u32(c, (uint32_t)-216); db_u32(c, 0);
+    db_bytes(c, "\x4C\x89\xE1\x48\x8D\x95", 6); db_u32(c, (uint32_t)-216);
+    db_call_iat_fix(c, fixes, SIAT_GDIP_CREATE_FROM_HDC);
+    db_bytes(c, "\x48\x8B\x8D", 3); db_u32(c, (uint32_t)-216);
+    db_bytes(c, "\x48\x85\xC9", 3);
+    size_t gp_ok = db_jcc_rel32(c, 0x85);
+    /* Fallback clear if GDI+ unavailable */
     db_u8(c, 0xB9); db_u32(c, bg_col);
     db_call_iat_fix(c, fixes, SIAT_CREATE_SOLID_BRUSH);
-    db_bytes(c, "\x49\x89\xC5", 3);                         /* mov r13, rax (hbr) */
-    db_bytes(c, "\x4C\x89\xE1", 3);                         /* mov rcx, r12 */
-    db_bytes(c, "\x48\x8D\x95", 3); db_u32(c, (uint32_t)-136);
-    db_bytes(c, "\x4D\x89\xE8", 3);                         /* mov r8, r13 */
+    db_bytes(c, "\x49\x89\xC5\x4C\x89\xE1\x48\x8D\x95", 9); db_u32(c, (uint32_t)-136);
+    db_bytes(c, "\x4D\x89\xE8", 3);
     db_call_iat_fix(c, fixes, SIAT_FILL_RECT);
     db_bytes(c, "\x4C\x89\xE9", 3);
     db_call_iat_fix(c, fixes, SIAT_DELETE_OBJECT);
-    db_bytes(c, "\x4C\x89\xE1\xBA\x01\x00\x00\x00", 8);     /* SetBkMode(hdc, TRANSPARENT) */
-    db_call_iat_fix(c, fixes, SIAT_SET_BK_MODE);
+    size_t gp_end_fb = db_jmp_rel32(c);
+
+    db_patch_here(c, gp_ok);
+    /* SmoothingModeAntiAlias = 4, TextRenderingHintClearTypeGridFit = 5 */
+    db_bytes(c, "\x48\x8B\x8D", 3); db_u32(c, (uint32_t)-216); db_bytes(c, "\xBA\x04\x00\x00\x00", 5);
+    db_call_iat_fix(c, fixes, SIAT_GDIP_SET_SMOOTHING);
+    db_bytes(c, "\x48\x8B\x8D", 3); db_u32(c, (uint32_t)-216); db_bytes(c, "\xBA\x05\x00\x00\x00", 5);
+    db_call_iat_fix(c, fixes, SIAT_GDIP_SET_TEXT_HINT);
+    db_bytes(c, "\x48\x8B\x8D", 3); db_u32(c, (uint32_t)-216); db_u8(c, 0xBA); db_u32(c, CZ_UI_ARGB(bg_rgb));
+    db_call_iat_fix(c, fixes, SIAT_GDIP_CLEAR);
+
+    /* Load GDI+ cached handles from ui_hwnd_rva + 16..48 */
+    db_bytes(c, "\x48\x8D\x05", 3); fix_push(fixes, FIX_LEA_UI_HWND, c->len, c->len + 4u, 0, 0); db_u32(c, 0);
+    db_bytes(c, "\x48\x8B\x48\x18\x48\x89\x8D", 7); db_u32(c, (uint32_t)-224); /* fmt_left */
+    db_bytes(c, "\x48\x8B\x48\x20\x48\x89\x8D", 7); db_u32(c, (uint32_t)-232); /* fmt_center */
+    db_bytes(c, "\x48\x8B\x48\x28\x48\x89\x8D", 7); db_u32(c, (uint32_t)-240); /* font_reg */
+    db_bytes(c, "\x48\x8B\x48\x30\x48\x89\x8D", 7); db_u32(c, (uint32_t)-248); /* font_bold */
 
     db_bytes(c, "\x4C\x8D\x35", 3); fix_push(fixes, FIX_LEA_UI_NODES, c->len, c->len + 4u, 0, 0); db_u32(c, 0);
     db_bytes(c, "\x4C\x8D\x3D", 3); fix_push(fixes, FIX_LEA_UI_TEXTS, c->len, c->len + 4u, 0, 0); db_u32(c, 0);
-    db_bytes(c, "\x45\x31\xED", 3);                         /* xor r13d, r13d */
+    db_bytes(c, "\x45\x31\xED", 3); /* r13d = i */
     size_t dr_loop = c->len;
     db_bytes(c, "\x41\x81\xFD", 3); db_u32(c, ul->count);
     size_t dr_done = db_jcc_rel32(c, 0x83);
-    /* rc = [x, y, x+w, y+h] */
+    /* Copy {x, y, w, h} -> [rbp-136] */
     db_bytes(c, "\x41\x8B\x46\x08\x89\x85", 6); db_u32(c, (uint32_t)-136);
     db_bytes(c, "\x41\x8B\x4E\x0C\x89\x8D", 6); db_u32(c, (uint32_t)-132);
-    db_bytes(c, "\x41\x03\x46\x10\x89\x85", 6); db_u32(c, (uint32_t)-128);
-    db_bytes(c, "\x41\x03\x4E\x14\x89\x8D", 6); db_u32(c, (uint32_t)-124);
-    /* Check kind == 4 (button) or kind == 5 (input) */
-    db_bytes(c, "\x41\x8B\x06", 3);                         /* mov eax, [r14] */
-    db_bytes(c, "\x83\xF8\x04", 3);
-    size_t k_btn = db_jcc_rel32(c, 0x84);
-    db_bytes(c, "\x83\xF8\x0A", 3); /* tab uses btn fill */
-    size_t k_tab = db_jcc_rel32(c, 0x84);
-    db_bytes(c, "\x83\xF8\x05", 3);
-    size_t k_inp = db_jcc_rel32(c, 0x84);
-    db_bytes(c, "\x83\xF8\x09", 3); /* textarea uses inp fill */
-    size_t k_ta = db_jcc_rel32(c, 0x84);
-    db_bytes(c, "\x83\xF8\x0B", 3); /* list uses inp fill */
-    size_t k_lst = db_jcc_rel32(c, 0x84);
-    db_bytes(c, "\x83\xF8\x06", 3);
-    size_t k_chk = db_jcc_rel32(c, 0x84);
-    db_bytes(c, "\x83\xF8\x07", 3);
-    size_t k_prg = db_jcc_rel32(c, 0x84);
-    db_bytes(c, "\x83\xF8\x08", 3);
-    size_t k_sld = db_jcc_rel32(c, 0x84);
-    size_t after_bg = db_jmp_rel32(c);
-    db_patch_here(c, k_btn);
-    db_patch_here(c, k_tab);
-    db_u8(c, 0xB9); db_u32(c, btn_col);
-    size_t do_fill = db_jmp_rel32(c);
-    db_patch_here(c, k_inp);
-    db_patch_here(c, k_ta);
-    db_patch_here(c, k_lst);
-    db_u8(c, 0xB9); db_u32(c, inp_col);
-    db_patch_here(c, do_fill);
-    db_call_iat_fix(c, fixes, SIAT_CREATE_SOLID_BRUSH);
-    db_bytes(c, "\x48\x89\x85", 3); db_u32(c, (uint32_t)-144);
-    db_bytes(c, "\x4C\x89\xE1", 3);
+    db_bytes(c, "\x41\x8B\x46\x10\x89\x85", 6); db_u32(c, (uint32_t)-128);
+    db_bytes(c, "\x41\x8B\x4E\x14\x89\x8D", 6); db_u32(c, (uint32_t)-124);
+
+    /* Check kind */
+    db_bytes(c, "\x41\x8B\x06", 3);
+    db_bytes(c, "\x83\xF8\x04", 3); size_t k_btn = db_jcc_rel32(c, 0x84);
+    db_bytes(c, "\x83\xF8\x0A", 3); size_t k_tab = db_jcc_rel32(c, 0x84);
+    db_bytes(c, "\x83\xF8\x05", 3); size_t k_inp = db_jcc_rel32(c, 0x84);
+    db_bytes(c, "\x83\xF8\x09", 3); size_t k_ta  = db_jcc_rel32(c, 0x84);
+    db_bytes(c, "\x83\xF8\x0B", 3); size_t k_lst = db_jcc_rel32(c, 0x84);
+    db_bytes(c, "\x83\xF8\x06", 3); size_t k_chk = db_jcc_rel32(c, 0x84);
+    db_bytes(c, "\x83\xF8\x07", 3); size_t k_prg = db_jcc_rel32(c, 0x84);
+    db_bytes(c, "\x83\xF8\x08", 3); size_t k_sld = db_jcc_rel32(c, 0x84);
+    size_t go_lbl = db_jmp_rel32(c);
+
+    /* BUTTON (4) / TAB (10) */
+    db_patch_here(c, k_btn); db_patch_here(c, k_tab);
+    db_bytes(c, "\x48\x8B\x8D", 3); db_u32(c, (uint32_t)-216);
     db_bytes(c, "\x48\x8D\x95", 3); db_u32(c, (uint32_t)-136);
-    db_bytes(c, "\x4C\x8B\x85", 3); db_u32(c, (uint32_t)-144);
-    db_call_iat_fix(c, fixes, SIAT_FILL_RECT);
-    db_bytes(c, "\x48\x8B\x8D", 3); db_u32(c, (uint32_t)-144);
-    db_call_iat_fix(c, fixes, SIAT_DELETE_OBJECT);
-    /* Active indicator for TAB (10: 3px bottom bar) & LIST (11: 4x18px left bar) with dynamic seg count */
-    db_bytes(c, "\x41\x83\x3E\x0A", 4);
-    size_t pe_not_tab = db_jcc_rel32(c, 0x85);
-    /* Count '|' or '\n' in text (r15) -> ecx = segs (>= 1) */
+    db_bytes(c, "\x41\xB8", 2); db_u32(c, (uint32_t)CZ_UI_RADIUS_BTN);
+    db_bytes(c, "\x41\xB9", 2); db_u32(c, CZ_UI_ARGB(btn_rgb));
+    db_bytes(c, "\xC7\x44\x24\x20", 4); db_u32(c, CZ_UI_ARGB(brd_rgb));
+    db_bytes(c, "\xC7\x44\x24\x28\x01\x00\x00\x00", 8);
+    db_call_to(c, rr_off);
+    /* Active bottom bar for TAB (10) */
+    db_bytes(c, "\x41\x83\x3E\x0A", 4); size_t not_t = db_jcc_rel32(c, 0x85);
     db_bytes(c, "\x31\xC0\xB9\x01\x00\x00\x00", 7);
-    size_t pt_cnt = c->len;
-    db_bytes(c, "\x41\x0F\xB6\x14\x07\x84\xD2", 7);
-    size_t pt_ce = db_jcc_rel32(c, 0x84);
-    db_bytes(c, "\x80\xFA\x7C", 3); size_t pt_p1 = db_jcc_rel32(c, 0x84);
-    db_bytes(c, "\x80\xFA\x0A", 3); size_t pt_p2 = db_jcc_rel32(c, 0x85);
-    db_patch_here(c, pt_p1); db_bytes(c, "\xFF\xC1", 2);
-    db_patch_here(c, pt_p2); db_bytes(c, "\xFF\xC0\x3D\xFF\x00\x00\x00", 7);
-    db_bytes(c, "\x0F\x82", 2);
-    db_u32(c, (uint32_t)((int32_t)pt_cnt - (int32_t)(c->len + 4u)));
-    db_patch_here(c, pt_ce);
-    db_bytes(c, "\x41\x8B\x46\x10\x31\xD2\xF7\xF1\x89\xC2", 10); /* edx=seg=w/segs */
-    db_bytes(c, "\x41\x8B\x46\x1C\x85\xC0", 6); size_t pt_g0 = db_jcc_rel32(c, 0x89); db_bytes(c, "\x31\xC0", 2);
-    db_patch_here(c, pt_g0); db_bytes(c, "\x39\xC8", 2); size_t pt_lt = db_jcc_rel32(c, 0x8C); db_bytes(c, "\x8D\x41\xFF", 3);
-    db_patch_here(c, pt_lt); db_bytes(c, "\x0F\xAF\xC2\x41\x03\x46\x08", 7); /* eax=x+sel*seg */
+    size_t tc_l = c->len;
+    db_bytes(c, "\x41\x0F\xB6\x14\x07\x84\xD2", 7); size_t tc_e = db_jcc_rel32(c, 0x84);
+    db_bytes(c, "\x80\xFA\x7C", 3); size_t tc1 = db_jcc_rel32(c, 0x84);
+    db_bytes(c, "\x80\xFA\x0A", 3); size_t tc2 = db_jcc_rel32(c, 0x85);
+    db_patch_here(c, tc1); db_bytes(c, "\xFF\xC1", 2);
+    db_patch_here(c, tc2); db_bytes(c, "\xFF\xC0\x3D\xFF\x00\x00\x00", 7);
+    db_bytes(c, "\x0F\x82", 2); db_u32(c, (uint32_t)((int32_t)tc_l - (int32_t)(c->len + 4u)));
+    db_patch_here(c, tc_e);
+    db_bytes(c, "\x41\x8B\x46\x10\x31\xD2\xF7\xF1\x89\xC2", 10); /* edx=seg */
+    db_bytes(c, "\x41\x8B\x46\x1C\x85\xC0", 6); size_t tg0 = db_jcc_rel32(c, 0x89); db_bytes(c, "\x31\xC0", 2);
+    db_patch_here(c, tg0); db_bytes(c, "\x39\xC8", 2); size_t tlt = db_jcc_rel32(c, 0x8C); db_bytes(c, "\x8D\x41\xFF", 3);
+    db_patch_here(c, tlt); db_bytes(c, "\x0F\xAF\xC2\x41\x03\x46\x08", 7);
     db_bytes(c, "\x89\x85", 2); db_u32(c, (uint32_t)-160);
-    db_bytes(c, "\x01\xD0\x89\x85", 4); db_u32(c, (uint32_t)-152);
-    db_bytes(c, "\x41\x8B\x46\x0C\x41\x03\x46\x14\x89\x85", 10); db_u32(c, (uint32_t)-148);
-    db_bytes(c, "\x83\xE8\x03\x89\x85", 5); db_u32(c, (uint32_t)-156);
-    db_u8(c, 0xB9); db_u32(c, acc_col);
-    db_call_iat_fix(c, fixes, SIAT_CREATE_SOLID_BRUSH);
-    db_bytes(c, "\x48\x89\x85", 3); db_u32(c, (uint32_t)-144);
-    db_bytes(c, "\x4C\x89\xE1\x48\x8D\x95", 6); db_u32(c, (uint32_t)-160);
-    db_bytes(c, "\x4C\x8B\x85", 3); db_u32(c, (uint32_t)-144);
-    db_call_iat_fix(c, fixes, SIAT_FILL_RECT);
-    db_bytes(c, "\x48\x8B\x8D", 3); db_u32(c, (uint32_t)-144);
-    db_call_iat_fix(c, fixes, SIAT_DELETE_OBJECT);
-    db_patch_here(c, pe_not_tab);
-    db_bytes(c, "\x41\x83\x3E\x0B", 4);
-    size_t pe_not_lst = db_jcc_rel32(c, 0x85);
-    db_bytes(c, "\x41\x8B\x46\x08\x89\x85", 6); db_u32(c, (uint32_t)-160);
-    db_bytes(c, "\x83\xC0\x04\x89\x85", 5); db_u32(c, (uint32_t)-152);
-    /* Clamp sel to [0, (h-4)/20 - 1] */
-    db_bytes(c, "\x41\x8B\x46\x1C\x85\xC0", 6); size_t pl_g0 = db_jcc_rel32(c, 0x89); db_bytes(c, "\x31\xC0", 2);
-    db_patch_here(c, pl_g0);
-    db_bytes(c, "\x6B\xC0\x14\x41\x8B\x4E\x14\x83\xE9\x14\x39\xC8", 12);
-    size_t pl_ok = db_jcc_rel32(c, 0x8E); db_bytes(c, "\x89\xC8", 2);
-    db_patch_here(c, pl_ok);
-    db_bytes(c, "\x41\x03\x46\x0C\x83\xC0\x02", 7);
-    db_bytes(c, "\x89\x85", 2); db_u32(c, (uint32_t)-156);
-    db_bytes(c, "\x83\xC0\x12\x89\x85", 5); db_u32(c, (uint32_t)-148);
-    db_u8(c, 0xB9); db_u32(c, acc_col);
-    db_call_iat_fix(c, fixes, SIAT_CREATE_SOLID_BRUSH);
-    db_bytes(c, "\x48\x89\x85", 3); db_u32(c, (uint32_t)-144);
-    db_bytes(c, "\x4C\x89\xE1\x48\x8D\x95", 6); db_u32(c, (uint32_t)-160);
-    db_bytes(c, "\x4C\x8B\x85", 3); db_u32(c, (uint32_t)-144);
-    db_call_iat_fix(c, fixes, SIAT_FILL_RECT);
-    db_bytes(c, "\x48\x8B\x8D", 3); db_u32(c, (uint32_t)-144);
-    db_call_iat_fix(c, fixes, SIAT_DELETE_OBJECT);
-    db_patch_here(c, pe_not_lst);
-    size_t after_bg2 = db_jmp_rel32(c);
+    db_bytes(c, "\x41\x8B\x4E\x0C\x41\x03\x4E\x14\x83\xE9\x03\x89\x8D", 13); db_u32(c, (uint32_t)-156);
+    db_bytes(c, "\x89\x95", 2); db_u32(c, (uint32_t)-152);
+    db_bytes(c, "\xC7\x85", 2); db_u32(c, (uint32_t)-148); db_u32(c, 3u);
+    db_bytes(c, "\x48\x8B\x8D", 3); db_u32(c, (uint32_t)-216);
+    db_bytes(c, "\x48\x8D\x95", 3); db_u32(c, (uint32_t)-160);
+    db_bytes(c, "\x45\x31\xC0", 3); db_bytes(c, "\x41\xB9", 2); db_u32(c, acc_argb);
+    db_bytes(c, "\xC7\x44\x24\x20\x00\x00\x00\x00\xC7\x44\x24\x28\x00\x00\x00\x00", 16);
+    db_call_to(c, rr_off);
+    /* Suppress unused locals if needed */
+    (void)tab_act; (void)tab_idl;
+    db_patch_here(c, not_t);
+    /* Centered bold text */
+    db_bytes(c, "\x48\x8B\x8D", 3); db_u32(c, (uint32_t)-216);
+    db_bytes(c, "\x4C\x89\xFA", 3);
+    db_bytes(c, "\x4C\x8D\x85", 3); db_u32(c, (uint32_t)-136);
+    db_bytes(c, "\x41\xB9", 2); db_u32(c, CZ_UI_ARGB(fg_rgb));
+    db_bytes(c, "\x48\x8B\x85", 3); db_u32(c, (uint32_t)-248); db_bytes(c, "\x48\x89\x44\x24\x20", 5);
+    db_bytes(c, "\x48\x8B\x85", 3); db_u32(c, (uint32_t)-232); db_bytes(c, "\x48\x89\x44\x24\x28", 5);
+    db_call_to(c, tx_off);
+    size_t skip_bt = db_jmp_rel32(c);
 
-    /* checkbox box at [rbp-160] */
+    /* INPUT (5) / TEXTAREA (9) / LIST (11) */
+    db_patch_here(c, k_inp); db_patch_here(c, k_ta); db_patch_here(c, k_lst);
+    db_bytes(c, "\x48\x8B\x8D", 3); db_u32(c, (uint32_t)-216);
+    db_bytes(c, "\x48\x8D\x95", 3); db_u32(c, (uint32_t)-136);
+    db_bytes(c, "\x41\xB8", 2); db_u32(c, (uint32_t)CZ_UI_RADIUS_INPUT);
+    db_bytes(c, "\x41\xB9", 2); db_u32(c, CZ_UI_ARGB(inp_rgb));
+    db_bytes(c, "\xC7\x44\x24\x20", 4); db_u32(c, CZ_UI_ARGB(brd_rgb));
+    db_bytes(c, "\xC7\x44\x24\x28\x01\x00\x00\x00", 8);
+    db_call_to(c, rr_off);
+    /* Active left accent bar for LIST (11) */
+    db_bytes(c, "\x41\x83\x3E\x0B", 4); size_t not_l = db_jcc_rel32(c, 0x85);
+    db_bytes(c, "\x41\x8B\x46\x1C\x85\xC0", 6); size_t lg0 = db_jcc_rel32(c, 0x89); db_bytes(c, "\x31\xC0", 2);
+    db_patch_here(c, lg0);
+    db_bytes(c, "\x6B\xC0", 2); db_u8(c, (uint8_t)CZ_UI_LIST_ROW_H);
+    db_bytes(c, "\x41\x8B\x4E\x14\x83\xE9", 6); db_u8(c, (uint8_t)CZ_UI_LIST_ROW_H);
+    db_bytes(c, "\x39\xC8", 2); size_t lok = db_jcc_rel32(c, 0x8E); db_bytes(c, "\x89\xC8", 2);
+    db_patch_here(c, lok);
+    db_bytes(c, "\x41\x8B\x56\x08\x83\xC2\x03\x89\x95", 9); db_u32(c, (uint32_t)-160);
+    db_bytes(c, "\x41\x03\x46\x0C\x83\xC0\x03\x89\x85", 9); db_u32(c, (uint32_t)-156);
+    db_bytes(c, "\xC7\x85", 2); db_u32(c, (uint32_t)-152); db_u32(c, 4u);
+    db_bytes(c, "\xC7\x85", 2); db_u32(c, (uint32_t)-148); db_u32(c, 18u);
+    db_bytes(c, "\x48\x8B\x8D", 3); db_u32(c, (uint32_t)-216);
+    db_bytes(c, "\x48\x8D\x95", 3); db_u32(c, (uint32_t)-160);
+    db_bytes(c, "\x41\xB8\x02\x00\x00\x00\x41\xB9", 8); db_u32(c, acc_argb);
+    db_bytes(c, "\xC7\x44\x24\x20\x00\x00\x00\x00\xC7\x44\x24\x28\x00\x00\x00\x00", 16);
+    db_call_to(c, rr_off);
+    db_patch_here(c, not_l);
+    db_bytes(c, "\x83\x85", 2); db_u32(c, (uint32_t)-136); db_u8(c, 10);
+    db_bytes(c, "\x83\xAD", 2); db_u32(c, (uint32_t)-128); db_u8(c, 20);
+    db_bytes(c, "\x48\x8B\x8D", 3); db_u32(c, (uint32_t)-216);
+    db_bytes(c, "\x4C\x89\xFA", 3);
+    db_bytes(c, "\x4C\x8D\x85", 3); db_u32(c, (uint32_t)-136);
+    db_bytes(c, "\x41\xB9", 2); db_u32(c, CZ_UI_ARGB(fg_rgb));
+    db_bytes(c, "\x48\x8B\x85", 3); db_u32(c, (uint32_t)-240); db_bytes(c, "\x48\x89\x44\x24\x20", 5);
+    db_bytes(c, "\x48\x8B\x85", 3); db_u32(c, (uint32_t)-224); db_bytes(c, "\x48\x89\x44\x24\x28", 5);
+    db_call_to(c, tx_off);
+    size_t skip_in = db_jmp_rel32(c);
+
+    /* CHECKBOX (6) */
     db_patch_here(c, k_chk);
-    db_bytes(c, "\x41\x8B\x46\x08\x89\x85", 6); db_u32(c, (uint32_t)-160);
-    db_bytes(c, "\x83\xC0\x0E\x89\x85", 5); db_u32(c, (uint32_t)-152);
-    db_bytes(c, "\x41\x8B\x4E\x0C\x83\xC1\x04\x89\x8D", 9); db_u32(c, (uint32_t)-156);
-    db_bytes(c, "\x83\xC1\x0E\x89\x8D", 5); db_u32(c, (uint32_t)-148);
-    db_u8(c, 0xB9); db_u32(c, btn_col);
-    db_call_iat_fix(c, fixes, SIAT_CREATE_SOLID_BRUSH);
-    db_bytes(c, "\x48\x89\x85", 3); db_u32(c, (uint32_t)-144);
-    db_bytes(c, "\x4C\x89\xE1\x48\x8D\x95", 6); db_u32(c, (uint32_t)-160);
-    db_bytes(c, "\x4C\x8B\x85", 3); db_u32(c, (uint32_t)-144);
-    db_call_iat_fix(c, fixes, SIAT_FILL_RECT);
-    db_bytes(c, "\x48\x8B\x8D", 3); db_u32(c, (uint32_t)-144);
-    db_call_iat_fix(c, fixes, SIAT_DELETE_OBJECT);
-    db_bytes(c, "\x41\xF6\x46\x1C\x01", 5); /* test byte [r14+28], 1 */
-    size_t not_chk = db_jcc_rel32(c, 0x84);
-    db_bytes(c, "\x83\x85", 2); db_u32(c, (uint32_t)-160); db_u8(c, 3);
-    db_bytes(c, "\x83\x85", 2); db_u32(c, (uint32_t)-156); db_u8(c, 3);
-    db_bytes(c, "\x83\xAD", 2); db_u32(c, (uint32_t)-152); db_u8(c, 3);
-    db_bytes(c, "\x83\xAD", 2); db_u32(c, (uint32_t)-148); db_u8(c, 3);
-    db_u8(c, 0xB9); db_u32(c, acc_col);
-    db_call_iat_fix(c, fixes, SIAT_CREATE_SOLID_BRUSH);
-    db_bytes(c, "\x48\x89\x85", 3); db_u32(c, (uint32_t)-144);
-    db_bytes(c, "\x4C\x89\xE1\x48\x8D\x95", 6); db_u32(c, (uint32_t)-160);
-    db_bytes(c, "\x4C\x8B\x85", 3); db_u32(c, (uint32_t)-144);
-    db_call_iat_fix(c, fixes, SIAT_FILL_RECT);
-    db_bytes(c, "\x48\x8B\x8D", 3); db_u32(c, (uint32_t)-144);
-    db_call_iat_fix(c, fixes, SIAT_DELETE_OBJECT);
-    db_patch_here(c, not_chk);
-    db_bytes(c, "\x83\x85", 2); db_u32(c, (uint32_t)-136); db_u8(c, 22);
+    db_bytes(c, "\x41\x8B\x46\x08\x83\xC0\x02\x89\x85", 9); db_u32(c, (uint32_t)-160);
+    db_bytes(c, "\x41\x8B\x4E\x0C\x41\x8B\x56\x14\xD1\xFA\x01\xD1\x83\xE9\x09\x89\x8D", 17); db_u32(c, (uint32_t)-156);
+    db_bytes(c, "\xC7\x85", 2); db_u32(c, (uint32_t)-152); db_u32(c, 18u);
+    db_bytes(c, "\xC7\x85", 2); db_u32(c, (uint32_t)-148); db_u32(c, 18u);
+    db_bytes(c, "\x41\xB9", 2); db_u32(c, CZ_UI_ARGB(ul->dark ? btn_rgb : CZ_UI_INP_BG_LIGHT));
+    db_bytes(c, "\xC7\x44\x24\x20", 4); db_u32(c, CZ_UI_ARGB(brd_rgb));
+    db_bytes(c, "\x41\xF6\x46\x1C\x01", 5); size_t ck_u = db_jcc_rel32(c, 0x84);
+    db_bytes(c, "\x41\xB9", 2); db_u32(c, acc_argb);
+    db_bytes(c, "\xC7\x44\x24\x20", 4); db_u32(c, acc_argb);
+    db_patch_here(c, ck_u);
+    db_bytes(c, "\x48\x8B\x8D", 3); db_u32(c, (uint32_t)-216);
+    db_bytes(c, "\x48\x8D\x95", 3); db_u32(c, (uint32_t)-160);
+    db_bytes(c, "\x41\xB8", 2); db_u32(c, (uint32_t)CZ_UI_RADIUS_CHECK);
+    db_bytes(c, "\xC7\x44\x24\x28\x01\x00\x00\x00", 8);
+    db_call_to(c, rr_off);
+    /* Crisp anti-aliased checkmark lines when checked */
+    db_bytes(c, "\x41\xF6\x46\x1C\x01", 5); size_t ck_no = db_jcc_rel32(c, 0x84);
+    db_bytes(c, "\x48\xC7\x45\xC0\x00\x00\x00\x00", 8);
+    db_u8(c, 0xB9); db_u32(c, wht_argb);
+    db_bytes(c, "\xB8\x00\x00\x00\x40\x66\x0F\x6E\xC8", 9); /* xmm1 = 2.0f */
+    db_bytes(c, "\x41\xB8\x02\x00\x00\x00\x4C\x8D\x4D\xC0", 10);
+    db_call_iat_fix(c, fixes, SIAT_GDIP_CREATE_PEN1);
+    db_bytes(c, "\x48\x8B\x4D\xC0\x48\x85\xC9", 7); size_t ck_np = db_jcc_rel32(c, 0x84);
+    db_bytes(c, "\xBA\x02\x00\x00\x00", 5); db_call_iat_fix(c, fixes, SIAT_GDIP_SET_PEN_SCAP);
+    db_bytes(c, "\x48\x8B\x4D\xC0\xBA\x02\x00\x00\x00", 9); db_call_iat_fix(c, fixes, SIAT_GDIP_SET_PEN_ECAP);
+    db_bytes(c, "\x48\x8B\x4D\xC0\xBA\x02\x00\x00\x00", 9); db_call_iat_fix(c, fixes, SIAT_GDIP_SET_PEN_JOIN);
+    /* Line 1: (bx+4, by+9) -> (bx+8, by+13) */
+    db_bytes(c, "\x48\x8B\x8D", 3); db_u32(c, (uint32_t)-216);
+    db_bytes(c, "\x48\x8B\x55\xC0", 4);
+    db_bytes(c, "\x8B\x85", 2); db_u32(c, (uint32_t)-160); db_bytes(c, "\x83\xC0\x04\xF3\x0F\x2A\xD0", 7);
+    db_bytes(c, "\x8B\x85", 2); db_u32(c, (uint32_t)-156); db_bytes(c, "\x83\xC0\x09\xF3\x0F\x2A\xD8", 7);
+    db_bytes(c, "\x8B\x85", 2); db_u32(c, (uint32_t)-160); db_bytes(c, "\x83\xC0\x08\xF3\x0F\x2A\xC0\xF3\x0F\x11\x44\x24\x20", 13);
+    db_bytes(c, "\x8B\x85", 2); db_u32(c, (uint32_t)-156); db_bytes(c, "\x83\xC0\x0D\xF3\x0F\x2A\xC0\xF3\x0F\x11\x44\x24\x28", 13);
+    db_call_iat_fix(c, fixes, SIAT_GDIP_DRAW_LINE);
+    /* Line 2: (bx+8, by+13) -> (bx+14, by+5) */
+    db_bytes(c, "\x48\x8B\x8D", 3); db_u32(c, (uint32_t)-216);
+    db_bytes(c, "\x48\x8B\x55\xC0", 4);
+    db_bytes(c, "\x8B\x85", 2); db_u32(c, (uint32_t)-160); db_bytes(c, "\x83\xC0\x08\xF3\x0F\x2A\xD0", 7);
+    db_bytes(c, "\x8B\x85", 2); db_u32(c, (uint32_t)-156); db_bytes(c, "\x83\xC0\x0D\xF3\x0F\x2A\xD8", 7);
+    db_bytes(c, "\x8B\x85", 2); db_u32(c, (uint32_t)-160); db_bytes(c, "\x83\xC0\x0E\xF3\x0F\x2A\xC0\xF3\x0F\x11\x44\x24\x20", 13);
+    db_bytes(c, "\x8B\x85", 2); db_u32(c, (uint32_t)-156); db_bytes(c, "\x83\xC0\x05\xF3\x0F\x2A\xC0\xF3\x0F\x11\x44\x24\x28", 13);
+    db_call_iat_fix(c, fixes, SIAT_GDIP_DRAW_LINE);
+    db_bytes(c, "\x48\x8B\x4D\xC0", 4); db_call_iat_fix(c, fixes, SIAT_GDIP_DELETE_PEN);
+    db_patch_here(c, ck_np); db_patch_here(c, ck_no);
+    db_bytes(c, "\x83\x85", 2); db_u32(c, (uint32_t)-136); db_u8(c, 28);
+    db_bytes(c, "\x83\xAD", 2); db_u32(c, (uint32_t)-128); db_u8(c, 28);
+    db_bytes(c, "\x48\x8B\x8D", 3); db_u32(c, (uint32_t)-216);
+    db_bytes(c, "\x4C\x89\xFA", 3);
+    db_bytes(c, "\x4C\x8D\x85", 3); db_u32(c, (uint32_t)-136);
+    db_bytes(c, "\x41\xB9", 2); db_u32(c, CZ_UI_ARGB(fg_rgb));
+    db_bytes(c, "\x48\x8B\x85", 3); db_u32(c, (uint32_t)-240); db_bytes(c, "\x48\x89\x44\x24\x20", 5);
+    db_bytes(c, "\x48\x8B\x85", 3); db_u32(c, (uint32_t)-224); db_bytes(c, "\x48\x89\x44\x24\x28", 5);
+    db_call_to(c, tx_off);
+    size_t skip_ck = db_jmp_rel32(c);
 
-    db_patch_here(c, after_bg);
-    db_patch_here(c, after_bg2);
-    db_bytes(c, "\x4C\x89\xE1\x41\x8B\x56\x18", 7); /* mov rcx, r12; mov edx, [r14+24] */
-    db_call_iat_fix(c, fixes, SIAT_SET_TEXT_COLOR);
-    db_bytes(c, "\xB8\x24\x00\x00\x00", 5);         /* DT_SINGLELINE | DT_VCENTER */
-    db_bytes(c, "\x41\x83\x3E\x04", 4);             /* cmp dword [r14], 4 */
-    size_t not_ctr = db_jcc_rel32(c, 0x85);
-    db_bytes(c, "\xB8\x25\x00\x00\x00", 5);         /* | DT_CENTER */
-    db_patch_here(c, not_ctr);
-    db_bytes(c, "\x89\x44\x24\x20", 4);             /* [rsp+32] = flags */
-    db_bytes(c, "\x4C\x89\xE1\x4C\x89\xFA\x41\xB8\xFF\xFF\xFF\xFF", 12);
-    db_bytes(c, "\x4C\x8D\x8D", 3); db_u32(c, (uint32_t)-136); /* lea r9, [rbp-136] */
-    db_call_iat_fix(c, fixes, SIAT_DRAW_TEXT_A);
-    size_t skip_txt = db_jmp_rel32(c);
+    /* LABEL (3) */
+    db_patch_here(c, go_lbl);
+    db_bytes(c, "\x48\x8B\x8D", 3); db_u32(c, (uint32_t)-216);
+    db_bytes(c, "\x4C\x89\xFA", 3);
+    db_bytes(c, "\x4C\x8D\x85", 3); db_u32(c, (uint32_t)-136);
+    db_bytes(c, "\x45\x8B\x4E\x18", 4); /* r9d = COLORREF -> convert BGR->ARGB! */
+    db_bytes(c, "\x44\x89\xC8\x0F\xC8\xC1\xE8\x08\x0D\x00\x00\x00\xFF\x41\x89\xC1", 16); /* bswap eax; shr eax, 8; or FF000000 */
+    db_bytes(c, "\x48\x8B\x85", 3); db_u32(c, (uint32_t)-240); db_bytes(c, "\x48\x89\x44\x24\x20", 5);
+    db_bytes(c, "\x48\x8B\x85", 3); db_u32(c, (uint32_t)-224); db_bytes(c, "\x48\x89\x44\x24\x28", 5);
+    db_call_to(c, tx_off);
+    size_t skip_lb = db_jmp_rel32(c);
 
     /* PROGRESS (7) / SLIDER (8) */
     db_patch_here(c, k_prg); db_patch_here(c, k_sld);
-    db_u8(c, 0xB9); db_u32(c, btn_col);
-    db_call_iat_fix(c, fixes, SIAT_CREATE_SOLID_BRUSH);
-    db_bytes(c, "\x48\x89\x85", 3); db_u32(c, (uint32_t)-144);
-    db_bytes(c, "\x4C\x89\xE1\x48\x8D\x95", 6); db_u32(c, (uint32_t)-136);
-    db_bytes(c, "\x4C\x8B\x85", 3); db_u32(c, (uint32_t)-144);
-    db_call_iat_fix(c, fixes, SIAT_FILL_RECT);
-    db_bytes(c, "\x48\x8B\x8D", 3); db_u32(c, (uint32_t)-144);
-    db_call_iat_fix(c, fixes, SIAT_DELETE_OBJECT);
+    db_bytes(c, "\x41\x8B\x46\x0C\x41\x8B\x4E\x14\xD1\xF9\x01\xC8\x83\xE8\x03\x89\x85", 17); db_u32(c, (uint32_t)-132);
+    db_bytes(c, "\xC7\x85", 2); db_u32(c, (uint32_t)-124); db_u32(c, 6u);
+    db_bytes(c, "\x48\x8B\x8D", 3); db_u32(c, (uint32_t)-216);
+    db_bytes(c, "\x48\x8D\x95", 3); db_u32(c, (uint32_t)-136);
+    db_bytes(c, "\x41\xB8\x03\x00\x00\x00\x41\xB9", 8); db_u32(c, CZ_UI_ARGB(btn_rgb));
+    db_bytes(c, "\xC7\x44\x24\x20\x00\x00\x00\x00\xC7\x44\x24\x28\x00\x00\x00\x00", 16);
+    db_call_to(c, rr_off);
+    /* Filled segment fw = (w * pct) / 100 */
     db_bytes(c, "\x41\x8B\x46\x10\x41\x0F\xAF\x46\x1C\x31\xD2\xB9\x64\x00\x00\x00\xF7\xF1", 18);
-    db_bytes(c, "\x41\x03\x46\x08\x89\x85", 6); db_u32(c, (uint32_t)-128);
-    db_u8(c, 0xB9); db_u32(c, acc_col);
-    db_call_iat_fix(c, fixes, SIAT_CREATE_SOLID_BRUSH);
-    db_bytes(c, "\x48\x89\x85", 3); db_u32(c, (uint32_t)-144);
-    db_bytes(c, "\x4C\x89\xE1\x48\x8D\x95", 6); db_u32(c, (uint32_t)-136);
-    db_bytes(c, "\x4C\x8B\x85", 3); db_u32(c, (uint32_t)-144);
-    db_call_iat_fix(c, fixes, SIAT_FILL_RECT);
-    db_bytes(c, "\x48\x8B\x8D", 3); db_u32(c, (uint32_t)-144);
-    db_call_iat_fix(c, fixes, SIAT_DELETE_OBJECT);
-    db_patch_here(c, skip_txt);
+    db_bytes(c, "\x89\x85", 2); db_u32(c, (uint32_t)-128);
+    db_bytes(c, "\x83\xF8\x02", 3); size_t pf_s = db_jcc_rel32(c, 0x8E);
+    db_bytes(c, "\x48\x8B\x8D", 3); db_u32(c, (uint32_t)-216);
+    db_bytes(c, "\x48\x8D\x95", 3); db_u32(c, (uint32_t)-136);
+    db_bytes(c, "\x41\xB8\x03\x00\x00\x00\x41\xB9", 8); db_u32(c, acc_argb);
+    db_bytes(c, "\xC7\x44\x24\x20\x00\x00\x00\x00\xC7\x44\x24\x28\x00\x00\x00\x00", 16);
+    db_call_to(c, rr_off);
+    db_patch_here(c, pf_s);
+    /* Anti-aliased circular knob for SLIDER (8) */
+    db_bytes(c, "\x41\x83\x3E\x08", 4); size_t not_sl = db_jcc_rel32(c, 0x85);
+    db_bytes(c, "\x48\xC7\x45\xC0\x00\x00\x00\x00", 8);
+    db_u8(c, 0xB9); db_u32(c, wht_argb); db_bytes(c, "\x48\x8D\x55\xC0", 4);
+    db_call_iat_fix(c, fixes, SIAT_GDIP_CREATE_SOLID_FILL);
+    db_bytes(c, "\x48\x8B\x55\xC0\x48\x85\xD2", 7); size_t sl_nb = db_jcc_rel32(c, 0x84);
+    db_bytes(c, "\x48\x8B\x8D", 3); db_u32(c, (uint32_t)-216);
+    db_bytes(c, "\x8B\x85", 2); db_u32(c, (uint32_t)-136); db_bytes(c, "\x03\x85", 2); db_u32(c, (uint32_t)-128);
+    db_bytes(c, "\x83\xE8\x07\xF3\x0F\x2A\xD0", 7); /* xmm2 = kx - 7 */
+    db_bytes(c, "\x8B\x85", 2); db_u32(c, (uint32_t)-132); db_bytes(c, "\x83\xE8\x04\xF3\x0F\x2A\xD8", 7); /* xmm3 = cy - 7 */
+    db_bytes(c, "\xC7\x44\x24\x20\x00\x00\x60\x41\xC7\x44\x24\x28\x00\x00\x60\x41", 16); /* 14.0f, 14.0f */
+    db_call_iat_fix(c, fixes, SIAT_GDIP_FILL_ELLIPSE);
+    db_bytes(c, "\x48\x8B\x4D\xC0", 4); db_call_iat_fix(c, fixes, SIAT_GDIP_DELETE_BRUSH);
+    db_patch_here(c, sl_nb);
+    db_bytes(c, "\x48\xC7\x45\xC0\x00\x00\x00\x00", 8);
+    db_u8(c, 0xB9); db_u32(c, acc_argb);
+    db_bytes(c, "\xB8\x00\x00\x00\x40\x66\x0F\x6E\xC8\x41\xB8\x02\x00\x00\x00\x4C\x8D\x4D\xC0", 19);
+    db_call_iat_fix(c, fixes, SIAT_GDIP_CREATE_PEN1);
+    db_bytes(c, "\x48\x8B\x55\xC0\x48\x85\xD2", 7); size_t sl_np = db_jcc_rel32(c, 0x84);
+    db_bytes(c, "\x48\x8B\x8D", 3); db_u32(c, (uint32_t)-216);
+    db_bytes(c, "\x8B\x85", 2); db_u32(c, (uint32_t)-136); db_bytes(c, "\x03\x85", 2); db_u32(c, (uint32_t)-128);
+    db_bytes(c, "\x83\xE8\x07\xF3\x0F\x2A\xD0", 7);
+    db_bytes(c, "\x8B\x85", 2); db_u32(c, (uint32_t)-132); db_bytes(c, "\x83\xE8\x04\xF3\x0F\x2A\xD8", 7);
+    db_bytes(c, "\xC7\x44\x24\x20\x00\x00\x60\x41\xC7\x44\x24\x28\x00\x00\x60\x41", 16);
+    db_call_iat_fix(c, fixes, SIAT_GDIP_DRAW_ELLIPSE);
+    db_bytes(c, "\x48\x8B\x4D\xC0", 4); db_call_iat_fix(c, fixes, SIAT_GDIP_DELETE_PEN);
+    db_patch_here(c, sl_np); db_patch_here(c, not_sl);
+
+    db_patch_here(c, skip_bt); db_patch_here(c, skip_in); db_patch_here(c, skip_ck); db_patch_here(c, skip_lb);
     db_bytes(c, "\x49\x83\xC6\x20", 4);
     db_bytes(c, "\x49\x81\xC7\x00\x02\x00\x00", 7);
     db_bytes(c, "\x41\xFF\xC5", 3);
     db_jmp_to(c, dr_loop);
 
     db_patch_here(c, dr_done);
+    db_bytes(c, "\x48\x8B\x8D", 3); db_u32(c, (uint32_t)-216);
+    db_call_iat_fix(c, fixes, SIAT_GDIP_DELETE_GRAPHICS);
+    db_patch_here(c, gp_end_fb);
+    /* BitBlt back-buffer to screen HDC if created */
+    db_bytes(c, "\x48\x83\xBD", 3); db_u32(c, (uint32_t)-184); db_u8(c, 0); size_t no_bb = db_jcc_rel32(c, 0x84);
+    db_bytes(c, "\x48\x83\xBD", 3); db_u32(c, (uint32_t)-192); db_u8(c, 0); size_t no_bb2 = db_jcc_rel32(c, 0x84);
+    db_bytes(c, "\x48\x8B\x8D", 3); db_u32(c, (uint32_t)-176);
+    db_bytes(c, "\x31\xD2\x45\x31\xC0", 5);
+    db_bytes(c, "\x44\x8B\x8D", 3); db_u32(c, (uint32_t)-204); /* r9d = cw */
+    db_bytes(c, "\x8B\x85", 2); db_u32(c, (uint32_t)-208); db_bytes(c, "\x89\x44\x24\x20", 4);
+    db_bytes(c, "\x48\x8B\x85", 3); db_u32(c, (uint32_t)-184); db_bytes(c, "\x48\x89\x44\x24\x28", 5);
+    db_bytes(c, "\xC7\x44\x24\x30\x00\x00\x00\x00\xC7\x44\x24\x38\x00\x00\x00\x00", 16);
+    db_bytes(c, "\xC7\x44\x24\x40\x20\x00\xCC\x00", 8); /* SRCCOPY */
+    db_call_iat_fix(c, fixes, SIAT_BIT_BLT);
+    db_bytes(c, "\x48\x8B\x8D", 3); db_u32(c, (uint32_t)-184);
+    db_bytes(c, "\x48\x8B\x95", 3); db_u32(c, (uint32_t)-200);
+    db_call_iat_fix(c, fixes, SIAT_SELECT_OBJECT);
+    db_bytes(c, "\x48\x8B\x8D", 3); db_u32(c, (uint32_t)-192);
+    db_call_iat_fix(c, fixes, SIAT_DELETE_OBJECT);
+    db_bytes(c, "\x48\x8B\x8D", 3); db_u32(c, (uint32_t)-184);
+    db_call_iat_fix(c, fixes, SIAT_DELETE_DC);
+    db_patch_here(c, no_bb); db_patch_here(c, no_bb2);
     db_bytes(c, "\x48\x89\xD9\x48\x8D\x95", 6); db_u32(c, (uint32_t)-120);
     db_call_iat_fix(c, fixes, SIAT_END_PAINT);
-    db_bytes(c, "\x31\xC0\x48\x81\xC4\xC8\x00\x00\x00", 9);
+    db_bytes(c, "\x31\xC0\x48\x81\xC4\x58\x01\x00\x00", 9);
     db_bytes(c, "\x41\x5F\x41\x5E\x41\x5D\x41\x5C\x5B\x5D\xC3", 11);
 
     /* WM_LBUTTONUP */
@@ -538,7 +879,56 @@ static void emit_direct_ui_stubs(DirectBin *c, FixList *fixes, const DirectUiLay
 
     /* cz_ui_run() -> eax = 0 */
     out->run_off = c->len;
-    db_bytes(c, "\x55\x48\x89\xE5\x48\x81\xEC\xF0\x00\x00\x00", 11); /* sub rsp, 240 */
+    db_bytes(c, "\x55\x48\x89\xE5\x48\x81\xEC\xF0\x00\x00\x00", 11); /* push rbp(8)+ret(8)=16; +240 = 256 (16B aligned) */
+    /* Enable DPI awareness (Windows 7-11 compatible) */
+    db_call_iat_fix(c, fixes, SIAT_SET_PROCESS_DPI_AWARE);
+    /* Zero GdiplusStartupInput (24B at [rbp-96]) and initialize GDI+ */
+    db_bytes(c, "\x48\x8D\x05", 3); fix_push(fixes, FIX_LEA_UI_HWND, c->len, c->len + 4u, 0, 0); db_u32(c, 0);
+    db_bytes(c, "\x48\xC7\x45\xA0\x01\x00\x00\x00", 8);
+    db_bytes(c, "\x48\xC7\x45\xA8\x00\x00\x00\x00", 8);
+    db_bytes(c, "\x48\xC7\x45\xB0\x00\x00\x00\x00", 8);
+    db_bytes(c, "\x48\x8D\x48\x10\x48\x8D\x55\xA0\x45\x31\xC0", 11);     /* token=[ui_hwnd+16], &in, NULL */
+    db_call_iat_fix(c, fixes, SIAT_GDIP_STARTUP);
+    /* Wait: GdiplusStartup(rcx=&token, rdx=&in, r8=NULL) — note: GdiplusStartup uses rbp-96! */
+    /* StringFormat left ([ui_hwnd+24]) & center ([ui_hwnd+32]) with NoWrap=0x1000 */
+    db_bytes(c, "\x48\x8D\x05", 3); fix_push(fixes, FIX_LEA_UI_HWND, c->len, c->len + 4u, 0, 0); db_u32(c, 0);
+    db_bytes(c, "\xB9\x00\x10\x00\x00\x31\xD2\x4C\x8D\x40\x18", 11);
+    db_call_iat_fix(c, fixes, SIAT_GDIP_CREATE_FMT);
+    db_bytes(c, "\x48\x8D\x05", 3); fix_push(fixes, FIX_LEA_UI_HWND, c->len, c->len + 4u, 0, 0); db_u32(c, 0);
+    db_bytes(c, "\x48\x8B\x48\x18\xBA\x01\x00\x00\x00", 9);
+    db_call_iat_fix(c, fixes, SIAT_GDIP_SET_FMT_VALIGN);
+    db_bytes(c, "\x48\x8D\x05", 3); fix_push(fixes, FIX_LEA_UI_HWND, c->len, c->len + 4u, 0, 0); db_u32(c, 0);
+    db_bytes(c, "\xB9\x00\x10\x00\x00\x31\xD2\x4C\x8D\x40\x20", 11);
+    db_call_iat_fix(c, fixes, SIAT_GDIP_CREATE_FMT);
+    db_bytes(c, "\x48\x8D\x05", 3); fix_push(fixes, FIX_LEA_UI_HWND, c->len, c->len + 4u, 0, 0); db_u32(c, 0);
+    db_bytes(c, "\x48\x8B\x48\x20\xBA\x01\x00\x00\x00", 9);
+    db_call_iat_fix(c, fixes, SIAT_GDIP_SET_FMT_ALIGN);
+    db_bytes(c, "\x48\x8D\x05", 3); fix_push(fixes, FIX_LEA_UI_HWND, c->len, c->len + 4u, 0, 0); db_u32(c, 0);
+    db_bytes(c, "\x48\x8B\x48\x20\xBA\x01\x00\x00\x00", 9);
+    db_call_iat_fix(c, fixes, SIAT_GDIP_SET_FMT_VALIGN);
+    /* FontFamily L"Segoe UI" via MultiByteToWideChar into [rbp-64], then Regular+Bold 13px fonts */
+    db_bytes(c, "\xB9\xE9\xFD\x00\x00\x31\xD2\x4C\x8D\x05", 10);
+    fix_push(fixes, FIX_LEA_UI_CLS, c->len, c->len + 4u, 0, 0); db_u32(c, 0);
+    db_bytes(c, "\x49\x83\xC0\x0C", 4); /* offset +12 in ui_cls string = "Segoe UI\0" */
+    db_bytes(c, "\x41\xB9\xFF\xFF\xFF\xFF\x48\x8D\x45\xC0\x48\x89\x44\x24\x20\xC7\x44\x24\x28\x10\x00\x00\x00", 23);
+    db_call_iat_fix(c, fixes, SIAT_MULTI_BYTE_TO_WIDE_CHAR);
+    db_bytes(c, "\x48\xC7\x45\x98\x00\x00\x00\x00", 8);
+    db_bytes(c, "\x48\x8D\x4D\xC0\x31\xD2\x4C\x8D\x45\x98", 10);
+    db_call_iat_fix(c, fixes, SIAT_GDIP_CREATE_FAMILY);
+    db_bytes(c, "\x48\x8B\x4D\x98\x48\x85\xC9", 7); size_t ff_skip = db_jcc_rel32(c, 0x84);
+    db_bytes(c, "\x48\x8D\x05", 3); fix_push(fixes, FIX_LEA_UI_HWND, c->len, c->len + 4u, 0, 0); db_u32(c, 0);
+    db_bytes(c, "\x48\x89\x44\x24\x20\x48\x83\x44\x24\x20\x28", 11); /* [rsp+20] = &font_reg ([ui_hwnd+40]) */
+    db_bytes(c, "\xB8\x00\x00\x50\x41\x66\x0F\x6E\xC8", 9); /* xmm1 = 13.0f */
+    db_bytes(c, "\x48\x8B\x4D\x98", 4);
+    db_bytes(c, "\x45\x31\xC0\x41\xB9\x02\x00\x00\x00", 9); /* style=0 (Regular), unit=2 (UnitPixel) */
+    db_call_iat_fix(c, fixes, SIAT_GDIP_CREATE_FONT);
+    db_bytes(c, "\x48\x8D\x05", 3); fix_push(fixes, FIX_LEA_UI_HWND, c->len, c->len + 4u, 0, 0); db_u32(c, 0);
+    db_bytes(c, "\x48\x89\x44\x24\x20\x48\x83\x44\x24\x20\x30", 11); /* [rsp+20] = &font_bold ([ui_hwnd+48]) */
+    db_bytes(c, "\x48\x8B\x4D\x98", 4);
+    db_bytes(c, "\xB8\x00\x00\x50\x41\x66\x0F\x6E\xC8", 9); /* xmm1 = 13.0f */
+    db_bytes(c, "\x41\xB8\x01\x00\x00\x00\x41\xB9\x02\x00\x00\x00", 12); /* style=1 (Bold), unit=2 */
+    db_call_iat_fix(c, fixes, SIAT_GDIP_CREATE_FONT);
+    db_patch_here(c, ff_skip);
     db_bytes(c, "\x31\xC0", 2);
     for (int z = 0; z < 10; z++) {
         db_bytes(c, "\x48\x89\x85", 3); db_u32(c, (uint32_t)(-80 + z * 8));
@@ -701,7 +1091,7 @@ bool direct_emit_pe64_map(const IrModule *mod, uint32_t opt_level, uint32_t subs
     size_t ui_nodes_rva = 0, ui_texts_rva = 0, ui_cls_rva = 0, ui_title_rva = 0;
     if (has_ui) {
         ui_cls_rva = rdata_rva + rdata.len;
-        db_bytes(&rdata, "CzDirectWin\0", 12);
+        db_bytes(&rdata, "CzDirectWin\0Segoe UI\0", 21);
         ui_title_rva = rdata_rva + rdata.len;
         db_bytes(&rdata, ui_layout.title, strlen(ui_layout.title) + 1u);
         db_pad_to(&rdata, 8u);
@@ -779,7 +1169,7 @@ bool direct_emit_pe64_map(const IrModule *mod, uint32_t opt_level, uint32_t subs
     size_t fmt_buf_rva = bss_rva + 8u;
     size_t ui_hwnd_rva = bss_rva + 8u + 16384u;
     size_t ui_focus_rva = ui_hwnd_rva + 8u;
-    size_t bss_vsize = 8u + 16384u + 16u;
+    size_t bss_vsize = 8u + 16384u + 64u;
 
     /* Resolve all fixups in .text */
     for (size_t i = 0; i < fixes.count; i++) {

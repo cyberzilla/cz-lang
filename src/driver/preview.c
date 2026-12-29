@@ -9,6 +9,7 @@
 #include "../common/diag.h"
 #include "../common/limits.h"
 #include "../common/str.h"
+#include "../common/ui_theme.h"
 #include "../frontend/czi_parser.h"
 #include "../frontend/lexer.h"
 #include "../frontend/parser.h"
@@ -26,6 +27,9 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#include "../../pal/win/ui_gdip_win.h"
+
+static CzGdipApi g_pv_gdip;
 
 #define PV_NODE_COLUMN   1
 #define PV_NODE_ROW      2
@@ -1315,199 +1319,155 @@ static void pv_paint(PvCtx *ctx, HWND hwnd) {
     HDC hdc = BeginPaint(hwnd, &ps);
     RECT client;
     GetClientRect(hwnd, &client);
+    int cw = client.right - client.left, ch = client.bottom - client.top;
+    HDC memdc = (cw > 0 && ch > 0) ? CreateCompatibleDC(hdc) : NULL;
+    HBITMAP membmp = memdc ? CreateCompatibleBitmap(hdc, cw, ch) : NULL;
+    HBITMAP oldbmp = (memdc && membmp) ? (HBITMAP)SelectObject(memdc, membmp) : NULL;
+    HDC dst = (memdc && membmp) ? memdc : hdc;
+
     const PvProgram *p = ctx->prog;
     int dark = p ? p->dark_theme : 1;
+    uint32_t bg_rgb     = dark ? CZ_UI_BG_DARK        : CZ_UI_BG_LIGHT;
+    uint32_t fg_rgb     = dark ? CZ_UI_FG_DARK        : CZ_UI_FG_LIGHT;
+    uint32_t btn_rgb    = dark ? CZ_UI_BTN_BG_DARK    : CZ_UI_BTN_BG_LIGHT;
+    uint32_t btnhv_rgb  = dark ? CZ_UI_BTN_HV_DARK    : CZ_UI_BTN_HV_LIGHT;
+    uint32_t inp_rgb    = dark ? CZ_UI_INP_BG_DARK    : CZ_UI_INP_BG_LIGHT;
+    uint32_t border_rgb = dark ? CZ_UI_BORDER_DARK    : CZ_UI_BORDER_LIGHT;
+    uint32_t tabact_rgb = dark ? CZ_UI_TAB_ACT_DARK   : CZ_UI_TAB_ACT_LIGHT;
+    uint32_t tabidl_rgb = dark ? CZ_UI_BAR_DARK       : CZ_UI_TAB_IDLE_LIGHT;
+    uint32_t acc_rgb    = CZ_UI_ACCENT;
 
-    COLORREF bg_col     = dark ? RGB(15, 23, 42)    : RGB(248, 250, 252);
-    COLORREF fg_col     = dark ? RGB(248, 250, 252) : RGB(15, 23, 42);
-    COLORREF btn_bg     = dark ? RGB(30, 41, 59)    : RGB(226, 232, 240);
-    COLORREF btn_hover  = dark ? RGB(51, 65, 85)    : RGB(203, 213, 225);
-    COLORREF btn_press  = RGB(37, 99, 235);
-    COLORREF btn_border = dark ? RGB(71, 85, 105)   : RGB(148, 163, 184);
-
-    HBRUSH bg_b = CreateSolidBrush(bg_col);
-    FillRect(hdc, &client, bg_b);
-    DeleteObject(bg_b);
-    if (!p) { EndPaint(hwnd, &ps); return; }
-
-    SetBkMode(hdc, TRANSPARENT);
     int dpi_y = GetDeviceCaps(hdc, LOGPIXELSY);
     if (dpi_y <= 0) dpi_y = 96;
+    float dscale = (float)dpi_y / 96.0f;
 
-    for (int32_t i = 0; i < p->node_count; i++) {
-        const PvNode *n = &p->nodes[i];
-        RECT r = n->rect;
-        if (n->kind == PV_NODE_LABEL) {
-            int32_t fs = n->font_size > 0 ? n->font_size : 14;
-            HFONT font = CreateFontW(-MulDiv(fs, dpi_y, 72), 0, 0, 0, n->font_bold ? FW_SEMIBOLD : FW_NORMAL, FALSE, FALSE, FALSE,
-                                     DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-                                     CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
-            HFONT oldf = (HFONT)SelectObject(hdc, font);
-            COLORREF tc = (n->color_rgb != 0xFFFFFFFFu)
-                ? RGB((n->color_rgb >> 16) & 0xFFu, (n->color_rgb >> 8) & 0xFFu, n->color_rgb & 0xFFu)
-                : fg_col;
-            SetTextColor(hdc, tc);
-            HBRUSH lbg = CreateSolidBrush(bg_col);
-            FillRect(hdc, &r, lbg);
-            DeleteObject(lbg);
-            wchar_t wbuf[PV_TEXT_CAP];
-            int wl = pv_utf8_to_wide(n->text, wbuf, PV_TEXT_CAP);
-            DrawTextW(hdc, wbuf, wl, &r, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-            SelectObject(hdc, oldf); DeleteObject(font);
-        } else if (n->kind == PV_NODE_BUTTON) {
-            COLORREF fill = btn_bg, text_c = fg_col;
-            if (i == ctx->press_idx) { fill = btn_press; text_c = RGB(255, 255, 255); }
-            else if (i == ctx->hover_idx) { fill = btn_hover; }
-            HBRUSH bb = CreateSolidBrush(fill);
-            HPEN bp = CreatePen(PS_SOLID, 1, (i == ctx->press_idx) ? btn_press : btn_border);
-            HBRUSH ob = (HBRUSH)SelectObject(hdc, bb);
-            HPEN op = (HPEN)SelectObject(hdc, bp);
-            RoundRect(hdc, r.left, r.top, r.right, r.bottom, 8, 8);
-            SelectObject(hdc, ob); SelectObject(hdc, op);
-            DeleteObject(bb); DeleteObject(bp);
-            HFONT font = CreateFontW(-MulDiv(12, dpi_y, 72), 0, 0, 0, FW_MEDIUM, FALSE, FALSE, FALSE,
-                                     DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-                                     CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
-            HFONT oldf = (HFONT)SelectObject(hdc, font);
-            SetTextColor(hdc, text_c);
-            wchar_t wbuf[PV_TEXT_CAP];
-            int wl = pv_utf8_to_wide(n->text, wbuf, PV_TEXT_CAP);
-            DrawTextW(hdc, wbuf, wl, &r, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-            SelectObject(hdc, oldf); DeleteObject(font);
-        } else if (n->kind == PV_NODE_INPUT) {
-            COLORREF fill = dark ? RGB(15, 23, 42) : RGB(255, 255, 255);
-            COLORREF border = (i == ctx->focus_idx) ? btn_press : btn_border;
-            HBRUSH bb = CreateSolidBrush(fill);
-            HPEN bp = CreatePen(PS_SOLID, (i == ctx->focus_idx) ? 2 : 1, border);
-            HBRUSH ob = (HBRUSH)SelectObject(hdc, bb);
-            HPEN op = (HPEN)SelectObject(hdc, bp);
-            RoundRect(hdc, r.left, r.top, r.right, r.bottom, 6, 6);
-            SelectObject(hdc, ob); SelectObject(hdc, op);
-            DeleteObject(bb); DeleteObject(bp);
-            RECT tr = r; tr.left += 10; tr.right -= 10;
-            HFONT font = CreateFontW(-MulDiv(12, dpi_y, 72), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
-                                     DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-                                     CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
-            HFONT oldf = (HFONT)SelectObject(hdc, font);
-            SetTextColor(hdc, fg_col);
-            wchar_t wbuf[PV_TEXT_CAP + 2];
-            int wl = pv_utf8_to_wide(n->text, wbuf, PV_TEXT_CAP);
-            if (i == ctx->focus_idx && wl < PV_TEXT_CAP) { wbuf[wl++] = L'|'; wbuf[wl] = 0; }
-            DrawTextW(hdc, wbuf, wl, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-            SelectObject(hdc, oldf); DeleteObject(font);
-        } else if (n->kind == PV_NODE_CHECKBOX) {
-            HBRUSH lbg = CreateSolidBrush(bg_col);
-            FillRect(hdc, &r, lbg);
-            DeleteObject(lbg);
-            int cy = (r.top + r.bottom) / 2;
-            RECT box = { r.left + 2, cy - 9, r.left + 20, cy + 9 };
-            COLORREF fill = n->checked ? btn_press : (dark ? RGB(30, 41, 59) : RGB(255, 255, 255));
-            HBRUSH cb = CreateSolidBrush(fill);
-            HPEN cp = CreatePen(PS_SOLID, 1, n->checked ? btn_press : btn_border);
-            HBRUSH ob = (HBRUSH)SelectObject(hdc, cb);
-            HPEN op = (HPEN)SelectObject(hdc, cp);
-            RoundRect(hdc, box.left, box.top, box.right, box.bottom, 4, 4);
-            SelectObject(hdc, ob); SelectObject(hdc, op);
-            DeleteObject(cb); DeleteObject(cp);
-            if (n->checked) {
-                HPEN kp = CreatePen(PS_SOLID, 2, RGB(255, 255, 255));
-                HPEN okp = (HPEN)SelectObject(hdc, kp);
-                MoveToEx(hdc, box.left + 4, box.top + 9, NULL);
-                LineTo(hdc, box.left + 8, box.top + 13);
-                LineTo(hdc, box.left + 14, box.top + 5);
-                SelectObject(hdc, okp); DeleteObject(kp);
-            }
-            RECT tr = r; tr.left += 28;
-            HFONT font = CreateFontW(-MulDiv(12, dpi_y, 72), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
-                                     DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-                                     CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
-            HFONT oldf = (HFONT)SelectObject(hdc, font);
-            SetTextColor(hdc, fg_col);
-            wchar_t wbuf[PV_TEXT_CAP];
-            int wl = pv_utf8_to_wide(n->text, wbuf, PV_TEXT_CAP);
-            DrawTextW(hdc, wbuf, wl, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-            SelectObject(hdc, oldf); DeleteObject(font);
-        } else if (n->kind == PV_NODE_PROGRESS) {
-            int32_t pct = pv_clamp(n->value, 0, 100);
-            HBRUSH tb = CreateSolidBrush(dark ? RGB(30, 41, 59) : RGB(226, 232, 240));
-            HBRUSH fb = CreateSolidBrush(btn_press);
-            RECT tr = { r.left, r.top + 3, r.right, r.bottom - 3 };
-            FillRect(hdc, &tr, tb);
-            int32_t fw = ((tr.right - tr.left - 4) * pct) / 100;
-            if (fw > 0) { RECT fr = { tr.left + 2, tr.top + 2, tr.left + 2 + fw, tr.bottom - 2 }; FillRect(hdc, &fr, fb); }
-            DeleteObject(tb); DeleteObject(fb);
-        } else if (n->kind == PV_NODE_SLIDER) {
-            int32_t pct = pv_clamp(n->value, 0, 100);
-            int32_t cy = (r.top + r.bottom) / 2;
-            RECT tr = { r.left + 6, cy - 3, r.right - 6, cy + 3 };
-            HBRUSH tb = CreateSolidBrush(dark ? RGB(51, 65, 85) : RGB(203, 213, 225));
-            HBRUSH ab = CreateSolidBrush(btn_press);
-            FillRect(hdc, &tr, tb);
-            int32_t kx = tr.left + ((tr.right - tr.left) * pct) / 100;
-            RECT ar = { tr.left, tr.top, kx, tr.bottom };
-            FillRect(hdc, &ar, ab);
-            Ellipse(hdc, kx - 7, cy - 7, kx + 7, cy + 7);
-            DeleteObject(tb); DeleteObject(ab);
-        } else if (n->kind == PV_NODE_TEXTAREA || n->kind == PV_NODE_LIST) {
-            HBRUSH bgb = CreateSolidBrush(dark ? RGB(15, 23, 42) : RGB(255, 255, 255));
-            HPEN bp = CreatePen(PS_SOLID, 1, (i == ctx->focus_idx) ? btn_press : btn_border);
-            HBRUSH ob = (HBRUSH)SelectObject(hdc, bgb); HPEN op = (HPEN)SelectObject(hdc, bp);
-            RoundRect(hdc, r.left, r.top, r.right, r.bottom, 4, 4);
-            SelectObject(hdc, ob); SelectObject(hdc, op);
-            HFONT font = CreateFontW(-MulDiv(11, dpi_y, 72), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
-                                     DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-                                     CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
-            HFONT oldf = (HFONT)SelectObject(hdc, font);
-            if (n->kind == PV_NODE_LIST) {
-                int32_t cnt = pv_split_cnt(n->text);
-                int32_t sel = pv_clamp(n->value, 0, cnt > 0 ? cnt - 1 : 0);
-                for (int32_t li = 0; li < cnt && r.top + 3 + li * 20 < r.bottom - 3; li++) {
-                    RECT lr = { r.left + 3, r.top + 3 + li * 20, r.right - 3, r.top + 3 + (li + 1) * 20 };
-                    if (lr.bottom > r.bottom - 2) lr.bottom = r.bottom - 2;
-                    if (li == sel) {
-                        HBRUSH sb = CreateSolidBrush(btn_press); FillRect(hdc, &lr, sb); DeleteObject(sb);
-                        SetTextColor(hdc, RGB(255, 255, 255));
-                    } else {
-                        SetTextColor(hdc, fg_col);
+    if (cz_gdip_init(&g_pv_gdip)) {
+        void *gr = cz_gdip_begin(&g_pv_gdip, dst);
+        if (gr) {
+            g_pv_gdip.clear(gr, CZ_UI_ARGB(bg_rgb));
+            if (p) {
+                wchar_t wbuf[PV_TEXT_CAP + 4];
+                for (int32_t i = 0; i < p->node_count; i++) {
+                    const PvNode *n = &p->nodes[i];
+                    float x = (float)n->rect.left, y = (float)n->rect.top;
+                    float w = (float)(n->rect.right - n->rect.left);
+                    float h = (float)(n->rect.bottom - n->rect.top);
+                    if (w <= 0.0f || h <= 0.0f) continue;
+
+                    if (n->kind == PV_NODE_LABEL) {
+                        uint32_t tc = (n->color_rgb != 0xFFFFFFFFu) ? (n->color_rgb & 0xFFFFFFu) : fg_rgb;
+                        float fs = (float)(n->font_size > 0 ? n->font_size : 14) * dscale;
+                        int wl = pv_utf8_to_wide(n->text, wbuf, PV_TEXT_CAP);
+                        cz_gdip_text(&g_pv_gdip, gr, wbuf, wl, x, y, w, h, fs, n->font_bold, CZ_UI_ARGB(tc), 0);
+                    } else if (n->kind == PV_NODE_BUTTON) {
+                        uint32_t fill = (i == ctx->press_idx) ? acc_rgb : ((i == ctx->hover_idx) ? btnhv_rgb : btn_rgb);
+                        uint32_t brd  = (i == ctx->press_idx) ? acc_rgb : border_rgb;
+                        uint32_t tc   = (i == ctx->press_idx) ? CZ_UI_ACCENT_TEXT : fg_rgb;
+                        cz_gdip_round_rect(&g_pv_gdip, gr, x + 0.5f, y + 0.5f, w - 1.0f, h - 1.0f, (float)CZ_UI_RADIUS_BTN,
+                                           CZ_UI_ARGB(fill), CZ_UI_ARGB(brd), 1.0f);
+                        int wl = pv_utf8_to_wide(n->text, wbuf, PV_TEXT_CAP);
+                        cz_gdip_text(&g_pv_gdip, gr, wbuf, wl, x + 6.0f, y, w - 12.0f, h, 12.5f * dscale, 1, CZ_UI_ARGB(tc), 1);
+                    } else if (n->kind == PV_NODE_INPUT) {
+                        int foc = (i == ctx->focus_idx);
+                        uint32_t brd = foc ? acc_rgb : border_rgb;
+                        cz_gdip_round_rect(&g_pv_gdip, gr, x + 0.5f, y + 0.5f, w - 1.0f, h - 1.0f, (float)CZ_UI_RADIUS_INPUT,
+                                           CZ_UI_ARGB(inp_rgb), CZ_UI_ARGB(brd), foc ? 2.0f : 1.0f);
+                        int wl = pv_utf8_to_wide(n->text, wbuf, PV_TEXT_CAP);
+                        if (foc && wl < PV_TEXT_CAP) { wbuf[wl++] = L'|'; wbuf[wl] = 0; }
+                        cz_gdip_text(&g_pv_gdip, gr, wbuf, wl, x + 10.0f, y, w - 20.0f, h, 12.5f * dscale, 0, CZ_UI_ARGB(fg_rgb), 0);
+                    } else if (n->kind == PV_NODE_CHECKBOX) {
+                        float cy = y + h * 0.5f;
+                        float bx = x + 2.0f, by = cy - 9.0f;
+                        uint32_t cfill = n->checked ? acc_rgb : (dark ? btn_rgb : CZ_UI_INP_BG_LIGHT);
+                        uint32_t cbrd  = n->checked ? acc_rgb : border_rgb;
+                        cz_gdip_round_rect(&g_pv_gdip, gr, bx, by, 18.0f, 18.0f, (float)CZ_UI_RADIUS_CHECK,
+                                           CZ_UI_ARGB(cfill), CZ_UI_ARGB(cbrd), 1.0f);
+                        if (n->checked) cz_gdip_checkmark(&g_pv_gdip, gr, bx, by, CZ_UI_ARGB(CZ_UI_ACCENT_TEXT));
+                        int wl = pv_utf8_to_wide(n->text, wbuf, PV_TEXT_CAP);
+                        cz_gdip_text(&g_pv_gdip, gr, wbuf, wl, x + 28.0f, y, w - 28.0f, h, 12.5f * dscale, 0, CZ_UI_ARGB(fg_rgb), 0);
+                    } else if (n->kind == PV_NODE_PROGRESS) {
+                        int32_t pct = pv_clamp(n->value, 0, 100);
+                        cz_gdip_round_rect(&g_pv_gdip, gr, x + 0.5f, y + 3.5f, w - 1.0f, h - 7.0f, (float)CZ_UI_RADIUS_PROG,
+                                           CZ_UI_ARGB(btn_rgb), CZ_UI_ARGB(border_rgb), 1.0f);
+                        float fw = ((w - 5.0f) * (float)pct) / 100.0f;
+                        if (fw > 2.0f) {
+                            cz_gdip_round_rect(&g_pv_gdip, gr, x + 2.5f, y + 5.5f, fw, h - 11.0f, 3.0f,
+                                               CZ_UI_ARGB(acc_rgb), 0u, 0.0f);
+                        }
+                    } else if (n->kind == PV_NODE_SLIDER) {
+                        int32_t pct = pv_clamp(n->value, 0, 100);
+                        float cy = y + h * 0.5f;
+                        float tw = (w > 14.0f) ? (w - 14.0f) : w;
+                        float kx = x + 7.0f + (tw * (float)pct) / 100.0f;
+                        cz_gdip_round_rect(&g_pv_gdip, gr, x + 7.0f, cy - 3.0f, tw, 6.0f, 3.0f,
+                                           CZ_UI_ARGB(dark ? btnhv_rgb : btn_rgb), 0u, 0.0f);
+                        if (kx > x + 7.0f) {
+                            cz_gdip_round_rect(&g_pv_gdip, gr, x + 7.0f, cy - 3.0f, kx - (x + 7.0f), 6.0f, 3.0f,
+                                               CZ_UI_ARGB(acc_rgb), 0u, 0.0f);
+                        }
+                        cz_gdip_circle(&g_pv_gdip, gr, kx, cy, 7.0f, CZ_UI_ARGB(CZ_UI_ACCENT_TEXT), CZ_UI_ARGB(acc_rgb), 2.0f);
+                    } else if (n->kind == PV_NODE_TEXTAREA || n->kind == PV_NODE_LIST) {
+                        int foc = (i == ctx->focus_idx);
+                        uint32_t brd = foc ? acc_rgb : border_rgb;
+                        cz_gdip_round_rect(&g_pv_gdip, gr, x + 0.5f, y + 0.5f, w - 1.0f, h - 1.0f, (float)CZ_UI_RADIUS_AREA,
+                                           CZ_UI_ARGB(inp_rgb), CZ_UI_ARGB(brd), foc ? 2.0f : 1.0f);
+                        if (n->kind == PV_NODE_LIST) {
+                            int32_t cnt = pv_split_cnt(n->text);
+                            int32_t sel = pv_clamp(n->value, 0, cnt > 0 ? cnt - 1 : 0);
+                            float rh = (float)CZ_UI_LIST_ROW_H;
+                            for (int32_t li = 0; li < cnt && y + 3.0f + (float)li * rh < y + h - 3.0f; li++) {
+                                float ly = y + 3.0f + (float)li * rh;
+                                float lh = rh; if (ly + lh > y + h - 2.0f) lh = (y + h - 2.0f) - ly;
+                                uint32_t tc = fg_rgb;
+                                if (li == sel) {
+                                    cz_gdip_round_rect(&g_pv_gdip, gr, x + 3.0f, ly, w - 6.0f, lh, 3.0f,
+                                                       CZ_UI_ARGB(acc_rgb), 0u, 0.0f);
+                                    tc = CZ_UI_ACCENT_TEXT;
+                                }
+                                const char *sp = NULL; int32_t sl = pv_split_get(n->text, li, &sp);
+                                char tmp[PV_TEXT_CAP]; pv_copy_cstr(tmp, sizeof(tmp), sp, (size_t)sl);
+                                int wl = pv_utf8_to_wide(tmp, wbuf, PV_TEXT_CAP);
+                                cz_gdip_text(&g_pv_gdip, gr, wbuf, wl, x + 10.0f, ly, w - 20.0f, lh, 12.0f * dscale, 0, CZ_UI_ARGB(tc), 0);
+                            }
+                        } else {
+                            int wl = pv_utf8_to_wide(n->text, wbuf, PV_TEXT_CAP);
+                            cz_gdip_text(&g_pv_gdip, gr, wbuf, wl, x + 8.0f, y + 6.0f, w - 16.0f, h - 10.0f, 12.0f * dscale, 0, CZ_UI_ARGB(fg_rgb), 2);
+                        }
+                    } else if (n->kind == PV_NODE_TAB) {
+                        int32_t cnt = pv_split_cnt(n->text);
+                        int32_t sel = pv_clamp(n->value, 0, cnt > 0 ? cnt - 1 : 0);
+                        float tw = w / (float)(cnt > 0 ? cnt : 1);
+                        for (int32_t ti = 0; ti < cnt; ti++) {
+                            float tx = x + (float)ti * tw;
+                            float cwt = (ti == cnt - 1) ? ((x + w) - tx) : tw;
+                            uint32_t tf = (ti == sel) ? tabact_rgb : tabidl_rgb;
+                            cz_gdip_fill_rect(&g_pv_gdip, gr, tx, y, cwt, h, CZ_UI_ARGB(tf));
+                            if (ti == sel) cz_gdip_fill_rect(&g_pv_gdip, gr, tx, y + h - 2.5f, cwt, 2.5f, CZ_UI_ARGB(acc_rgb));
+                            const char *sp = NULL; int32_t sl = pv_split_get(n->text, ti, &sp);
+                            char tmp[PV_TEXT_CAP]; pv_copy_cstr(tmp, sizeof(tmp), sp, (size_t)sl);
+                            int wl = pv_utf8_to_wide(tmp, wbuf, PV_TEXT_CAP);
+                            cz_gdip_text(&g_pv_gdip, gr, wbuf, wl, tx + 4.0f, y, cwt - 8.0f, h, 12.0f * dscale, (ti == sel), CZ_UI_ARGB(fg_rgb), 1);
+                        }
                     }
-                    const char *sp = NULL; int32_t sl = pv_split_get(n->text, li, &sp);
-                    char tmp[PV_TEXT_CAP]; pv_copy_cstr(tmp, sizeof(tmp), sp, (size_t)sl);
-                    RECT tr = { lr.left + 6, lr.top, lr.right - 4, lr.bottom };
-                    wchar_t wbuf[PV_TEXT_CAP]; int wl = pv_utf8_to_wide(tmp, wbuf, PV_TEXT_CAP);
-                    DrawTextW(hdc, wbuf, wl, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
                 }
-            } else {
-                RECT tr = { r.left + 8, r.top + 5, r.right - 8, r.bottom - 4 };
-                SetTextColor(hdc, fg_col);
-                wchar_t wbuf[PV_TEXT_CAP]; int wl = pv_utf8_to_wide(n->text, wbuf, PV_TEXT_CAP);
-                DrawTextW(hdc, wbuf, wl, &tr, DT_LEFT | DT_TOP | DT_WORDBREAK);
             }
-            SelectObject(hdc, oldf); DeleteObject(font);
-            DeleteObject(bgb); DeleteObject(bp);
-        } else if (n->kind == PV_NODE_TAB) {
-            int32_t cnt = pv_split_cnt(n->text);
-            int32_t sel = pv_clamp(n->value, 0, cnt > 0 ? cnt - 1 : 0);
-            int32_t tw = (r.right - r.left) / (cnt > 0 ? cnt : 1);
-            HFONT font = CreateFontW(-MulDiv(11, dpi_y, 72), 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
-                                     DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-                                     CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
-            HFONT oldf = (HFONT)SelectObject(hdc, font);
-            for (int32_t ti = 0; ti < cnt; ti++) {
-                RECT tr = { r.left + ti * tw, r.top, (ti == cnt - 1) ? r.right : (r.left + (ti + 1) * tw), r.bottom };
-                HBRUSH tb = CreateSolidBrush((ti == sel) ? (dark ? RGB(30, 58, 138) : RGB(219, 234, 254)) : (dark ? RGB(30, 41, 59) : RGB(241, 245, 249)));
-                FillRect(hdc, &tr, tb); DeleteObject(tb);
-                if (ti == sel) {
-                    HBRUSH ab = CreateSolidBrush(btn_press);
-                    RECT ul = { tr.left, tr.bottom - 2, tr.right, tr.bottom }; FillRect(hdc, &ul, ab); DeleteObject(ab);
-                }
-                const char *sp = NULL; int32_t sl = pv_split_get(n->text, ti, &sp);
-                char tmp[PV_TEXT_CAP]; pv_copy_cstr(tmp, sizeof(tmp), sp, (size_t)sl);
-                SetTextColor(hdc, fg_col);
-                wchar_t wbuf[PV_TEXT_CAP]; int wl = pv_utf8_to_wide(tmp, wbuf, PV_TEXT_CAP);
-                DrawTextW(hdc, wbuf, wl, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+            g_pv_gdip.delete_graphics(gr);
+            if (memdc && membmp) {
+                BitBlt(hdc, 0, 0, cw, ch, memdc, 0, 0, SRCCOPY);
+                SelectObject(memdc, oldbmp); DeleteObject(membmp); DeleteDC(memdc);
             }
-            SelectObject(hdc, oldf); DeleteObject(font);
+            EndPaint(hwnd, &ps);
+            return;
         }
+    }
+
+    /* Classic GDI fallback (only if gdiplus.dll unavailable) */
+    HBRUSH bg_b = CreateSolidBrush(CZ_UI_CREF(bg_rgb));
+    FillRect(dst, &client, bg_b);
+    DeleteObject(bg_b);
+    if (memdc && membmp) {
+        BitBlt(hdc, 0, 0, cw, ch, memdc, 0, 0, SRCCOPY);
+        SelectObject(memdc, oldbmp); DeleteObject(membmp); DeleteDC(memdc);
     }
     EndPaint(hwnd, &ps);
 }
@@ -1599,7 +1559,7 @@ static LRESULT CALLBACK pv_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     if (hn->event_fn_idx >= 0) vm_exec_func(ctx, (uint32_t)hn->event_fn_idx, NULL, 0, NULL, 0);
                 } else if (hn->kind == PV_NODE_LIST) {
                     int32_t cnt = pv_split_cnt(hn->text);
-                    hn->value = pv_clamp((y - hn->rect.top - 3) / 20, 0, cnt > 0 ? cnt - 1 : 0);
+                    hn->value = pv_clamp((y - hn->rect.top - 3) / CZ_UI_LIST_ROW_H, 0, cnt > 0 ? cnt - 1 : 0);
                     InvalidateRect(hwnd, &hn->rect, FALSE);
                     if (hn->event_fn_idx >= 0) vm_exec_func(ctx, (uint32_t)hn->event_fn_idx, NULL, 0, NULL, 0);
                 } else if (hn->kind == PV_NODE_BUTTON || hn->kind == PV_NODE_CHECKBOX) {
@@ -1730,6 +1690,7 @@ int driver_preview(const BuildOptions *opts, const char *input_path) {
         return rc;
     }
 
+    cz_dpi_enable_win7();
     HINSTANCE hinst = GetModuleHandleW(NULL);
     WNDCLASSEXW wc;
     memset(&wc, 0, sizeof(wc));

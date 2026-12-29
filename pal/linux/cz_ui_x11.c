@@ -10,6 +10,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include "../../src/common/ui_theme.h"
 
 extern int64_t cz_linux_open(const char *path, int64_t flags, int64_t mode);
 extern int64_t cz_linux_read(int64_t fd, void *buf, uint64_t len);
@@ -205,6 +206,51 @@ static void x_draw_rect(int32_t x, int32_t y, int32_t w, int32_t h, uint32_t rgb
     (void)x_write_all(req, sizeof(req));
 }
 
+/* Rounded rectangle via X11 Core Protocol PolyFillArc(71)/PolyArc(68) + PolyFillRectangle(70). */
+static void x_arc_op(uint8_t opcode, int32_t x, int32_t y, int32_t w, int32_t h, int32_t a1, int32_t a2) {
+    uint8_t req[24];
+    req[0] = opcode; req[1] = 0; put_u16(req + 2, 6);
+    put_u32(req + 4, g_win_id); put_u32(req + 8, g_gc_id);
+    put_i16(req + 12, x); put_i16(req + 14, y);
+    put_u16(req + 16, (uint16_t)w); put_u16(req + 18, (uint16_t)h);
+    put_i16(req + 20, a1); put_i16(req + 22, a2);
+    (void)x_write_all(req, sizeof(req));
+}
+
+static void x_round_rect(int32_t x, int32_t y, int32_t w, int32_t h, int32_t r, uint32_t fill, uint32_t brd) {
+    if (w <= 2 || h <= 2) return;
+    if (r > w / 2) r = w / 2;
+    if (r > h / 2) r = h / 2;
+    int32_t d = r * 2;
+    x_fill_rect(x + r, y, w - d, h, fill);
+    x_fill_rect(x, y + r, w, h - d, fill);
+    x_set_fg(fill);
+    x_arc_op(71, x, y, d, d, 90 * 64, 90 * 64);
+    x_arc_op(71, x + w - d - 1, y, d, d, 0, 90 * 64);
+    x_arc_op(71, x + w - d - 1, y + h - d - 1, d, d, 270 * 64, 90 * 64);
+    x_arc_op(71, x, y + h - d - 1, d, d, 180 * 64, 90 * 64);
+    x_set_fg(brd);
+    x_arc_op(68, x, y, d, d, 90 * 64, 90 * 64);
+    x_arc_op(68, x + w - d - 1, y, d, d, 0, 90 * 64);
+    x_arc_op(68, x + w - d - 1, y + h - d - 1, d, d, 270 * 64, 90 * 64);
+    x_arc_op(68, x, y + h - d - 1, d, d, 180 * 64, 90 * 64);
+    x_fill_rect(x + r, y, w - d, 1, brd);
+    x_fill_rect(x + r, y + h - 1, w - d, 1, brd);
+    x_fill_rect(x, y + r, 1, h - d, brd);
+    x_fill_rect(x + w - 1, y + r, 1, h - d, brd);
+}
+
+static void x_checkmark(int32_t x, int32_t y, uint32_t rgb) {
+    x_set_fg(rgb);
+    uint8_t req[24];
+    req[0] = 65; req[1] = 0; put_u16(req + 2, 6); /* PolyLine Origin */
+    put_u32(req + 4, g_win_id); put_u32(req + 8, g_gc_id);
+    put_i16(req + 12, x + 4); put_i16(req + 14, y + 8);
+    put_i16(req + 16, x + 7); put_i16(req + 18, y + 12);
+    put_i16(req + 20, x + 13); put_i16(req + 22, y + 5);
+    (void)x_write_all(req, sizeof(req));
+}
+
 static void x_draw_text(int32_t x, int32_t y, const char *s, uint32_t fg, uint32_t bg) {
     size_t len = cz_len(s);
     if (len == 0) return;
@@ -341,12 +387,13 @@ static int32_t hit_test(int32_t x, int32_t y) {
 static void paint_ui(void) {
     if (g_fd < 0 || !g_win) return;
     int dark = g_win->dark_theme;
-    uint32_t bg     = dark ? 0x0F172Au : 0xF8FAFCu;
-    uint32_t fg     = dark ? 0xF8FAFCu : 0x0F172Au;
-    uint32_t btn_bg = dark ? 0x1E293Bu : 0xE2E8F0u;
-    uint32_t btn_hv = dark ? 0x334155u : 0xCBD5E1u;
-    uint32_t accent = 0x2563EBu;
-    uint32_t border = dark ? 0x475569u : 0x94A3B8u;
+    uint32_t bg     = dark ? CZ_UI_BG_DARK        : CZ_UI_BG_LIGHT;
+    uint32_t fg     = dark ? CZ_UI_FG_DARK        : CZ_UI_FG_LIGHT;
+    uint32_t btn_bg = dark ? CZ_UI_BTN_BG_DARK    : CZ_UI_BTN_BG_LIGHT;
+    uint32_t btn_hv = dark ? CZ_UI_BTN_HV_DARK    : CZ_UI_BTN_HV_LIGHT;
+    uint32_t inp_bg = dark ? CZ_UI_INP_BG_DARK    : CZ_UI_INP_BG_LIGHT;
+    uint32_t accent = CZ_UI_ACCENT;
+    uint32_t border = dark ? CZ_UI_BORDER_DARK    : CZ_UI_BORDER_LIGHT;
 
     x_fill_rect(0, 0, g_win_w, g_win_h, bg);
     for (int32_t i = 0; i < g_win->node_count && i < CZ_UI_MAX_NODES; i++) {
@@ -358,63 +405,55 @@ static void paint_ui(void) {
             x_draw_text(r.left, r.top + (h / 2) + 4, g_texts[i], tc, bg);
         } else if (n->kind == CZ_UI_BUTTON) {
             uint32_t fill = (i == g_press_idx) ? accent : ((i == g_hover_idx) ? btn_hv : btn_bg);
-            uint32_t tc   = (i == g_press_idx) ? 0xFFFFFFu : fg;
-            x_fill_rect(r.left, r.top, w, h, fill);
-            x_draw_rect(r.left, r.top, w, h, (i == g_press_idx) ? accent : border);
+            uint32_t tc   = (i == g_press_idx) ? CZ_UI_ACCENT_TEXT : fg;
+            x_round_rect(r.left, r.top, w, h, CZ_UI_RADIUS_BTN, fill, (i == g_press_idx) ? accent : border);
             size_t tlen = cz_len(g_texts[i]);
             int32_t tx = r.left + (w - (int32_t)(tlen * 6u)) / 2;
             if (tx < r.left + 4) tx = r.left + 4;
             x_draw_text(tx, r.top + (h / 2) + 4, g_texts[i], tc, fill);
         } else if (n->kind == CZ_UI_INPUT) {
-            uint32_t fill = dark ? 0x0F172Au : 0xFFFFFFu;
-            x_fill_rect(r.left, r.top, w, h, fill);
-            x_draw_rect(r.left, r.top, w, h, (i == g_focus_idx) ? accent : border);
-            x_draw_text(r.left + 8, r.top + (h / 2) + 4, g_texts[i], fg, fill);
+            x_round_rect(r.left, r.top, w, h, CZ_UI_RADIUS_INPUT, inp_bg, (i == g_focus_idx) ? accent : border);
+            x_draw_text(r.left + 8, r.top + (h / 2) + 4, g_texts[i], fg, inp_bg);
         } else if (n->kind == CZ_UI_CHECKBOX) {
             int32_t cy = r.top + h / 2;
-            uint32_t cfill = g_checked[i] ? accent : (dark ? 0x1E293Bu : 0xFFFFFFu);
-            x_fill_rect(r.left + 2, cy - 8, 16, 16, cfill);
-            x_draw_rect(r.left + 2, cy - 8, 16, 16, g_checked[i] ? accent : border);
-            if (g_checked[i]) {
-                x_fill_rect(r.left + 6, cy - 4, 8, 8, 0xFFFFFFu);
-            }
+            uint32_t cfill = g_checked[i] ? accent : (dark ? btn_bg : CZ_UI_INP_BG_LIGHT);
+            x_round_rect(r.left + 2, cy - 8, 17, 17, CZ_UI_RADIUS_CHECK, cfill, g_checked[i] ? accent : border);
+            if (g_checked[i]) x_checkmark(r.left + 2, cy - 8, CZ_UI_ACCENT_TEXT);
             x_draw_text(r.left + 26, cy + 4, g_texts[i], fg, bg);
         } else if (n->kind == CZ_UI_PROGRESS) {
             int32_t pct = cz_clamp(g_values[i], 0, 100);
-            x_fill_rect(r.left, r.top + 3, w, h - 6, btn_bg);
-            x_draw_rect(r.left, r.top + 3, w, h - 6, border);
+            x_round_rect(r.left, r.top + 3, w, h - 6, CZ_UI_RADIUS_PROG, btn_bg, border);
             int32_t fw = ((w - 4) * pct) / 100;
-            if (fw > 0) x_fill_rect(r.left + 2, r.top + 5, fw, h - 10, accent);
+            if (fw > 4) x_round_rect(r.left + 2, r.top + 5, fw, h - 10, 3, accent, accent);
         } else if (n->kind == CZ_UI_SLIDER) {
             int32_t pct = cz_clamp(g_values[i], 0, 100);
             int32_t cy = r.top + h / 2;
-            int32_t tw = w > 12 ? (w - 12) : w;
-            int32_t kx = r.left + 6 + (tw * pct) / 100;
-            x_fill_rect(r.left + 6, cy - 3, tw, 6, border);
-            x_fill_rect(r.left + 6, cy - 3, kx - (r.left + 6), 6, accent);
-            x_fill_rect(kx - 5, cy - 6, 10, 12, accent);
+            int32_t tw = w > 14 ? (w - 14) : w;
+            int32_t kx = r.left + 7 + (tw * pct) / 100;
+            x_fill_rect(r.left + 7, cy - 3, tw, 6, dark ? btn_hv : btn_bg);
+            x_fill_rect(r.left + 7, cy - 3, kx - (r.left + 7), 6, accent);
+            x_set_fg(CZ_UI_ACCENT_TEXT); x_arc_op(71, kx - 7, cy - 7, 14, 14, 0, 360 * 64);
+            x_set_fg(accent); x_arc_op(68, kx - 7, cy - 7, 14, 14, 0, 360 * 64);
         } else if (n->kind == CZ_UI_TEXTAREA || n->kind == CZ_UI_LIST) {
-            uint32_t fill = dark ? 0x0F172Au : 0xFFFFFFu;
-            x_fill_rect(r.left, r.top, w, h, fill);
-            x_draw_rect(r.left, r.top, w, h, (i == g_focus_idx) ? accent : border);
+            x_round_rect(r.left, r.top, w, h, CZ_UI_RADIUS_AREA, inp_bg, (i == g_focus_idx) ? accent : border);
             int32_t cnt = cz_split_count(g_texts[i], '|');
             int32_t sel = cz_clamp(g_values[i], 0, cnt > 0 ? cnt - 1 : 0);
-            for (int32_t li = 0; li < cnt && r.top + 3 + li * 20 < r.bottom - 4; li++) {
+            for (int32_t li = 0; li < cnt && r.top + 3 + li * CZ_UI_LIST_ROW_H < r.bottom - 4; li++) {
                 const char *sp = NULL; int32_t sl = cz_split_slice(g_texts[i], '|', li, &sp);
                 char tmp[CZ_UI_TEXT_CAP]; cz_copy_text(tmp, sp, (size_t)sl);
-                uint32_t rbg = fill, rfg = fg;
+                uint32_t rbg = inp_bg, rfg = fg;
                 if (n->kind == CZ_UI_LIST && li == sel) {
-                    x_fill_rect(r.left + 2, r.top + 2 + li * 20, w - 4, 19, accent);
-                    rbg = accent; rfg = 0xFFFFFFu;
+                    x_fill_rect(r.left + 3, r.top + 3 + li * CZ_UI_LIST_ROW_H, w - 6, CZ_UI_LIST_ROW_H - 1, accent);
+                    rbg = accent; rfg = CZ_UI_ACCENT_TEXT;
                 }
-                x_draw_text(r.left + 8, r.top + 16 + li * 20, tmp, rfg, rbg);
+                x_draw_text(r.left + 8, r.top + 17 + li * CZ_UI_LIST_ROW_H, tmp, rfg, rbg);
             }
         } else if (n->kind == CZ_UI_TAB) {
             int32_t cnt = cz_split_count(g_texts[i], '|');
             int32_t sel = cz_clamp(g_values[i], 0, cnt > 0 ? cnt - 1 : 0);
             int32_t tw = w / (cnt > 0 ? cnt : 1);
             for (int32_t ti = 0; ti < cnt; ti++) {
-                uint32_t tfill = (ti == sel) ? (dark ? 0x1E3A8Au : 0xDBEAFEu) : btn_bg;
+                uint32_t tfill = (ti == sel) ? (dark ? CZ_UI_TAB_ACT_DARK : CZ_UI_TAB_ACT_LIGHT) : (dark ? CZ_UI_BAR_DARK : CZ_UI_TAB_IDLE_LIGHT);
                 x_fill_rect(r.left + ti * tw, r.top, tw, h, tfill);
                 if (ti == sel) x_fill_rect(r.left + ti * tw, r.bottom - 2, tw, 2, accent);
                 const char *sp = NULL; int32_t sl = cz_split_slice(g_texts[i], '|', ti, &sp);
@@ -699,7 +738,7 @@ int32_t cz_ui_run(const CzUiWindowDesc *desc) {
                     if (g_win->nodes[hit].on_click) g_win->nodes[hit].on_click();
                 } else if (k == CZ_UI_LIST) {
                     int32_t cnt = cz_split_count(g_texts[hit], '|');
-                    g_values[hit] = cz_clamp((my - g_rects[hit].top - 3) / 20, 0, cnt > 0 ? cnt - 1 : 0);
+                    g_values[hit] = cz_clamp((my - g_rects[hit].top - 3) / CZ_UI_LIST_ROW_H, 0, cnt > 0 ? cnt - 1 : 0);
                     if (g_win->nodes[hit].on_click) g_win->nodes[hit].on_click();
                 } else if (k == CZ_UI_BUTTON || k == CZ_UI_CHECKBOX) {
                     g_press_idx = hit;

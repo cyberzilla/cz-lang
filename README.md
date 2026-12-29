@@ -1,8 +1,8 @@
-# Cz-lang v4.1.0
+# Cz-lang v4.2.0
 
 **Cz-lang** adalah bahasa pemrograman sistem native *zero-CRT* dengan disiplin dua ekstensi file:
 - `*.cz` — logika, modul, struct/packed struct, enum/match, akses hardware/FFI, event handler, serta fondasi `trait`/`impl`/`async`/`await`/generic `<T>`.
-- `*.czi` (*Cz Interface*) — tata letak UI deklaratif murni (*design-first*, bebas logika imperatif, mendukung Win32/GDI & native Linux X11 zero-libc).
+- `*.czi` (*Cz Interface*) — tata letak UI deklaratif murni (*design-first*, bebas logika imperatif, mendukung native anti-aliased **GDI+** di Windows 7–11 dan **Cairo/X11** di Linux).
 
 Seluruh compiler bootstrap (`build/cz.exe`) ditulis dalam **C11 murni tanpa dependensi eksternal**. File `compiler/cz_bootstrap.cz` dipertahankan sebagai *reproducible Win64 MASM bootstrap subset* (`SHA256(stage2) == SHA256(stage3)`), sementara compiler C11 menjadi jalur produksi penuh lintas `win-x64`, `linux-x64`, dan `linux-arm64`.
 

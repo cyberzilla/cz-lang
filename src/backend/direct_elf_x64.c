@@ -1,4 +1,5 @@
 #include "direct_internal.h"
+#include "../common/ui_theme.h"
 
 static void emit_direct_lx_ui_stubs(
     DirectBin *c,
@@ -12,11 +13,11 @@ static void emit_direct_lx_ui_stubs(
      *   [+8]  uint32_t win_id
      *   [+12] uint32_t gc_id
      */
-    uint32_t bg_rgb  = ul->dark ? 0x0F172Au : 0xF8FAFCu;
-    uint32_t btn_rgb = ul->dark ? 0x1E293Bu : 0xE2E8F0u;
-    uint32_t inp_rgb = ul->dark ? 0x0F172Au : 0xFFFFFFu;
-    uint32_t brd_rgb = ul->dark ? 0x475569u : 0x94A3B8u;
-    uint32_t acc_rgb = 0x2563EBu;
+    uint32_t bg_rgb  = ul->dark ? CZ_UI_BG_DARK : CZ_UI_BG_LIGHT;
+    uint32_t btn_rgb = ul->dark ? CZ_UI_BTN_BG_DARK : CZ_UI_BTN_BG_LIGHT;
+    uint32_t inp_rgb = ul->dark ? CZ_UI_INP_BG_DARK : CZ_UI_INP_BG_LIGHT;
+    uint32_t brd_rgb = ul->dark ? CZ_UI_BORDER_DARK : CZ_UI_BORDER_LIGHT;
+    uint32_t acc_rgb = CZ_UI_ACCENT;
 
     /* Helper: lx_wr_all(rdi=buf, rsi=len) */
     size_t wr_off = c->len;

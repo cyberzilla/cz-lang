@@ -1,5 +1,23 @@
 # Changelog — Cz-lang
 
+## [4.2.0] - 2026-12-29
+
+Rilis **Cz-lang v4.2.0 — Native OS Anti-Aliased UI (GDI+ Windows 7–11 & Cairo Linux)**: menyatukan seluruh renderer UI (`pal/win/cz_ui_win.c`, `preview`, `design`, `direct_pe64`, `pal/linux/cz_ui_x11.c`, `direct_elf_{x64,arm64}`) di bawah token desain tunggal `src/common/ui_theme.h`, mengganti gambar kotak/GDI datar dengan **GDI+ Flat C API** di Windows 7–11 dan **dynamic Cairo + X11 (`dlopen`)** di Linux.
+
+### Perubahan Utama
+- **Shared design tokens (`src/common/ui_theme.h`)**: satu sumber kebenaran palet Slate/Blue (`dark` & `light`, input `#0B1120`, accent `#2563EB`), radius sudut (`6`/`5`/`4`/`5`/`5`), `CZ_UI_LIST_ROW_H = 22`, dan makro ARGB/COLORREF/RGB.
+- **Windows GDI+ Flat C API (`pal/win/ui_gdip_win.h`)**: dynamic loader `gdiplus.dll` zero-CRT (tanpa `.lib` tambahan, native di Windows 7–11), `SetProcessDPIAware()`, double-buffering `BitBlt`, `SmoothingModeAntiAlias`, `TextRenderingHintClearTypeGridFit` `Segoe UI` UTF-16, checkmark round-cap, dan slider knob bundar. Diterapkan pada:
+  - `pal/win/cz_ui_win.c` (compiled binaries `--asm=nasm/ml64`)
+  - `src/driver/preview.c` (`cz preview`)
+  - `src/driver/design.c` (`cz design` Win32)
+  - `src/backend/direct_pe64.c` (`cz build --direct` GUI, memperbaiki alignment stack Win64 16B & menyelaraskan palet yang sebelumnya berbeda)
+- **Linux Cairo + X11 (`src/driver/ui_cairo_linux.h`)**: dynamic `dlopen("libX11.so.6")` + `dlopen("libcairo.so.2")` (nol header `-dev`, nol flag linker `-l`), double-buffering `cairo_push_group`/`pop_group_to_source`, rounded rect, slider knob bundar, checkmark round-cap, UTF-8 text rendering, dengan fallback otomatis ke X11 core protocol pada sistem minimal/headless. Diterapkan pada `src/driver/preview_linux.c` dan `src/driver/design.c` (Linux).
+- **X11 Core Protocol parity (`pal/linux/cz_ui_x11.c`, `direct_elf_x64.c`, `direct_elf_arm64.c`)**: menyatukan palet ke `ui_theme.h`; `pal/linux/cz_ui_x11.c` menambahkan `PolyFillArc`/`PolyArc` rounded rect & `PolyLine` checkmark tanpa menambah dependensi libc.
+
+### Catatan Kompatibilitas Windows 7–11
+- Binary runtime & `direct_pe64.c` tetap `OS=6.0 / Subsystem=6.0` (tanpa API khusus Windows 10+).
+- Batasan `std/` di Windows 7 yang perlu diketahui: `std/sqlite.cz` memakai `winsqlite3.dll` (bawaan Win10+), `std/tls.cz` butuh KB3140245/registry TLS 1.2 pada Win7 unpatched, `std/bt.cz` tanpa native BLE GATT di Win7, dan `mfplat.dll`/`winbio.dll` dapat absen di edisi Win7 N/KN.
+
 ## [4.1.0] - 2026-12-29
 
 Rilis **Cz-lang v4.1.0 — Hardware, Peripherals & IoT Standard Library**: menambahkan inline syscall `cz_linux_ioctl` lintas `direct_elf_{x64,arm64}` & `pal/linux/*.S`, *reachability DCE* untuk dependensi dinamis ELF64 (menghapus `DT_NEEDED` dari modul `std/` yang tidak dipanggil), serta **11 modul baru** (`27` modul embedded total, `716 KB`) untuk perangkat IoT dan periferal eksternal.

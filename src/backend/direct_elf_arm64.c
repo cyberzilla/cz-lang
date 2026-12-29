@@ -1,4 +1,5 @@
 #include "direct_internal.h"
+#include "../common/ui_theme.h"
 
 static bool a64_parse_reg(const char *s, size_t len, uint32_t *out) {
     if (len < 2 || (s[0] != 'x' && s[0] != 'X')) return false;
@@ -359,11 +360,11 @@ static void a64_emit_lx_ui_stubs(
     UiStubOffs *out,
     size_t *paint_off_out
 ) {
-    uint32_t bg_rgb  = ul->dark ? 0x0F172Au : 0xF8FAFCu;
-    uint32_t btn_rgb = ul->dark ? 0x1E293Bu : 0xE2E8F0u;
-    uint32_t inp_rgb = ul->dark ? 0x0F172Au : 0xFFFFFFu;
-    uint32_t brd_rgb = ul->dark ? 0x475569u : 0x94A3B8u;
-    uint32_t acc_rgb = 0x2563EBu;
+    uint32_t bg_rgb  = ul->dark ? CZ_UI_BG_DARK : CZ_UI_BG_LIGHT;
+    uint32_t btn_rgb = ul->dark ? CZ_UI_BTN_BG_DARK : CZ_UI_BTN_BG_LIGHT;
+    uint32_t inp_rgb = ul->dark ? CZ_UI_INP_BG_DARK : CZ_UI_INP_BG_LIGHT;
+    uint32_t brd_rgb = ul->dark ? CZ_UI_BORDER_DARK : CZ_UI_BORDER_LIGHT;
+    uint32_t acc_rgb = CZ_UI_ACCENT;
 
     /* wr_all(x0=buf, x1=len) -> x0=1/0 */
     size_t wr_off = c->len;

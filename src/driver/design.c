@@ -1,9 +1,15 @@
+#ifndef _WIN32
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
+#endif
 #include "design.h"
 
 #include "../common/arena.h"
 #include "../common/diag.h"
 #include "../common/limits.h"
 #include "../common/str.h"
+#include "../common/ui_theme.h"
 #include "../frontend/czi_parser.h"
 
 #include <stdio.h>
@@ -15,6 +21,9 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#include "../../pal/win/ui_gdip_win.h"
+
+static CzGdipApi g_dz_gdip;
 
 #define DZ_COL      1
 #define DZ_ROW      2
@@ -664,169 +673,160 @@ static void dz_commit_prop(DzCtx *ctx) {
     dz_update_title(ctx);
 }
 
-static void dz_draw_text_w(HDC hdc, const char *utf8, RECT r, UINT fmt) {
-    wchar_t w[DZ_TEXT_CAP + 4];
-    int wl = dz_utf8_to_wide(utf8, w, DZ_TEXT_CAP);
-    DrawTextW(hdc, w, wl, &r, fmt);
-}
-
 static void dz_paint(DzCtx *ctx, HWND hwnd) {
     PAINTSTRUCT ps;
     HDC hdc = BeginPaint(hwnd, &ps);
     RECT cl;
     GetClientRect(hwnd, &cl);
-    HBRUSH bg_b = CreateSolidBrush(RGB(15, 23, 42));
-    FillRect(hdc, &cl, bg_b);
-    DeleteObject(bg_b);
-    SetBkMode(hdc, TRANSPARENT);
+    int cw = cl.right - cl.left, ch = cl.bottom - cl.top;
+    HDC memdc = (cw > 0 && ch > 0) ? CreateCompatibleDC(hdc) : NULL;
+    HBITMAP membmp = memdc ? CreateCompatibleBitmap(hdc, cw, ch) : NULL;
+    HBITMAP oldbmp = (memdc && membmp) ? (HBITMAP)SelectObject(memdc, membmp) : NULL;
+    HDC dst = (memdc && membmp) ? memdc : hdc;
 
-    HFONT font = CreateFontW(-14, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
-                             DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-                             CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
-    HFONT oldf = (HFONT)SelectObject(hdc, font);
-
-    /* Toolbar */
-    RECT tb = { 0, 0, cl.right, DZ_TOOLBAR_H };
-    HBRUSH tbb = CreateSolidBrush(RGB(30, 41, 59));
-    FillRect(hdc, &tb, tbb); DeleteObject(tbb);
-    for (int i = 0; i < ctx->tbtn_count; i++) {
-        COLORREF fill = (ctx->tbtns[i].cmd_id == DZ_CMD_SAVE && ctx->dirty) ? RGB(37, 99, 235) : RGB(51, 65, 85);
-        HBRUSH bb = CreateSolidBrush(fill);
-        HPEN bp = CreatePen(PS_SOLID, 1, RGB(100, 116, 139));
-        HBRUSH ob = (HBRUSH)SelectObject(hdc, bb); HPEN op = (HPEN)SelectObject(hdc, bp);
-        RoundRect(hdc, ctx->tbtns[i].rect.left, ctx->tbtns[i].rect.top, ctx->tbtns[i].rect.right, ctx->tbtns[i].rect.bottom, 6, 6);
-        SelectObject(hdc, ob); SelectObject(hdc, op);
-        DeleteObject(bb); DeleteObject(bp);
-        SetTextColor(hdc, RGB(248, 250, 252));
-        dz_draw_text_w(hdc, ctx->tbtns[i].label, ctx->tbtns[i].rect, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-    }
-
-    /* Canvas frame */
     int canvas_r = cl.right - DZ_INSP_W;
     int dark = ctx->doc.dark_theme;
-    RECT cbox = { 12, DZ_TOOLBAR_H + 12, canvas_r - 12, cl.bottom - 12 };
-    HBRUSH cb = CreateSolidBrush(dark ? RGB(20, 28, 48) : RGB(248, 250, 252));
-    FillRect(hdc, &cbox, cb); DeleteObject(cb);
+    uint32_t wbg     = dark ? CZ_UI_BG_DARK        : CZ_UI_BG_LIGHT;
+    uint32_t wfg     = dark ? CZ_UI_FG_DARK        : CZ_UI_FG_LIGHT;
+    uint32_t btn_bg  = dark ? CZ_UI_BTN_BG_DARK    : CZ_UI_BTN_BG_LIGHT;
+    uint32_t inp_bg  = dark ? CZ_UI_INP_BG_DARK    : CZ_UI_INP_BG_LIGHT;
+    uint32_t wbrd    = dark ? CZ_UI_BORDER_DARK    : CZ_UI_BORDER_LIGHT;
+    uint32_t tab_idl = dark ? CZ_UI_BAR_DARK       : CZ_UI_TAB_IDLE_LIGHT;
+    int dpi_y = GetDeviceCaps(hdc, LOGPIXELSY);
+    if (dpi_y <= 0) dpi_y = 96;
+    float dscale = (float)dpi_y / 96.0f;
 
-    for (int32_t i = 0; i < ctx->doc.node_count; i++) {
-        const DzNode *n = &ctx->doc.nodes[i];
-        RECT r = n->rect;
-        if (n->kind == DZ_BUTTON) {
-            HBRUSH bb = CreateSolidBrush(dark ? RGB(30, 41, 59) : RGB(226, 232, 240));
-            HPEN bp = CreatePen(PS_SOLID, 1, RGB(100, 116, 139));
-            HBRUSH ob = (HBRUSH)SelectObject(hdc, bb); HPEN op = (HPEN)SelectObject(hdc, bp);
-            RoundRect(hdc, r.left, r.top, r.right, r.bottom, 6, 6);
-            SelectObject(hdc, ob); SelectObject(hdc, op); DeleteObject(bb); DeleteObject(bp);
-            SetTextColor(hdc, dark ? RGB(248, 250, 252) : RGB(15, 23, 42));
-            dz_draw_text_w(hdc, n->text, r, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-        } else if (n->kind == DZ_INPUT) {
-            HBRUSH bb = CreateSolidBrush(dark ? RGB(15, 23, 42) : RGB(255, 255, 255));
-            HPEN bp = CreatePen(PS_SOLID, 1, RGB(100, 116, 139));
-            HBRUSH ob = (HBRUSH)SelectObject(hdc, bb); HPEN op = (HPEN)SelectObject(hdc, bp);
-            RoundRect(hdc, r.left, r.top, r.right, r.bottom, 6, 6);
-            SelectObject(hdc, ob); SelectObject(hdc, op); DeleteObject(bb); DeleteObject(bp);
-            RECT tr = r; tr.left += 8;
-            SetTextColor(hdc, dark ? RGB(226, 232, 240) : RGB(15, 23, 42));
-            dz_draw_text_w(hdc, n->text, tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-        } else if (n->kind == DZ_CHECKBOX) {
-            int cy = (r.top + r.bottom) / 2;
-            RECT bx = { r.left + 2, cy - 8, r.left + 18, cy + 8 };
-            HPEN bp = CreatePen(PS_SOLID, 1, RGB(148, 163, 184));
-            HPEN op = (HPEN)SelectObject(hdc, bp);
-            Rectangle(hdc, bx.left, bx.top, bx.right, bx.bottom);
-            SelectObject(hdc, op); DeleteObject(bp);
-            RECT tr = r; tr.left += 26;
-            SetTextColor(hdc, dark ? RGB(248, 250, 252) : RGB(15, 23, 42));
-            dz_draw_text_w(hdc, n->text, tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-        } else if (n->kind == DZ_LABEL) {
-            SetTextColor(hdc, dark ? RGB(248, 250, 252) : RGB(15, 23, 42));
-            dz_draw_text_w(hdc, n->text, r, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-        } else if (n->kind == DZ_PROGRESS || n->kind == DZ_SLIDER) {
-            int32_t pct = (n->font_size >= 0 && n->font_size <= 100) ? n->font_size : 50;
-            HBRUSH trb = CreateSolidBrush(dark ? RGB(30, 41, 59) : RGB(226, 232, 240));
-            HBRUSH ab = CreateSolidBrush(RGB(59, 130, 246));
-            RECT tr = (n->kind == DZ_PROGRESS)
-                ? (RECT){ r.left, r.top + 3, r.right, r.bottom - 3 }
-                : (RECT){ r.left + 6, (r.top + r.bottom) / 2 - 3, r.right - 6, (r.top + r.bottom) / 2 + 3 };
-            FillRect(hdc, &tr, trb);
-            int32_t fw = ((tr.right - tr.left) * pct) / 100;
-            RECT fr = { tr.left, tr.top, tr.left + fw, tr.bottom };
-            FillRect(hdc, &fr, ab);
-            if (n->kind == DZ_SLIDER) {
-                int32_t cy = (r.top + r.bottom) / 2;
-                Ellipse(hdc, tr.left + fw - 7, cy - 7, tr.left + fw + 7, cy + 7);
+    if (cz_gdip_init(&g_dz_gdip)) {
+        void *gr = cz_gdip_begin(&g_dz_gdip, dst);
+        if (gr) {
+            wchar_t wbuf[DZ_TEXT_CAP + 44];
+            g_dz_gdip.clear(gr, CZ_UI_ARGB(CZ_UI_CANVAS_BG_DARK));
+
+            /* Toolbar */
+            cz_gdip_fill_rect(&g_dz_gdip, gr, 0.0f, 0.0f, (float)cw, (float)DZ_TOOLBAR_H, CZ_UI_ARGB(CZ_UI_BAR_DARK));
+            cz_gdip_fill_rect(&g_dz_gdip, gr, 0.0f, (float)(DZ_TOOLBAR_H - 1), (float)cw, 1.0f, CZ_UI_ARGB(CZ_UI_BORDER_DARK));
+            for (int i = 0; i < ctx->tbtn_count; i++) {
+                RECT tr = ctx->tbtns[i].rect;
+                int save_hot = (ctx->tbtns[i].cmd_id == DZ_CMD_SAVE && ctx->dirty);
+                uint32_t fill = save_hot ? CZ_UI_ACCENT : CZ_UI_BTN_HV_DARK;
+                uint32_t brd  = save_hot ? CZ_UI_ACCENT : CZ_UI_BORDER_DARK;
+                cz_gdip_round_rect(&g_dz_gdip, gr, (float)tr.left + 0.5f, (float)tr.top + 0.5f,
+                                   (float)(tr.right - tr.left) - 1.0f, (float)(tr.bottom - tr.top) - 1.0f,
+                                   (float)CZ_UI_RADIUS_BTN, CZ_UI_ARGB(fill), CZ_UI_ARGB(brd), 1.0f);
+                int wl = dz_utf8_to_wide(ctx->tbtns[i].label, wbuf, DZ_TEXT_CAP);
+                cz_gdip_text(&g_dz_gdip, gr, wbuf, wl, (float)tr.left, (float)tr.top,
+                             (float)(tr.right - tr.left), (float)(tr.bottom - tr.top),
+                             12.0f * dscale, save_hot, CZ_UI_ARGB(CZ_UI_FG_DARK), 1);
             }
-            DeleteObject(trb); DeleteObject(ab);
-        } else if (n->kind == DZ_TEXTAREA || n->kind == DZ_LIST) {
-            HBRUSH bb = CreateSolidBrush(dark ? RGB(15, 23, 42) : RGB(255, 255, 255));
-            HPEN bp = CreatePen(PS_SOLID, 1, RGB(100, 116, 139));
-            HBRUSH ob = (HBRUSH)SelectObject(hdc, bb); HPEN op = (HPEN)SelectObject(hdc, bp);
-            RoundRect(hdc, r.left, r.top, r.right, r.bottom, 4, 4);
-            SelectObject(hdc, ob); SelectObject(hdc, op); DeleteObject(bb); DeleteObject(bp);
-            if (n->kind == DZ_LIST) {
-                HPEN dp = CreatePen(PS_SOLID, 1, dark ? RGB(30, 41, 59) : RGB(226, 232, 240));
-                HPEN odp = (HPEN)SelectObject(hdc, dp);
-                for (int32_t ly = r.top + 22; ly < r.bottom - 4; ly += 22) {
-                    MoveToEx(hdc, r.left + 2, ly, NULL); LineTo(hdc, r.right - 2, ly);
+
+            /* Canvas frame */
+            cz_gdip_round_rect(&g_dz_gdip, gr, 12.5f, (float)DZ_TOOLBAR_H + 12.5f,
+                               (float)(canvas_r - 25), (float)(ch - DZ_TOOLBAR_H - 25),
+                               (float)CZ_UI_RADIUS_AREA, CZ_UI_ARGB(wbg), CZ_UI_ARGB(CZ_UI_BORDER_DARK), 1.0f);
+
+            for (int32_t i = 0; i < ctx->doc.node_count; i++) {
+                const DzNode *n = &ctx->doc.nodes[i];
+                float x = (float)n->rect.left, y = (float)n->rect.top;
+                float w = (float)(n->rect.right - n->rect.left), h = (float)(n->rect.bottom - n->rect.top);
+                if (w <= 0.0f || h <= 0.0f) continue;
+
+                if (n->kind == DZ_BUTTON) {
+                    cz_gdip_round_rect(&g_dz_gdip, gr, x + 0.5f, y + 0.5f, w - 1.0f, h - 1.0f,
+                                       (float)CZ_UI_RADIUS_BTN, CZ_UI_ARGB(btn_bg), CZ_UI_ARGB(wbrd), 1.0f);
+                    int wl = dz_utf8_to_wide(n->text, wbuf, DZ_TEXT_CAP);
+                    cz_gdip_text(&g_dz_gdip, gr, wbuf, wl, x + 4.0f, y, w - 8.0f, h, 12.5f * dscale, 1, CZ_UI_ARGB(wfg), 1);
+                } else if (n->kind == DZ_INPUT) {
+                    cz_gdip_round_rect(&g_dz_gdip, gr, x + 0.5f, y + 0.5f, w - 1.0f, h - 1.0f,
+                                       (float)CZ_UI_RADIUS_INPUT, CZ_UI_ARGB(inp_bg), CZ_UI_ARGB(wbrd), 1.0f);
+                    int wl = dz_utf8_to_wide(n->text, wbuf, DZ_TEXT_CAP);
+                    cz_gdip_text(&g_dz_gdip, gr, wbuf, wl, x + 8.0f, y, w - 16.0f, h, 12.5f * dscale, 0, CZ_UI_ARGB(wfg), 0);
+                } else if (n->kind == DZ_CHECKBOX) {
+                    float cy = y + h * 0.5f;
+                    cz_gdip_round_rect(&g_dz_gdip, gr, x + 2.0f, cy - 8.0f, 16.0f, 16.0f,
+                                       (float)CZ_UI_RADIUS_CHECK, CZ_UI_ARGB(dark ? btn_bg : CZ_UI_INP_BG_LIGHT), CZ_UI_ARGB(wbrd), 1.0f);
+                    int wl = dz_utf8_to_wide(n->text, wbuf, DZ_TEXT_CAP);
+                    cz_gdip_text(&g_dz_gdip, gr, wbuf, wl, x + 26.0f, y, w - 26.0f, h, 12.5f * dscale, 0, CZ_UI_ARGB(wfg), 0);
+                } else if (n->kind == DZ_LABEL) {
+                    uint32_t tc = (n->color_rgb != 0xFFFFFFFFu) ? (n->color_rgb & 0xFFFFFFu) : wfg;
+                    int wl = dz_utf8_to_wide(n->text, wbuf, DZ_TEXT_CAP);
+                    cz_gdip_text(&g_dz_gdip, gr, wbuf, wl, x, y, w, h, 13.0f * dscale, n->font_bold, CZ_UI_ARGB(tc), 0);
+                } else if (n->kind == DZ_PROGRESS || n->kind == DZ_SLIDER) {
+                    int32_t pct = (n->font_size >= 0 && n->font_size <= 100) ? n->font_size : 50;
+                    if (n->kind == DZ_PROGRESS) {
+                        cz_gdip_round_rect(&g_dz_gdip, gr, x + 0.5f, y + 3.5f, w - 1.0f, h - 7.0f,
+                                           (float)CZ_UI_RADIUS_PROG, CZ_UI_ARGB(btn_bg), CZ_UI_ARGB(wbrd), 1.0f);
+                        float fw = ((w - 5.0f) * (float)pct) / 100.0f;
+                        if (fw > 2.0f) cz_gdip_round_rect(&g_dz_gdip, gr, x + 2.5f, y + 5.5f, fw, h - 11.0f, 3.0f, CZ_UI_ARGB(CZ_UI_ACCENT), 0u, 0.0f);
+                    } else {
+                        float cy = y + h * 0.5f, tw = (w > 14.0f) ? (w - 14.0f) : w;
+                        float kx = x + 7.0f + (tw * (float)pct) / 100.0f;
+                        cz_gdip_round_rect(&g_dz_gdip, gr, x + 7.0f, cy - 3.0f, tw, 6.0f, 3.0f, CZ_UI_ARGB(dark ? CZ_UI_BTN_HV_DARK : btn_bg), 0u, 0.0f);
+                        if (kx > x + 7.0f) cz_gdip_round_rect(&g_dz_gdip, gr, x + 7.0f, cy - 3.0f, kx - (x + 7.0f), 6.0f, 3.0f, CZ_UI_ARGB(CZ_UI_ACCENT), 0u, 0.0f);
+                        cz_gdip_circle(&g_dz_gdip, gr, kx, cy, 7.0f, CZ_UI_ARGB(CZ_UI_ACCENT_TEXT), CZ_UI_ARGB(CZ_UI_ACCENT), 2.0f);
+                    }
+                } else if (n->kind == DZ_TEXTAREA || n->kind == DZ_LIST) {
+                    cz_gdip_round_rect(&g_dz_gdip, gr, x + 0.5f, y + 0.5f, w - 1.0f, h - 1.0f,
+                                       (float)CZ_UI_RADIUS_AREA, CZ_UI_ARGB(inp_bg), CZ_UI_ARGB(wbrd), 1.0f);
+                    if (n->kind == DZ_LIST) {
+                        for (float ly = y + (float)CZ_UI_LIST_ROW_H; ly < y + h - 4.0f; ly += (float)CZ_UI_LIST_ROW_H)
+                            cz_gdip_fill_rect(&g_dz_gdip, gr, x + 2.0f, ly, w - 4.0f, 1.0f, CZ_UI_ARGB(dark ? CZ_UI_BAR_DARK : CZ_UI_BTN_BG_LIGHT));
+                    }
+                    int wl = dz_utf8_to_wide(n->text, wbuf, DZ_TEXT_CAP);
+                    cz_gdip_text(&g_dz_gdip, gr, wbuf, wl, x + 8.0f, y + 5.0f, w - 16.0f, h - 9.0f, 11.5f * dscale, 0, CZ_UI_ARGB(wfg), 2);
+                } else if (n->kind == DZ_TAB) {
+                    cz_gdip_fill_rect(&g_dz_gdip, gr, x, y, w, h, CZ_UI_ARGB(tab_idl));
+                    cz_gdip_fill_rect(&g_dz_gdip, gr, x, y + h - 2.5f, w, 2.5f, CZ_UI_ARGB(CZ_UI_ACCENT));
+                    int wl = dz_utf8_to_wide(n->text, wbuf, DZ_TEXT_CAP);
+                    cz_gdip_text(&g_dz_gdip, gr, wbuf, wl, x + 8.0f, y, w - 16.0f, h - 2.0f, 12.0f * dscale, 1, CZ_UI_ARGB(wfg), 0);
+                } else {
+                    cz_gdip_round_rect(&g_dz_gdip, gr, x + 0.5f, y + 0.5f, w - 1.0f, h - 1.0f, 2.0f, 0u, CZ_UI_ARGB(CZ_UI_BORDER_DARK), 1.0f);
                 }
-                SelectObject(hdc, odp); DeleteObject(dp);
+                if (i == ctx->selected_idx) {
+                    cz_gdip_round_rect(&g_dz_gdip, gr, x - 2.0f, y - 2.0f, w + 4.0f, h + 4.0f, 4.0f, 0u, CZ_UI_ARGB(CZ_UI_ACCENT), 2.0f);
+                }
             }
-            RECT tr = { r.left + 8, r.top + 5, r.right - 8, r.bottom - 4 };
-            SetTextColor(hdc, dark ? RGB(226, 232, 240) : RGB(15, 23, 42));
-            dz_draw_text_w(hdc, n->text, tr, DT_LEFT | DT_TOP | DT_WORDBREAK);
-        } else if (n->kind == DZ_TAB) {
-            HBRUSH tabb = CreateSolidBrush(dark ? RGB(30, 41, 59) : RGB(241, 245, 249));
-            HBRUSH ab = CreateSolidBrush(RGB(59, 130, 246));
-            FillRect(hdc, &r, tabb);
-            RECT ul = { r.left, r.bottom - 2, r.right, r.bottom }; FillRect(hdc, &ul, ab);
-            RECT tr = { r.left + 8, r.top, r.right - 8, r.bottom - 2 };
-            SetTextColor(hdc, dark ? RGB(248, 250, 252) : RGB(15, 23, 42));
-            dz_draw_text_w(hdc, n->text, tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-            DeleteObject(tabb); DeleteObject(ab);
-        } else {
-            HPEN dp = CreatePen(PS_DOT, 1, RGB(71, 85, 105));
-            HBRUSH nb = (HBRUSH)GetStockObject(NULL_BRUSH);
-            HBRUSH ob = (HBRUSH)SelectObject(hdc, nb); HPEN op = (HPEN)SelectObject(hdc, dp);
-            Rectangle(hdc, r.left, r.top, r.right, r.bottom);
-            SelectObject(hdc, ob); SelectObject(hdc, op); DeleteObject(dp);
-        }
-        if (i == ctx->selected_idx) {
-            HPEN sp = CreatePen(PS_SOLID, 2, RGB(59, 130, 246));
-            HBRUSH nb = (HBRUSH)GetStockObject(NULL_BRUSH);
-            HBRUSH ob = (HBRUSH)SelectObject(hdc, nb); HPEN op = (HPEN)SelectObject(hdc, sp);
-            Rectangle(hdc, r.left - 2, r.top - 2, r.right + 2, r.bottom + 2);
-            SelectObject(hdc, ob); SelectObject(hdc, op); DeleteObject(sp);
+
+            /* Inspector pane */
+            cz_gdip_fill_rect(&g_dz_gdip, gr, (float)canvas_r, (float)DZ_TOOLBAR_H, (float)DZ_INSP_W, (float)(ch - DZ_TOOLBAR_H), CZ_UI_ARGB(CZ_UI_INSP_DARK));
+            cz_gdip_fill_rect(&g_dz_gdip, gr, (float)canvas_r, (float)DZ_TOOLBAR_H, 1.0f, (float)(ch - DZ_TOOLBAR_H), CZ_UI_ARGB(CZ_UI_BORDER_DARK));
+            const char *hdr_txt = (ctx->selected_idx >= 0 && ctx->selected_idx < ctx->doc.node_count)
+                ? dz_kind_name(ctx->doc.nodes[ctx->selected_idx].kind) : "Window";
+            int hwl = dz_utf8_to_wide(hdr_txt, wbuf, DZ_TEXT_CAP);
+            cz_gdip_text(&g_dz_gdip, gr, wbuf, hwl, (float)(canvas_r + 12), (float)(DZ_TOOLBAR_H + 8),
+                         (float)(DZ_INSP_W - 24), 22.0f, 13.0f * dscale, 1, CZ_UI_ARGB(0x93C5FDu), 0);
+
+            for (int i = 0; i < ctx->prow_count; i++) {
+                DzPropRow *pr = &ctx->prows[i];
+                bool editing = (ctx->edit_prop == pr->prop_id);
+                float rx = (float)pr->rect.left, ry = (float)pr->rect.top;
+                float rw = (float)(pr->rect.right - pr->rect.left), rh = (float)(pr->rect.bottom - pr->rect.top);
+                cz_gdip_round_rect(&g_dz_gdip, gr, rx + 0.5f, ry + 0.5f, rw - 1.0f, rh - 1.0f, 4.0f,
+                                   CZ_UI_ARGB(editing ? CZ_UI_TAB_ACT_DARK : CZ_UI_BAR_DARK),
+                                   CZ_UI_ARGB(editing ? CZ_UI_ACCENT : CZ_UI_BORDER_DARK), 1.0f);
+                char line[DZ_TEXT_CAP + 40];
+                snprintf(line, sizeof(line), "%s: %s%s", pr->label, editing ? ctx->edit_buf : pr->value, editing ? "|" : "");
+                int lwl = dz_utf8_to_wide(line, wbuf, DZ_TEXT_CAP + 40);
+                cz_gdip_text(&g_dz_gdip, gr, wbuf, lwl, rx + 8.0f, ry, rw - 16.0f, rh, 11.5f * dscale, 0, CZ_UI_ARGB(CZ_UI_FG_DARK), 0);
+            }
+
+            g_dz_gdip.delete_graphics(gr);
+            if (memdc && membmp) {
+                BitBlt(hdc, 0, 0, cw, ch, memdc, 0, 0, SRCCOPY);
+                SelectObject(memdc, oldbmp); DeleteObject(membmp); DeleteDC(memdc);
+            }
+            EndPaint(hwnd, &ps);
+            return;
         }
     }
 
-    /* Inspector pane */
-    RECT insp = { canvas_r, DZ_TOOLBAR_H, cl.right, cl.bottom };
-    HBRUSH ib = CreateSolidBrush(RGB(23, 32, 50));
-    FillRect(hdc, &insp, ib); DeleteObject(ib);
-    RECT hdr = { canvas_r + 12, DZ_TOOLBAR_H + 8, cl.right - 12, DZ_TOOLBAR_H + 30 };
-    SetTextColor(hdc, RGB(147, 197, 253));
-    const char *hdr_txt = (ctx->selected_idx >= 0 && ctx->selected_idx < ctx->doc.node_count)
-        ? dz_kind_name(ctx->doc.nodes[ctx->selected_idx].kind)
-        : "Window";
-    dz_draw_text_w(hdc, hdr_txt, hdr, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-
-    for (int i = 0; i < ctx->prow_count; i++) {
-        DzPropRow *pr = &ctx->prows[i];
-        bool editing = (ctx->edit_prop == pr->prop_id);
-        HBRUSH rb = CreateSolidBrush(editing ? RGB(30, 58, 138) : RGB(30, 41, 59));
-        HPEN rp = CreatePen(PS_SOLID, 1, editing ? RGB(96, 165, 250) : RGB(71, 85, 105));
-        HBRUSH ob = (HBRUSH)SelectObject(hdc, rb); HPEN op = (HPEN)SelectObject(hdc, rp);
-        Rectangle(hdc, pr->rect.left, pr->rect.top, pr->rect.right, pr->rect.bottom);
-        SelectObject(hdc, ob); SelectObject(hdc, op); DeleteObject(rb); DeleteObject(rp);
-        char line[DZ_TEXT_CAP + 40];
-        snprintf(line, sizeof(line), "%s: %s%s", pr->label, editing ? ctx->edit_buf : pr->value, editing ? "|" : "");
-        RECT tr = pr->rect; tr.left += 6; tr.right -= 6;
-        SetTextColor(hdc, RGB(241, 245, 249));
-        dz_draw_text_w(hdc, line, tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    /* Classic GDI fallback (only if gdiplus.dll unavailable) */
+    HBRUSH bg_b = CreateSolidBrush(CZ_UI_CREF(CZ_UI_BG_DARK));
+    FillRect(dst, &cl, bg_b);
+    DeleteObject(bg_b);
+    if (memdc && membmp) {
+        BitBlt(hdc, 0, 0, cw, ch, memdc, 0, 0, SRCCOPY);
+        SelectObject(memdc, oldbmp); DeleteObject(membmp); DeleteDC(memdc);
     }
-
-    SelectObject(hdc, oldf);
-    DeleteObject(font);
     EndPaint(hwnd, &ps);
 }
 
@@ -988,6 +988,7 @@ int driver_design(const BuildOptions *opts, const char *input_path) {
         return rc;
     }
 
+    cz_dpi_enable_win7();
     HINSTANCE hinst = GetModuleHandleW(NULL);
     WNDCLASSEXW wc;
     memset(&wc, 0, sizeof(wc));
@@ -1025,6 +1026,7 @@ int driver_design(const BuildOptions *opts, const char *input_path) {
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <unistd.h>
+#include "ui_cairo_linux.h"
 
 /* Interactive Zero-libX11 Linux X11 Core Protocol Visual Form Designer for Cz-lang (*.czi). */
 #define LX_COL      1
@@ -1511,9 +1513,9 @@ static bool lx_pt_in(LxRect r, int32_t x, int32_t y) { return x >= r.left && x <
 
 static void lx_paint(LxCtx *c) {
     int32_t cw = c->win_w - LX_INSP_W;
-    uint32_t bg = 0x0B1220u, bar = 0x1E293Bu, insp = 0x111827u, border = 0x334155u, accent = 0x38BDF8u;
-    uint32_t wbg = c->doc.dark_theme ? 0x0F172Au : 0xF8FAFCu;
-    uint32_t wfg = c->doc.dark_theme ? 0xF8FAFCu : 0x0F172Au;
+    uint32_t bg = CZ_UI_CANVAS_BG_DARK, bar = CZ_UI_BAR_DARK, insp = CZ_UI_INSP_DARK, border = CZ_UI_BORDER_DARK, accent = CZ_UI_ACCENT;
+    uint32_t wbg = c->doc.dark_theme ? CZ_UI_BG_DARK : CZ_UI_BG_LIGHT;
+    uint32_t wfg = c->doc.dark_theme ? CZ_UI_FG_DARK : CZ_UI_FG_LIGHT;
     lx_fill_rect(c, 0, 0, c->win_w, c->win_h, bg);
     lx_fill_rect(c, 0, 0, c->win_w, LX_TOOLBAR_H, bar);
     lx_fill_rect(c, 0, LX_TOOLBAR_H - 1, c->win_w, 1, border);
@@ -1611,7 +1613,197 @@ static void lx_commit_edit(LxCtx *c) {
     c->edit_prop = 0; c->dirty = true;
 }
 
+static void lx_cairo_paint(const CzCairoApi *ca, void *cr, LxCtx *c) {
+    int32_t cw = c->win_w - LX_INSP_W;
+    int dark = c->doc.dark_theme;
+    uint32_t wbg     = dark ? CZ_UI_BG_DARK        : CZ_UI_BG_LIGHT;
+    uint32_t wfg     = dark ? CZ_UI_FG_DARK        : CZ_UI_FG_LIGHT;
+    uint32_t btn_bg  = dark ? CZ_UI_BTN_BG_DARK    : CZ_UI_BTN_BG_LIGHT;
+    uint32_t inp_bg  = dark ? CZ_UI_INP_BG_DARK    : CZ_UI_INP_BG_LIGHT;
+    uint32_t wbrd    = dark ? CZ_UI_BORDER_DARK    : CZ_UI_BORDER_LIGHT;
+    uint32_t tab_idl = dark ? CZ_UI_BAR_DARK       : CZ_UI_TAB_IDLE_LIGHT;
+
+    ca->push_group(cr);
+    ca->set_antialias(cr, 4);
+    cz_cairo_fill_rect(ca, cr, 0.0, 0.0, (double)c->win_w, (double)c->win_h, CZ_UI_CANVAS_BG_DARK);
+    cz_cairo_fill_rect(ca, cr, 0.0, 0.0, (double)c->win_w, (double)LX_TOOLBAR_H, CZ_UI_BAR_DARK);
+    cz_cairo_fill_rect(ca, cr, 0.0, (double)(LX_TOOLBAR_H - 1), (double)c->win_w, 1.0, CZ_UI_BORDER_DARK);
+    for (int i = 0; i < c->tbtn_count; i++) {
+        LxRect r = c->tbtns[i].rect;
+        int save_hot = (c->tbtns[i].cmd == LX_CMD_SAVE && c->dirty);
+        cz_cairo_round_rect(ca, cr, (double)r.left, (double)r.top, (double)(r.right - r.left), (double)(r.bottom - r.top),
+                            (double)CZ_UI_RADIUS_BTN, save_hot ? CZ_UI_ACCENT : CZ_UI_BTN_HV_DARK, 1,
+                            save_hot ? CZ_UI_ACCENT : CZ_UI_BORDER_DARK, 1.0);
+        cz_cairo_text(ca, cr, c->tbtns[i].label, (double)r.left, (double)r.top,
+                      (double)(r.right - r.left), (double)(r.bottom - r.top), 12.0, save_hot, CZ_UI_FG_DARK, 1);
+    }
+    int32_t px = (cw - c->doc.width) / 2; if (px < 16) px = 16;
+    int32_t py = LX_TOOLBAR_H + 36;
+    cz_cairo_fill_rect(ca, cr, (double)px, (double)(py - 24), (double)c->doc.width, 24.0, CZ_UI_BAR_DARK);
+    cz_cairo_text(ca, cr, c->doc.title, (double)(px + 8), (double)(py - 24), (double)(c->doc.width - 16), 24.0, 12.0, 1, CZ_UI_FG_DARK, 0);
+    cz_cairo_round_rect(ca, cr, (double)px, (double)py, (double)c->doc.width, (double)c->doc.height,
+                        (double)CZ_UI_RADIUS_AREA, wbg, 1, (c->selected < 0) ? CZ_UI_ACCENT : CZ_UI_BORDER_DARK, 1.0);
+
+    for (int32_t i = 0; i < c->doc.node_count; i++) {
+        const LxNode *n = &c->doc.nodes[i];
+        double x = (double)n->rect.left, y = (double)n->rect.top;
+        double w = (double)(n->rect.right - n->rect.left), h = (double)(n->rect.bottom - n->rect.top);
+        if (w <= 0.0 || h <= 0.0) continue;
+        if (n->kind == LX_BUTTON) {
+            cz_cairo_round_rect(ca, cr, x, y, w, h, (double)CZ_UI_RADIUS_BTN, btn_bg, 1, wbrd, 1.0);
+            cz_cairo_text(ca, cr, n->text, x + 4.0, y, w - 8.0, h, 12.5, 1, wfg, 1);
+        } else if (n->kind == LX_INPUT) {
+            cz_cairo_round_rect(ca, cr, x, y, w, h, (double)CZ_UI_RADIUS_INPUT, inp_bg, 1, wbrd, 1.0);
+            cz_cairo_text(ca, cr, n->text, x + 8.0, y, w - 16.0, h, 12.5, 0, wfg, 0);
+        } else if (n->kind == LX_CHECKBOX) {
+            cz_cairo_round_rect(ca, cr, x + 2.0, y + h * 0.5 - 8.0, 16.0, 16.0, (double)CZ_UI_RADIUS_CHECK,
+                                dark ? btn_bg : CZ_UI_INP_BG_LIGHT, 1, wbrd, 1.0);
+            cz_cairo_text(ca, cr, n->text, x + 26.0, y, w - 26.0, h, 12.5, 0, wfg, 0);
+        } else if (n->kind == LX_LABEL) {
+            uint32_t tc = (n->color_rgb != 0xFFFFFFFFu) ? (n->color_rgb & 0xFFFFFFu) : wfg;
+            cz_cairo_text(ca, cr, n->text, x, y, w, h, 13.0, n->font_bold, tc, 0);
+        } else if (n->kind == LX_PROGRESS || n->kind == LX_SLIDER) {
+            int32_t pct = (n->font_size >= 0 && n->font_size <= 100) ? n->font_size : 50;
+            if (n->kind == LX_PROGRESS) {
+                cz_cairo_round_rect(ca, cr, x, y + 3.0, w, h - 6.0, (double)CZ_UI_RADIUS_PROG, btn_bg, 1, wbrd, 1.0);
+                double fw = ((w - 5.0) * (double)pct) / 100.0;
+                if (fw > 2.0) cz_cairo_round_rect(ca, cr, x + 2.5, y + 5.0, fw, h - 10.0, 3.0, CZ_UI_ACCENT, 1, 0u, 0.0);
+            } else {
+                double cy = y + h * 0.5, tw = (w > 14.0) ? (w - 14.0) : w;
+                double kx = x + 7.0 + (tw * (double)pct) / 100.0;
+                cz_cairo_round_rect(ca, cr, x + 7.0, cy - 3.0, tw, 6.0, 3.0, dark ? CZ_UI_BTN_HV_DARK : btn_bg, 1, 0u, 0.0);
+                if (kx > x + 7.0) cz_cairo_round_rect(ca, cr, x + 7.0, cy - 3.0, kx - (x + 7.0), 6.0, 3.0, CZ_UI_ACCENT, 1, 0u, 0.0);
+                cz_cairo_circle(ca, cr, kx, cy, 7.0, CZ_UI_ACCENT_TEXT, CZ_UI_ACCENT, 2.0);
+            }
+        } else if (n->kind == LX_TEXTAREA || n->kind == LX_LIST) {
+            cz_cairo_round_rect(ca, cr, x, y, w, h, (double)CZ_UI_RADIUS_AREA, inp_bg, 1, wbrd, 1.0);
+            if (n->kind == LX_LIST) {
+                for (double ly = y + (double)CZ_UI_LIST_ROW_H; ly < y + h - 4.0; ly += (double)CZ_UI_LIST_ROW_H)
+                    cz_cairo_fill_rect(ca, cr, x + 2.0, ly, w - 4.0, 1.0, dark ? CZ_UI_BAR_DARK : CZ_UI_BTN_BG_LIGHT);
+            }
+            cz_cairo_text(ca, cr, n->text, x + 8.0, y + 5.0, w - 16.0, h - 9.0, 11.5, 0, wfg, 2);
+        } else if (n->kind == LX_TAB) {
+            cz_cairo_fill_rect(ca, cr, x, y, w, h, tab_idl);
+            cz_cairo_fill_rect(ca, cr, x, y + h - 2.5, w, 2.5, CZ_UI_ACCENT);
+            cz_cairo_text(ca, cr, n->text, x + 8.0, y, w - 16.0, h - 2.0, 12.0, 1, wfg, 0);
+        } else {
+            cz_cairo_round_rect(ca, cr, x, y, w, h, 2.0, 0u, 0, CZ_UI_BORDER_DARK, 1.0);
+        }
+        if (i == c->selected) cz_cairo_round_rect(ca, cr, x - 2.0, y - 2.0, w + 4.0, h + 4.0, 4.0, 0u, 0, CZ_UI_ACCENT, 2.0);
+    }
+
+    cz_cairo_fill_rect(ca, cr, (double)cw, (double)LX_TOOLBAR_H, (double)LX_INSP_W, (double)(c->win_h - LX_TOOLBAR_H), CZ_UI_INSP_DARK);
+    cz_cairo_fill_rect(ca, cr, (double)cw, (double)LX_TOOLBAR_H, 1.0, (double)(c->win_h - LX_TOOLBAR_H), CZ_UI_BORDER_DARK);
+    cz_cairo_text(ca, cr, (c->selected < 0) ? "Window" : "Widget", (double)(cw + 12), (double)(LX_TOOLBAR_H + 8),
+                  (double)(LX_INSP_W - 24), 22.0, 13.0, 1, 0x93C5FDu, 0);
+    for (int i = 0; i < c->prow_count; i++) {
+        const LxRow *pr = &c->prows[i];
+        bool ed = (c->edit_prop == pr->prop);
+        cz_cairo_round_rect(ca, cr, (double)pr->rect.left, (double)pr->rect.top,
+                            (double)(pr->rect.right - pr->rect.left), (double)(pr->rect.bottom - pr->rect.top),
+                            4.0, ed ? CZ_UI_TAB_ACT_DARK : CZ_UI_BAR_DARK, 1, ed ? CZ_UI_ACCENT : CZ_UI_BORDER_DARK, 1.0);
+        char line[LX_TEXT_CAP + 40];
+        snprintf(line, sizeof(line), "%s: %s%s", pr->label, ed ? c->edit_buf : pr->value, ed ? "|" : "");
+        cz_cairo_text(ca, cr, line, (double)(pr->rect.left + 8), (double)pr->rect.top,
+                      (double)(pr->rect.right - pr->rect.left - 16), (double)(pr->rect.bottom - pr->rect.top), 11.5, 0, CZ_UI_FG_DARK, 0);
+    }
+    ca->pop_group_to_source(cr);
+    ca->paint(cr);
+}
+
+static int lx_run_cairo_gui(LxCtx *ctx) {
+    CzCairoApi ca; memset(&ca, 0, sizeof(ca));
+    if (!cz_cairo_load(&ca)) return -1;
+    void *dpy = ca.XOpenDisplay(NULL);
+    if (!dpy) { dlclose(ca.xlib); dlclose(ca.cairo); return -1; }
+    int scr = ca.XDefaultScreen(dpy);
+    ctx->win_w = 820; ctx->win_h = 560;
+    unsigned long win = ca.XCreateSimpleWindow(dpy, ca.XRootWindow(dpy, scr), 0, 0,
+        (unsigned int)ctx->win_w, (unsigned int)ctx->win_h, 0, 0, CZ_UI_CANVAS_BG_DARK);
+    ca.XSelectInput(dpy, win, CZ_X_EVENT_MASK);
+    ca.XStoreName(dpy, win, "Cz-lang Designer");
+    unsigned long wm_del = ca.XInternAtom(dpy, "WM_DELETE_WINDOW", 0);
+    ca.XSetWMProtocols(dpy, win, &wm_del, 1);
+    void *surf = ca.xlib_surface_create(dpy, win, ca.XDefaultVisual(dpy, scr), ctx->win_w, ctx->win_h);
+    void *cr = surf ? ca.create(surf) : NULL;
+    if (!surf || !cr) {
+        if (cr) ca.destroy(cr);
+        if (surf) ca.surface_destroy(surf);
+        ca.XCloseDisplay(dpy); dlclose(ca.xlib); dlclose(ca.cairo); return -1;
+    }
+    lx_layout_all(ctx); ca.XMapWindow(dpy, win); ca.XFlush(dpy);
+    for (;;) {
+        CzXEvent ev; memset(&ev, 0, sizeof(ev));
+        ca.XNextEvent(dpy, &ev);
+        if (ev.type == CZ_X_EXPOSE) { lx_cairo_paint(&ca, cr, ctx); ca.surface_flush(surf); }
+        else if (ev.type == CZ_X_CONFIGURE) {
+            ctx->win_w = ev.conf.width; ctx->win_h = ev.conf.height;
+            ca.xlib_surface_set_size(surf, ctx->win_w, ctx->win_h);
+            lx_layout_all(ctx); lx_cairo_paint(&ca, cr, ctx); ca.surface_flush(surf);
+        } else if (ev.type == CZ_X_CLIENT_MESSAGE && (unsigned long)ev.cli.l[0] == wm_del) { break; }
+        else if (ev.type == CZ_X_BUTTON_PRESS) {
+            int32_t mx = ev.key.x, my = ev.key.y;
+            if (ctx->edit_prop) lx_commit_edit(ctx);
+            bool hit = false;
+            for (int i = 0; i < ctx->tbtn_count; i++) if (lx_pt_in(ctx->tbtns[i].rect, mx, my)) {
+                hit = true;
+                switch (ctx->tbtns[i].cmd) {
+                    case LX_CMD_LABEL: lx_add_widget(ctx, LX_LABEL, NULL, NULL); break;
+                    case LX_CMD_BTN:   lx_add_widget(ctx, LX_BUTTON, NULL, NULL); break;
+                    case LX_CMD_INPUT: lx_add_widget(ctx, LX_INPUT, NULL, NULL); break;
+                    case LX_CMD_CHECK: lx_add_widget(ctx, LX_CHECKBOX, NULL, NULL); break;
+                    case LX_CMD_UP:    lx_move_sibling(ctx, -1); break;
+                    case LX_CMD_DN:    lx_move_sibling(ctx, 1); break;
+                    case LX_CMD_DEL:   lx_delete_selected(ctx); break;
+                    case LX_CMD_THEME: lx_push_undo(ctx); ctx->doc.dark_theme = !ctx->doc.dark_theme; ctx->dirty = true; break;
+                    case LX_CMD_UNDO:  lx_undo(ctx); break;
+                    case LX_CMD_SAVE:  lx_save(ctx); break;
+                    default: break;
+                }
+                break;
+            }
+            if (!hit && mx >= ctx->win_w - LX_INSP_W) {
+                for (int i = 0; i < ctx->prow_count; i++) if (lx_pt_in(ctx->prows[i].rect, mx, my)) {
+                    ctx->edit_prop = ctx->prows[i].prop; lx_copy_cs(ctx->edit_buf, sizeof(ctx->edit_buf), ctx->prows[i].value); hit = true; break;
+                }
+            }
+            if (!hit) {
+                ctx->selected = -1;
+                for (int32_t i = ctx->doc.node_count - 1; i >= 0; i--) if (lx_pt_in(ctx->doc.nodes[i].rect, mx, my)) {
+                    ctx->selected = i; ctx->drag_idx = i; ctx->drag_start_y = my; break;
+                }
+            }
+            lx_layout_all(ctx); lx_cairo_paint(&ca, cr, ctx); ca.surface_flush(surf);
+        } else if (ev.type == CZ_X_BUTTON_RELEASE && ctx->drag_idx >= 0) {
+            int32_t my = ev.key.y;
+            if (my - ctx->drag_start_y > 24) lx_move_sibling(ctx, 1);
+            else if (ctx->drag_start_y - my > 24) lx_move_sibling(ctx, -1);
+            ctx->drag_idx = -1; lx_layout_all(ctx); lx_cairo_paint(&ca, cr, ctx); ca.surface_flush(surf);
+        } else if (ev.type == CZ_X_KEY_PRESS) {
+            char buf[32]; unsigned long ks = 0;
+            int n = ca.XLookupString(&ev.key, buf, (int)sizeof(buf) - 1, &ks, NULL);
+            if ((ev.key.state & 4u) && (ks == 's' || ks == 'S')) { lx_save(ctx); }
+            else if (ctx->edit_prop) {
+                size_t el = strlen(ctx->edit_buf);
+                if (ks == 0xFF0Du) { lx_commit_edit(ctx); lx_layout_all(ctx); }
+                else if (ks == 0xFF1Bu) { ctx->edit_prop = 0; }
+                else if (ks == 0xFF08u && el > 0) { ctx->edit_buf[el - 1u] = '\0'; }
+                else if (n > 0 && (unsigned char)buf[0] >= 0x20u && el + (size_t)n < sizeof(ctx->edit_buf)) {
+                    memcpy(ctx->edit_buf + el, buf, (size_t)n); ctx->edit_buf[el + (size_t)n] = '\0';
+                }
+            }
+            lx_cairo_paint(&ca, cr, ctx); ca.surface_flush(surf);
+        }
+        ca.XFlush(dpy);
+    }
+    ca.destroy(cr); ca.surface_destroy(surf); ca.XCloseDisplay(dpy);
+    dlclose(ca.xlib); dlclose(ca.cairo);
+    return 0;
+}
+
 static int lx_run_x11_gui(LxCtx *ctx) {
+    int cairo_rc = lx_run_cairo_gui(ctx);
+    if (cairo_rc >= 0) return cairo_rc;
     ctx->fd = socket(AF_UNIX, SOCK_STREAM, 0);
     if (ctx->fd < 0) { fprintf(stderr, "error: tidak dapat membuat socket X11\n"); return 2; }
     struct sockaddr_un addr; memset(&addr, 0, sizeof(addr)); addr.sun_family = AF_UNIX;

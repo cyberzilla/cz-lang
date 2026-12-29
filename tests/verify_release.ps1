@@ -1700,18 +1700,28 @@ srv.settimeout(6.0)
 open(ready, 'w').write('1')
 conn, _ = srv.accept()
 conn.settimeout(4.0)
-c = conn.recv(256)
+def read_exact(n):
+    b = b''
+    while len(b) < n:
+        ch = conn.recv(n - len(b))
+        if not ch: raise EOFError()
+        b += ch
+    return b
+def read_pkt():
+    hdr = read_exact(2)
+    return hdr + (read_exact(hdr[1]) if hdr[1] else b'')
+c = read_pkt()
 assert c[0] == 0x10 and b'MQTT' in c and b'cz-iot-1' in c
 conn.sendall(bytes([0x20, 0x02, 0x00, 0x00]))
-sb = conn.recv(256)
+sb = read_pkt()
 assert sb[0] == 0x82 and b'sensor/temp' in sb
 conn.sendall(bytes([0x90, 0x03, sb[2], sb[3], 0x00]))
-pb = conn.recv(256)
+pb = read_pkt()
 assert pb[0] == 0x30 and b'sensor/temp' in pb and b'27.5' in pb
-pg = conn.recv(16)
+pg = read_pkt()
 assert pg[:2] == bytes([0xC0, 0x00])
 conn.sendall(bytes([0xD0, 0x00]))
-dc = conn.recv(16)
+dc = read_pkt()
 assert dc[:2] == bytes([0xE0, 0x00])
 conn.close(); srv.close()
 '@ | Set-Content -Path $pyMq -Encoding utf8NoBOM
@@ -1771,6 +1781,58 @@ assert data[:2] == b'\x1b@' and b'RECEIPT_OK' in data and b'\x1dkI' in data and 
     $prOk = ($prWo -eq 'PRN_TCP_OK' -and $pp.ExitCode -eq 0)
     if (-not $pp.HasExited) { $pp.Kill() }
     Assert-True $prOk "v4.1 std.printer ESC/POS + CODE128 + QR live TCP 9100"
+
+    # v4.2: Native OS Anti-Aliased UI (GDI+ Windows 7-11 & Cairo Linux dlopen)
+    $gdipProbeExe = Join-Path $tmpDir 'ui_counter_v42.exe'
+    & $cz build (Join-Path $root 'examples\ui_counter\main.cz') --direct "--out=$gdipProbeExe"
+    $gdipBytes = if (Test-Path $gdipProbeExe) { [System.IO.File]::ReadAllBytes($gdipProbeExe) } else { [byte[]]@() }
+    $gdipTxt = [System.Text.Encoding]::ASCII.GetString($gdipBytes)
+    $peOff42 = if ($gdipBytes.Length -gt 64) { [BitConverter]::ToInt32($gdipBytes, 0x3C) } else { 0 }
+    $osMaj42 = if ($peOff42 -gt 0 -and $gdipBytes.Length -gt $peOff42 + 66) { [BitConverter]::ToUInt16($gdipBytes, $peOff42 + 24 + 40) } else { 0 }
+    $sub42   = if ($peOff42 -gt 0 -and $gdipBytes.Length -gt $peOff42 + 94) { [BitConverter]::ToUInt16($gdipBytes, $peOff42 + 24 + 68) } else { 0 }
+    Assert-True ($osMaj42 -eq 6 -and $sub42 -eq 2 -and $gdipTxt.Contains('gdiplus.dll') -and $gdipTxt.Contains('SetProcessDPIAware') -and $gdipTxt.Contains('GdipAddPathArc')) "v4.2 direct PE64 GDI+ UI imports & OS=6.0 sub=2"
+
+    $caProbeC = Join-Path $tmpDir 'cairo_aa_v42.c'
+    @'
+#define _POSIX_C_SOURCE 200809L
+#include <dlfcn.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include "common/ui_theme.h"
+#include "driver/ui_cairo_linux.h"
+int main(void) {
+    CzCairoApi c = {0};
+    if (!cz_cairo_load(&c)) return 1;
+    void *(*mk)(int,int,int) = NULL; unsigned char *(*gd)(void*) = NULL; int (*gs)(void*) = NULL;
+    void *s1 = dlsym(c.cairo, "cairo_image_surface_create");
+    void *s2 = dlsym(c.cairo, "cairo_image_surface_get_data");
+    void *s3 = dlsym(c.cairo, "cairo_image_surface_get_stride");
+    memcpy(&mk, &s1, sizeof(s1)); memcpy(&gd, &s2, sizeof(s2)); memcpy(&gs, &s3, sizeof(s3));
+    void *sf = mk(0, 120, 60); void *cr = c.create(sf); c.set_antialias(cr, 4);
+    cz_cairo_fill_rect(&c, cr, 0, 0, 120, 60, CZ_UI_BG_DARK);
+    cz_cairo_round_rect(&c, cr, 10, 10, 60, 30, CZ_UI_RADIUS_BTN, CZ_UI_BTN_BG_DARK, 1, CZ_UI_BORDER_DARK, 1.0);
+    cz_cairo_circle(&c, cr, 95, 25, 10, CZ_UI_ACCENT_TEXT, CZ_UI_ACCENT, 2.0);
+    cz_cairo_text(&c, cr, "OK", 10, 10, 60, 30, 12.0, 1, CZ_UI_FG_DARK, 1);
+    c.surface_flush(sf);
+    uint8_t *d = gd(sf); int st = gs(sf), aa = 0;
+    uint32_t sol[6] = {CZ_UI_BG_DARK, CZ_UI_BTN_BG_DARK, CZ_UI_BORDER_DARK, CZ_UI_ACCENT, CZ_UI_ACCENT_TEXT, CZ_UI_FG_DARK};
+    for (int y = 0; y < 60; y++) {
+        uint32_t *row = (uint32_t *)(d + y * st);
+        for (int x = 0; x < 120; x++) {
+            uint32_t v = row[x] & 0xFFFFFFu; int ok = 0;
+            for (int k = 0; k < 6; k++) if (v == sol[k]) ok = 1;
+            if (!ok) aa++;
+        }
+    }
+    c.destroy(cr); c.surface_destroy(sf);
+    printf("CAIRO_AA=%d\n", aa);
+    return aa > 50 ? 0 : 2;
+}
+'@ | Set-Content -Path $caProbeC -Encoding utf8NoBOM
+    $wCaC = Convert-ToWslPath $caProbeC
+    $caOut = (& $wsl.Source -e bash -c "cd '$wRoot' && gcc -std=c11 -Wall -Wextra -Wpedantic -Werror -O2 -Isrc '$wCaC' -o /tmp/cz_ca42 && /tmp/cz_ca42 && rm -f /tmp/cz_ca42" 2>&1 | Out-String).Trim()
+    Assert-True ($LASTEXITCODE -eq 0 -and $caOut -match '^CAIRO_AA=[1-9][0-9]+$') "v4.2 Linux Cairo dlopen anti-aliasing pixel check out='$caOut'"
 }
 
 Write-Host "release_e2e tests: $pass passed, $fail failed"

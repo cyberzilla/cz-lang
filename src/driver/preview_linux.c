@@ -9,6 +9,7 @@
 #include "../common/diag.h"
 #include "../common/limits.h"
 #include "../common/str.h"
+#include "../common/ui_theme.h"
 #include "../frontend/czi_parser.h"
 #include "../frontend/lexer.h"
 #include "../frontend/parser.h"
@@ -31,6 +32,7 @@
 #include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
+#include "ui_cairo_linux.h"
 
 /* Portable Linux Live Previewer: full IR VM + raw syscall shim + zero-libX11 X11 GUI + --headless-test. */
 #define LP_COL      1
@@ -679,8 +681,8 @@ static void lp_relayout(LpCtx *c) {
 static void lp_paint(LpCtx *c) {
     if (c->fd < 0 || !c->prog) return;
     int dark = c->prog->dark_theme;
-    uint32_t bg = dark ? 0x0F172Au : 0xF8FAFCu, fg = dark ? 0xF8FAFCu : 0x0F172Au;
-    uint32_t bbg = dark ? 0x1E293Bu : 0xE2E8F0u, acc = 0x2563EBu, brd = dark ? 0x475569u : 0x94A3B8u;
+    uint32_t bg = dark ? CZ_UI_BG_DARK : CZ_UI_BG_LIGHT, fg = dark ? CZ_UI_FG_DARK : CZ_UI_FG_LIGHT;
+    uint32_t bbg = dark ? CZ_UI_BTN_BG_DARK : CZ_UI_BTN_BG_LIGHT, acc = CZ_UI_ACCENT, brd = dark ? CZ_UI_BORDER_DARK : CZ_UI_BORDER_LIGHT;
     lpx_fill(c, 0, 0, c->win_w, c->win_h, bg);
     for (int32_t i = 0; i < c->prog->node_count; i++) {
         const LpNode *n = &c->prog->nodes[i]; LpRect r = n->rect;
@@ -693,7 +695,7 @@ static void lp_paint(LpCtx *c) {
             lpx_fill(c, r.left, r.top, w, h, f); lpx_rect(c, r.left, r.top, w, h, brd);
             lpx_text(c, r.left + 10, r.top + h / 2 + 4, n->text, (i == c->press_idx) ? 0xFFFFFFu : fg, f);
         } else if (n->kind == LP_INPUT) {
-            uint32_t f = dark ? 0x0F172Au : 0xFFFFFFu;
+            uint32_t f = dark ? CZ_UI_INP_BG_DARK : CZ_UI_INP_BG_LIGHT;
             lpx_fill(c, r.left, r.top, w, h, f); lpx_rect(c, r.left, r.top, w, h, (i == c->focus_idx) ? acc : brd);
             lpx_text(c, r.left + 8, r.top + h / 2 + 4, n->text, fg, f);
         } else if (n->kind == LP_CHECKBOX) {
@@ -773,6 +775,226 @@ static uint32_t lpx_atom(const LpCtx *c, const char *name) {
     return lpx_g32(rep + 8);
 }
 
+static void lp_cairo_paint(const CzCairoApi *ca, void *cr, LpCtx *c) {
+    const LpProg *p = c->prog;
+    if (!p) return;
+    int dark = p->dark_theme;
+    uint32_t bg_rgb     = dark ? CZ_UI_BG_DARK        : CZ_UI_BG_LIGHT;
+    uint32_t fg_rgb     = dark ? CZ_UI_FG_DARK        : CZ_UI_FG_LIGHT;
+    uint32_t btn_rgb    = dark ? CZ_UI_BTN_BG_DARK    : CZ_UI_BTN_BG_LIGHT;
+    uint32_t btnhv_rgb  = dark ? CZ_UI_BTN_HV_DARK    : CZ_UI_BTN_HV_LIGHT;
+    uint32_t inp_rgb    = dark ? CZ_UI_INP_BG_DARK    : CZ_UI_INP_BG_LIGHT;
+    uint32_t border_rgb = dark ? CZ_UI_BORDER_DARK    : CZ_UI_BORDER_LIGHT;
+    uint32_t tabact_rgb = dark ? CZ_UI_TAB_ACT_DARK   : CZ_UI_TAB_ACT_LIGHT;
+    uint32_t tabidl_rgb = dark ? CZ_UI_BAR_DARK       : CZ_UI_TAB_IDLE_LIGHT;
+    uint32_t acc_rgb    = CZ_UI_ACCENT;
+
+    ca->push_group(cr);
+    ca->set_antialias(cr, 4); /* CAIRO_ANTIALIAS_BEST / GOOD */
+    cz_cairo_fill_rect(ca, cr, 0.0, 0.0, (double)c->win_w, (double)c->win_h, bg_rgb);
+    for (int32_t i = 0; i < p->node_count; i++) {
+        const LpNode *n = &p->nodes[i];
+        double x = (double)n->rect.left, y = (double)n->rect.top;
+        double w = (double)(n->rect.right - n->rect.left), h = (double)(n->rect.bottom - n->rect.top);
+        if (w <= 0.0 || h <= 0.0) continue;
+        if (n->kind == LP_LABEL) {
+            uint32_t tc = (n->color_rgb != 0xFFFFFFFFu) ? (n->color_rgb & 0xFFFFFFu) : fg_rgb;
+            double fs = (double)(n->font_size > 0 ? n->font_size : 14);
+            cz_cairo_text(ca, cr, n->text, x, y, w, h, fs, n->font_bold, tc, 0);
+        } else if (n->kind == LP_BUTTON) {
+            uint32_t fill = (i == c->press_idx) ? acc_rgb : ((i == c->hover_idx) ? btnhv_rgb : btn_rgb);
+            uint32_t brd  = (i == c->press_idx) ? acc_rgb : border_rgb;
+            uint32_t tc   = (i == c->press_idx) ? CZ_UI_ACCENT_TEXT : fg_rgb;
+            cz_cairo_round_rect(ca, cr, x, y, w, h, (double)CZ_UI_RADIUS_BTN, fill, 1, brd, 1.0);
+            cz_cairo_text(ca, cr, n->text, x + 6.0, y, w - 12.0, h, 12.5, 1, tc, 1);
+        } else if (n->kind == LP_INPUT) {
+            int foc = (i == c->focus_idx);
+            cz_cairo_round_rect(ca, cr, x, y, w, h, (double)CZ_UI_RADIUS_INPUT, inp_rgb, 1, foc ? acc_rgb : border_rgb, foc ? 2.0 : 1.0);
+            char tmp[LP_TEXT_CAP + 2];
+            size_t tl = strlen(n->text); if (tl >= LP_TEXT_CAP) tl = LP_TEXT_CAP - 1u;
+            memcpy(tmp, n->text, tl);
+            if (foc && tl < LP_TEXT_CAP) tmp[tl++] = '|';
+            tmp[tl] = '\0';
+            cz_cairo_text(ca, cr, tmp, x + 10.0, y, w - 20.0, h, 12.5, 0, fg_rgb, 0);
+        } else if (n->kind == LP_CHECKBOX) {
+            double cy = y + h * 0.5, bx = x + 2.0, by = cy - 9.0;
+            uint32_t cf = n->checked ? acc_rgb : (dark ? btn_rgb : CZ_UI_INP_BG_LIGHT);
+            cz_cairo_round_rect(ca, cr, bx, by, 18.0, 18.0, (double)CZ_UI_RADIUS_CHECK, cf, 1, n->checked ? acc_rgb : border_rgb, 1.0);
+            if (n->checked) cz_cairo_checkmark(ca, cr, bx, by, CZ_UI_ACCENT_TEXT);
+            cz_cairo_text(ca, cr, n->text, x + 28.0, y, w - 28.0, h, 12.5, 0, fg_rgb, 0);
+        } else if (n->kind == LP_PROGRESS) {
+            int32_t pct = lp_clamp(n->value, 0, 100);
+            cz_cairo_round_rect(ca, cr, x, y + 3.0, w, h - 6.0, (double)CZ_UI_RADIUS_PROG, btn_rgb, 1, border_rgb, 1.0);
+            double fw = ((w - 5.0) * (double)pct) / 100.0;
+            if (fw > 2.0) cz_cairo_round_rect(ca, cr, x + 2.5, y + 5.0, fw, h - 10.0, 3.0, acc_rgb, 1, 0u, 0.0);
+        } else if (n->kind == LP_SLIDER) {
+            int32_t pct = lp_clamp(n->value, 0, 100);
+            double cy = y + h * 0.5, tw = (w > 14.0) ? (w - 14.0) : w;
+            double kx = x + 7.0 + (tw * (double)pct) / 100.0;
+            cz_cairo_round_rect(ca, cr, x + 7.0, cy - 3.0, tw, 6.0, 3.0, dark ? btnhv_rgb : btn_rgb, 1, 0u, 0.0);
+            if (kx > x + 7.0) cz_cairo_round_rect(ca, cr, x + 7.0, cy - 3.0, kx - (x + 7.0), 6.0, 3.0, acc_rgb, 1, 0u, 0.0);
+            cz_cairo_circle(ca, cr, kx, cy, 7.0, CZ_UI_ACCENT_TEXT, acc_rgb, 2.0);
+        } else if (n->kind == LP_TEXTAREA || n->kind == LP_LIST) {
+            int foc = (i == c->focus_idx);
+            cz_cairo_round_rect(ca, cr, x, y, w, h, (double)CZ_UI_RADIUS_AREA, inp_rgb, 1, foc ? acc_rgb : border_rgb, foc ? 2.0 : 1.0);
+            if (n->kind == LP_LIST) {
+                int32_t cnt = lp_split_cnt(n->text), sel = lp_clamp(n->value, 0, cnt > 0 ? cnt - 1 : 0);
+                double rh = (double)CZ_UI_LIST_ROW_H;
+                for (int32_t li = 0; li < cnt && y + 3.0 + (double)li * rh < y + h - 3.0; li++) {
+                    double ly = y + 3.0 + (double)li * rh;
+                    double lh = (ly + rh > y + h - 2.0) ? ((y + h - 2.0) - ly) : rh;
+                    uint32_t tc = fg_rgb;
+                    if (li == sel) { cz_cairo_round_rect(ca, cr, x + 3.0, ly, w - 6.0, lh, 3.0, acc_rgb, 1, 0u, 0.0); tc = CZ_UI_ACCENT_TEXT; }
+                    const char *sp = NULL; int32_t sl = lp_split_get(n->text, li, &sp);
+                    char tmp[LP_TEXT_CAP]; lp_copy(tmp, sizeof(tmp), sp, (size_t)sl);
+                    cz_cairo_text(ca, cr, tmp, x + 10.0, ly, w - 20.0, lh, 12.0, 0, tc, 0);
+                }
+            } else {
+                cz_cairo_text(ca, cr, n->text, x + 8.0, y + 6.0, w - 16.0, h - 10.0, 12.0, 0, fg_rgb, 2);
+            }
+        } else if (n->kind == LP_TAB) {
+            int32_t cnt = lp_split_cnt(n->text), sel = lp_clamp(n->value, 0, cnt > 0 ? cnt - 1 : 0);
+            double tw = w / (double)(cnt > 0 ? cnt : 1);
+            for (int32_t ti = 0; ti < cnt; ti++) {
+                double tx = x + (double)ti * tw, cwt = (ti == cnt - 1) ? ((x + w) - tx) : tw;
+                cz_cairo_fill_rect(ca, cr, tx, y, cwt, h, (ti == sel) ? tabact_rgb : tabidl_rgb);
+                if (ti == sel) cz_cairo_fill_rect(ca, cr, tx, y + h - 2.5, cwt, 2.5, acc_rgb);
+                const char *sp = NULL; int32_t sl = lp_split_get(n->text, ti, &sp);
+                char tmp[LP_TEXT_CAP]; lp_copy(tmp, sizeof(tmp), sp, (size_t)sl);
+                cz_cairo_text(ca, cr, tmp, tx + 4.0, y, cwt - 8.0, h, 12.0, (ti == sel), fg_rgb, 1);
+            }
+        }
+    }
+    ca->pop_group_to_source(cr);
+    ca->paint(cr);
+}
+
+static int lp_run_cairo_gui(LpCtx *ctx) {
+    CzCairoApi ca; memset(&ca, 0, sizeof(ca));
+    if (!cz_cairo_load(&ca)) return -1;
+    void *dpy = ca.XOpenDisplay(NULL);
+    if (!dpy) { dlclose(ca.xlib); dlclose(ca.cairo); return -1; }
+    int scr = ca.XDefaultScreen(dpy);
+    LpProg *prog = ctx->prog;
+    ctx->win_w = prog->width; ctx->win_h = prog->height;
+    unsigned long win = ca.XCreateSimpleWindow(dpy, ca.XRootWindow(dpy, scr), 0, 0,
+        (unsigned int)ctx->win_w, (unsigned int)ctx->win_h, 0, 0, prog->dark_theme ? CZ_UI_BG_DARK : CZ_UI_BG_LIGHT);
+    ca.XSelectInput(dpy, win, CZ_X_EVENT_MASK);
+    if (prog->title[0]) ca.XStoreName(dpy, win, prog->title);
+    unsigned long wm_del = ca.XInternAtom(dpy, "WM_DELETE_WINDOW", 0);
+    ca.XSetWMProtocols(dpy, win, &wm_del, 1);
+    void *surf = ca.xlib_surface_create(dpy, win, ca.XDefaultVisual(dpy, scr), ctx->win_w, ctx->win_h);
+    void *cr = surf ? ca.create(surf) : NULL;
+    if (!surf || !cr) {
+        if (cr) ca.destroy(cr);
+        if (surf) ca.surface_destroy(surf);
+        ca.XCloseDisplay(dpy); dlclose(ca.xlib); dlclose(ca.cairo); return -1;
+    }
+    lp_relayout(ctx);
+    if (prog->on_load_fn_idx >= 0) lvm_exec(ctx, (uint32_t)prog->on_load_fn_idx, NULL, 0, NULL, 0);
+    ca.XMapWindow(dpy, win); ca.XFlush(dpy);
+    int xfd = ca.XConnectionNumber(dpy);
+    while (!prog->exit_requested) {
+        if (!ca.XPending(dpy) && prog->on_timer_fn_idx >= 0) {
+            struct pollfd pfd = { xfd, POLLIN, 0 };
+            int prc = poll(&pfd, 1, prog->tick_ms >= 16 ? prog->tick_ms : 250);
+            if (prc == 0) { lvm_exec(ctx, (uint32_t)prog->on_timer_fn_idx, NULL, 0, NULL, 0); lp_cairo_paint(&ca, cr, ctx); ca.surface_flush(surf); ca.XFlush(dpy); continue; }
+            if (prc < 0) break;
+        }
+        CzXEvent ev; memset(&ev, 0, sizeof(ev));
+        ca.XNextEvent(dpy, &ev);
+        if (ev.type == CZ_X_EXPOSE) { lp_cairo_paint(&ca, cr, ctx); ca.surface_flush(surf); }
+        else if (ev.type == CZ_X_CONFIGURE) {
+            if (ev.conf.width > 0 && ev.conf.height > 0) {
+                ctx->win_w = ev.conf.width; ctx->win_h = ev.conf.height;
+                ca.xlib_surface_set_size(surf, ctx->win_w, ctx->win_h);
+                lp_relayout(ctx); lp_cairo_paint(&ca, cr, ctx); ca.surface_flush(surf);
+            }
+        } else if (ev.type == CZ_X_CLIENT_MESSAGE && (unsigned long)ev.cli.l[0] == wm_del) { break; }
+        else if (ev.type == CZ_X_MOTION_NOTIFY) {
+            int32_t mx = ev.key.x, my = ev.key.y;
+            if (ctx->drag_slider >= 0) {
+                LpRect r = prog->nodes[ctx->drag_slider].rect;
+                int32_t tw = (r.right - r.left) - 14;
+                prog->nodes[ctx->drag_slider].value = tw > 0 ? lp_clamp(((mx - (r.left + 7)) * 100) / tw, 0, 100) : 0;
+                lp_cairo_paint(&ca, cr, ctx); ca.surface_flush(surf);
+            } else {
+                int32_t hv = -1;
+                for (int32_t i = 0; i < prog->node_count; i++) {
+                    int32_t k = prog->nodes[i].kind; LpRect r = prog->nodes[i].rect;
+                    if ((k == LP_BUTTON || k == LP_CHECKBOX || k == LP_SLIDER || k == LP_TAB || k == LP_LIST) &&
+                        mx >= r.left && mx < r.right && my >= r.top && my < r.bottom) { hv = i; break; }
+                }
+                if (hv != ctx->hover_idx) { ctx->hover_idx = hv; lp_cairo_paint(&ca, cr, ctx); ca.surface_flush(surf); }
+            }
+        } else if (ev.type == CZ_X_BUTTON_PRESS) {
+            int32_t mx = ev.key.x, my = ev.key.y;
+            ctx->press_idx = -1; ctx->focus_idx = -1;
+            for (int32_t i = 0; i < prog->node_count; i++) {
+                int32_t k = prog->nodes[i].kind; LpRect r = prog->nodes[i].rect;
+                if ((k == LP_BUTTON || k == LP_INPUT || k == LP_CHECKBOX || k == LP_SLIDER ||
+                     k == LP_TEXTAREA || k == LP_TAB || k == LP_LIST) &&
+                    mx >= r.left && mx < r.right && my >= r.top && my < r.bottom) {
+                    if (k == LP_SLIDER) {
+                        ctx->drag_slider = i; int32_t tw = (r.right - r.left) - 14;
+                        prog->nodes[i].value = tw > 0 ? lp_clamp(((mx - (r.left + 7)) * 100) / tw, 0, 100) : 0;
+                    } else if (k == LP_TAB) {
+                        int32_t cnt = lp_split_cnt(prog->nodes[i].text), w = r.right - r.left;
+                        if (w > 0 && cnt > 0) prog->nodes[i].value = lp_clamp(((mx - r.left) * cnt) / w, 0, cnt - 1);
+                        if (prog->nodes[i].event_fn_idx >= 0) lvm_exec(ctx, (uint32_t)prog->nodes[i].event_fn_idx, NULL, 0, NULL, 0);
+                    } else if (k == LP_LIST) {
+                        int32_t cnt = lp_split_cnt(prog->nodes[i].text);
+                        prog->nodes[i].value = lp_clamp((my - r.top - 3) / CZ_UI_LIST_ROW_H, 0, cnt > 0 ? cnt - 1 : 0);
+                        ctx->focus_idx = i;
+                        if (prog->nodes[i].event_fn_idx >= 0) lvm_exec(ctx, (uint32_t)prog->nodes[i].event_fn_idx, NULL, 0, NULL, 0);
+                    } else {
+                        ctx->press_idx = i;
+                        if (k == LP_INPUT || k == LP_TEXTAREA) ctx->focus_idx = i;
+                    }
+                    break;
+                }
+            }
+            lp_cairo_paint(&ca, cr, ctx); ca.surface_flush(surf);
+        } else if (ev.type == CZ_X_BUTTON_RELEASE) {
+            if (ctx->drag_slider >= 0) {
+                int32_t si = ctx->drag_slider; ctx->drag_slider = -1;
+                if (prog->nodes[si].event_fn_idx >= 0) lvm_exec(ctx, (uint32_t)prog->nodes[si].event_fn_idx, NULL, 0, NULL, 0);
+            } else if (ctx->press_idx >= 0) {
+                int32_t pr = ctx->press_idx; ctx->press_idx = -1;
+                if (prog->nodes[pr].kind == LP_CHECKBOX) prog->nodes[pr].checked = !prog->nodes[pr].checked;
+                if (prog->nodes[pr].event_fn_idx >= 0) lvm_exec(ctx, (uint32_t)prog->nodes[pr].event_fn_idx, NULL, 0, NULL, 0);
+            }
+            lp_cairo_paint(&ca, cr, ctx); ca.surface_flush(surf);
+        } else if (ev.type == CZ_X_KEY_PRESS && ctx->focus_idx >= 0) {
+            char buf[32]; unsigned long ks = 0;
+            int n = ca.XLookupString(&ev.key, buf, (int)sizeof(buf) - 1, &ks, NULL);
+            if (prog->nodes[ctx->focus_idx].kind == LP_LIST) {
+                int32_t cnt = lp_split_cnt(prog->nodes[ctx->focus_idx].text);
+                if (ks == 0xFF52u && prog->nodes[ctx->focus_idx].value > 0) prog->nodes[ctx->focus_idx].value--;
+                else if (ks == 0xFF54u && prog->nodes[ctx->focus_idx].value + 1 < cnt) prog->nodes[ctx->focus_idx].value++;
+                if (prog->nodes[ctx->focus_idx].event_fn_idx >= 0) lvm_exec(ctx, (uint32_t)prog->nodes[ctx->focus_idx].event_fn_idx, NULL, 0, NULL, 0);
+            } else if (prog->nodes[ctx->focus_idx].kind == LP_INPUT || prog->nodes[ctx->focus_idx].kind == LP_TEXTAREA) {
+                char *b = prog->nodes[ctx->focus_idx].text; size_t bl = strlen(b);
+                if (ks == 0xFF08u && bl > 0) {
+                    while (bl > 0 && (((unsigned char)b[bl - 1u]) & 0xC0u) == 0x80u) bl--;
+                    if (bl > 0) bl--;
+                    b[bl] = '\0';
+                } else if (ks == 0xFF0Du && prog->nodes[ctx->focus_idx].kind == LP_TEXTAREA && bl + 1u < LP_TEXT_CAP) {
+                    b[bl++] = '\n'; b[bl] = '\0';
+                } else if (n > 0 && (unsigned char)buf[0] >= 0x20u && bl + (size_t)n < LP_TEXT_CAP) {
+                    memcpy(b + bl, buf, (size_t)n); b[bl + (size_t)n] = '\0';
+                }
+            }
+            lp_cairo_paint(&ca, cr, ctx); ca.surface_flush(surf);
+        }
+        ca.XFlush(dpy);
+    }
+    int rc = prog->exit_code;
+    ca.destroy(cr); ca.surface_destroy(surf); ca.XCloseDisplay(dpy);
+    dlclose(ca.xlib); dlclose(ca.cairo);
+    return rc;
+}
+
 int driver_preview(const BuildOptions *opts, const char *input_path) {
     DiagList diags; diag_init(&diags);
     LpProg *prog = lp_load(input_path, opts ? opts->opt_level : 1, &diags);
@@ -815,6 +1037,9 @@ int driver_preview(const BuildOptions *opts, const char *input_path) {
         int rc = prog->exit_requested ? prog->exit_code : 0;
         lp_prog_destroy(prog); return rc;
     }
+
+    int cairo_rc = lp_run_cairo_gui(&ctx);
+    if (cairo_rc >= 0) { lp_prog_destroy(prog); return cairo_rc; }
 
     ctx.fd = socket(AF_UNIX, SOCK_STREAM, 0);
     if (ctx.fd < 0) { lp_prog_destroy(prog); return 2; }
