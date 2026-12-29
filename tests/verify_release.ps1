@@ -1012,6 +1012,81 @@ s.close()
     $wesA = Convert-ToWslPath $esA64
     $esReuseOut = (& $wsl.Source -e bash -c "cp '$wesX' /tmp/cz_v32_es_x64 && cp '$wesA' /tmp/cz_v32_es_a64 && chmod +x /tmp/cz_v32_es_x64 /tmp/cz_v32_es_a64 && /tmp/cz_v32_es_x64 >/tmp/es1.out 2>&1 & S1=`$!; sleep 0.25; python3 '$wpyE' E1; wait `$S1 2>/dev/null || true; timeout 3 qemu-aarch64 /tmp/cz_v32_es_a64 >/tmp/es2.out 2>&1 & S2=`$!; sleep 0.4; python3 '$wpyE' E2; wait `$S2 2>/dev/null || true" 2>&1 | Out-String).Trim()
     Assert-True ($esReuseOut -match 'E1:CZPING' -and $esReuseOut -match 'E2:CZPING') "v3.2 SO_REUSEADDR back-to-back echo_srv x64 -> arm64 out='$esReuseOut'"
+
+    # 29. v3.3.0: std.crypto (CRC32/FNV1a/SHA-256), net_parse_ipv4, http_decode_chunked, fs_exists, examples/http_server.cz
+    $lib33 = Join-Path $tmpDir 'v33_lib.cz'
+    @'
+use std.sys
+use std.net
+use std.http
+use std.crypto
+use std.fs
+use std.strbuf
+
+fn main() -> i32 {
+    var ip: [4]u8 = [0; 4]
+    if !net_parse_ipv4("127.0.0.1", &ip[0]) || ip[0] != 127 || ip[3] != 1 { return 1 }
+    if net_parse_ipv4("999.0.0.1", &ip[0]) || net_parse_ipv4("127.0.0", &ip[0]) { return 2 }
+    let cmsg: str = "123456789"
+    if crc32_ieee(cmsg.ptr as *u8, cmsg.len) != 0xCBF43926 { return 10 }
+    let abc: str = "abc"
+    if fnv1a_64(abc.ptr as *u8, abc.len) != 0xE71FA2190541574B { return 11 }
+    var dig: [32]u8 = [0; 32]
+    sha256_hash(abc.ptr as *u8, abc.len, &dig[0])
+    var hmem: [80]u8 = [0; 80]
+    var hsb = strbuf_init(&hmem[0], 80)
+    var i: usize = 0
+    while i < 32 { let _w = strbuf_push_hex_u8(&hsb, dig[i]); i += 1 }
+    if !strbuf_eq(&hsb, "BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD") { return 12 }
+    let raw_ch: str = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nHello\r\n6\r\n World\r\n0\r\n\r\n"
+    if !http_is_chunked(raw_ch.ptr as *u8, raw_ch.len) { return 20 }
+    var dec: [32]u8 = [0; 32]
+    let dlen = http_decode_chunked(raw_ch.ptr as *u8, raw_ch.len, &dec[0], 32)
+    if dlen != 11 { return 21 }
+    var sb2 = StrBuf{ data: &dec[0], cap: 32, len: dlen as usize }
+    if !strbuf_eq(&sb2, "Hello World") { return 22 }
+    if fs_exists("__definitely_missing_cz_file_v33__") { return 30 }
+    sys.println("V330_LIB_OK")
+    return 0
+}
+'@ | Set-Content -Path $lib33 -Encoding utf8NoBOM
+    $l33W = Join-Path $tmpDir 'v33_lib.exe'
+    $l33X = Join-Path $tmpDir 'v33_lib_x64.elf'
+    $l33A = Join-Path $tmpDir 'v33_lib_a64.elf'
+    & $cz build $lib33 "--out=$l33W"
+    & $cz build $lib33 --target=linux-x64 "--out=$l33X"
+    & $cz build $lib33 --target=linux-arm64 "--out=$l33A"
+    $l33Wo = if (Test-Path $l33W) { (& $l33W | Out-String).Trim() } else { '' }
+    Assert-True ($LASTEXITCODE -eq 0 -and $l33Wo -eq 'V330_LIB_OK') "v3.3 crypto/chunked/ipv4/fs_exists win-x64 out='$l33Wo'"
+    $wl33X = Convert-ToWslPath $l33X
+    $wl33A = Convert-ToWslPath $l33A
+    $l33Lo = (& $wsl.Source -e bash -c "cp '$wl33X' /tmp/cz_v33_x64 && cp '$wl33A' /tmp/cz_v33_a64 && chmod +x /tmp/cz_v33_x64 /tmp/cz_v33_a64 && echo X64:`$(/tmp/cz_v33_x64) && echo A64:`$(qemu-aarch64 /tmp/cz_v33_a64)" 2>&1 | Out-String).Trim()
+    Assert-True ($l33Lo -match 'X64:V330_LIB_OK' -and $l33Lo -match 'A64:V330_LIB_OK') "v3.3 crypto/chunked/ipv4/fs_exists linux-x64 & arm64 qemu out='$l33Lo'"
+
+    $hsW = Join-Path $tmpDir 'hsrv_v33.exe'
+    $hsX = Join-Path $tmpDir 'hsrv_v33_x64.elf'
+    $hsA = Join-Path $tmpDir 'hsrv_v33_a64.elf'
+    & $cz build (Join-Path $root 'examples/http_server.cz') "--out=$hsW"
+    & $cz build (Join-Path $root 'examples/http_server.cz') --target=linux-x64 "--out=$hsX"
+    & $cz build (Join-Path $root 'examples/http_server.cz') --target=linux-arm64 "--out=$hsA"
+    $pyHs = Join-Path $tmpDir 'test_hsrv_v33.py'
+    @'
+import urllib.request
+print("GET:" + urllib.request.urlopen("http://127.0.0.1:4581/status", timeout=2).read().decode())
+req = urllib.request.Request("http://127.0.0.1:4581/echo", data=b"123456789", headers={"Content-Type": "application/json"}, method="POST")
+print("POST:" + urllib.request.urlopen(req, timeout=2).read().decode())
+'@ | Set-Content -Path $pyHs -Encoding utf8NoBOM
+    $hsp = Start-Process -FilePath $hsW -PassThru -NoNewWindow -RedirectStandardOutput (Join-Path $tmpDir 'hsrv.out') -RedirectStandardError (Join-Path $tmpDir 'hsrv.err')
+    Start-Sleep -Milliseconds 300
+    $hsWo = (& python $pyHs | Out-String).Trim()
+    if (-not $hsp.HasExited) { $hsp.WaitForExit(3000) | Out-Null }
+    if (-not $hsp.HasExited) { $hsp.Kill() }
+    Assert-True ($hsWo -match 'GET:\{"ok": true, "port": 4581\}' -and $hsWo -match 'POST:\{"ok": true, "crc32": 3421780262, "len": 9\}') "v3.3 http_server.cz live GET+POST CRC32 win-x64 out='$hsWo'"
+    $whsX = Convert-ToWslPath $hsX
+    $whsA = Convert-ToWslPath $hsA
+    $wpyHs = Convert-ToWslPath $pyHs
+    $hsLo = (& $wsl.Source -e bash -c "cp '$whsX' /tmp/cz_v33_hs_x64 && cp '$whsA' /tmp/cz_v33_hs_a64 && chmod +x /tmp/cz_v33_hs_x64 /tmp/cz_v33_hs_a64 && /tmp/cz_v33_hs_x64 >/tmp/hx33.out 2>&1 & P1=`$!; sleep 0.25; echo X64:; python3 '$wpyHs'; wait `$P1 2>/dev/null || true; timeout 4 qemu-aarch64 /tmp/cz_v33_hs_a64 >/tmp/ha33.out 2>&1 & P2=`$!; sleep 0.4; echo A64:; python3 '$wpyHs'; wait `$P2 2>/dev/null || true" 2>&1 | Out-String).Trim()
+    Assert-True (([regex]::Matches($hsLo, '3421780262')).Count -eq 2) "v3.3 http_server.cz live GET+POST CRC32 linux-x64 & arm64 qemu out='$hsLo'"
 }
 
 Write-Host "release_e2e tests: $pass passed, $fail failed"

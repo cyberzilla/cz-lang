@@ -1,5 +1,20 @@
 # Changelog — Cz-lang
 
+## [3.3.0] - 2026-12-29
+
+Rilis **Cz-lang v3.3.0 — Zero-Alloc `std/crypto.cz` (CRC32/FNV-1a/SHA-256), Full HTTP/1.1 Server+POST+Chunked & `net_parse_ipv4` / `fs_exists`**: memperluas pustaka standar embedded menjadi **14 modul** murni Cz-lang (zero-CRT, zero-malloc) serta menambah contoh server HTTP/1.1 JSON lintas OS (`examples/http_server.cz`).
+
+### Fitur Utama
+- **Modul Baru `std/crypto.cz` (14 modul embedded, `258,167 B`)**:
+  - `crc32_ieee` (CRC-32 IEEE 802.3, vektor `"123456789"` = `0xCBF43926`), `fnv1a_64` (FNV-1a 64-bit), dan `sha256_hash` (FIPS 180-4 SHA-256, vektor `"abc"` terverifikasi lintas `win-x64`, `linux-x64`, dan `linux-arm64` QEMU).
+- **Perluasan `std/http.cz` & Contoh `examples/http_server.cz`**:
+  - Client: `http_post_json_ipv4`, `http_find_header_val`, `http_is_chunked`, `http_decode_chunked` (RFC 9112), serta refaktor `http_content_length`.
+  - Server: `http_parse_req_line`, `http_build_response`, `http_send_response`.
+  - `examples/http_server.cz`: server HTTP/1.1 zero-CRT melayani `GET /status` JSON & `POST /echo` (menghitung CRC32 body secara inkremental sampai `Content-Length` lengkap; teruji live di Windows, Linux x64, dan Linux ARM64 QEMU).
+- **`std/net.cz` & `std/fs.cz`**:
+  - `net_parse_ipv4(s, out)` untuk parsing IPv4 dotted-decimal tanpa libc.
+  - `fs_exists(path)` lintas Windows (`CreateFileW`) dan Linux (`cz_linux_open`).
+
 ## [3.2.0] - 2026-12-29
 
 Rilis **Cz-lang v3.2.0 — Zero-Alloc `std/http.cz`, `SO_REUSEADDR` Socket Parity, `\{`/`\}` Escapes & `str{ ptr, len }` Literal**: menambah klien HTTP/1.1 zero-allocation lintas OS (`win-x64`, `linux-x64`, `linux-arm64`), memperbaiki `TIME_WAIT` port reuse di `std/net.cz` (`cz_linux_setsockopt` / Win32 `setsockopt`), mendukung escape `\{` & `\}` di string literal sehingga JSON tidak wajib memakai `{{...}}`, serta mengizinkan konstruksi langsung `str{ ptr: ..., len: ... }`.

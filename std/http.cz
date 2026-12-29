@@ -1,4 +1,4 @@
-// std/http.cz — Client HTTP/1.1 & parser respons zero-allocation di atas std.net + std.strbuf
+// std/http.cz — Client & server HTTP/1.1 zero-allocation di atas std.net + std.strbuf
 use std.net
 use std.strbuf
 
@@ -72,6 +72,14 @@ fn http_get_ipv4(a: u8, b: u8, c: u8, d: u8, port: u16, host: str, path: str, re
     return http_send_raw(a, b, c, d, port, &req_buf[0], rlen, resp, resp_cap)
 }
 
+fn http_post_json_ipv4(a: u8, b: u8, c: u8, d: u8, port: u16, host: str, path: str, body: str, resp: *u8, resp_cap: usize) -> isize {
+    var req_buf: [1024]u8 = [0; 1024]
+    var sb = strbuf_init(&req_buf[0], 1024)
+    let rlen = http_build_post_json(&sb, host, path, body)
+    if rlen == 0 || rlen >= 1024 { return -6 }
+    return http_send_raw(a, b, c, d, port, &req_buf[0], rlen, resp, resp_cap)
+}
+
 fn http_status_code(resp: *u8, resp_len: usize) -> i32 {
     var i: usize = 0
     while i < resp_len && resp[i] != 32 && resp[i] != 10 {
@@ -99,20 +107,19 @@ fn http_body_offset(resp: *u8, resp_len: usize) -> isize {
     return -1
 }
 
-fn http_content_length(resp: *u8, resp_len: usize) -> isize {
+fn http_find_header_val(resp: *u8, resp_len: usize, key_lower: str, val_start_out: *usize, val_len_out: *usize) -> bool {
     let hdr_end = http_body_offset(resp, resp_len)
     var limit = resp_len
     if hdr_end > 0 { limit = hdr_end as usize }
-    let key: str = "content-length:"
     var i: usize = 0
-    while i + key.len < limit {
+    while i + key_lower.len < limit {
         var at_line_start = (i == 0)
         if !at_line_start && resp[i - 1] == 10 { at_line_start = true }
         if at_line_start {
             var matched = true
             var k: usize = 0
-            while k < key.len {
-                let kb = *(((key.ptr as usize) + k) as *u8)
+            while k < key_lower.len {
+                let kb = *(((key_lower.ptr as usize) + k) as *u8)
                 if http_lower(resp[i + k]) != kb {
                     matched = false
                     break
@@ -120,20 +127,143 @@ fn http_content_length(resp: *u8, resp_len: usize) -> isize {
                 k += 1
             }
             if matched {
-                var p = i + key.len
+                var p = i + key_lower.len
                 while p < limit && (resp[p] == 32 || resp[p] == 9) { p += 1 }
-                var acc: isize = 0
-                var seen = false
-                while p < limit && resp[p] >= 48 && resp[p] <= 57 {
-                    acc = acc * 10 + ((resp[p] - 48) as isize)
-                    seen = true
-                    p += 1
-                }
-                if seen { return acc }
-                return -1
+                let vs = p
+                while p < limit && resp[p] != 13 && resp[p] != 10 { p += 1 }
+                *val_start_out = vs
+                *val_len_out = p - vs
+                return true
             }
         }
         i += 1
     }
+    return false
+}
+
+fn http_content_length(resp: *u8, resp_len: usize) -> isize {
+    var vs: usize = 0
+    var vl: usize = 0
+    if !http_find_header_val(resp, resp_len, "content-length:", &vs, &vl) { return -1 }
+    var acc: isize = 0
+    var seen = false
+    var i: usize = 0
+    while i < vl && resp[vs + i] >= 48 && resp[vs + i] <= 57 {
+        acc = acc * 10 + ((resp[vs + i] - 48) as isize)
+        seen = true
+        i += 1
+    }
+    if seen { return acc }
     return -1
+}
+
+fn http_is_chunked(resp: *u8, resp_len: usize) -> bool {
+    var vs: usize = 0
+    var vl: usize = 0
+    if !http_find_header_val(resp, resp_len, "transfer-encoding:", &vs, &vl) { return false }
+    let needle: str = "chunked"
+    if vl < needle.len { return false }
+    var i: usize = 0
+    while i + needle.len <= vl {
+        var ok = true
+        var k: usize = 0
+        while k < needle.len {
+            let nb = *(((needle.ptr as usize) + k) as *u8)
+            if http_lower(resp[vs + i + k]) != nb { ok = false; break }
+            k += 1
+        }
+        if ok { return true }
+        i += 1
+    }
+    return false
+}
+
+fn http_hex_val(c: u8) -> i32 {
+    if c >= 48 && c <= 57 { return (c - 48) as i32 }
+    if c >= 97 && c <= 102 { return (c - 87) as i32 }
+    if c >= 65 && c <= 70 { return (c - 55) as i32 }
+    return -1
+}
+
+fn http_decode_chunked(resp: *u8, resp_len: usize, out: *u8, out_cap: usize) -> isize {
+    let boff = http_body_offset(resp, resp_len)
+    if boff < 0 { return -1 }
+    var p = boff as usize
+    var w: usize = 0
+    while p < resp_len {
+        var csz: usize = 0
+        var digits: usize = 0
+        while p < resp_len && resp[p] != 13 && resp[p] != 10 && resp[p] != 59 {
+            let hv = http_hex_val(resp[p])
+            if hv < 0 { return -2 }
+            csz = (csz << 4) | (hv as usize)
+            digits += 1
+            p += 1
+        }
+        if digits == 0 { return -3 }
+        while p < resp_len && resp[p] != 10 { p += 1 }
+        if p >= resp_len { return -4 }
+        p += 1
+        if csz == 0 { return w as isize }
+        if p + csz > resp_len || w + csz > out_cap { return -5 }
+        var k: usize = 0
+        while k < csz {
+            out[w] = resp[p]
+            w += 1
+            p += 1
+            k += 1
+        }
+        if p + 1 < resp_len && resp[p] == 13 && resp[p + 1] == 10 { p += 2 }
+        else if p < resp_len && resp[p] == 10 { p += 1 }
+        else { return -6 }
+    }
+    return -7
+}
+
+fn http_parse_req_line(req: *u8, req_len: usize, m_out: *u8, m_cap: usize, p_out: *u8, p_cap: usize, m_len: *usize, p_len: *usize) -> bool {
+    var i: usize = 0
+    var ml: usize = 0
+    while i < req_len && req[i] != 32 && req[i] != 13 && req[i] != 10 {
+        if ml >= m_cap { return false }
+        m_out[ml] = req[i]
+        ml += 1
+        i += 1
+    }
+    if ml == 0 || i >= req_len || req[i] != 32 { return false }
+    while i < req_len && req[i] == 32 { i += 1 }
+    var pl: usize = 0
+    while i < req_len && req[i] != 32 && req[i] != 13 && req[i] != 10 {
+        if pl >= p_cap { return false }
+        p_out[pl] = req[i]
+        pl += 1
+        i += 1
+    }
+    if pl == 0 { return false }
+    *m_len = ml
+    *p_len = pl
+    return true
+}
+
+fn http_build_response(sb: *StrBuf, status: i32, reason: str, content_type: str, body: str) -> usize {
+    strbuf_clear(sb)
+    let _w1 = strbuf_push_str(sb, "HTTP/1.1 ")
+    let _w2 = strbuf_push_u64(sb, status as u64)
+    let _w3 = strbuf_push_str(sb, " ")
+    let _w4 = strbuf_push_str(sb, reason)
+    let _w5 = strbuf_push_str(sb, "\r\nContent-Type: ")
+    let _w6 = strbuf_push_str(sb, content_type)
+    let _w7 = strbuf_push_str(sb, "\r\nContent-Length: ")
+    let _w8 = strbuf_push_u64(sb, body.len as u64)
+    let _w9 = strbuf_push_str(sb, "\r\nConnection: close\r\n\r\n")
+    let _w10 = strbuf_push_str(sb, body)
+    return sb.len
+}
+
+fn http_send_response(conn: isize, status: i32, reason: str, content_type: str, body: str) -> bool {
+    var tx: [1024]u8 = [0; 1024]
+    var sb = strbuf_init(&tx[0], 1024)
+    let n = http_build_response(&sb, status, reason, content_type, body)
+    if n == 0 || n >= 1024 { return false }
+    let sent = net_tcp_send(conn, &tx[0] as ptr, n)
+    return sent == (n as isize)
 }

@@ -19,6 +19,33 @@ fn net_ipv4(a: u8, b: u8, c: u8, d: u8) -> u32 {
     return (a as u32) | ((b as u32) << 8) | ((c as u32) << 16) | ((d as u32) << 24)
 }
 
+fn net_parse_ipv4(s: str, out: *u8) -> bool {
+    var i: usize = 0
+    var part: usize = 0
+    while part < 4 {
+        if i >= s.len { return false }
+        var acc: u32 = 0
+        var digits: usize = 0
+        while i < s.len {
+            let c = *(((s.ptr as usize) + i) as *u8)
+            if c == 46 { break }
+            if c < 48 || c > 57 { return false }
+            acc = acc * 10 + ((c - 48) as u32)
+            if acc > 255 { return false }
+            digits += 1
+            i += 1
+        }
+        if digits == 0 { return false }
+        out[part] = acc as u8
+        part += 1
+        if part < 4 {
+            if i >= s.len || *(((s.ptr as usize) + i) as *u8) != 46 { return false }
+            i += 1
+        }
+    }
+    return i == s.len
+}
+
 #if target.os == "windows"
 struct WsaDataBuf {
     raw: [408]u8

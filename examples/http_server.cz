@@ -1,0 +1,74 @@
+// examples/http_server.cz — Server HTTP/1.1 zero-CRT (GET /status, POST /echo, 2 request lalu selesai)
+use std.sys
+use std.net
+use std.http
+use std.fmt
+use std.crypto
+
+fn handle_one(conn: isize) -> void {
+    var rx: [2048]u8 = [0; 2048]
+    var rlen: usize = 0
+    var boff: isize = -1
+    var clen: isize = -1
+    while rlen < 2048 {
+        let p = ((&rx[0] as usize) + rlen) as ptr
+        let n = net_tcp_recv(conn, p, 2048 - rlen)
+        if n <= 0 { break }
+        rlen += n as usize
+        if boff < 0 {
+            boff = http_body_offset(&rx[0], rlen)
+            if boff >= 0 { clen = http_content_length(&rx[0], rlen) }
+        }
+        if boff >= 0 {
+            if clen <= 0 { break }
+            if rlen >= ((boff as usize) + (clen as usize)) { break }
+        }
+    }
+    if rlen == 0 { return }
+    var meth: [16]u8 = [0; 16]
+    var path: [128]u8 = [0; 128]
+    var mlen: usize = 0
+    var plen: usize = 0
+    if !http_parse_req_line(&rx[0], rlen, &meth[0], 16, &path[0], 128, &mlen, &plen) {
+        let _e = http_send_response(conn, 400, "Bad Request", "text/plain", "bad request")
+        return
+    }
+    let mstr = str{ ptr: &meth[0] as ptr, len: mlen }
+    let pstr = str{ ptr: &path[0] as ptr, len: plen }
+    if str_eq(mstr, "GET") && str_eq(pstr, "/status") {
+        let _ok1 = http_send_response(conn, 200, "OK", "application/json", "\{\"ok\": true, \"port\": 4581\}")
+    } else if str_eq(mstr, "POST") && str_eq(pstr, "/echo") {
+        if boff >= 0 {
+            var blen = rlen - (boff as usize)
+            if clen >= 0 && (clen as usize) < blen { blen = clen as usize }
+            let bptr = ((&rx[0] as usize) + (boff as usize)) as *u8
+            let crc = crc32_ieee(bptr, blen)
+            let _ok2 = http_send_response(conn, 200, "OK", "application/json", "\{\"ok\": true, \"crc32\": {crc}, \"len\": {blen}\}")
+        } else {
+            let _e2 = http_send_response(conn, 400, "Bad Request", "text/plain", "missing body")
+        }
+    } else {
+        let _nf = http_send_response(conn, 404, "Not Found", "text/plain", "not found")
+    }
+}
+
+fn main() -> i32 {
+    if !net_init() { return 1 }
+    let srv = net_tcp_listen(4581, 4)
+    if srv < 0 {
+        sys.println("http_srv: bind gagal")
+        return 2
+    }
+    sys.println("HTTP_SRV_READY:4581")
+    var served: i32 = 0
+    while served < 2 {
+        let cli = net_tcp_accept(srv)
+        if cli < 0 { break }
+        handle_one(cli)
+        net_tcp_close(cli)
+        served += 1
+    }
+    net_tcp_close(srv)
+    sys.println("HTTP_SRV_DONE")
+    return 0
+}
