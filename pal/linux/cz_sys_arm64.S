@@ -87,6 +87,18 @@ cz_linux_setsockopt:
     svc #0
     ret
 
+.globl cz_linux_sendto
+cz_linux_sendto:
+    mov x8, #206        // SYS_sendto
+    svc #0
+    ret
+
+.globl cz_linux_recvfrom
+cz_linux_recvfrom:
+    mov x8, #207        // SYS_recvfrom
+    svc #0
+    ret
+
 .globl cz_linux_clock_gettime
 cz_linux_clock_gettime:
     mov x8, #113        // SYS_clock_gettime

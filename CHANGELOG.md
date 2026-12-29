@@ -1,5 +1,19 @@
 # Changelog — Cz-lang
 
+## [3.4.0] - 2026-12-29
+
+Rilis **Cz-lang v3.4.0 — UDP Sockets, DNS RFC 1035 Resolver, Native SQLite3 (`std/sqlite.cz`) & ELF64 `.symtab` Debug Symbols**: menambahkan resolusi DNS UDP zero-libc lintas OS, driver SQLite3 native tanpa dependensi eksternal (`winsqlite3.dll` Windows / `libsqlite3.so.0` Linux dynamic `.so`), serta tabel simbol ELF64 (`.text`, `.symtab`, `.strtab`, `.shstrtab`) pada kedua emitter `--direct` (`linux-x64` & `linux-arm64`).
+
+### Fitur Utama
+- **UDP Sockets & DNS Resolver RFC 1035 (`std/net.cz`, `pal/linux/`, `direct_emit.c`, `preview.c`)**:
+  - Menambah syscall `cz_linux_sendto` (`x86-64=44`, `AArch64=206`) & `cz_linux_recvfrom` (`x86-64=45`, `AArch64=207`) plus Win32 `sendto`/`recvfrom`.
+  - Menambah `net_udp_open`, `net_udp_sendto`, `net_udp_recvfrom`, `net_dns_build_query`, `net_dns_parse_a`, dan `net_dns_resolve_via` (teruji live loopback DNS di Windows, Linux x64, dan Linux ARM64 QEMU).
+- **Driver SQLite3 Lintas OS (`std/sqlite.cz`, 15 modul embedded, `307,044 B`)**:
+  - API: `sql_open`, `sql_close`, `sql_exec`, `sql_prepare`, `sql_step`, `sql_col_i64`, `sql_col_text`, `sql_finalize`.
+  - Windows memakai `winsqlite3.dll` bawaan OS; Linux memakai `libsqlite3.so.0` melalui dynamic `.so` FFI `--direct` (teruji live `:memory:` `CREATE TABLE` + `INSERT` + `SELECT SUM(v)` = `42` di Windows & Linux x64).
+- **ELF64 `.symtab` / `.strtab` / `.shstrtab` (`src/backend/direct_emit.c`)**:
+  - `append_elf64_symtab()` menyertakan nama `_start` dan seluruh fungsi Cz-lang pada binary `--direct linux-x64` & `linux-arm64` sehingga `readelf -s` / `nm` / `objdump` langsung mengenali simbol asli (tetap mempertahankan `phnum=3` untuk binary statis).
+
 ## [3.3.0] - 2026-12-29
 
 Rilis **Cz-lang v3.3.0 — Zero-Alloc `std/crypto.cz` (CRC32/FNV-1a/SHA-256), Full HTTP/1.1 Server+POST+Chunked & `net_parse_ipv4` / `fs_exists`**: memperluas pustaka standar embedded menjadi **14 modul** murni Cz-lang (zero-CRT, zero-malloc) serta menambah contoh server HTTP/1.1 JSON lintas OS (`examples/http_server.cz`).

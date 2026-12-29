@@ -93,6 +93,22 @@ cz_linux_setsockopt:
     syscall
     ret
 
+.globl cz_linux_sendto
+cz_linux_sendto:
+    # (rdi=fd, rsi=buf, rdx=len, rcx=flags, r8=addr, r9=addrlen)
+    mov r10, rcx
+    mov eax, 44         # SYS_sendto (44)
+    syscall
+    ret
+
+.globl cz_linux_recvfrom
+cz_linux_recvfrom:
+    # (rdi=fd, rsi=buf, rdx=len, rcx=flags, r8=addr, r9=addrlen*)
+    mov r10, rcx
+    mov eax, 45         # SYS_recvfrom (45)
+    syscall
+    ret
+
 .globl cz_linux_clock_gettime
 cz_linux_clock_gettime:
     # (rdi = clk_id, rsi = timespec*) -> rax = 0 on success

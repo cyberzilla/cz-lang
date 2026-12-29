@@ -1,0 +1,72 @@
+// std/sqlite.cz — Wrapper SQLite3 native lintas OS (Windows winsqlite3.dll / Linux libsqlite3.so.0)
+
+const SQLITE_OK: i32 = 0
+const SQLITE_ROW: i32 = 100
+const SQLITE_DONE: i32 = 101
+
+#if target.os == "windows"
+extern "winsqlite3.dll" fn sqlite3_open(filename: ptr, pp_db: *ptr) -> i32
+extern "winsqlite3.dll" fn sqlite3_close(db: ptr) -> i32
+extern "winsqlite3.dll" fn sqlite3_exec(db: ptr, sql: ptr, cb: ptr, arg: ptr, errmsg: *ptr) -> i32
+extern "winsqlite3.dll" fn sqlite3_prepare_v2(db: ptr, sql: ptr, nbyte: i32, pp_stmt: *ptr, pz_tail: *ptr) -> i32
+extern "winsqlite3.dll" fn sqlite3_step(stmt: ptr) -> i32
+extern "winsqlite3.dll" fn sqlite3_column_int64(stmt: ptr, col: i32) -> i64
+extern "winsqlite3.dll" fn sqlite3_column_text(stmt: ptr, col: i32) -> ptr
+extern "winsqlite3.dll" fn sqlite3_finalize(stmt: ptr) -> i32
+#elif target.os == "linux"
+extern "libsqlite3.so.0" fn sqlite3_open(filename: ptr, pp_db: *ptr) -> i32
+extern "libsqlite3.so.0" fn sqlite3_close(db: ptr) -> i32
+extern "libsqlite3.so.0" fn sqlite3_exec(db: ptr, sql: ptr, cb: ptr, arg: ptr, errmsg: *ptr) -> i32
+extern "libsqlite3.so.0" fn sqlite3_prepare_v2(db: ptr, sql: ptr, nbyte: i32, pp_stmt: *ptr, pz_tail: *ptr) -> i32
+extern "libsqlite3.so.0" fn sqlite3_step(stmt: ptr) -> i32
+extern "libsqlite3.so.0" fn sqlite3_column_int64(stmt: ptr, col: i32) -> i64
+extern "libsqlite3.so.0" fn sqlite3_column_text(stmt: ptr, col: i32) -> ptr
+extern "libsqlite3.so.0" fn sqlite3_finalize(stmt: ptr) -> i32
+#endif
+
+fn sql_copy_cstr(s: str, out: *u8, cap: usize) -> bool {
+    if s.len + 1 > cap { return false }
+    let src = s.ptr as *u8
+    var i: usize = 0
+    while i < s.len { out[i] = src[i]; i += 1 }
+    out[s.len] = 0
+    return true
+}
+
+fn sql_open(path: str, db_out: *ptr) -> i32 {
+    var buf: [512]u8 = [0; 512]
+    if !sql_copy_cstr(path, &buf[0], 512) { return -1 }
+    return sqlite3_open(&buf[0] as ptr, db_out)
+}
+
+fn sql_close(db: ptr) -> i32 {
+    return sqlite3_close(db)
+}
+
+fn sql_exec(db: ptr, query: str) -> i32 {
+    var buf: [2048]u8 = [0; 2048]
+    if !sql_copy_cstr(query, &buf[0], 2048) { return -1 }
+    var errmsg: ptr = null
+    return sqlite3_exec(db, &buf[0] as ptr, null, null, &errmsg)
+}
+
+fn sql_prepare(db: ptr, query: str, stmt_out: *ptr) -> i32 {
+    var tail: ptr = null
+    return sqlite3_prepare_v2(db, query.ptr as ptr, query.len as i32, stmt_out, &tail)
+}
+
+fn sql_step(stmt: ptr) -> i32 {
+    return sqlite3_step(stmt)
+}
+
+fn sql_col_i64(stmt: ptr, col: i32) -> i64 {
+    return sqlite3_column_int64(stmt, col)
+}
+
+fn sql_col_text(stmt: ptr, col: i32) -> ptr {
+    return sqlite3_column_text(stmt, col)
+}
+
+fn sql_finalize(stmt: ptr) -> i32 {
+    return sqlite3_finalize(stmt)
+}

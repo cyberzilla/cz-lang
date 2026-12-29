@@ -1087,6 +1087,83 @@ print("POST:" + urllib.request.urlopen(req, timeout=2).read().decode())
     $wpyHs = Convert-ToWslPath $pyHs
     $hsLo = (& $wsl.Source -e bash -c "cp '$whsX' /tmp/cz_v33_hs_x64 && cp '$whsA' /tmp/cz_v33_hs_a64 && chmod +x /tmp/cz_v33_hs_x64 /tmp/cz_v33_hs_a64 && /tmp/cz_v33_hs_x64 >/tmp/hx33.out 2>&1 & P1=`$!; sleep 0.25; echo X64:; python3 '$wpyHs'; wait `$P1 2>/dev/null || true; timeout 4 qemu-aarch64 /tmp/cz_v33_hs_a64 >/tmp/ha33.out 2>&1 & P2=`$!; sleep 0.4; echo A64:; python3 '$wpyHs'; wait `$P2 2>/dev/null || true" 2>&1 | Out-String).Trim()
     Assert-True (([regex]::Matches($hsLo, '3421780262')).Count -eq 2) "v3.3 http_server.cz live GET+POST CRC32 linux-x64 & arm64 qemu out='$hsLo'"
+
+    # 30. v3.4.0: UDP DNS RFC 1035 resolver, SQLite3 (winsqlite3.dll / libsqlite3.so.0), ELF64 .symtab debug symbols
+    $dnsSrc = Join-Path $tmpDir 'dns_v34.cz'
+    @'
+use std.sys
+use std.net
+fn main() -> i32 {
+    var ip: [4]u8 = [0; 4]
+    if !net_dns_resolve_via("cz.local", 127, 0, 0, 1, 5359, &ip[0]) { sys.println("DNS_FAIL"); return 1 }
+    sys.println("DNS_OK:{ip[0]}.{ip[1]}.{ip[2]}.{ip[3]}")
+    if ip[0] == 10 && ip[1] == 20 && ip[2] == 30 && ip[3] == 40 { return 0 }
+    return 2
+}
+'@ | Set-Content -Path $dnsSrc -Encoding utf8NoBOM
+    $pyDns = Join-Path $tmpDir 'dns_srv_v34.py'
+    @'
+import socket, struct
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind(("127.0.0.1", 5359))
+s.settimeout(4.0)
+data, addr = s.recvfrom(512)
+i = 12
+while data[i] != 0:
+    i += 1 + data[i]
+q_end = i + 5
+hdr = data[:2] + struct.pack("!HHHHH", 0x8180, 1, 1, 0, 0)
+ans = struct.pack("!HHHIH", 0xC00C, 1, 1, 60, 4) + bytes([10, 20, 30, 40])
+s.sendto(hdr + data[12:q_end] + ans, addr)
+s.close()
+'@ | Set-Content -Path $pyDns -Encoding utf8NoBOM
+    $dnsW = Join-Path $tmpDir 'dns_v34.exe'
+    $dnsX = Join-Path $tmpDir 'dns_v34_x64.elf'
+    $dnsA = Join-Path $tmpDir 'dns_v34_a64.elf'
+    & $cz build $dnsSrc "--out=$dnsW"
+    & $cz build $dnsSrc --target=linux-x64 "--out=$dnsX"
+    & $cz build $dnsSrc --target=linux-arm64 "--out=$dnsA"
+    $dpw = Start-Process -FilePath python -ArgumentList $pyDns -PassThru -NoNewWindow
+    Start-Sleep -Milliseconds 300
+    $dnsWo = if (Test-Path $dnsW) { (& $dnsW | Out-String).Trim() } else { '' }
+    if (-not $dpw.HasExited) { $dpw.WaitForExit(3000) | Out-Null }
+    if (-not $dpw.HasExited) { $dpw.Kill() }
+    Assert-True ($dnsWo -eq 'DNS_OK:10.20.30.40') "v3.4 UDP DNS RFC 1035 live win-x64 out='$dnsWo'"
+
+    $sqlSrc = Join-Path $tmpDir 'sql_v34.cz'
+    @'
+use std.sys
+use std.sqlite
+fn main() -> i32 {
+    var db: ptr = null
+    if sql_open(":memory:", &db) != SQLITE_OK { return 1 }
+    if sql_exec(db, "CREATE TABLE t(id INTEGER, v INTEGER);") != SQLITE_OK { sql_close(db); return 2 }
+    if sql_exec(db, "INSERT INTO t VALUES (1, 17), (2, 25);") != SQLITE_OK { sql_close(db); return 3 }
+    var stmt: ptr = null
+    if sql_prepare(db, "SELECT SUM(v) FROM t;", &stmt) != SQLITE_OK { sql_close(db); return 4 }
+    var sum: i64 = 0
+    if sql_step(stmt) == SQLITE_ROW { sum = sql_col_i64(stmt, 0) }
+    sql_finalize(stmt)
+    sql_close(db)
+    sys.println("SQLITE_SUM:{sum}")
+    if sum == 42 { return 0 }
+    return 5
+}
+'@ | Set-Content -Path $sqlSrc -Encoding utf8NoBOM
+    $sqlW = Join-Path $tmpDir 'sql_v34.exe'
+    $sqlX = Join-Path $tmpDir 'sql_v34_x64.elf'
+    & $cz build $sqlSrc "--out=$sqlW"
+    & $cz build $sqlSrc --target=linux-x64 "--out=$sqlX"
+    $sqlWo = if (Test-Path $sqlW) { (& $sqlW | Out-String).Trim() } else { '' }
+    Assert-True ($sqlWo -eq 'SQLITE_SUM:42') "v3.4 SQLite3 winsqlite3.dll live win-x64 out='$sqlWo'"
+
+    $wdnsX = Convert-ToWslPath $dnsX
+    $wdnsA = Convert-ToWslPath $dnsA
+    $wsqlX = Convert-ToWslPath $sqlX
+    $wpyDns = Convert-ToWslPath $pyDns
+    $v34Lo = (& $wsl.Source -e bash -c "cp '$wdnsX' /tmp/cz_v34_dx && cp '$wdnsA' /tmp/cz_v34_da && cp '$wsqlX' /tmp/cz_v34_sx && chmod +x /tmp/cz_v34_dx /tmp/cz_v34_da /tmp/cz_v34_sx && python3 '$wpyDns' & D1=`$!; sleep 0.25; echo DX:`$(/tmp/cz_v34_dx); wait `$D1 2>/dev/null || true; python3 '$wpyDns' & D2=`$!; sleep 0.25; echo DA:`$(qemu-aarch64 /tmp/cz_v34_da); wait `$D2 2>/dev/null || true; echo SX:`$(/tmp/cz_v34_sx); echo SYMX:`$(readelf -s /tmp/cz_v34_dx | grep -c 'net_dns_parse_a' || true); echo SYMA:`$(readelf -s /tmp/cz_v34_da | grep -c 'net_dns_parse_a' || true)" 2>&1 | Out-String).Trim()
+    Assert-True ($v34Lo -match 'DX:DNS_OK:10\.20\.30\.40' -and $v34Lo -match 'DA:DNS_OK:10\.20\.30\.40' -and $v34Lo -match 'SX:SQLITE_SUM:42' -and $v34Lo -match 'SYMX:[1-9]' -and $v34Lo -match 'SYMA:[1-9]') "v3.4 DNS (x64+arm64) + SQLite (libsqlite3.so.0) + ELF64 .symtab out='$v34Lo'"
 }
 
 Write-Host "release_e2e tests: $pass passed, $fail failed"

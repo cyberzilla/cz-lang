@@ -2,7 +2,9 @@
 
 const AF_INET: i32 = 2
 const SOCK_STREAM: i32 = 1
+const SOCK_DGRAM: i32 = 2
 const IPPROTO_TCP: i32 = 6
+const IPPROTO_UDP: i32 = 17
 
 struct SockAddrIn {
     sin_family: u16,
@@ -61,6 +63,8 @@ extern "ws2_32.dll" fn accept(s: isize, addr: ptr, addrlen: ptr) -> isize
 extern "ws2_32.dll" fn setsockopt(s: isize, level: i32, optname: i32, optval: ptr, optlen: i32) -> i32
 extern "ws2_32.dll" fn send(s: isize, buf: ptr, len: i32, flags: i32) -> i32
 extern "ws2_32.dll" fn recv(s: isize, buf: ptr, len: i32, flags: i32) -> i32
+extern "ws2_32.dll" fn sendto(s: isize, buf: ptr, len: i32, flags: i32, to: ptr, tolen: i32) -> i32
+extern "ws2_32.dll" fn recvfrom(s: isize, buf: ptr, len: i32, flags: i32, from: ptr, fromlen: ptr) -> i32
 extern "ws2_32.dll" fn closesocket(s: isize) -> i32
 
 fn net_init() -> bool {
@@ -113,6 +117,26 @@ fn net_tcp_recv(s: isize, buf: ptr, len: usize) -> isize {
 fn net_tcp_close(s: isize) -> i32 {
     return closesocket(s)
 }
+
+fn net_udp_open() -> isize {
+    return socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
+}
+
+fn net_udp_sendto(s: isize, buf: ptr, len: usize, a: u8, b: u8, c: u8, d: u8, port: u16) -> isize {
+    var sa = SockAddrIn{
+        sin_family: AF_INET as u16,
+        sin_port: net_htons(port),
+        sin_addr: net_ipv4(a, b, c, d),
+        sin_zero: 0
+    }
+    return sendto(s, buf, len as i32, 0, &sa as ptr, 16) as isize
+}
+
+fn net_udp_recvfrom(s: isize, buf: ptr, len: usize) -> isize {
+    var sa = SockAddrIn{}
+    var alen: i32 = 16
+    return recvfrom(s, buf, len as i32, 0, &sa as ptr, &alen as ptr) as isize
+}
 #elif target.os == "linux"
 extern "linux" fn cz_linux_socket(af: i32, kind: i32, proto: i32) -> i32
 extern "linux" fn cz_linux_connect(fd: i32, addr: ptr, addrlen: i32) -> i32
@@ -122,6 +146,8 @@ extern "linux" fn cz_linux_accept(fd: i32, addr: ptr, addrlen: ptr) -> i32
 extern "linux" fn cz_linux_setsockopt(fd: i32, level: i32, optname: i32, optval: ptr, optlen: i32) -> i32
 extern "linux" fn cz_linux_read(fd: i32, buf: ptr, len: usize) -> isize
 extern "linux" fn cz_linux_write(fd: i32, buf: ptr, len: usize) -> isize
+extern "linux" fn cz_linux_sendto(fd: i32, buf: ptr, len: usize, flags: i32, addr: ptr, addrlen: i32) -> isize
+extern "linux" fn cz_linux_recvfrom(fd: i32, buf: ptr, len: usize, flags: i32, addr: ptr, addrlen: ptr) -> isize
 extern "linux" fn cz_linux_close(fd: i32) -> i32
 
 fn net_init() -> bool { return true }
@@ -171,4 +197,116 @@ fn net_tcp_recv(s: isize, buf: ptr, len: usize) -> isize {
 fn net_tcp_close(s: isize) -> i32 {
     return cz_linux_close(s as i32)
 }
+
+fn net_udp_open() -> isize {
+    return cz_linux_socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP) as isize
+}
+
+fn net_udp_sendto(s: isize, buf: ptr, len: usize, a: u8, b: u8, c: u8, d: u8, port: u16) -> isize {
+    var sa = SockAddrIn{
+        sin_family: AF_INET as u16,
+        sin_port: net_htons(port),
+        sin_addr: net_ipv4(a, b, c, d),
+        sin_zero: 0
+    }
+    return cz_linux_sendto(s as i32, buf, len, 0, &sa as ptr, 16)
+}
+
+fn net_udp_recvfrom(s: isize, buf: ptr, len: usize) -> isize {
+    var sa = SockAddrIn{}
+    var alen: i32 = 16
+    return cz_linux_recvfrom(s as i32, buf, len, 0, &sa as ptr, &alen as ptr)
+}
 #endif
+
+// DNS RFC 1035 IPv4 A-record resolver (zero-libc, zero-malloc)
+fn net_dns_build_query(host: str, tx_id: u16, out: *u8, cap: usize) -> isize {
+    if cap < 18 || host.len == 0 || host.len > 250 { return -1 }
+    out[0] = ((tx_id >> 8) & 0xFF) as u8
+    out[1] = (tx_id & 0xFF) as u8
+    out[2] = 0x01; out[3] = 0x00 // RD=1
+    out[4] = 0x00; out[5] = 0x01 // QDCOUNT=1
+    out[6] = 0; out[7] = 0; out[8] = 0; out[9] = 0; out[10] = 0; out[11] = 0
+    var pos: usize = 12
+    var i: usize = 0
+    while i < host.len {
+        let len_pos = pos
+        if pos + 2 >= cap { return -2 }
+        pos += 1
+        var lbl: usize = 0
+        while i < host.len {
+            let c = *(((host.ptr as usize) + i) as *u8)
+            if c == 46 { i += 1; break }
+            if pos >= cap || lbl >= 63 { return -3 }
+            out[pos] = c
+            pos += 1
+            lbl += 1
+            i += 1
+        }
+        if lbl == 0 { return -4 }
+        out[len_pos] = lbl as u8
+    }
+    if pos + 5 > cap { return -5 }
+    out[pos] = 0
+    out[pos + 1] = 0; out[pos + 2] = 1 // QTYPE = A (1)
+    out[pos + 3] = 0; out[pos + 4] = 1 // QCLASS = IN (1)
+    return (pos + 5) as isize
+}
+
+fn net_dns_parse_a(pkt: *u8, len: usize, out_ip: *u8) -> bool {
+    if len < 12 { return false }
+    let qd = (((pkt[4] as u32) << 8) | (pkt[5] as u32)) as usize
+    let an = (((pkt[6] as u32) << 8) | (pkt[7] as u32)) as usize
+    if an == 0 { return false }
+    var p: usize = 12
+    var q: usize = 0
+    while q < qd {
+        while p < len && pkt[p] != 0 {
+            if (pkt[p] & 0xC0) == 0xC0 { p += 2; break }
+            p += 1 + (pkt[p] as usize)
+        }
+        if p < len && pkt[p] == 0 { p += 1 }
+        p += 4
+        q += 1
+    }
+    var a_i: usize = 0
+    while a_i < an && p + 12 <= len {
+        if (pkt[p] & 0xC0) == 0xC0 {
+            p += 2
+        } else {
+            while p < len && pkt[p] != 0 { p += 1 + (pkt[p] as usize) }
+            p += 1
+        }
+        if p + 10 > len { return false }
+        let rtype = ((pkt[p] as u32) << 8) | (pkt[p + 1] as u32)
+        let rclass = ((pkt[p + 2] as u32) << 8) | (pkt[p + 3] as u32)
+        let rdlen = (((pkt[p + 8] as u32) << 8) | (pkt[p + 9] as u32)) as usize
+        p += 10
+        if p + rdlen > len { return false }
+        if rtype == 1 && rclass == 1 && rdlen == 4 {
+            out_ip[0] = pkt[p]; out_ip[1] = pkt[p + 1]
+            out_ip[2] = pkt[p + 2]; out_ip[3] = pkt[p + 3]
+            return true
+        }
+        p += rdlen
+        a_i += 1
+    }
+    return false
+}
+
+fn net_dns_resolve_via(host: str, dns_a: u8, dns_b: u8, dns_c: u8, dns_d: u8, dns_port: u16, out_ip: *u8) -> bool {
+    if net_parse_ipv4(host, out_ip) { return true }
+    if !net_init() { return false }
+    let s = net_udp_open()
+    if s < 0 { return false }
+    var qbuf: [320]u8 = [0; 320]
+    let qlen = net_dns_build_query(host, 0x435A, &qbuf[0], 320)
+    if qlen <= 0 { net_tcp_close(s); return false }
+    let sent = net_udp_sendto(s, &qbuf[0] as ptr, qlen as usize, dns_a, dns_b, dns_c, dns_d, dns_port)
+    if sent != qlen { net_tcp_close(s); return false }
+    var rbuf: [512]u8 = [0; 512]
+    let got = net_udp_recvfrom(s, &rbuf[0] as ptr, 512)
+    net_tcp_close(s)
+    if got <= 0 { return false }
+    return net_dns_parse_a(&rbuf[0], got as usize, out_ip)
+}
