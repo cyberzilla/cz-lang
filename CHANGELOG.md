@@ -1,5 +1,25 @@
 # Changelog — Cz-lang
 
+## [4.3.0] - 2026-12-29
+
+Rilis **Cz-lang v4.3.0 — Web3 Standard Library & Direct WebAssembly (`wasm32`) Backend**: menambahkan **7 modul Web3 murni zero-CRT** (`34` modul embedded total, `1,259,625 B`), perluasan `std/crypto.cz`, `std/strbuf.cz`, & `std/tls.cz` (`POST JSON`), emitter binary **`--target=wasm32`** langsung dari IR tanpa toolchain eksternal, serta perbaikan bug format angka `0` di backend `linux-arm64`.
+
+### Modul Baru & Perluasan (`std/`, 34 modul embedded)
+- **`std/u256.cz`**: aritmetika bigint 256/512-bit (`U256`, `U512`, `u64_mul_wide` tanpa `__int128`, `mod_mul`/`mod_pow`/`mod_inv_prime`, encode/decode BE & LE).
+- **`std/encoding.cz`**: `hex_encode`/`hex_encode_0x`/`hex_decode`, `base64_encode`/`decode`, `base58_encode`/`decode`, `base58check_encode`/`decode`, dan `bech32_encode_segwit` (BIP-173 & BIP-350).
+- **`std/crypto.cz`**: menambah `keccak_f1600`, `keccak256_hash`, `sha3_256_hash`, `ripemd160_hash`, `hash160`, `sha512_*`, `hmac_sha512`, `pbkdf2_hmac_sha512_64`, dan `sha1_hash`.
+- **`std/secp256k1.cz`**: kurva eliptik Jacobian secp256k1 (`secp_mul`, `secp_pubkey_from_priv`, compressed/uncompressed encode, `secp_sign` low-S BIP-62 + `recid`, `secp_verify`, `secp_recover`/`ecrecover`).
+- **`std/ed25519.cz`**: Ed25519 RFC 8032 §5.1 (`ed25519_pubkey`, `ed25519_sign`, `ed25519_verify`).
+- **`std/wallet.cz`**: `bip39_mnemonic_to_seed` (PBKDF2-HMAC-SHA512 2048 putaran), `bip32_master`/`bip32_derive_child` (hardened & normal), `eth_address_eip55`, `btc_p2pkh_address`, `btc_p2wpkh_address`, dan `sol_address_from_seed`.
+- **`std/ws.cz`**: klien WebSocket **RFC 6455** (`ws_compute_accept`, `ws_connect_ipv4`, masked `ws_send_frame`/`ws_send_text`, `ws_recv_frame`, `ws_close`).
+- **`std/web3.cz`**: encoder **RLP**, encoder **EVM ABI** (`abi_selector`, `abi_erc20_transfer`, `abi_erc20_balance_of`), penandatangan transaksi **EIP-1559 Type-2** (`eth_sign_eip1559_tx`), `eth_personal_sign_hash` (EIP-191), dan klien JSON-RPC HTTP/HTTPS (`eth_rpc_block_number_http`, `sol_rpc_get_slot_http`, `btc_rpc_block_count_http`).
+- **`std/tls.cz` & `std/strbuf.cz`**: menambah `tls_post_json`, `tls_post_json_ex`, `tls_post_json_ipv4_ex` (WinHTTP Windows & OpenSSL `libssl.so.3` Linux) serta `strbuf_push_bytes`.
+
+### Backend & Bugfix
+- **Direct WebAssembly Emitter (`src/backend/direct_wasm32.c`, `--target=wasm32`)**: memancarkan modul `.wasm` standalone (`\0asm` v1, exported `memory`, global stack pointer, structured `loop/block/br_table` dispatcher, i32/i64/f32/f64, linear-memory frame untuk struct/array/address-taken scalar & param, global state persistent) tanpa Emscripten/LLVM/wabt. Menolak OS `extern` call langsung secara eksplisit (`CZ055`).
+- **Fix `src/backend/direct_elf_arm64.c`**: memperbaiki patch instruksi cabang tak bersyarat `sj` (`a64_patch_cb` → `a64_patch_b`) di helper interpolasi bilangan `0` (`fmt_int`) yang sebelumnya melompat salah offset pada nilai `0` di ARM64 (tertangkap oleh `SECP256K1_ECRECOVER_OK:0`).
+- **Contoh baru**: `examples/web3_demo.cz` (vektor resmi lintas `win-x64`, `linux-x64`, `linux-arm64`) dan `examples/wasm_contract.cz`.
+
 ## [4.2.0] - 2026-12-29
 
 Rilis **Cz-lang v4.2.0 — Native OS Anti-Aliased UI (GDI+ Windows 7–11 & Cairo Linux)**: menyatukan seluruh renderer UI (`pal/win/cz_ui_win.c`, `preview`, `design`, `direct_pe64`, `pal/linux/cz_ui_x11.c`, `direct_elf_{x64,arm64}`) di bawah token desain tunggal `src/common/ui_theme.h`, mengganti gambar kotak/GDI datar dengan **GDI+ Flat C API** di Windows 7–11 dan **dynamic Cairo + X11 (`dlopen`)** di Linux.

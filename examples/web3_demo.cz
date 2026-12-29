@@ -1,0 +1,124 @@
+// examples/web3_demo.cz — Demo lengkap Web3 pure Cz-lang (zero-CRT):
+// Keccak-256, RIPEMD-160/HASH160, SHA-512, Base58Check, Bech32 (SegWit),
+// secp256k1 ECDSA+ecrecover, Ed25519 (RFC 8032), BIP-39/BIP-32, EIP-55, ABI, RLP EIP-1559.
+use std.sys
+use std.u256
+use std.crypto
+use std.encoding
+use std.secp256k1
+use std.ed25519
+use std.wallet
+use std.web3
+
+fn print_hex(label: str, data: *u8, len: usize) -> void {
+    var out: [256]u8 = [0; 256]
+    let n = hex_encode(data, len, &out[0], 255)
+    if n >= 0 {
+        let s = str{ ptr: &out[0] as ptr, len: n as usize }
+        sys.println("{label}{s}")
+    }
+}
+
+fn main() -> i32 {
+    // 1. Keccak-256("") == c5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470
+    var h32: [32]u8 = [0; 32]
+    keccak256_hash("".ptr as *u8, 0, &h32[0])
+    print_hex("KECCAK_EMPTY:", &h32[0], 32)
+
+    // 2. Keccak-256("abc")
+    keccak256_hash("abc".ptr as *u8, 3, &h32[0])
+    print_hex("KECCAK_ABC:", &h32[0], 32)
+
+    // 3. SHA3-256("abc") == 3a985da74fe225b2045c172d6bd390bd855f086e3e9d525b46bfe24511431532
+    sha3_256_hash("abc".ptr as *u8, 3, &h32[0])
+    print_hex("SHA3_ABC:", &h32[0], 32)
+
+    // 4. RIPEMD-160("abc") == 8eb208f7e05d987a9b044a8e98c6b087f15a0bfc
+    var h20: [20]u8 = [0; 20]
+    ripemd160_hash("abc".ptr as *u8, 3, &h20[0])
+    print_hex("RMD160_ABC:", &h20[0], 20)
+
+    // 5. SHA-512("abc") prefix check
+    var h64: [64]u8 = [0; 64]
+    sha512_hash("abc".ptr as *u8, 3, &h64[0])
+    print_hex("SHA512_ABC_16:", &h64[0], 16)
+
+    // 6. ERC-20 transfer selector == a9059cbb
+    var sel: [4]u8 = [0; 4]
+    abi_selector("transfer(address,uint256)", &sel[0])
+    print_hex("ERC20_TRANSFER_SEL:", &sel[0], 4)
+
+    // 7. secp256k1 privkey = 1 -> Ethereum EIP-55, Bitcoin P2PKH & P2WPKH
+    var priv: [32]u8 = [0; 32]
+    priv[31] = 1
+    var eaddr: [20]u8 = [0; 20]
+    if !eth_address_from_priv(&priv[0], &eaddr[0]) { return 1 }
+    var eip55: [43]u8 = [0; 43]
+    let _el = eth_address_eip55(&eaddr[0], &eip55[0])
+    sys.println("ETH_PRIV1:{str{ ptr: &eip55[0] as ptr, len: 42 }}")
+
+    var b58: [64]u8 = [0; 64]
+    let bn = btc_p2pkh_address(&priv[0], 0x00, &b58[0], 63)
+    if bn <= 0 { return 2 }
+    sys.println("BTC_P2PKH_PRIV1:{str{ ptr: &b58[0] as ptr, len: bn as usize }}")
+
+    var bech: [64]u8 = [0; 64]
+    let wn = btc_p2wpkh_address(&priv[0], "bc", &bech[0], 63)
+    if wn <= 0 { return 3 }
+    sys.println("BTC_P2WPKH_PRIV1:{str{ ptr: &bech[0] as ptr, len: wn as usize }}")
+
+    // 8. secp256k1 ECDSA sign + verify + ecrecover roundtrip
+    var msg_h: [32]u8 = [0; 32]
+    eth_personal_sign_hash("hello cz web3".ptr as *u8, 13, &msg_h[0])
+    var sig_r: [32]u8 = [0; 32]
+    var sig_s: [32]u8 = [0; 32]
+    var recid: u8 = 0
+    if !secp_sign(&priv[0], &msg_h[0], &sig_r[0], &sig_s[0], &recid) { return 4 }
+    var pub_pt = SecpPoint{}
+    if !secp_pubkey_from_priv(&priv[0], &pub_pt) { return 5 }
+    if !secp_verify(&pub_pt, &msg_h[0], &sig_r[0], &sig_s[0]) { return 6 }
+    var rec_pt = SecpPoint{}
+    if !secp_recover(&msg_h[0], &sig_r[0], &sig_s[0], recid, &rec_pt) { return 7 }
+    if !u256_eq(&pub_pt.x, &rec_pt.x) || !u256_eq(&pub_pt.y, &rec_pt.y) { return 8 }
+    sys.println("SECP256K1_ECRECOVER_OK:{recid}")
+
+    // 9. EIP-1559 signed tx (Type 2: starts with 0x02)
+    var tx = Eip1559Tx{
+        chain_id: 1, nonce: 0,
+        max_priority_fee: 1000000000, max_fee: 30000000000,
+        gas_limit: 21000, to20: [0; 20],
+        value: u256_from_u64(1000000000000000)
+    }
+    tx.to20[19] = 0xDE
+    var raw_tx: [512]u8 = [0; 512]
+    let txlen = eth_sign_eip1559_tx(&tx, &priv[0], &raw_tx[0], 512)
+    if txlen <= 64 || raw_tx[0] != 2 { return 9 }
+    sys.println("EIP1559_TX_OK:{txlen}")
+
+    // 10. Ed25519 RFC 8032 TV1 (empty message) + Solana address
+    var seed: [32]u8 = [0; 32]
+    let _sl = hex_decode("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60".ptr as *u8, 64, &seed[0], 32)
+    var ed_pub: [32]u8 = [0; 32]
+    ed25519_pubkey(&seed[0], &ed_pub[0])
+    print_hex("ED25519_TV1_PUB:", &ed_pub[0], 32)
+    var ed_sig: [64]u8 = [0; 64]
+    ed25519_sign(&seed[0], "".ptr as *u8, 0, &ed_sig[0])
+    if !ed25519_verify(&ed_pub[0], "".ptr as *u8, 0, &ed_sig[0]) { return 10 }
+    print_hex("ED25519_TV1_SIG_16:", &ed_sig[0], 16)
+    var sol_addr: [64]u8 = [0; 64]
+    let sn = sol_address_from_seed(&seed[0], &sol_addr[0], 63)
+    if sn <= 0 { return 11 }
+    sys.println("SOL_ADDR:{str{ ptr: &sol_addr[0] as ptr, len: sn as usize }}")
+
+    // 11. BIP-32 master key from vector 1 seed (00010203...0f)
+    var b32_seed: [16]u8 = [0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15]
+    var mk = HdKey{}
+    if !bip32_master(&b32_seed[0], 16, &mk) { return 12 }
+    print_hex("BIP32_TV1_PRIV:", &mk.privkey[0], 32)
+    var ck = HdKey{}
+    if !bip32_derive_child(&mk, 0x80000000, &ck) { return 13 }
+    print_hex("BIP32_TV1_M0H:", &ck.privkey[0], 32)
+
+    sys.println("WEB3_ALL_OK")
+    return 0
+}

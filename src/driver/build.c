@@ -628,6 +628,10 @@ static bool find_linux_pal_file(const char *fname, StrBuf *out) {
 }
 #endif
 
+static bool target_is_wasm(const BuildOptions *opts) {
+    return opts->target && strcmp(opts->target, "wasm32") == 0;
+}
+
 static bool compile_internal(
     const BuildOptions *opts,
     const char *input_path,
@@ -635,8 +639,9 @@ static bool compile_internal(
     DiagList *diags_out,
     StrBuf *out_exe_path
 ) {
-    const BackendTarget *backend = backend_find(opts->target);
-    if (!backend) {
+    bool is_wasm = target_is_wasm(opts);
+    const BackendTarget *backend = is_wasm ? NULL : backend_find(opts->target);
+    if (!is_wasm && !backend) {
         SourceSpan sp = { str_from_cstr(input_path), 1, 1, 0, 1 };
         diag_error(diags_out, 50, sp, str_view("", 0), "target belum didukung: %s", opts->target ? opts->target : "<null>");
         return false;
@@ -664,7 +669,7 @@ static bool compile_internal(
 
     bool is_linux = target_is_linux(opts);
     bool is_arm64 = target_is_arm64(opts);
-    TargetInfo tinfo = { is_linux ? "linux" : "windows", is_arm64 ? "aarch64" : "x86_64" };
+    TargetInfo tinfo = { is_wasm ? "wasm" : (is_linux ? "linux" : "windows"), is_wasm ? "wasm32" : (is_arm64 ? "aarch64" : "x86_64") };
     StrView file_view = str_from_cstr(input_path);
     StrView src_view = str_view("", 0);
 
@@ -757,15 +762,16 @@ static bool compile_internal(
 #endif
 
     if (opts->cmd == CMD_BUILD || opts->cmd == CMD_RUN) {
-        if (opts->asm_tool == ASM_TOOL_DIRECT) {
+        if (is_wasm || opts->asm_tool == ASM_TOOL_DIRECT) {
             if (out_exe_override) { strbuf_clear(out_exe_path); strbuf_push_cstr(out_exe_path, out_exe_override); }
             else if (opts->out_path) { strbuf_clear(out_exe_path); strbuf_push_cstr(out_exe_path, opts->out_path); }
-            else derive_path(input_path, is_linux ? ".elf" : ".exe", out_exe_path);
+            else derive_path(input_path, is_wasm ? ".wasm" : (is_linux ? ".elf" : ".exe"), out_exe_path);
 
             DirectBin dbin;
             StrBuf map_buf;
             strbuf_init(&map_buf);
-            bool dok = is_arm64 ? direct_emit_elf64_arm64(&ir, opts->opt_level, &dbin, diags_out)
+            bool dok = is_wasm  ? direct_emit_wasm32(&ir, &dbin, diags_out)
+                     : is_arm64 ? direct_emit_elf64_arm64(&ir, opts->opt_level, &dbin, diags_out)
                      : is_linux ? direct_emit_elf64_x64(&ir, opts->opt_level, &dbin, diags_out)
                                 : direct_emit_pe64_map(&ir, opts->opt_level,
                                                        opts->mode_explicit ? (opts->subsystem == SUBSYSTEM_WINDOWS ? 2u : 3u) : 0u,
@@ -778,7 +784,7 @@ static bool compile_internal(
                 direct_bin_destroy(&dbin);
                 goto win_cleanup;
             }
-            if (!is_linux && map_buf.len > 0) {
+            if (!is_linux && !is_wasm && map_buf.len > 0) {
                 StrBuf map_path;
                 strbuf_init(&map_path);
                 strbuf_push_fmt(&map_path, "%s.cz.map", out_exe_path->data);

@@ -324,7 +324,7 @@ static void a64_emit_fmt_stubs(DirectBin *c, A64FixList *fl, A64FmtOffs *out) {
     a64_i(c, 0x390001CCu);
     a64_mov_reg(c, 0, 11);
     a64_b_to(c, dl);
-    a64_patch_cb(c, sj, c->len);
+    a64_patch_b(c, sj, c->len);
     a64_patch_cb(c, ddone, c->len);
     size_t nosign = a64_cbz_ph(c, 15);
     a64_sub_imm(c, 14, 14, 1);

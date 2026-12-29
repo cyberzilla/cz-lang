@@ -1,0 +1,366 @@
+// std/u256.cz — Aritmatika unsigned 256-bit & 512-bit pure Cz-lang (zero-CRT, zero-alloc, no __int128)
+
+struct U256 {
+    w0: u64, // least-significant 64 bits
+    w1: u64,
+    w2: u64,
+    w3: u64  // most-significant 64 bits
+}
+
+struct U512 {
+    w0: u64,
+    w1: u64,
+    w2: u64,
+    w3: u64,
+    w4: u64,
+    w5: u64,
+    w6: u64,
+    w7: u64
+}
+
+fn u256_zero() -> U256 {
+    return U256{ w0: 0, w1: 0, w2: 0, w3: 0 }
+}
+
+fn u256_one() -> U256 {
+    return U256{ w0: 1, w1: 0, w2: 0, w3: 0 }
+}
+
+fn u256_from_u64(v: u64) -> U256 {
+    return U256{ w0: v, w1: 0, w2: 0, w3: 0 }
+}
+
+fn u256_get_limb(a: *U256, idx: usize) -> u64 {
+    if idx == 0 { return a.w0 }
+    if idx == 1 { return a.w1 }
+    if idx == 2 { return a.w2 }
+    return a.w3
+}
+
+fn u256_set_limb(a: *U256, idx: usize, v: u64) -> void {
+    if idx == 0 { a.w0 = v }
+    else if idx == 1 { a.w1 = v }
+    else if idx == 2 { a.w2 = v }
+    else { a.w3 = v }
+}
+
+fn u512_get_limb(a: *U512, idx: usize) -> u64 {
+    if idx == 0 { return a.w0 }
+    if idx == 1 { return a.w1 }
+    if idx == 2 { return a.w2 }
+    if idx == 3 { return a.w3 }
+    if idx == 4 { return a.w4 }
+    if idx == 5 { return a.w5 }
+    if idx == 6 { return a.w6 }
+    return a.w7
+}
+
+fn u512_set_limb(a: *U512, idx: usize, v: u64) -> void {
+    if idx == 0 { a.w0 = v }
+    else if idx == 1 { a.w1 = v }
+    else if idx == 2 { a.w2 = v }
+    else if idx == 3 { a.w3 = v }
+    else if idx == 4 { a.w4 = v }
+    else if idx == 5 { a.w5 = v }
+    else if idx == 6 { a.w6 = v }
+    else { a.w7 = v }
+}
+
+fn u256_read_be64(p: *u8, off: usize) -> u64 {
+    return ((p[off] as u64) << 56) |
+           ((p[off + 1] as u64) << 48) |
+           ((p[off + 2] as u64) << 40) |
+           ((p[off + 3] as u64) << 32) |
+           ((p[off + 4] as u64) << 24) |
+           ((p[off + 5] as u64) << 16) |
+           ((p[off + 6] as u64) << 8) |
+           (p[off + 7] as u64)
+}
+
+fn u256_write_be64(p: *u8, off: usize, v: u64) -> void {
+    p[off]     = ((v >> 56) & 0xFF) as u8
+    p[off + 1] = ((v >> 48) & 0xFF) as u8
+    p[off + 2] = ((v >> 40) & 0xFF) as u8
+    p[off + 3] = ((v >> 32) & 0xFF) as u8
+    p[off + 4] = ((v >> 24) & 0xFF) as u8
+    p[off + 5] = ((v >> 16) & 0xFF) as u8
+    p[off + 6] = ((v >> 8) & 0xFF) as u8
+    p[off + 7] = (v & 0xFF) as u8
+}
+
+fn u256_read_le64(p: *u8, off: usize) -> u64 {
+    return (p[off] as u64) |
+           ((p[off + 1] as u64) << 8) |
+           ((p[off + 2] as u64) << 16) |
+           ((p[off + 3] as u64) << 24) |
+           ((p[off + 4] as u64) << 32) |
+           ((p[off + 5] as u64) << 40) |
+           ((p[off + 6] as u64) << 48) |
+           ((p[off + 7] as u64) << 56)
+}
+
+fn u256_write_le64(p: *u8, off: usize, v: u64) -> void {
+    p[off]     = (v & 0xFF) as u8
+    p[off + 1] = ((v >> 8) & 0xFF) as u8
+    p[off + 2] = ((v >> 16) & 0xFF) as u8
+    p[off + 3] = ((v >> 24) & 0xFF) as u8
+    p[off + 4] = ((v >> 32) & 0xFF) as u8
+    p[off + 5] = ((v >> 40) & 0xFF) as u8
+    p[off + 6] = ((v >> 48) & 0xFF) as u8
+    p[off + 7] = ((v >> 56) & 0xFF) as u8
+}
+
+fn u256_from_be(p32: *u8, out: *U256) -> void {
+    out.w3 = u256_read_be64(p32, 0)
+    out.w2 = u256_read_be64(p32, 8)
+    out.w1 = u256_read_be64(p32, 16)
+    out.w0 = u256_read_be64(p32, 24)
+}
+
+fn u256_to_be(a: *U256, out32: *u8) -> void {
+    u256_write_be64(out32, 0, a.w3)
+    u256_write_be64(out32, 8, a.w2)
+    u256_write_be64(out32, 16, a.w1)
+    u256_write_be64(out32, 24, a.w0)
+}
+
+fn u256_from_le(p32: *u8, out: *U256) -> void {
+    out.w0 = u256_read_le64(p32, 0)
+    out.w1 = u256_read_le64(p32, 8)
+    out.w2 = u256_read_le64(p32, 16)
+    out.w3 = u256_read_le64(p32, 24)
+}
+
+fn u256_to_le(a: *U256, out32: *u8) -> void {
+    u256_write_le64(out32, 0, a.w0)
+    u256_write_le64(out32, 8, a.w1)
+    u256_write_le64(out32, 16, a.w2)
+    u256_write_le64(out32, 24, a.w3)
+}
+
+fn u256_is_zero(a: *U256) -> bool {
+    return (a.w0 | a.w1 | a.w2 | a.w3) == 0
+}
+
+fn u256_is_odd(a: *U256) -> bool {
+    return (a.w0 & 1) != 0
+}
+
+fn u256_eq(a: *U256, b: *U256) -> bool {
+    return a.w0 == b.w0 && a.w1 == b.w1 && a.w2 == b.w2 && a.w3 == b.w3
+}
+
+fn u256_cmp(a: *U256, b: *U256) -> i32 {
+    if a.w3 != b.w3 { if a.w3 < b.w3 { return -1 } return 1 }
+    if a.w2 != b.w2 { if a.w2 < b.w2 { return -1 } return 1 }
+    if a.w1 != b.w1 { if a.w1 < b.w1 { return -1 } return 1 }
+    if a.w0 != b.w0 { if a.w0 < b.w0 { return -1 } return 1 }
+    return 0
+}
+
+fn u256_get_bit(a: *U256, bit: usize) -> u64 {
+    if bit >= 256 { return 0 }
+    let limb = u256_get_limb(a, bit >> 6)
+    return (limb >> ((bit & 63) as u64)) & 1
+}
+
+// 64x64 -> 128 bit multiply using 32-bit halves (portable, zero __int128)
+fn u64_mul_wide(a: u64, b: u64, hi_out: *u64) -> u64 {
+    let a0 = a & 0xFFFFFFFF
+    let a1 = a >> 32
+    let b0 = b & 0xFFFFFFFF
+    let b1 = b >> 32
+    let p00 = a0 * b0
+    let p01 = a0 * b1
+    let p10 = a1 * b0
+    let p11 = a1 * b1
+    let mid = (p00 >> 32) + (p01 & 0xFFFFFFFF) + (p10 & 0xFFFFFFFF)
+    let lo = (p00 & 0xFFFFFFFF) | (mid << 32)
+    let hi = p11 + (p01 >> 32) + (p10 >> 32) + (mid >> 32)
+    *hi_out = hi
+    return lo
+}
+
+// Returns carry (0 or 1)
+fn u256_add(a: *U256, b: *U256, out: *U256) -> u64 {
+    var s0 = a.w0 + b.w0
+    var c: u64 = 0
+    if s0 < a.w0 { c = 1 }
+    var s1a = a.w1 + b.w1
+    var c1: u64 = 0
+    if s1a < a.w1 { c1 = 1 }
+    var s1 = s1a + c
+    if s1 < s1a { c1 += 1 }
+    c = c1
+    var s2a = a.w2 + b.w2
+    var c2: u64 = 0
+    if s2a < a.w2 { c2 = 1 }
+    var s2 = s2a + c
+    if s2 < s2a { c2 += 1 }
+    c = c2
+    var s3a = a.w3 + b.w3
+    var c3: u64 = 0
+    if s3a < a.w3 { c3 = 1 }
+    var s3 = s3a + c
+    if s3 < s3a { c3 += 1 }
+    out.w0 = s0; out.w1 = s1; out.w2 = s2; out.w3 = s3
+    return c3
+}
+
+// Returns borrow (0 or 1)
+fn u256_sub(a: *U256, b: *U256, out: *U256) -> u64 {
+    var d0 = a.w0 - b.w0
+    var br: u64 = 0
+    if a.w0 < b.w0 { br = 1 }
+    var d1a = a.w1 - b.w1
+    var b1: u64 = 0
+    if a.w1 < b.w1 { b1 = 1 }
+    var d1 = d1a - br
+    if d1a < br { b1 += 1 }
+    br = b1
+    var d2a = a.w2 - b.w2
+    var b2: u64 = 0
+    if a.w2 < b.w2 { b2 = 1 }
+    var d2 = d2a - br
+    if d2a < br { b2 += 1 }
+    br = b2
+    var d3a = a.w3 - b.w3
+    var b3: u64 = 0
+    if a.w3 < b.w3 { b3 = 1 }
+    var d3 = d3a - br
+    if d3a < br { b3 += 1 }
+    out.w0 = d0; out.w1 = d1; out.w2 = d2; out.w3 = d3
+    return b3
+}
+
+fn u256_shl1(a: *U256, out: *U256) -> u64 {
+    let co = a.w3 >> 63
+    let w3 = (a.w3 << 1) | (a.w2 >> 63)
+    let w2 = (a.w2 << 1) | (a.w1 >> 63)
+    let w1 = (a.w1 << 1) | (a.w0 >> 63)
+    let w0 = a.w0 << 1
+    out.w0 = w0; out.w1 = w1; out.w2 = w2; out.w3 = w3
+    return co
+}
+
+fn u256_shr1(a: *U256, out: *U256) -> void {
+    let w0 = (a.w0 >> 1) | (a.w1 << 63)
+    let w1 = (a.w1 >> 1) | (a.w2 << 63)
+    let w2 = (a.w2 >> 1) | (a.w3 << 63)
+    let w3 = a.w3 >> 1
+    out.w0 = w0; out.w1 = w1; out.w2 = w2; out.w3 = w3
+}
+
+fn u256_mul_wide(a: *U256, b: *U256, out: *U512) -> void {
+    out.w0 = 0; out.w1 = 0; out.w2 = 0; out.w3 = 0
+    out.w4 = 0; out.w5 = 0; out.w6 = 0; out.w7 = 0
+    var i: usize = 0
+    while i < 4 {
+        let ai = u256_get_limb(a, i)
+        var carry: u64 = 0
+        var j: usize = 0
+        while j < 4 {
+            let bj = u256_get_limb(b, j)
+            var hi: u64 = 0
+            let lo = u64_mul_wide(ai, bj, &hi)
+            let cur = u512_get_limb(out, i + j)
+            let s1 = cur + lo
+            var c1: u64 = 0
+            if s1 < cur { c1 = 1 }
+            let s2 = s1 + carry
+            if s2 < s1 { c1 += 1 }
+            u512_set_limb(out, i + j, s2)
+            carry = hi + c1
+            j += 1
+        }
+        var k: usize = i + 4
+        while carry != 0 && k < 8 {
+            let cur = u512_get_limb(out, k)
+            let s = cur + carry
+            if s < cur { carry = 1 } else { carry = 0 }
+            u512_set_limb(out, k, s)
+            k += 1
+        }
+        i += 1
+    }
+}
+
+fn u256_mul_lo(a: *U256, b: *U256, out: *U256) -> void {
+    var w = U512{}
+    u256_mul_wide(a, b, &w)
+    out.w0 = w.w0; out.w1 = w.w1; out.w2 = w.w2; out.w3 = w.w3
+}
+
+fn u256_mod_add(a: *U256, b: *U256, m: *U256, out: *U256) -> void {
+    var s = U256{}
+    let c = u256_add(a, b, &s)
+    if c != 0 || u256_cmp(&s, m) >= 0 {
+        let _br = u256_sub(&s, m, out)
+    } else {
+        *out = s
+    }
+}
+
+fn u256_mod_sub(a: *U256, b: *U256, m: *U256, out: *U256) -> void {
+    var d = U256{}
+    let br = u256_sub(a, b, &d)
+    if br != 0 {
+        let _c = u256_add(&d, m, out)
+    } else {
+        *out = d
+    }
+}
+
+// Generic 512-bit mod 256-bit via shift-subtract (exact for any non-zero modulus m).
+fn u512_mod_u256(a: *U512, m: *U256, out: *U256) -> void {
+    var r = U256{}
+    var i: i32 = 511
+    while i >= 0 {
+        let co = u256_shl1(&r, &r)
+        let limb = u512_get_limb(a, (i >> 6) as usize)
+        let bit = (limb >> ((i & 63) as u64)) & 1
+        r.w0 = r.w0 | bit
+        if co != 0 || u256_cmp(&r, m) >= 0 {
+            let _br = u256_sub(&r, m, &r)
+        }
+        i -= 1
+    }
+    *out = r
+}
+
+fn u256_mod_reduce(a: *U256, m: *U256, out: *U256) -> void {
+    var r = *a
+    while u256_cmp(&r, m) >= 0 {
+        let _br = u256_sub(&r, m, &r)
+    }
+    *out = r
+}
+
+fn u256_mod_mul(a: *U256, b: *U256, m: *U256, out: *U256) -> void {
+    var w = U512{}
+    u256_mul_wide(a, b, &w)
+    u512_mod_u256(&w, m, out)
+}
+
+fn u256_mod_pow(base: *U256, exp: *U256, m: *U256, out: *U256) -> void {
+    var res = u256_one()
+    var b = U256{}
+    var w0 = U512{ w0: base.w0, w1: base.w1, w2: base.w2, w3: base.w3, w4: 0, w5: 0, w6: 0, w7: 0 }
+    u512_mod_u256(&w0, m, &b)
+    var i: usize = 0
+    while i < 256 {
+        if u256_get_bit(exp, i) != 0 {
+            u256_mod_mul(&res, &b, m, &res)
+        }
+        u256_mod_mul(&b, &b, m, &b)
+        i += 1
+    }
+    *out = res
+}
+
+fn u256_mod_inv_prime(a: *U256, p: *U256, out: *U256) -> void {
+    let two = u256_from_u64(2)
+    var pm2 = U256{}
+    let _br = u256_sub(p, &two, &pm2)
+    u256_mod_pow(a, &pm2, p, out)
+}

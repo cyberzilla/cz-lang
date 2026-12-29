@@ -85,6 +85,64 @@ fn tls_get_body_ipv4_ex(a: u8, b: u8, c: u8, d: u8, port: u16, host: str, path: 
 fn tls_get_ipv4_ex(a: u8, b: u8, c: u8, d: u8, port: u16, host: str, path: str, out: *u8, out_cap: usize, verify_cert: bool) -> isize {
     return tls_get_body_ipv4_ex(a, b, c, d, port, host, path, out, out_cap, verify_cert)
 }
+
+fn tls_post_json_ex(host: str, port: u16, path: str, body: str, out: *u8, out_cap: usize, verify_cert: bool) -> isize {
+    var whost: [256]u16 = [0; 256]
+    var wpath: [512]u16 = [0; 512]
+    var wagent: [16]u16 = [67, 122, 45, 87, 101, 98, 51, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    var wverb: [8]u16 = [80, 79, 83, 84, 0, 0, 0, 0] // "POST"
+    var whdr: [48]u16 = [
+        67,111,110,116,101,110,116,45,84,121,112,101,58,32,
+        97,112,112,108,105,99,97,116,105,111,110,47,106,115,111,110,13,10,0,
+        0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
+    ]
+    if !tls_to_wstr(host, &whost[0], 256) { return -1 }
+    if !tls_to_wstr(path, &wpath[0], 512) { return -2 }
+    let sess = WinHttpOpen(&wagent[0] as ptr, 0, null, null, 0)
+    if sess == null { return -3 }
+    let _to = WinHttpSetTimeouts(sess, 10000, 10000, 10000, 10000)
+    let conn = WinHttpConnect(sess, &whost[0] as ptr, port, 0)
+    if conn == null { WinHttpCloseHandle(sess); return -4 }
+    let req = WinHttpOpenRequest(conn, &wverb[0] as ptr, &wpath[0] as ptr, null, null, null, 0x00800000)
+    if req == null { WinHttpCloseHandle(conn); WinHttpCloseHandle(sess); return -5 }
+    if !verify_cert {
+        var sec_flags: u32 = 0x00003300
+        let _so = WinHttpSetOption(req, 31, &sec_flags as ptr, 4)
+    }
+    let blen = body.len as u32
+    if !WinHttpSendRequest(req, &whdr[0] as ptr, 32, body.ptr as ptr, blen, blen, 0) {
+        WinHttpCloseHandle(req); WinHttpCloseHandle(conn); WinHttpCloseHandle(sess); return -6
+    }
+    if !WinHttpReceiveResponse(req, null) {
+        WinHttpCloseHandle(req); WinHttpCloseHandle(conn); WinHttpCloseHandle(sess); return -7
+    }
+    var total: usize = 0
+    while total < out_cap {
+        var got: u32 = 0
+        let p = ((out as usize) + total) as ptr
+        if !WinHttpReadData(req, p, (out_cap - total) as u32, &got) { break }
+        if got == 0 { break }
+        total += got as usize
+    }
+    WinHttpCloseHandle(req); WinHttpCloseHandle(conn); WinHttpCloseHandle(sess)
+    return total as isize
+}
+
+fn tls_post_json(host: str, port: u16, path: str, body: str, out: *u8, out_cap: usize) -> isize {
+    return tls_post_json_ex(host, port, path, body, out, out_cap, true)
+}
+
+fn tls_post_json_ipv4_ex(a: u8, b: u8, c: u8, d: u8, port: u16, host: str, path: str, body: str, out: *u8, out_cap: usize, verify_cert: bool) -> isize {
+    var ip_mem: [32]u8 = [0; 32]
+    var sb = strbuf_init(&ip_mem[0], 32)
+    let _w1 = strbuf_push_u64(&sb, a as u64); let _d1 = strbuf_push_byte(&sb, 46)
+    let _w2 = strbuf_push_u64(&sb, b as u64); let _d2 = strbuf_push_byte(&sb, 46)
+    let _w3 = strbuf_push_u64(&sb, c as u64); let _d3 = strbuf_push_byte(&sb, 46)
+    let _w4 = strbuf_push_u64(&sb, d as u64)
+    let _h = host
+    let target = str{ ptr: &ip_mem[0] as ptr, len: sb.len }
+    return tls_post_json_ex(target, port, path, body, out, out_cap, verify_cert)
+}
 #elif target.os == "linux"
 extern "libssl.so.3" fn TLS_client_method() -> ptr
 extern "libssl.so.3" fn SSL_CTX_new(method: ptr) -> ptr
@@ -177,5 +235,70 @@ fn tls_get_ipv4_ex(a: u8, b: u8, c: u8, d: u8, port: u16, host: str, path: str, 
 
 fn tls_get_ipv4(a: u8, b: u8, c: u8, d: u8, port: u16, host: str, path: str, out: *u8, out_cap: usize) -> isize {
     return tls_get_body_ipv4_ex(a, b, c, d, port, host, path, out, out_cap, true)
+}
+
+fn tls_post_json_ipv4_ex(a: u8, b: u8, c: u8, d: u8, port: u16, host: str, path: str, body: str, out: *u8, out_cap: usize, verify_cert: bool) -> isize {
+    let meth = TLS_client_method()
+    if meth == null { return -1 }
+    let ctx = SSL_CTX_new(meth)
+    if ctx == null { return -2 }
+    if verify_cert {
+        let _vp = SSL_CTX_set_default_verify_paths(ctx)
+        SSL_CTX_set_verify(ctx, 1, null)
+    } else {
+        SSL_CTX_set_verify(ctx, 0, null)
+    }
+    let s = net_tcp_open()
+    if s < 0 { SSL_CTX_free(ctx); return -3 }
+    let _to = net_set_timeout_ms(s, 10000)
+    if !net_tcp_connect(s, a, b, c, d, port) { net_tcp_close(s); SSL_CTX_free(ctx); return -4 }
+    let ssl = SSL_new(ctx)
+    if ssl == null { net_tcp_close(s); SSL_CTX_free(ctx); return -5 }
+    let _fd = SSL_set_fd(ssl, s as i32)
+    var chost: [256]u8 = [0; 256]
+    if host.len < 255 {
+        let hp = host.ptr as *u8
+        var hi: usize = 0
+        while hi < host.len { chost[hi] = hp[hi]; hi += 1 }
+        chost[host.len] = 0
+        let _sni = SSL_ctrl(ssl, 55, 0, &chost[0] as ptr)
+    }
+    if SSL_connect(ssl) != 1 {
+        SSL_free(ssl); net_tcp_close(s); SSL_CTX_free(ctx); return -6
+    }
+    var req_buf: [2048]u8 = [0; 2048]
+    var sb = strbuf_init(&req_buf[0], 2048)
+    let _w1 = strbuf_push_str(&sb, "POST ")
+    let _w2 = strbuf_push_str(&sb, path)
+    let _w3 = strbuf_push_str(&sb, " HTTP/1.1\r\nHost: ")
+    let _w4 = strbuf_push_str(&sb, host)
+    let _w5 = strbuf_push_str(&sb, "\r\nContent-Type: application/json\r\nContent-Length: ")
+    let _w6 = strbuf_push_u64(&sb, body.len as u64)
+    let _w7 = strbuf_push_str(&sb, "\r\nConnection: close\r\n\r\n")
+    let _w8 = strbuf_push_str(&sb, body)
+    if SSL_write(ssl, &req_buf[0] as ptr, sb.len as i32) <= 0 {
+        SSL_free(ssl); net_tcp_close(s); SSL_CTX_free(ctx); return -7
+    }
+    var raw: [4096]u8 = [0; 4096]
+    var total: usize = 0
+    while total < 4096 {
+        let p = ((&raw[0] as usize) + total) as ptr
+        let n = SSL_read(ssl, p, (4096 - total) as i32)
+        if n <= 0 { break }
+        total += n as usize
+    }
+    let _sd = SSL_shutdown(ssl)
+    SSL_free(ssl); net_tcp_close(s); SSL_CTX_free(ctx)
+    if total == 0 { return -8 }
+    if http_is_chunked(&raw[0], total) {
+        return http_decode_chunked(&raw[0], total, out, out_cap)
+    }
+    let boff = http_body_offset(&raw[0], total)
+    if boff < 0 { return -9 }
+    var blen = total - (boff as usize)
+    if blen > out_cap { blen = out_cap }
+    var i: usize = 0
+    while i < blen { out[i] = raw[(boff as usize) + i]; i += 1 }
+    return blen as isize
 }
 #endif

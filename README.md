@@ -1,4 +1,4 @@
-# Cz-lang v4.2.0
+# Cz-lang v4.3.0
 
 **Cz-lang** adalah bahasa pemrograman sistem native *zero-CRT* dengan disiplin dua ekstensi file:
 - `*.cz` — logika, modul, struct/packed struct, enum/match, akses hardware/FFI, event handler, serta fondasi `trait`/`impl`/`async`/`await`/generic `<T>`.
@@ -64,21 +64,28 @@ cd my_app
 .\scripts\package_release.ps1
 .\scripts\package_linux.ps1
 
+# Web3 zero-CRT (Keccak-256, secp256k1/ecrecover, Ed25519, BIP-39/32, EIP-1559, RLP/ABI)
+.\build\cz.exe build examples/web3_demo.cz --out=build/web3_demo.exe
+.\build\web3_demo.exe
+
+# Direct WebAssembly (.wasm) tanpa LLVM/Emscripten
+.\build\cz.exe build examples/wasm_contract.cz --target=wasm32 --out=build/contract.wasm
+
 # Golden test suite
 .\build\cz.exe test tests/golden
 ```
 
-Opsi utama: `--target=win-x64|linux-x64|linux-arm64`, `--asm=auto|nasm|ml64`, `--mode=cli|gui`, `--opt=0|1`, `--out=<path>`.
+Opsi utama: `--target=win-x64|linux-x64|linux-arm64|wasm32`, `--asm=auto|nasm|ml64|direct`, `--mode=cli|gui`, `--opt=0|1`, `--out=<path>`.
 
 ## Struktur Direktori
 - `docs/SPEC_v0.1.md` — spesifikasi formal grammar EBNF, keyword, presedensi operator, kode diagnostik `CZxxx`, dan ADR.
 - `src/` — compiler bootstrap C11 (`common/`, `frontend/`, `ir/`, `backend/`, `driver/`).
-  - Backend terisolasi penuh di `src/backend/`: `regalloc.c`, `emit_x64_win.c`, `emit_x64_linux.c`, `emit_arm64.c`, `direct_internal.h`, `direct_buf.c`, `direct_elf_dyn.c`, `direct_pe64.c`, `direct_elf_x64.c`, `direct_elf_arm64.c`.
+  - Backend terisolasi penuh di `src/backend/`: `regalloc.c`, `emit_x64_win.c`, `emit_x64_linux.c`, `emit_arm64.c`, `direct_internal.h`, `direct_buf.c`, `direct_elf_dyn.c`, `direct_pe64.c`, `direct_elf_x64.c`, `direct_elf_arm64.c`, `direct_wasm32.c`.
 - `compiler/` — implementasi compiler self-hosted dalam Cz-lang (`cz_tokens.cz`, `cz_ast.cz`, `cz_parser.cz`, `cz_czi_parser.cz`, `cz_sema.cz`, `cz_ir.cz`, `cz_emit_x64.cz`, `czc_v1.cz`, `cz_bootstrap.cz`).
 - `pal/` — Platform Abstraction Layer (`pal/win/cz_ui_win.c`, `pal/linux/cz_sys_linux.S`, `pal/linux/cz_sys_arm64.S`).
-- `std/` — 27 modul standard library embedded dalam Cz-lang: core (`mem`, `sys`, `fs`, `device`, `ui`, `arena`, `strbuf`, `json`, `math`, `fmt`, `time`), jaringan (`net`, `http`, `tls`, `sqlite`, `crypto`), serta hardware & IoT (`serial`, `gpio`, `i2c`, `spi`, `mqtt`, `printer`, `usb`, `wifi`, `bt`, `camera`, `biometric`).
+- `std/` — 34 modul standard library embedded dalam Cz-lang: core (`mem`, `sys`, `fs`, `device`, `ui`, `arena`, `strbuf`, `json`, `math`, `fmt`, `time`), jaringan (`net`, `http`, `tls`, `ws`, `sqlite`, `crypto`), hardware & IoT (`serial`, `gpio`, `i2c`, `spi`, `mqtt`, `printer`, `usb`, `wifi`, `bt`, `camera`, `biometric`), serta Web3 (`u256`, `encoding`, `secp256k1`, `ed25519`, `wallet`, `web3`).
 - `scripts/` — otomasi packaging rilis (`package_release.ps1`).
-- `examples/` — contoh referensi (`hello.cz`, `serial_reader.cz`, `ui_counter/`).
+- `examples/` — contoh referensi (`hello.cz`, `serial_reader.cz`, `ui_counter/`, `web3_demo.cz`, `wasm_contract.cz`).
 - `tests/` — unit test C, skrip E2E per fase, bootstrap 3-stage, ARM64, rilis, dan `tests/golden/`.
 - `docs/RELEASE_PLAN_v1.0.md` — checklist kesiapan rilis v1.0.0.
 - `rencana_blueprint_cz_lang.md` — blueprint arsitektur dan checklist fase proyek.

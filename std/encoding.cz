@@ -1,0 +1,323 @@
+// std/encoding.cz — Hex, Base64, Base58/Base58Check, dan Bech32/Bech32m (BIP-173 / BIP-350)
+use std.crypto
+
+fn hex_nibble(n: u8) -> u8 {
+    let v = n & 0x0F
+    if v < 10 { return (48 + v) as u8 }
+    return (87 + v) as u8
+}
+
+fn hex_val(c: u8) -> i32 {
+    if c >= 48 && c <= 57 { return (c - 48) as i32 }
+    if c >= 97 && c <= 102 { return (c - 87) as i32 }
+    if c >= 65 && c <= 70 { return (c - 55) as i32 }
+    return -1
+}
+
+fn hex_encode(src: *u8, len: usize, out: *u8, out_cap: usize) -> isize {
+    if out_cap < len * 2 { return -1 }
+    var i: usize = 0
+    while i < len {
+        let b = src[i]
+        out[i * 2]     = hex_nibble(b >> 4)
+        out[i * 2 + 1] = hex_nibble(b)
+        i += 1
+    }
+    if len * 2 < out_cap { out[len * 2] = 0 }
+    return (len * 2) as isize
+}
+
+fn hex_encode_0x(src: *u8, len: usize, out: *u8, out_cap: usize) -> isize {
+    if out_cap < len * 2 + 2 { return -1 }
+    out[0] = 48  // '0'
+    out[1] = 120 // 'x'
+    let n = hex_encode(src, len, ((out as usize) + 2) as *u8, out_cap - 2)
+    if n < 0 { return -1 }
+    return n + 2
+}
+
+fn hex_decode(src: *u8, len: usize, out: *u8, out_cap: usize) -> isize {
+    var pos: usize = 0
+    if len >= 2 && src[0] == 48 && (src[1] == 120 || src[1] == 88) {
+        pos = 2
+    }
+    let rem = len - pos
+    if (rem & 1) != 0 { return -1 }
+    let nbytes = rem / 2
+    if nbytes > out_cap { return -2 }
+    var i: usize = 0
+    while i < nbytes {
+        let hi = hex_val(src[pos + i * 2])
+        let lo = hex_val(src[pos + i * 2 + 1])
+        if hi < 0 || lo < 0 { return -3 }
+        out[i] = ((hi << 4) | lo) as u8
+        i += 1
+    }
+    return nbytes as isize
+}
+
+// Base64 (RFC 4648)
+fn b64_char(v: u8) -> u8 {
+    if v < 26 { return (65 + v) as u8 }
+    if v < 52 { return (97 + v - 26) as u8 }
+    if v < 62 { return (48 + v - 52) as u8 }
+    if v == 62 { return 43 } // '+'
+    return 47 // '/'
+}
+
+fn b64_val(c: u8) -> i32 {
+    if c >= 65 && c <= 90 { return (c - 65) as i32 }
+    if c >= 97 && c <= 122 { return (c - 71) as i32 }
+    if c >= 48 && c <= 57 { return (c + 4) as i32 }
+    if c == 43 { return 62 }
+    if c == 47 { return 63 }
+    return -1
+}
+
+fn base64_encode(src: *u8, len: usize, out: *u8, out_cap: usize) -> isize {
+    let need = ((len + 2) / 3) * 4
+    if out_cap < need { return -1 }
+    var i: usize = 0
+    var o: usize = 0
+    while i < len {
+        let b0 = src[i] as u32
+        var b1: u32 = 0
+        if i + 1 < len { b1 = src[i + 1] as u32 }
+        var b2: u32 = 0
+        if i + 2 < len { b2 = src[i + 2] as u32 }
+        let v = (b0 << 16) | (b1 << 8) | b2
+        out[o]     = b64_char(((v >> 18) & 63) as u8)
+        out[o + 1] = b64_char(((v >> 12) & 63) as u8)
+        if i + 1 < len { out[o + 2] = b64_char(((v >> 6) & 63) as u8) } else { out[o + 2] = 61 }
+        if i + 2 < len { out[o + 3] = b64_char((v & 63) as u8) } else { out[o + 3] = 61 }
+        i += 3
+        o += 4
+    }
+    if o < out_cap { out[o] = 0 }
+    return o as isize
+}
+
+fn base64_decode(src: *u8, len: usize, out: *u8, out_cap: usize) -> isize {
+    if (len & 3) != 0 { return -1 }
+    var i: usize = 0
+    var o: usize = 0
+    while i < len {
+        let v0 = b64_val(src[i])
+        let v1 = b64_val(src[i + 1])
+        if v0 < 0 || v1 < 0 { return -2 }
+        let p2 = src[i + 2] == 61
+        let p3 = src[i + 3] == 61
+        var v2: i32 = 0
+        if !p2 { v2 = b64_val(src[i + 2]) }
+        var v3: i32 = 0
+        if !p3 { v3 = b64_val(src[i + 3]) }
+        if v2 < 0 || v3 < 0 { return -2 }
+        let t = ((v0 as u32) << 18) | ((v1 as u32) << 12) | ((v2 as u32) << 6) | (v3 as u32)
+        if o >= out_cap { return -3 }
+        out[o] = ((t >> 16) & 0xFF) as u8; o += 1
+        if !p2 {
+            if o >= out_cap { return -3 }
+            out[o] = ((t >> 8) & 0xFF) as u8; o += 1
+        }
+        if !p3 {
+            if o >= out_cap { return -3 }
+            out[o] = (t & 0xFF) as u8; o += 1
+        }
+        i += 4
+    }
+    return o as isize
+}
+
+// Base58 (Bitcoin & Solana alphabet)
+fn b58_alphabet(idx: u8) -> u8 {
+    let alpha = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+    let p = alpha.ptr as *u8
+    return p[idx as usize]
+}
+
+fn b58_index(c: u8) -> i32 {
+    let alpha = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+    let p = alpha.ptr as *u8
+    var i: usize = 0
+    while i < 58 {
+        if p[i] == c { return i as i32 }
+        i += 1
+    }
+    return -1
+}
+
+fn base58_encode(src: *u8, len: usize, out: *u8, out_cap: usize) -> isize {
+    var zeros: usize = 0
+    while zeros < len && src[zeros] == 0 { zeros += 1 }
+    var buf: [256]u8 = [0; 256]
+    var size: usize = 0
+    var i: usize = zeros
+    while i < len {
+        var carry: u32 = src[i] as u32
+        var j: usize = 0
+        while j < size || carry != 0 {
+            if j >= 256 { return -1 }
+            let cur: u32 = (buf[j] as u32) * 256 + carry
+            buf[j] = (cur % 58) as u8
+            carry = cur / 58
+            j += 1
+        }
+        size = j
+        i += 1
+    }
+    let total = zeros + size
+    if out_cap < total { return -2 }
+    i = 0
+    while i < zeros { out[i] = 49; i += 1 } // '1'
+    i = 0
+    while i < size {
+        out[zeros + i] = b58_alphabet(buf[size - 1 - i])
+        i += 1
+    }
+    if total < out_cap { out[total] = 0 }
+    return total as isize
+}
+
+fn base58_decode(src: *u8, len: usize, out: *u8, out_cap: usize) -> isize {
+    var zeros: usize = 0
+    while zeros < len && src[zeros] == 49 { zeros += 1 }
+    var buf: [256]u8 = [0; 256]
+    var size: usize = 0
+    var i: usize = zeros
+    while i < len {
+        let d = b58_index(src[i])
+        if d < 0 { return -1 }
+        var carry: u32 = d as u32
+        var j: usize = 0
+        while j < size || carry != 0 {
+            if j >= 256 { return -2 }
+            let cur: u32 = (buf[j] as u32) * 58 + carry
+            buf[j] = (cur & 0xFF) as u8
+            carry = cur >> 8
+            j += 1
+        }
+        size = j
+        i += 1
+    }
+    let total = zeros + size
+    if out_cap < total { return -3 }
+    i = 0
+    while i < zeros { out[i] = 0; i += 1 }
+    i = 0
+    while i < size {
+        out[zeros + i] = buf[size - 1 - i]
+        i += 1
+    }
+    return total as isize
+}
+
+fn base58check_encode(payload: *u8, len: usize, out: *u8, out_cap: usize) -> isize {
+    if len > 180 { return -1 }
+    var tmp: [192]u8 = [0; 192]
+    var i: usize = 0
+    while i < len { tmp[i] = payload[i]; i += 1 }
+    var h1: [32]u8 = [0; 32]
+    var h2: [32]u8 = [0; 32]
+    sha256_hash(&tmp[0], len, &h1[0])
+    sha256_hash(&h1[0], 32, &h2[0])
+    tmp[len]     = h2[0]
+    tmp[len + 1] = h2[1]
+    tmp[len + 2] = h2[2]
+    tmp[len + 3] = h2[3]
+    return base58_encode(&tmp[0], len + 4, out, out_cap)
+}
+
+fn base58check_decode(src: *u8, len: usize, out: *u8, out_cap: usize) -> isize {
+    var tmp: [192]u8 = [0; 192]
+    let n = base58_decode(src, len, &tmp[0], 192)
+    if n < 4 { return -1 }
+    let plen = (n as usize) - 4
+    var h1: [32]u8 = [0; 32]
+    var h2: [32]u8 = [0; 32]
+    sha256_hash(&tmp[0], plen, &h1[0])
+    sha256_hash(&h1[0], 32, &h2[0])
+    if tmp[plen] != h2[0] || tmp[plen + 1] != h2[1] || tmp[plen + 2] != h2[2] || tmp[plen + 3] != h2[3] {
+        return -2
+    }
+    if out_cap < plen { return -3 }
+    var i: usize = 0
+    while i < plen { out[i] = tmp[i]; i += 1 }
+    return plen as isize
+}
+
+// Bech32 / Bech32m (BIP-173 & BIP-350)
+fn bech32_charset(idx: u8) -> u8 {
+    let cs = "qpzry9x8gf2tvdw0s3jn54khce6mua7l"
+    let p = cs.ptr as *u8
+    return p[idx as usize]
+}
+
+fn bech32_polymod_step(chk: u32, v: u8) -> u32 {
+    let top = chk >> 25
+    var c = ((chk & 0x1FFFFFF) << 5) ^ (v as u32)
+    if (top & 1) != 0  { c = c ^ 0x3B6A57B2 }
+    if (top & 2) != 0  { c = c ^ 0x26508E6D }
+    if (top & 4) != 0  { c = c ^ 0x1EA119FA }
+    if (top & 8) != 0  { c = c ^ 0x3D4233DD }
+    if (top & 16) != 0 { c = c ^ 0x2A1462B3 }
+    return c
+}
+
+fn bech32_hrp_expand(hrp: str, chk_init: u32) -> u32 {
+    let p = hrp.ptr as *u8
+    var chk = chk_init
+    var i: usize = 0
+    while i < hrp.len { chk = bech32_polymod_step(chk, p[i] >> 5); i += 1 }
+    chk = bech32_polymod_step(chk, 0)
+    i = 0
+    while i < hrp.len { chk = bech32_polymod_step(chk, p[i] & 31); i += 1 }
+    return chk
+}
+
+fn bech32_encode_segwit(hrp: str, witver: u8, prog: *u8, prog_len: usize, out: *u8, out_cap: usize) -> isize {
+    if witver > 16 || prog_len < 2 || prog_len > 40 { return -1 }
+    var d5: [96]u8 = [0; 96]
+    d5[0] = witver
+    var dl: usize = 1
+    var acc: u32 = 0
+    var bits: u32 = 0
+    var i: usize = 0
+    while i < prog_len {
+        acc = (acc << 8) | (prog[i] as u32)
+        bits += 8
+        while bits >= 5 {
+            bits -= 5
+            d5[dl] = ((acc >> bits) & 31) as u8
+            dl += 1
+        }
+        i += 1
+    }
+    if bits > 0 {
+        d5[dl] = ((acc << (5 - bits)) & 31) as u8
+        dl += 1
+    }
+    var spec: u32 = 1 // BIP-173
+    if witver != 0 { spec = 0x2BC830A3 } // BIP-350
+    var chk: u32 = bech32_hrp_expand(hrp, 1)
+    i = 0
+    while i < dl { chk = bech32_polymod_step(chk, d5[i]); i += 1 }
+    i = 0
+    while i < 6 { chk = bech32_polymod_step(chk, 0); i += 1 }
+    chk = chk ^ spec
+    let need = hrp.len + 1 + dl + 6
+    if out_cap < need { return -2 }
+    let hp = hrp.ptr as *u8
+    i = 0
+    while i < hrp.len { out[i] = hp[i]; i += 1 }
+    out[hrp.len] = 49 // '1'
+    i = 0
+    while i < dl { out[hrp.len + 1 + i] = bech32_charset(d5[i]); i += 1 }
+    i = 0
+    while i < 6 {
+        let shift = (5 * (5 - i)) as u32
+        out[hrp.len + 1 + dl + i] = bech32_charset(((chk >> shift) & 31) as u8)
+        i += 1
+    }
+    if need < out_cap { out[need] = 0 }
+    return need as isize
+}

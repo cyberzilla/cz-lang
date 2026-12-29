@@ -237,3 +237,482 @@ fn hmac_sha256(key: *u8, key_len: usize, msg: *u8, msg_len: usize, out32: *u8) -
     sha256_update(&ctx, &inner[0], 32)
     sha256_final(&ctx, out32)
 }
+
+// ======================= KECCAK-256 & SHA3-256 (Web3 / EVM) =======================
+
+fn rotl64(x: u64, n: u32) -> u64 {
+    if n == 0 { return x }
+    let s = n as u64
+    return (x << s) | (x >> (64 - s))
+}
+
+fn keccak_f1600(st: *u64) -> void {
+    var rc: [24]u64 = [
+        0x0000000000000001, 0x0000000000008082, 0x800000000000808A, 0x8000000080008000,
+        0x000000000000808B, 0x0000000080000001, 0x8000000080008081, 0x8000000000008009,
+        0x000000000000008A, 0x0000000000000088, 0x0000000080008009, 0x000000008000000A,
+        0x000000008000808B, 0x800000000000008B, 0x8000000000008089, 0x8000000000008003,
+        0x8000000000008002, 0x8000000000000080, 0x000000000000800A, 0x800000008000000A,
+        0x8000000080008081, 0x8000000000008080, 0x0000000080000001, 0x8000000080008008
+    ]
+    var rotc: [24]u32 = [
+        1, 3, 6, 10, 15, 21, 28, 36, 45, 55, 2, 14,
+        27, 41, 56, 8, 25, 43, 62, 18, 39, 61, 20, 44
+    ]
+    var piln: [24]usize = [
+        10, 7, 11, 17, 18, 3, 5, 16, 8, 21, 24, 4,
+        15, 23, 19, 13, 12, 2, 20, 14, 22, 9, 6, 1
+    ]
+    var bc: [5]u64 = [0; 5]
+    var r: usize = 0
+    while r < 24 {
+        var i: usize = 0
+        while i < 5 {
+            bc[i] = st[i] ^ st[i + 5] ^ st[i + 10] ^ st[i + 15] ^ st[i + 20]
+            i += 1
+        }
+        i = 0
+        while i < 5 {
+            let t = bc[(i + 4) % 5] ^ rotl64(bc[(i + 1) % 5], 1)
+            var j: usize = 0
+            while j < 25 {
+                st[j + i] = st[j + i] ^ t
+                j += 5
+            }
+            i += 1
+        }
+        var t = st[1]
+        i = 0
+        while i < 24 {
+            let j = piln[i]
+            bc[0] = st[j]
+            st[j] = rotl64(t, rotc[i])
+            t = bc[0]
+            i += 1
+        }
+        var j: usize = 0
+        while j < 25 {
+            i = 0
+            while i < 5 { bc[i] = st[j + i]; i += 1 }
+            i = 0
+            while i < 5 {
+                st[j + i] = st[j + i] ^ (((bc[(i + 1) % 5] ^ 0xFFFFFFFFFFFFFFFF)) & bc[(i + 2) % 5])
+                i += 1
+            }
+            j += 5
+        }
+        st[0] = st[0] ^ rc[r]
+        r += 1
+    }
+}
+
+// pad = 0x01 for Ethereum Keccak-256, 0x06 for NIST SHA3-256
+fn keccak_hash(data: *u8, len: usize, pad: u8, out32: *u8) -> void {
+    var st: [25]u64 = [0; 25]
+    var rate: usize = 136
+    var pos: usize = 0
+    while pos + rate <= len {
+        var i: usize = 0
+        while i < rate / 8 {
+            let off = pos + i * 8
+            let w = (data[off] as u64) | ((data[off + 1] as u64) << 8) |
+                    ((data[off + 2] as u64) << 16) | ((data[off + 3] as u64) << 24) |
+                    ((data[off + 4] as u64) << 32) | ((data[off + 5] as u64) << 40) |
+                    ((data[off + 6] as u64) << 48) | ((data[off + 7] as u64) << 56)
+            st[i] = st[i] ^ w
+            i += 1
+        }
+        keccak_f1600(&st[0])
+        pos += rate
+    }
+    var block: [136]u8 = [0; 136]
+    var rem = len - pos
+    var i: usize = 0
+    while i < rem { block[i] = data[pos + i]; i += 1 }
+    block[rem] = block[rem] ^ pad
+    block[rate - 1] = block[rate - 1] ^ 0x80
+    i = 0
+    while i < rate / 8 {
+        let off = i * 8
+        let w = (block[off] as u64) | ((block[off + 1] as u64) << 8) |
+                ((block[off + 2] as u64) << 16) | ((block[off + 3] as u64) << 24) |
+                ((block[off + 4] as u64) << 32) | ((block[off + 5] as u64) << 40) |
+                ((block[off + 6] as u64) << 48) | ((block[off + 7] as u64) << 56)
+        st[i] = st[i] ^ w
+        i += 1
+    }
+    keccak_f1600(&st[0])
+    i = 0
+    while i < 4 {
+        let w = st[i]
+        out32[i * 8]     = (w & 0xFF) as u8
+        out32[i * 8 + 1] = ((w >> 8) & 0xFF) as u8
+        out32[i * 8 + 2] = ((w >> 16) & 0xFF) as u8
+        out32[i * 8 + 3] = ((w >> 24) & 0xFF) as u8
+        out32[i * 8 + 4] = ((w >> 32) & 0xFF) as u8
+        out32[i * 8 + 5] = ((w >> 40) & 0xFF) as u8
+        out32[i * 8 + 6] = ((w >> 48) & 0xFF) as u8
+        out32[i * 8 + 7] = ((w >> 56) & 0xFF) as u8
+        i += 1
+    }
+}
+
+fn keccak256_hash(data: *u8, len: usize, out32: *u8) -> void {
+    keccak_hash(data, len, 0x01, out32)
+}
+
+fn sha3_256_hash(data: *u8, len: usize, out32: *u8) -> void {
+    keccak_hash(data, len, 0x06, out32)
+}
+
+// ======================= RIPEMD-160 & HASH160 (Bitcoin) =======================
+
+fn rmd_rotl(x: u32, n: u32) -> u32 {
+    return ((x << n) | (x >> (32 - n))) as u32
+}
+
+fn rmd_f(j: usize, x: u32, y: u32, z: u32) -> u32 {
+    if j < 16 { return x ^ y ^ z }
+    if j < 32 { return (x & y) | ((x ^ 0xFFFFFFFF) & z) }
+    if j < 48 { return (x | (y ^ 0xFFFFFFFF)) ^ z }
+    if j < 64 { return (x & z) | (y & (z ^ 0xFFFFFFFF)) }
+    return x ^ (y | (z ^ 0xFFFFFFFF))
+}
+
+fn rmd_k(j: usize) -> u32 {
+    if j < 16 { return 0 }
+    if j < 32 { return 0x5A827999 }
+    if j < 48 { return 0x6ED9EBA1 }
+    if j < 64 { return 0x8F1BBCDC }
+    return 0xA953FD4E
+}
+
+fn rmd_kp(j: usize) -> u32 {
+    if j < 16 { return 0x50A28BE6 }
+    if j < 32 { return 0x5C4DD124 }
+    if j < 48 { return 0x6D703EF3 }
+    if j < 64 { return 0x7A6D76E9 }
+    return 0
+}
+
+fn ripemd160_compress(st: *u32, block: *u8) -> void {
+    var r: [80]usize = [
+        0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,
+        7,4,13,1,10,6,15,3,12,0,9,5,2,14,11,8,
+        3,10,14,4,9,15,8,1,2,7,0,6,13,11,5,12,
+        1,9,11,10,0,8,12,4,13,3,7,15,14,5,6,2,
+        4,0,5,9,7,12,2,10,14,1,3,8,11,6,15,13
+    ]
+    var rp: [80]usize = [
+        5,14,7,0,9,2,11,4,13,6,15,8,1,10,3,12,
+        6,11,3,7,0,13,5,10,14,15,8,12,4,9,1,2,
+        15,5,1,3,7,14,6,9,11,8,12,2,10,0,4,13,
+        8,6,4,1,3,11,15,0,5,12,2,13,9,7,10,14,
+        12,15,10,4,1,5,8,7,6,2,13,14,0,3,9,11
+    ]
+    var s: [80]u32 = [
+        11,14,15,12,5,8,7,9,11,13,14,15,6,7,9,8,
+        7,6,8,13,11,9,7,15,7,12,15,9,11,7,13,12,
+        11,13,6,7,14,9,13,15,14,8,13,6,5,12,7,5,
+        11,12,14,15,14,15,9,8,9,14,5,6,8,6,5,12,
+        9,15,5,11,6,8,13,12,5,12,13,14,11,8,5,6
+    ]
+    var sp: [80]u32 = [
+        8,9,9,11,13,15,15,5,7,7,8,11,14,14,12,6,
+        9,13,15,7,12,8,9,11,7,7,12,7,6,15,13,11,
+        9,7,15,11,8,6,6,14,12,13,5,14,13,13,7,5,
+        15,5,8,11,14,14,6,14,6,9,12,9,12,5,15,8,
+        8,5,12,9,12,5,14,6,8,13,6,5,15,13,11,11
+    ]
+    var x: [16]u32 = [0; 16]
+    var i: usize = 0
+    while i < 16 {
+        let o = i * 4
+        x[i] = (block[o] as u32) | ((block[o + 1] as u32) << 8) | ((block[o + 2] as u32) << 16) | ((block[o + 3] as u32) << 24)
+        i += 1
+    }
+    var al = st[0]; var bl = st[1]; var cl = st[2]; var dl = st[3]; var el = st[4]
+    var ar = st[0]; var br = st[1]; var cr = st[2]; var dr = st[3]; var er = st[4]
+    var j: usize = 0
+    while j < 80 {
+        let tl = (rmd_rotl((al + rmd_f(j, bl, cl, dl) + x[r[j]] + rmd_k(j)) as u32, s[j]) + el) as u32
+        al = el; el = dl; dl = rmd_rotl(cl, 10); cl = bl; bl = tl
+        let tr = (rmd_rotl((ar + rmd_f(79 - j, br, cr, dr) + x[rp[j]] + rmd_kp(j)) as u32, sp[j]) + er) as u32
+        ar = er; er = dr; dr = rmd_rotl(cr, 10); cr = br; br = tr
+        j += 1
+    }
+    let t = (st[1] + cl + dr) as u32
+    st[1] = (st[2] + dl + er) as u32
+    st[2] = (st[3] + el + ar) as u32
+    st[3] = (st[4] + al + br) as u32
+    st[4] = (st[0] + bl + cr) as u32
+    st[0] = t
+}
+
+fn ripemd160_hash(data: *u8, len: usize, out20: *u8) -> void {
+    var st: [5]u32 = [0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0]
+    var block: [64]u8 = [0; 64]
+    var pos: usize = 0
+    while pos + 64 <= len {
+        ripemd160_compress(&st[0], ((data as usize) + pos) as *u8)
+        pos += 64
+    }
+    var rem = len - pos
+    var i: usize = 0
+    while i < rem { block[i] = data[pos + i]; i += 1 }
+    block[rem] = 0x80; rem += 1
+    if rem > 56 {
+        while rem < 64 { block[rem] = 0; rem += 1 }
+        ripemd160_compress(&st[0], &block[0])
+        rem = 0
+    }
+    while rem < 56 { block[rem] = 0; rem += 1 }
+    let bl = (len as u64) * 8
+    i = 0
+    while i < 8 { block[56 + i] = ((bl >> ((i * 8) as u64)) & 0xFF) as u8; i += 1 }
+    ripemd160_compress(&st[0], &block[0])
+    i = 0
+    while i < 5 {
+        out20[i * 4]     = (st[i] & 0xFF) as u8
+        out20[i * 4 + 1] = ((st[i] >> 8) & 0xFF) as u8
+        out20[i * 4 + 2] = ((st[i] >> 16) & 0xFF) as u8
+        out20[i * 4 + 3] = ((st[i] >> 24) & 0xFF) as u8
+        i += 1
+    }
+}
+
+fn hash160(data: *u8, len: usize, out20: *u8) -> void {
+    var h: [32]u8 = [0; 32]
+    sha256_hash(data, len, &h[0])
+    ripemd160_hash(&h[0], 32, out20)
+}
+
+// ======================= SHA-512, HMAC-SHA512 & PBKDF2 (BIP-32/39, Ed25519) =======================
+
+fn rotr64(x: u64, n: u32) -> u64 {
+    let s = n as u64
+    return (x >> s) | (x << (64 - s))
+}
+
+fn sha512_be64(p: *u8, off: usize) -> u64 {
+    return ((p[off] as u64) << 56) | ((p[off + 1] as u64) << 48) |
+           ((p[off + 2] as u64) << 40) | ((p[off + 3] as u64) << 32) |
+           ((p[off + 4] as u64) << 24) | ((p[off + 5] as u64) << 16) |
+           ((p[off + 6] as u64) << 8) | (p[off + 7] as u64)
+}
+
+fn sha512_put_be64(p: *u8, off: usize, v: u64) -> void {
+    p[off]     = ((v >> 56) & 0xFF) as u8; p[off + 1] = ((v >> 48) & 0xFF) as u8
+    p[off + 2] = ((v >> 40) & 0xFF) as u8; p[off + 3] = ((v >> 32) & 0xFF) as u8
+    p[off + 4] = ((v >> 24) & 0xFF) as u8; p[off + 5] = ((v >> 16) & 0xFF) as u8
+    p[off + 6] = ((v >> 8) & 0xFF) as u8;  p[off + 7] = (v & 0xFF) as u8
+}
+
+fn sha512_compress(st: *u64, block: *u8) -> void {
+    var k: [80]u64 = [
+        0x428a2f98d728ae22,0x7137449123ef65cd,0xb5c0fbcfec4d3b2f,0xe9b5dba58189dbbc,
+        0x3956c25bf348b538,0x59f111f1b605d019,0x923f82a4af194f9b,0xab1c5ed5da6d8118,
+        0xd807aa98a3030242,0x12835b0145706fbe,0x243185be4ee4b28c,0x550c7dc3d5ffb4e2,
+        0x72be5d74f27b896f,0x80deb1fe3b1696b1,0x9bdc06a725c71235,0xc19bf174cf692694,
+        0xe49b69c19ef14ad2,0xefbe4786384f25e3,0x0fc19dc68b8cd5b5,0x240ca1cc77ac9c65,
+        0x2de92c6f592b0275,0x4a7484aa6ea6e483,0x5cb0a9dcbd41fbd4,0x76f988da831153b5,
+        0x983e5152ee66dfab,0xa831c66d2db43210,0xb00327c898fb213f,0xbf597fc7beef0ee4,
+        0xc6e00bf33da88fc2,0xd5a79147930aa725,0x06ca6351e003826f,0x142929670a0e6e70,
+        0x27b70a8546d22ffc,0x2e1b21385c26c926,0x4d2c6dfc5ac42aed,0x53380d139d95b3df,
+        0x650a73548baf63de,0x766a0abb3c77b2a8,0x81c2c92e47edaee6,0x92722c851482353b,
+        0xa2bfe8a14cf10364,0xa81a664bbc423001,0xc24b8b70d0f89791,0xc76c51a30654be30,
+        0xd192e819d6ef5218,0xd69906245565a910,0xf40e35855771202a,0x106aa07032bbd1b8,
+        0x19a4c116b8d2d0c8,0x1e376c085141ab53,0x2748774cdf8eeb99,0x34b0bcb5e19b48a8,
+        0x391c0cb3c5c95a63,0x4ed8aa4ae3418acb,0x5b9cca4f7763e373,0x682e6ff3d6b2b8a3,
+        0x748f82ee5defb2fc,0x78a5636f43172f60,0x84c87814a1f0ab72,0x8cc702081a6439ec,
+        0x90befffa23631e28,0xa4506cebde82bde9,0xbef9a3f7b2c67915,0xc67178f2e372532b,
+        0xca273eceea26619c,0xd186b8c721c0c207,0xeada7dd6cde0eb1e,0xf57d4f7fee6ed178,
+        0x06f067aa72176fba,0x0a637dc5a2c898a6,0x113f9804bef90dae,0x1b710b35131c471b,
+        0x28db77f523047d84,0x32caab7b40c72493,0x3c9ebe0a15c9bebc,0x431d67c49c100d4c,
+        0x4cc5d4becb3e42b6,0x597f299cfc657e2a,0x5fcb6fab3ad6faec,0x6c44198c4a475817
+    ]
+    var w: [80]u64 = [0; 80]
+    var i: usize = 0
+    while i < 16 { w[i] = sha512_be64(block, i * 8); i += 1 }
+    while i < 80 {
+        let s0 = rotr64(w[i - 15], 1) ^ rotr64(w[i - 15], 8) ^ (w[i - 15] >> 7)
+        let s1 = rotr64(w[i - 2], 19) ^ rotr64(w[i - 2], 61) ^ (w[i - 2] >> 6)
+        w[i] = w[i - 16] + s0 + w[i - 7] + s1
+        i += 1
+    }
+    var a = st[0]; var b = st[1]; var c = st[2]; var d = st[3]
+    var e = st[4]; var f = st[5]; var g = st[6]; var h = st[7]
+    i = 0
+    while i < 80 {
+        let s1 = rotr64(e, 14) ^ rotr64(e, 18) ^ rotr64(e, 41)
+        let ch = (e & f) ^ ((e ^ 0xFFFFFFFFFFFFFFFF) & g)
+        let t1 = h + s1 + ch + k[i] + w[i]
+        let s0 = rotr64(a, 28) ^ rotr64(a, 34) ^ rotr64(a, 39)
+        let maj = (a & b) ^ (a & c) ^ (b & c)
+        let t2 = s0 + maj
+        h = g; g = f; f = e; e = d + t1; d = c; c = b; b = a; a = t1 + t2
+        i += 1
+    }
+    st[0] += a; st[1] += b; st[2] += c; st[3] += d
+    st[4] += e; st[5] += f; st[6] += g; st[7] += h
+}
+
+struct Sha512Ctx {
+    st: [8]u64,
+    buf: [128]u8,
+    buflen: usize,
+    total_len: u64
+}
+
+fn sha512_init(ctx: *Sha512Ctx) -> void {
+    ctx.st[0] = 0x6a09e667f3bcc908; ctx.st[1] = 0xbb67ae8584caa73b
+    ctx.st[2] = 0x3c6ef372fe94f82b; ctx.st[3] = 0xa54ff53a5f1d36f1
+    ctx.st[4] = 0x510e527fade682d1; ctx.st[5] = 0x9b05688c2b3e6c1f
+    ctx.st[6] = 0x1f83d9abfb41bd6b; ctx.st[7] = 0x5be0cd19137e2179
+    ctx.buflen = 0; ctx.total_len = 0
+}
+
+fn sha512_update(ctx: *Sha512Ctx, data: *u8, len: usize) -> void {
+    var pos: usize = 0
+    ctx.total_len += len as u64
+    while pos < len {
+        ctx.buf[ctx.buflen] = data[pos]
+        ctx.buflen += 1; pos += 1
+        if ctx.buflen == 128 {
+            sha512_compress(&ctx.st[0], &ctx.buf[0])
+            ctx.buflen = 0
+        }
+    }
+}
+
+fn sha512_final(ctx: *Sha512Ctx, out64: *u8) -> void {
+    var rem = ctx.buflen
+    ctx.buf[rem] = 0x80; rem += 1
+    if rem > 112 {
+        while rem < 128 { ctx.buf[rem] = 0; rem += 1 }
+        sha512_compress(&ctx.st[0], &ctx.buf[0])
+        rem = 0
+    }
+    while rem < 120 { ctx.buf[rem] = 0; rem += 1 }
+    sha512_put_be64(&ctx.buf[0], 120, ctx.total_len * 8)
+    sha512_compress(&ctx.st[0], &ctx.buf[0])
+    var i: usize = 0
+    while i < 8 { sha512_put_be64(out64, i * 8, ctx.st[i]); i += 1 }
+}
+
+fn sha512_hash(data: *u8, len: usize, out64: *u8) -> void {
+    var ctx = Sha512Ctx{}
+    sha512_init(&ctx)
+    sha512_update(&ctx, data, len)
+    sha512_final(&ctx, out64)
+}
+
+fn hmac_sha512(key: *u8, key_len: usize, msg: *u8, msg_len: usize, out64: *u8) -> void {
+    var kpad: [128]u8 = [0; 128]
+    var klen = key_len
+    if klen > 128 {
+        sha512_hash(key, key_len, &kpad[0])
+        klen = 64
+    } else {
+        var i: usize = 0
+        while i < klen { kpad[i] = key[i]; i += 1 }
+    }
+    var ipad: [128]u8 = [0; 128]
+    var opad: [128]u8 = [0; 128]
+    var i: usize = 0
+    while i < 128 {
+        ipad[i] = (kpad[i] ^ 0x36) as u8
+        opad[i] = (kpad[i] ^ 0x5C) as u8
+        i += 1
+    }
+    var inner: [64]u8 = [0; 64]
+    var ctx = Sha512Ctx{}
+    sha512_init(&ctx)
+    sha512_update(&ctx, &ipad[0], 128)
+    sha512_update(&ctx, msg, msg_len)
+    sha512_final(&ctx, &inner[0])
+    sha512_init(&ctx)
+    sha512_update(&ctx, &opad[0], 128)
+    sha512_update(&ctx, &inner[0], 64)
+    sha512_final(&ctx, out64)
+}
+
+// PBKDF2-HMAC-SHA512 (64-byte output, e.g. BIP-39 iterations=2048)
+fn pbkdf2_hmac_sha512_64(pass: *u8, pass_len: usize, salt: *u8, salt_len: usize, iters: u32, out64: *u8) -> void {
+    var sb: [256]u8 = [0; 256]
+    var sl = salt_len
+    if sl > 250 { sl = 250 }
+    var i: usize = 0
+    while i < sl { sb[i] = salt[i]; i += 1 }
+    sb[sl] = 0; sb[sl + 1] = 0; sb[sl + 2] = 0; sb[sl + 3] = 1
+    var u: [64]u8 = [0; 64]
+    var t: [64]u8 = [0; 64]
+    hmac_sha512(pass, pass_len, &sb[0], sl + 4, &u[0])
+    i = 0
+    while i < 64 { t[i] = u[i]; i += 1 }
+    var r: u32 = 1
+    while r < iters {
+        var next_u: [64]u8 = [0; 64]
+        hmac_sha512(pass, pass_len, &u[0], 64, &next_u[0])
+        i = 0
+        while i < 64 {
+            u[i] = next_u[i]
+            t[i] = (t[i] ^ next_u[i]) as u8
+            i += 1
+        }
+        r += 1
+    }
+    i = 0
+    while i < 64 { out64[i] = t[i]; i += 1 }
+}
+
+// ======================= SHA-1 (RFC 6455 WebSocket Accept verification) =======================
+
+fn sha1_compress(st: *u32, block: *u8) -> void {
+    var w: [80]u32 = [0; 80]
+    var i: usize = 0
+    while i < 16 { w[i] = sha256_be32(block, i * 4); i += 1 }
+    while i < 80 {
+        w[i] = rmd_rotl(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1)
+        i += 1
+    }
+    var a = st[0]; var b = st[1]; var c = st[2]; var d = st[3]; var e = st[4]
+    i = 0
+    while i < 80 {
+        var f: u32 = 0
+        var k: u32 = 0
+        if i < 20      { f = (b & c) | ((b ^ 0xFFFFFFFF) & d); k = 0x5A827999 }
+        else if i < 40 { f = b ^ c ^ d;                        k = 0x6ED9EBA1 }
+        else if i < 60 { f = (b & c) | (b & d) | (c & d);      k = 0x8F1BBCDC }
+        else           { f = b ^ c ^ d;                        k = 0xCA62C1D6 }
+        let temp = (rmd_rotl(a, 5) + f + e + k + w[i]) as u32
+        e = d; d = c; c = rmd_rotl(b, 30); b = a; a = temp
+        i += 1
+    }
+    st[0] = (st[0] + a) as u32; st[1] = (st[1] + b) as u32; st[2] = (st[2] + c) as u32
+    st[3] = (st[3] + d) as u32; st[4] = (st[4] + e) as u32
+}
+
+fn sha1_hash(data: *u8, len: usize, out20: *u8) -> void {
+    var st: [5]u32 = [0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0]
+    var block: [64]u8 = [0; 64]
+    var pos: usize = 0
+    while pos + 64 <= len {
+        sha1_compress(&st[0], ((data as usize) + pos) as *u8)
+        pos += 64
+    }
+    var rem = len - pos
+    var i: usize = 0
+    while i < rem { block[i] = data[pos + i]; i += 1 }
+    block[rem] = 0x80; rem += 1
+    if rem > 56 {
+        while rem < 64 { block[rem] = 0; rem += 1 }
+        sha1_compress(&st[0], &block[0])
+        rem = 0
+    }
+    while rem < 56 { block[rem] = 0; rem += 1 }
+    sha512_put_be64(&block[0], 56, (len as u64) * 8)
+    sha1_compress(&st[0], &block[0])
+    i = 0
+    while i < 5 { sha256_put_be32(out20, i * 4, st[i]); i += 1 }
+}

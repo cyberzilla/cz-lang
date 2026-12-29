@@ -32,6 +32,16 @@ fn strbuf_push_str(sb: *StrBuf, s: str) -> usize {
     return wrote
 }
 
+fn strbuf_push_bytes(sb: *StrBuf, src: *u8, len: usize) -> usize {
+    var wrote: usize = 0
+    while wrote < len && sb.len < sb.cap {
+        sb.data[sb.len] = src[wrote]
+        sb.len += 1
+        wrote += 1
+    }
+    return wrote
+}
+
 fn strbuf_push_u64(sb: *StrBuf, val: u64) -> usize {
     if val == 0 {
         if strbuf_push_byte(sb, 48) { return 1 }

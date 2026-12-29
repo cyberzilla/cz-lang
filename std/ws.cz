@@ -1,0 +1,146 @@
+// std/ws.cz — Client WebSocket RFC 6455 zero-allocation (handshake, masked frame send, recv).
+// Berguna untuk Web3 RPC subscriptions (eth_subscribe newHeads/logs, Solana logsSubscribe).
+use std.net
+use std.strbuf
+use std.crypto
+use std.encoding
+
+fn ws_compute_accept(client_key: str, out: *u8, out_cap: usize) -> isize {
+    var concat: [128]u8 = [0; 128]
+    var sb = strbuf_init(&concat[0], 128)
+    let _w1 = strbuf_push_str(&sb, client_key)
+    let _w2 = strbuf_push_str(&sb, "258EAFA5-E914-47DA-95CA-C5AB0DC85B11")
+    var digest: [20]u8 = [0; 20]
+    sha1_hash(&concat[0], sb.len, &digest[0])
+    return base64_encode(&digest[0], 20, out, out_cap)
+}
+
+fn ws_build_handshake(sb: *StrBuf, host: str, path: str, key_b64: str) -> usize {
+    strbuf_clear(sb)
+    let _w1 = strbuf_push_str(sb, "GET ")
+    let _w2 = strbuf_push_str(sb, path)
+    let _w3 = strbuf_push_str(sb, " HTTP/1.1\r\nHost: ")
+    let _w4 = strbuf_push_str(sb, host)
+    let _w5 = strbuf_push_str(sb, "\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: ")
+    let _w6 = strbuf_push_str(sb, key_b64)
+    let _w7 = strbuf_push_str(sb, "\r\nSec-WebSocket-Version: 13\r\n\r\n")
+    return sb.len
+}
+
+fn ws_connect_ipv4(a: u8, b: u8, c: u8, d: u8, port: u16, host: str, path: str) -> isize {
+    if !net_init() { return -1 }
+    let s = net_tcp_open()
+    if s < 0 { return -2 }
+    let _to = net_set_timeout_ms(s, 10000)
+    if !net_tcp_connect(s, a, b, c, d, port) { net_tcp_close(s); return -3 }
+    let key = "dGhlIHNhbXBsZSBub25jZQ=="
+    var req: [512]u8 = [0; 512]
+    var sb = strbuf_init(&req[0], 512)
+    let rlen = ws_build_handshake(&sb, host, path, key)
+    if net_tcp_send(s, &req[0] as ptr, rlen) <= 0 { net_tcp_close(s); return -4 }
+    var resp: [1024]u8 = [0; 1024]
+    let got = net_tcp_recv(s, &resp[0] as ptr, 1023)
+    if got <= 12 { net_tcp_close(s); return -5 }
+    // Expect HTTP 101 Switching Protocols
+    if resp[9] != 49 || resp[10] != 48 || resp[11] != 49 { net_tcp_close(s); return -6 }
+    // Verify Sec-WebSocket-Accept
+    var expect: [64]u8 = [0; 64]
+    let elen = ws_compute_accept(key, &expect[0], 64)
+    if elen <= 0 { net_tcp_close(s); return -7 }
+    var found = false
+    var i: usize = 0
+    while i + (elen as usize) <= (got as usize) {
+        var match_ok = true
+        var j: usize = 0
+        while j < (elen as usize) {
+            if resp[i + j] != expect[j] { match_ok = false; break }
+            j += 1
+        }
+        if match_ok { found = true; break }
+        i += 1
+    }
+    if !found { net_tcp_close(s); return -8 }
+    return s
+}
+
+// Sends a masked RFC 6455 frame (opcode 0x1 = text, 0x2 = binary, 0x8 = close, 0x9 = ping)
+fn ws_send_frame(s: isize, opcode: u8, payload: *u8, len: usize, mask4: *u8) -> bool {
+    var hdr: [14]u8 = [0; 14]
+    hdr[0] = (0x80 | (opcode & 0x0F)) as u8
+    var hlen: usize = 2
+    if len < 126 {
+        hdr[1] = (0x80 | (len as u8)) as u8
+    } else if len <= 65535 {
+        hdr[1] = 0xFE
+        hdr[2] = ((len >> 8) & 0xFF) as u8
+        hdr[3] = (len & 0xFF) as u8
+        hlen = 4
+    } else {
+        return false
+    }
+    hdr[hlen]     = mask4[0]
+    hdr[hlen + 1] = mask4[1]
+    hdr[hlen + 2] = mask4[2]
+    hdr[hlen + 3] = mask4[3]
+    hlen += 4
+    if net_tcp_send(s, &hdr[0] as ptr, hlen) != (hlen as isize) { return false }
+    var masked: [512]u8 = [0; 512]
+    var pos: usize = 0
+    while pos < len {
+        var chunk = len - pos
+        if chunk > 512 { chunk = 512 }
+        var i: usize = 0
+        while i < chunk {
+            masked[i] = (payload[pos + i] ^ mask4[(pos + i) & 3]) as u8
+            i += 1
+        }
+        if net_tcp_send(s, &masked[0] as ptr, chunk) != (chunk as isize) { return false }
+        pos += chunk
+    }
+    return true
+}
+
+fn ws_send_text(s: isize, msg: str) -> bool {
+    var m: [4]u8 = [0x37, 0xFA, 0x21, 0x3D]
+    return ws_send_frame(s, 1, msg.ptr as *u8, msg.len, &m[0])
+}
+
+fn ws_recv_frame(s: isize, out: *u8, out_cap: usize, out_opcode: *u8) -> isize {
+    var h2: [2]u8 = [0; 2]
+    if net_tcp_recv(s, &h2[0] as ptr, 2) != 2 { return -1 }
+    *out_opcode = (h2[0] & 0x0F) as u8
+    let masked = (h2[1] & 0x80) != 0
+    var plen: usize = (h2[1] & 0x7F) as usize
+    if plen == 126 {
+        var e: [2]u8 = [0; 2]
+        if net_tcp_recv(s, &e[0] as ptr, 2) != 2 { return -2 }
+        plen = ((e[0] as usize) << 8) | (e[1] as usize)
+    } else if plen == 127 {
+        return -3
+    }
+    var m: [4]u8 = [0; 4]
+    if masked {
+        if net_tcp_recv(s, &m[0] as ptr, 4) != 4 { return -4 }
+    }
+    if plen > out_cap { return -5 }
+    var got: usize = 0
+    while got < plen {
+        let p = ((out as usize) + got) as ptr
+        let n = net_tcp_recv(s, p, plen - got)
+        if n <= 0 { return -6 }
+        got += n as usize
+    }
+    if masked {
+        var i: usize = 0
+        while i < plen { out[i] = (out[i] ^ m[i & 3]) as u8; i += 1 }
+    }
+    if plen < out_cap { out[plen] = 0 }
+    return plen as isize
+}
+
+fn ws_close(s: isize) -> void {
+    var m: [4]u8 = [0x11, 0x22, 0x33, 0x44]
+    var empty: [1]u8 = [0]
+    let _f = ws_send_frame(s, 8, &empty[0], 0, &m[0])
+    net_tcp_close(s)
+}

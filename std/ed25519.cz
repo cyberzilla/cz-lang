@@ -1,0 +1,291 @@
+// std/ed25519.cz — Ed25519 (RFC 8032) pure Cz-lang untuk Solana, wallet & signatures.
+// Memakai aritmatika U256 (mod p = 2^255 - 19 dan mod L) tanpa dependensi eksternal.
+use std.u256
+use std.crypto
+
+struct EdExtPoint {
+    x: U256,
+    y: U256,
+    z: U256,
+    t: U256
+}
+
+fn ed_p() -> U256 {
+    return U256{ w0: 0xFFFFFFFFFFFFFFED, w1: 0xFFFFFFFFFFFFFFFF, w2: 0xFFFFFFFFFFFFFFFF, w3: 0x7FFFFFFFFFFFFFFF }
+}
+
+fn ed_l() -> U256 {
+    return U256{ w0: 0x5812631A5CF5D3ED, w1: 0x14DEF9DEA2F79CD6, w2: 0x0000000000000000, w3: 0x1000000000000000 }
+}
+
+fn ed_d() -> U256 {
+    // -121665 / 121666 mod (2^255 - 19) (RFC 8032 §5.1)
+    return U256{ w0: 0x75EB4DCA135978A3, w1: 0x00700A4D4141D8AB, w2: 0x8CC740797779E898, w3: 0x52036CEE2B6FFE73 }
+}
+
+fn ed_b_point() -> EdExtPoint {
+    // Base point B (RFC 8032 §5.1)
+    let bx = U256{ w0: 0xC9562D608F25D51A, w1: 0x692CC7609525A7B2, w2: 0xC0A4E231FDD6DC5C, w3: 0x216936D3CD6E53FE }
+    let by = U256{ w0: 0x6666666666666658, w1: 0x6666666666666666, w2: 0x6666666666666666, w3: 0x6666666666666666 }
+    var p = ed_p()
+    var bt = U256{}
+    u256_mod_mul(&bx, &by, &p, &bt)
+    return EdExtPoint{ x: bx, y: by, z: u256_one(), t: bt }
+}
+
+fn ed_fadd(a: *U256, b: *U256, out: *U256) -> void {
+    var p = ed_p(); u256_mod_add(a, b, &p, out)
+}
+
+fn ed_fsub(a: *U256, b: *U256, out: *U256) -> void {
+    var p = ed_p(); u256_mod_sub(a, b, &p, out)
+}
+
+// Fast mod p = 2^255 - 19 reduction on 512-bit product (two passes of hi * 38).
+fn ed_fmul(a: *U256, b: *U256, out: *U256) -> void {
+    var w = U512{}
+    u256_mul_wide(a, b, &w)
+    var p = ed_p()
+    // Split at bit 255: lo255 = w & (2^255 - 1), hi255 = w >> 255; mod = lo255 + hi255 * 19
+    var lo = U256{ w0: w.w0, w1: w.w1, w2: w.w2, w3: w.w3 & 0x7FFFFFFFFFFFFFFF }
+    var hi = U256{
+        w0: (w.w4 << 1) | (w.w3 >> 63),
+        w1: (w.w5 << 1) | (w.w4 >> 63),
+        w2: (w.w6 << 1) | (w.w5 >> 63),
+        w3: (w.w7 << 1) | (w.w6 >> 63)
+    }
+    var n19 = u256_from_u64(19)
+    var pr = U512{}
+    u256_mul_wide(&hi, &n19, &pr)
+    var plo = U256{ w0: pr.w0, w1: pr.w1, w2: pr.w2, w3: pr.w3 }
+    let c1 = u256_add(&lo, &plo, &lo)
+    var carry_hi = (pr.w4 << 1) | (lo.w3 >> 63)
+    carry_hi += c1 * 2
+    lo.w3 = lo.w3 & 0x7FFFFFFFFFFFFFFF
+    var h2 = u256_from_u64(carry_hi * 19)
+    let c2 = u256_add(&lo, &h2, &lo)
+    if c2 != 0 || (lo.w3 >> 63) != 0 {
+        let top = (c2 << 1) | (lo.w3 >> 63)
+        lo.w3 = lo.w3 & 0x7FFFFFFFFFFFFFFF
+        var h3 = u256_from_u64(top * 19)
+        let _c3 = u256_add(&lo, &h3, &lo)
+    }
+    while u256_cmp(&lo, &p) >= 0 { let _br = u256_sub(&lo, &p, &lo) }
+    *out = lo
+}
+
+fn ed_fsqr(a: *U256, out: *U256) -> void { ed_fmul(a, a, out) }
+
+fn ed_finv(a: *U256, out: *U256) -> void {
+    var p = ed_p()
+    let two = u256_from_u64(2)
+    var exp = U256{}; let _br = u256_sub(&p, &two, &exp)
+    var res = u256_one(); var b = *a
+    var i: usize = 0
+    while i < 256 {
+        if u256_get_bit(&exp, i) != 0 { ed_fmul(&res, &b, &res) }
+        ed_fsqr(&b, &b)
+        i += 1
+    }
+    *out = res
+}
+
+fn ed_point_add(a: *EdExtPoint, b: *EdExtPoint, out: *EdExtPoint) -> void {
+    // Extended twisted Edwards addition (a = -1): RFC 8032 §5.1.4
+    var p1 = U256{}; ed_fsub(&a.y, &a.x, &p1)
+    var p2 = U256{}; ed_fsub(&b.y, &b.x, &p2)
+    var A = U256{};  ed_fmul(&p1, &p2, &A)
+    var q1 = U256{}; ed_fadd(&a.y, &a.x, &q1)
+    var q2 = U256{}; ed_fadd(&b.y, &b.x, &q2)
+    var B = U256{};  ed_fmul(&q1, &q2, &B)
+    var t2d = ed_d(); ed_fadd(&t2d, &t2d, &t2d) // 2*d
+    var tt = U256{}; ed_fmul(&a.t, &b.t, &tt)
+    var C = U256{};  ed_fmul(&tt, &t2d, &C)
+    var zz = U256{}; ed_fmul(&a.z, &b.z, &zz)
+    var D = U256{};  ed_fadd(&zz, &zz, &D)
+    var E = U256{};  ed_fsub(&B, &A, &E)
+    var F = U256{};  ed_fsub(&D, &C, &F)
+    var G = U256{};  ed_fadd(&D, &C, &G)
+    var H = U256{};  ed_fadd(&B, &A, &H)
+    var rx = U256{}; ed_fmul(&E, &F, &rx)
+    var ry = U256{}; ed_fmul(&G, &H, &ry)
+    var rt = U256{}; ed_fmul(&E, &H, &rt)
+    var rz = U256{}; ed_fmul(&F, &G, &rz)
+    out.x = rx; out.y = ry; out.z = rz; out.t = rt
+}
+
+fn ed_point_id() -> EdExtPoint {
+    return EdExtPoint{ x: u256_zero(), y: u256_one(), z: u256_one(), t: u256_zero() }
+}
+
+fn ed_scalar_mul(pt: *EdExtPoint, k: *U256, out: *EdExtPoint) -> void {
+    var acc = ed_point_id()
+    var addend = *pt
+    var i: usize = 0
+    while i < 256 {
+        if u256_get_bit(k, i) != 0 {
+            ed_point_add(&acc, &addend, &acc)
+        }
+        ed_point_add(&addend, &addend, &addend)
+        i += 1
+    }
+    *out = acc
+}
+
+fn ed_encode_point(pt: *EdExtPoint, out32: *u8) -> void {
+    var zi = U256{}; ed_finv(&pt.z, &zi)
+    var ax = U256{}; ed_fmul(&pt.x, &zi, &ax)
+    var ay = U256{}; ed_fmul(&pt.y, &zi, &ay)
+    u256_to_le(&ay, out32)
+    if u256_is_odd(&ax) {
+        out32[31] = (out32[31] | 0x80) as u8
+    }
+}
+
+// Decode RFC 8032 compressed point; rejects non-canonical y >= p or off-curve points.
+fn ed_decode_point(enc32: *u8, out: *EdExtPoint) -> bool {
+    var p = ed_p()
+    var tmp: [32]u8 = [0; 32]
+    var i: usize = 0
+    while i < 32 { tmp[i] = enc32[i]; i += 1 }
+    let x_sign = (tmp[31] >> 7) & 1
+    tmp[31] = (tmp[31] & 0x7F) as u8
+    var y = U256{}; u256_from_le(&tmp[0], &y)
+    if u256_cmp(&y, &p) >= 0 { return false }
+    var y2 = U256{}; ed_fsqr(&y, &y2)
+    let one = u256_one()
+    var u = U256{}; ed_fsub(&y2, &one, &u)
+    var d = ed_d()
+    var dy2 = U256{}; ed_fmul(&d, &y2, &dy2)
+    var v = U256{}; ed_fadd(&dy2, &one, &v)
+    var v3 = U256{}; ed_fsqr(&v, &v3); ed_fmul(&v3, &v, &v3)
+    var v7 = U256{}; ed_fsqr(&v3, &v7); ed_fmul(&v7, &v, &v7)
+    var uv3 = U256{}; ed_fmul(&u, &v3, &uv3)
+    var uv7 = U256{}; ed_fmul(&u, &v7, &uv7)
+    // (p - 5) / 8 = 0x0FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFD
+    var exp = U256{ w0: 0xFFFFFFFFFFFFFFFD, w1: 0xFFFFFFFFFFFFFFFF, w2: 0xFFFFFFFFFFFFFFFF, w3: 0x0FFFFFFFFFFFFFFF }
+    var pw = u256_one(); var b = uv7
+    i = 0
+    while i < 256 {
+        if u256_get_bit(&exp, i) != 0 { ed_fmul(&pw, &b, &pw) }
+        ed_fsqr(&b, &b)
+        i += 1
+    }
+    var x = U256{}; ed_fmul(&uv3, &pw, &x)
+    var x2 = U256{}; ed_fsqr(&x, &x2)
+    var vx2 = U256{}; ed_fmul(&v, &x2, &vx2)
+    if !u256_eq(&vx2, &u) {
+        var neg_u = u256_zero()
+        if !u256_is_zero(&u) { let _br = u256_sub(&p, &u, &neg_u) }
+        if !u256_eq(&vx2, &neg_u) { return false }
+        // sqrt(-1) mod p
+        var sq_m1 = U256{ w0: 0xC4EE1B274A0EA0B0, w1: 0x2F431806AD2FE478, w2: 0x2B4D00993DFBD7A7, w3: 0x2B8324804FC1DF0B }
+        ed_fmul(&x, &sq_m1, &x)
+    }
+    if u256_is_zero(&x) && x_sign != 0 { return false }
+    if ((x.w0 & 1) as u8) != x_sign {
+        if !u256_is_zero(&x) { let _br = u256_sub(&p, &x, &x) }
+    }
+    var t = U256{}; ed_fmul(&x, &y, &t)
+    out.x = x; out.y = y; out.z = u256_one(); out.t = t
+    return true
+}
+
+fn ed_clamp_scalar(h64: *u8, out_s: *U256) -> void {
+    var b: [32]u8 = [0; 32]
+    var i: usize = 0
+    while i < 32 { b[i] = h64[i]; i += 1 }
+    b[0]  = (b[0] & 248) as u8
+    b[31] = ((b[31] & 127) | 64) as u8
+    u256_from_le(&b[0], out_s)
+}
+
+fn ed25519_pubkey(seed32: *u8, out_pub32: *u8) -> void {
+    var h: [64]u8 = [0; 64]
+    sha512_hash(seed32, 32, &h[0])
+    var s = U256{}
+    ed_clamp_scalar(&h[0], &s)
+    var bp = ed_b_point()
+    var pt = EdExtPoint{}
+    ed_scalar_mul(&bp, &s, &pt)
+    ed_encode_point(&pt, out_pub32)
+}
+
+fn ed_hash64_mod_l(h64: *u8, out: *U256) -> void {
+    var w = U512{
+        w0: u256_read_le64(h64, 0),  w1: u256_read_le64(h64, 8),
+        w2: u256_read_le64(h64, 16), w3: u256_read_le64(h64, 24),
+        w4: u256_read_le64(h64, 32), w5: u256_read_le64(h64, 40),
+        w6: u256_read_le64(h64, 48), w7: u256_read_le64(h64, 56)
+    }
+    var l = ed_l()
+    u512_mod_u256(&w, &l, out)
+}
+
+fn ed25519_sign(seed32: *u8, msg: *u8, msg_len: usize, out_sig64: *u8) -> void {
+    var az: [64]u8 = [0; 64]
+    sha512_hash(seed32, 32, &az[0])
+    var a_sc = U256{}
+    ed_clamp_scalar(&az[0], &a_sc)
+    var bp = ed_b_point()
+    var pub_pt = EdExtPoint{}
+    ed_scalar_mul(&bp, &a_sc, &pub_pt)
+    var pub32: [32]u8 = [0; 32]
+    ed_encode_point(&pub_pt, &pub32[0])
+
+    var ctx = Sha512Ctx{}
+    var rh: [64]u8 = [0; 64]
+    sha512_init(&ctx)
+    sha512_update(&ctx, ((&az[0] as usize) + 32) as *u8, 32)
+    sha512_update(&ctx, msg, msg_len)
+    sha512_final(&ctx, &rh[0])
+    var r = U256{}; ed_hash64_mod_l(&rh[0], &r)
+    var rpt = EdExtPoint{}; ed_scalar_mul(&bp, &r, &rpt)
+    ed_encode_point(&rpt, out_sig64)
+
+    var kh: [64]u8 = [0; 64]
+    sha512_init(&ctx)
+    sha512_update(&ctx, out_sig64, 32)
+    sha512_update(&ctx, &pub32[0], 32)
+    sha512_update(&ctx, msg, msg_len)
+    sha512_final(&ctx, &kh[0])
+    var k = U256{}; ed_hash64_mod_l(&kh[0], &k)
+    var l = ed_l()
+    var ka = U256{}; u256_mod_mul(&k, &a_sc, &l, &ka)
+    var s = U256{};  u256_mod_add(&r, &ka, &l, &s)
+    u256_to_le(&s, ((out_sig64 as usize) + 32) as *u8)
+}
+
+fn ed25519_verify(pub32: *u8, msg: *u8, msg_len: usize, sig64: *u8) -> bool {
+    var l = ed_l()
+    var s = U256{}; u256_from_le(((sig64 as usize) + 32) as *u8, &s)
+    if u256_cmp(&s, &l) >= 0 { return false }
+    var a_pt = EdExtPoint{}
+    if !ed_decode_point(pub32, &a_pt) { return false }
+    var r_pt = EdExtPoint{}
+    if !ed_decode_point(sig64, &r_pt) { return false }
+
+    var kh: [64]u8 = [0; 64]
+    var ctx = Sha512Ctx{}
+    sha512_init(&ctx)
+    sha512_update(&ctx, sig64, 32)
+    sha512_update(&ctx, pub32, 32)
+    sha512_update(&ctx, msg, msg_len)
+    sha512_final(&ctx, &kh[0])
+    var k = U256{}; ed_hash64_mod_l(&kh[0], &k)
+
+    var bp = ed_b_point()
+    var sb = EdExtPoint{}; ed_scalar_mul(&bp, &s, &sb)
+    var ka = EdExtPoint{}; ed_scalar_mul(&a_pt, &k, &ka)
+    var rhs = EdExtPoint{}; ed_point_add(&r_pt, &ka, &rhs)
+    var lhs_b: [32]u8 = [0; 32]
+    var rhs_b: [32]u8 = [0; 32]
+    ed_encode_point(&sb, &lhs_b[0])
+    ed_encode_point(&rhs, &rhs_b[0])
+    var i: usize = 0
+    while i < 32 {
+        if lhs_b[i] != rhs_b[i] { return false }
+        i += 1
+    }
+    return true
+}

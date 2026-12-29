@@ -1833,6 +1833,166 @@ int main(void) {
     $wCaC = Convert-ToWslPath $caProbeC
     $caOut = (& $wsl.Source -e bash -c "cd '$wRoot' && gcc -std=c11 -Wall -Wextra -Wpedantic -Werror -O2 -Isrc '$wCaC' -o /tmp/cz_ca42 && /tmp/cz_ca42 && rm -f /tmp/cz_ca42" 2>&1 | Out-String).Trim()
     Assert-True ($LASTEXITCODE -eq 0 -and $caOut -match '^CAIRO_AA=[1-9][0-9]+$') "v4.2 Linux Cairo dlopen anti-aliasing pixel check out='$caOut'"
+
+    # v4.3: Web3 stdlib (34 embedded modules) + direct wasm32 emitter + ARM64 fmt_int(0) fix
+    $w3WinExe = Join-Path $tmpDir 'web3_demo_v43.exe'
+    $w3X64Elf = Join-Path $tmpDir 'web3_demo_v43_x64'
+    $w3ArmElf = Join-Path $tmpDir 'web3_demo_v43_arm64'
+    & $cz build (Join-Path $root 'examples\web3_demo.cz') "--out=$w3WinExe"
+    & $cz build (Join-Path $root 'examples\web3_demo.cz') --target=linux-x64 "--out=$w3X64Elf"
+    & $cz build (Join-Path $root 'examples\web3_demo.cz') --target=linux-arm64 "--out=$w3ArmElf"
+    $w3WinOut = if (Test-Path $w3WinExe) { (& $w3WinExe | Out-String).Trim() } else { '' }
+    $wW3X64 = Convert-ToWslPath $w3X64Elf
+    $wW3Arm = Convert-ToWslPath $w3ArmElf
+    $w3X64Out = (& $wsl.Source -e bash -c "chmod +x '$wW3X64' && '$wW3X64'" 2>&1 | Out-String).Trim()
+    $w3ArmOut = (& $wsl.Source -e bash -c "chmod +x '$wW3Arm' && qemu-aarch64 '$wW3Arm'" 2>&1 | Out-String).Trim()
+    $w3Checks = @(
+        'KECCAK_EMPTY:c5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470',
+        'KECCAK_ABC:4e03657aea45a94fc7d47ba826c8d667c0d1e6e33a64a036ec44f58fa12d6c45',
+        'SHA3_ABC:3a985da74fe225b2045c172d6bd390bd855f086e3e9d525b46bfe24511431532',
+        'RMD160_ABC:8eb208f7e05d987a9b044a8e98c6b087f15a0bfc',
+        'ERC20_TRANSFER_SEL:a9059cbb',
+        'ETH_PRIV1:0x7E5F4552091A69125d5DfCb7b8C2659029395Bdf',
+        'BTC_P2PKH_PRIV1:1BgGZ9tcN4rm9KBzDn7KprQz87SZ26SAMH',
+        'BTC_P2WPKH_PRIV1:bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4',
+        'SECP256K1_ECRECOVER_OK:0',
+        'EIP1559_TX_OK:117',
+        'ED25519_TV1_PUB:d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a',
+        'SOL_ADDR:FVen3X669xLzsi6N2V91DoiyzHzg1uAgqiT8jZ9nS96Z',
+        'BIP32_TV1_PRIV:e8f32e723decf4051aefac8e2c93c9c5b214313817cdb01a1494b917c8436b35',
+        'BIP32_TV1_M0H:edb2e14f9ee77d26dd93b4ecede8d16ed408ce149b6cd80b0715a2d911a0afea',
+        'WEB3_ALL_OK'
+    )
+    $w3WinOk = $true; $w3X64Ok = $true; $w3ArmOk = $true
+    foreach ($ln in $w3Checks) {
+        if (-not $w3WinOut.Contains($ln)) { $w3WinOk = $false }
+        if (-not $w3X64Out.Contains($ln)) { $w3X64Ok = $false }
+        if (-not $w3ArmOut.Contains($ln)) { $w3ArmOk = $false }
+    }
+    Assert-True $w3WinOk "v4.3 web3_demo official vectors (win-x64)"
+    Assert-True $w3X64Ok "v4.3 web3_demo official vectors (linux-x64)"
+    Assert-True $w3ArmOk "v4.3 web3_demo official vectors (linux-arm64 QEMU)"
+
+    # v4.3: BIP-39 PBKDF2 + live HTTP/HTTPS JSON-RPC + RFC 6455 WebSocket loopback (win-x64 & linux-x64)
+    $w3LiveSrc = Join-Path $tmpDir 'web3_live_v43.cz'
+    $w3LivePy  = Join-Path $tmpDir 'web3_live_v43.py'
+    @'
+use std.sys
+use std.encoding
+use std.wallet
+use std.web3
+use std.ws
+fn main() -> i32 {
+    var seed: [64]u8 = [0; 64]
+    if !bip39_mnemonic_to_seed("abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about", "TREZOR", &seed[0]) { return 1 }
+    var hx: [40]u8 = [0; 40]
+    if hex_encode(&seed[0], 16, &hx[0], 39) != 32 { return 2 }
+    sys.println("BIP39_SEED_16:{str{ ptr: &hx[0] as ptr, len: 32 }}")
+    var blk: [64]u8 = [0; 64]
+    let bn = eth_rpc_block_number_http(127, 0, 0, 1, 18555, "127.0.0.1", "/", &blk[0], 63)
+    if bn <= 0 { return 3 }
+    sys.println("ETH_RPC_HTTP:{str{ ptr: &blk[0] as ptr, len: bn as usize }}")
+    if sol_rpc_get_slot_http(127, 0, 0, 1, 18555, "127.0.0.1", "/") != 312345678 { return 4 }
+    if btc_rpc_block_count_http(127, 0, 0, 1, 18555, "127.0.0.1", "/") != 880123 { return 5 }
+    var hb: [256]u8 = [0; 256]
+    let hl = rpc_call_https_ipv4(127, 0, 0, 1, 18556, "127.0.0.1", "/", "eth_chainId", "[]", 7, &hb[0], 255, false)
+    if hl <= 0 { return 6 }
+    sys.println("ETH_RPC_HTTPS:{str{ ptr: &hb[0] as ptr, len: hl as usize }}")
+    let ws = ws_connect_ipv4(127, 0, 0, 1, 18557, "127.0.0.1:18557", "/ws")
+    if ws < 0 { return 7 }
+    if !ws_send_text(ws, "eth_subscribe") { ws_close(ws); return 8 }
+    var wb: [128]u8 = [0; 128]
+    var opc: u8 = 0
+    let wn = ws_recv_frame(ws, &wb[0], 127, &opc)
+    ws_close(ws)
+    if wn <= 0 || opc != 1 { return 9 }
+    sys.println("WS_ECHO:{str{ ptr: &wb[0] as ptr, len: wn as usize }}")
+    sys.println("WEB3_LIVE_OK")
+    return 0
+}
+'@ | Set-Content -Path $w3LiveSrc -Encoding utf8NoBOM
+    @'
+import base64, hashlib, http.server, json, os, socket, ssl, subprocess, sys, tempfile, threading, time
+stop_ev = threading.Event()
+p_http, p_https, p_ws = 18555, 18556, 18557
+def run_http(r):
+    class H(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *a): pass
+        def do_POST(self):
+            req = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))).decode())
+            m = req.get("method")
+            res = {"eth_blockNumber": "0x14d6f9", "getSlot": 312345678, "getblockcount": 880123}.get(m)
+            b = json.dumps({"jsonrpc": "2.0", "id": req.get("id", 1), "result": res}).encode()
+            self.send_response(200); self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(b))); self.send_header("Connection", "close")
+            self.end_headers(); self.wfile.write(b)
+    s = http.server.HTTPServer(("127.0.0.1", p_http), H); s.timeout = 0.5; r.set()
+    t_end = time.time() + 20
+    while time.time() < t_end and not stop_ev.is_set(): s.handle_request()
+    s.server_close()
+def run_https(c, k, r):
+    class H(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *a): pass
+        def do_POST(self):
+            req = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))).decode())
+            b = json.dumps({"jsonrpc": "2.0", "id": req.get("id", 1), "result": "0x1"}).encode()
+            self.send_response(200); self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(b))); self.send_header("Connection", "close")
+            self.end_headers(); self.wfile.write(b)
+    s = http.server.HTTPServer(("127.0.0.1", p_https), H)
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER); ctx.load_cert_chain(c, k)
+    s.socket = ctx.wrap_socket(s.socket, server_side=True); s.timeout = 0.5; r.set()
+    t_end = time.time() + 20
+    while time.time() < t_end and not stop_ev.is_set():
+        try: s.handle_request()
+        except Exception: pass
+    s.server_close()
+def run_ws(r):
+    s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    s.bind(("127.0.0.1", p_ws)); s.listen(2); s.settimeout(0.5); r.set()
+    t_end = time.time() + 20
+    while time.time() < t_end and not stop_ev.is_set():
+        try: conn, _ = s.accept()
+        except socket.timeout: continue
+        try:
+            hdr = conn.recv(4096).decode(errors="ignore")
+            key = [l.split(":", 1)[1].strip() for l in hdr.split("\r\n") if l.lower().startswith("sec-websocket-key:")][0]
+            acc = base64.b64encode(hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()).decode()
+            conn.sendall(f"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {acc}\r\n\r\n".encode())
+            f = conn.recv(2); plen = f[1] & 0x7F; m = conn.recv(4) if (f[1] & 0x80) else b"\x00"*4
+            data = bytes(b ^ m[i & 3] for i, b in enumerate(conn.recv(plen)))
+            rep = b"ok:" + data; conn.sendall(bytes([0x81, len(rep)]) + rep)
+        finally: conn.close()
+    s.close()
+with tempfile.TemporaryDirectory() as td:
+    c, k = os.path.join(td, "c.pem"), os.path.join(td, "k.pem")
+    subprocess.check_call(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", k, "-out", c, "-days", "1", "-subj", "/CN=127.0.0.1"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    r1, r2, r3 = threading.Event(), threading.Event(), threading.Event()
+    ts = [threading.Thread(target=run_http, args=(r1,), daemon=True), threading.Thread(target=run_https, args=(c, k, r2), daemon=True), threading.Thread(target=run_ws, args=(r3,), daemon=True)]
+    for t in ts: t.start()
+    r1.wait(); r2.wait(); r3.wait()
+    try: print(subprocess.check_output([sys.argv[1]], stderr=subprocess.STDOUT, timeout=15).decode(), end="")
+    finally:
+        stop_ev.set()
+        for t in ts: t.join(timeout=1)
+'@ | Set-Content -Path $w3LivePy -Encoding utf8NoBOM
+    $w3LiveExe = Join-Path $tmpDir 'web3_live_v43.exe'
+    $w3LiveElf = Join-Path $tmpDir 'web3_live_v43_x64'
+    & $cz build $w3LiveSrc "--out=$w3LiveExe"
+    & $cz build $w3LiveSrc --target=linux-x64 "--out=$w3LiveElf"
+    $w3LiveWinOut = (& python $w3LivePy $w3LiveExe 2>&1 | Out-String).Trim()
+    Assert-True ($LASTEXITCODE -eq 0 -and $w3LiveWinOut.Contains('BIP39_SEED_16:c55257c360c07c72029aebc1b53c05ed') -and $w3LiveWinOut.Contains('ETH_RPC_HTTP:0x14d6f9') -and $w3LiveWinOut.Contains('WS_ECHO:ok:eth_subscribe') -and $w3LiveWinOut.Contains('WEB3_LIVE_OK')) "v4.3 BIP-39 + HTTP/HTTPS JSON-RPC + WS loopback (win-x64)"
+    $wLivePy = Convert-ToWslPath $w3LivePy
+    $wLiveElf = Convert-ToWslPath $w3LiveElf
+    $w3LiveLinOut = (& $wsl.Source -e bash -c "chmod +x '$wLiveElf' && python3 '$wLivePy' '$wLiveElf'" 2>&1 | Out-String).Trim()
+    Assert-True ($LASTEXITCODE -eq 0 -and $w3LiveLinOut.Contains('BIP39_SEED_16:c55257c360c07c72029aebc1b53c05ed') -and $w3LiveLinOut.Contains('ETH_RPC_HTTP:0x14d6f9') -and $w3LiveLinOut.Contains('WS_ECHO:ok:eth_subscribe') -and $w3LiveLinOut.Contains('WEB3_LIVE_OK')) "v4.3 BIP-39 + HTTP/HTTPS JSON-RPC + WS loopback (linux-x64)"
+
+    # v4.3: Direct WebAssembly (--target=wasm32) validated in Node.js VM
+    $wasmOut = Join-Path $tmpDir 'contract_v43.wasm'
+    & $cz build (Join-Path $root 'examples\wasm_contract.cz') --target=wasm32 "--out=$wasmOut"
+    $wasmJs = "const fs=require('fs');const m=new WebAssembly.Module(fs.readFileSync(process.argv[1]));const e=new WebAssembly.Instance(m).exports;console.log(e.main()+','+e.fib(12)+','+e.add_fee(100000n,30n));"
+    $wasmRes = (& node -e $wasmJs $wasmOut 2>&1 | Out-String).Trim()
+    Assert-True ($LASTEXITCODE -eq 0 -and $wasmRes -eq '55,144,100300') "v4.3 direct wasm32 contract execution in Node.js ($wasmRes)"
 }
 
 Write-Host "release_e2e tests: $pass passed, $fail failed"

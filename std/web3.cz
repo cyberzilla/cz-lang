@@ -1,0 +1,247 @@
+// std/web3.cz — EVM RLP, ABI encoder, EIP-1559 (Type 2) tx signer, JSON-RPC client,
+// serta helper Solana & Bitcoin dalam pure Cz-lang zero-CRT.
+use std.u256
+use std.crypto
+use std.encoding
+use std.secp256k1
+use std.wallet
+use std.strbuf
+use std.http
+use std.tls
+use std.json
+
+// ======================= RLP ENCODER (Yellow Paper Appendix B) =======================
+
+fn rlp_put_len(out: *u8, pos: usize, cap: usize, len: usize, short_base: u8, long_base: u8) -> isize {
+    if len < 56 {
+        if pos + 1 > cap { return -1 }
+        out[pos] = (short_base + (len as u8)) as u8
+        return (pos + 1) as isize
+    }
+    var lb: [8]u8 = [0; 8]
+    var n: usize = 0
+    var tmp = len
+    while tmp > 0 { lb[n] = (tmp & 0xFF) as u8; tmp = tmp >> 8; n += 1 }
+    if pos + 1 + n > cap { return -1 }
+    out[pos] = (long_base + (n as u8)) as u8
+    var i: usize = 0
+    while i < n { out[pos + 1 + i] = lb[n - 1 - i]; i += 1 }
+    return (pos + 1 + n) as isize
+}
+
+fn rlp_encode_bytes(data: *u8, len: usize, out: *u8, pos: usize, cap: usize) -> isize {
+    if len == 1 && data[0] < 0x80 {
+        if pos + 1 > cap { return -1 }
+        out[pos] = data[0]
+        return (pos + 1) as isize
+    }
+    let p2 = rlp_put_len(out, pos, cap, len, 0x80, 0xB7)
+    if p2 < 0 { return -1 }
+    let off = p2 as usize
+    if off + len > cap { return -1 }
+    var i: usize = 0
+    while i < len { out[off + i] = data[i]; i += 1 }
+    return (off + len) as isize
+}
+
+fn rlp_encode_u64(v: u64, out: *u8, pos: usize, cap: usize) -> isize {
+    if v == 0 {
+        return rlp_encode_bytes(out, 0, out, pos, cap)
+    }
+    var buf: [8]u8 = [0; 8]
+    var n: usize = 0
+    var tmp = v
+    while tmp > 0 { buf[n] = (tmp & 0xFF) as u8; tmp = tmp >> 8; n += 1 }
+    var be: [8]u8 = [0; 8]
+    var i: usize = 0
+    while i < n { be[i] = buf[n - 1 - i]; i += 1 }
+    return rlp_encode_bytes(&be[0], n, out, pos, cap)
+}
+
+fn rlp_encode_u256(v: *U256, out: *u8, pos: usize, cap: usize) -> isize {
+    var be: [32]u8 = [0; 32]
+    u256_to_be(v, &be[0])
+    var start: usize = 0
+    while start < 32 && be[start] == 0 { start += 1 }
+    return rlp_encode_bytes(((&be[0] as usize) + start) as *u8, 32 - start, out, pos, cap)
+}
+
+fn rlp_wrap_list(payload: *u8, plen: usize, out: *u8, cap: usize) -> isize {
+    let p2 = rlp_put_len(out, 0, cap, plen, 0xC0, 0xF7)
+    if p2 < 0 { return -1 }
+    let off = p2 as usize
+    if off + plen > cap { return -1 }
+    var i: usize = 0
+    while i < plen { out[off + i] = payload[i]; i += 1 }
+    return (off + plen) as isize
+}
+
+// ======================= EVM ABI ENCODER =======================
+
+fn abi_selector(sig: str, out4: *u8) -> void {
+    var h: [32]u8 = [0; 32]
+    keccak256_hash(sig.ptr as *u8, sig.len, &h[0])
+    out4[0] = h[0]; out4[1] = h[1]; out4[2] = h[2]; out4[3] = h[3]
+}
+
+fn abi_put_address(addr20: *u8, out32: *u8) -> void {
+    var i: usize = 0
+    while i < 12 { out32[i] = 0; i += 1 }
+    i = 0
+    while i < 20 { out32[12 + i] = addr20[i]; i += 1 }
+}
+
+fn abi_put_u64(v: u64, out32: *u8) -> void {
+    var i: usize = 0
+    while i < 24 { out32[i] = 0; i += 1 }
+    u256_write_be64(out32, 24, v)
+}
+
+// Encodes ERC-20 transfer(address,uint256) calldata (68 bytes = 4 + 32 + 32).
+fn abi_erc20_transfer(to20: *u8, amount: *U256, out68: *u8) -> usize {
+    abi_selector("transfer(address,uint256)", out68)
+    abi_put_address(to20, ((out68 as usize) + 4) as *u8)
+    u256_to_be(amount, ((out68 as usize) + 36) as *u8)
+    return 68
+}
+
+// Encodes ERC-20 balanceOf(address) calldata (36 bytes = 4 + 32).
+fn abi_erc20_balance_of(owner20: *u8, out36: *u8) -> usize {
+    abi_selector("balanceOf(address)", out36)
+    abi_put_address(owner20, ((out36 as usize) + 4) as *u8)
+    return 36
+}
+
+// ======================= EIP-1559 (TYPE 2) TRANSACTION SIGNER =======================
+
+struct Eip1559Tx {
+    chain_id: u64,
+    nonce: u64,
+    max_priority_fee: u64,
+    max_fee: u64,
+    gas_limit: u64,
+    to20: [20]u8,
+    value: U256
+}
+
+// Signs an EIP-1559 tx (empty data & empty accessList): output = 0x02 || rlp([...fields, yParity, r, s])
+fn eth_sign_eip1559_tx(tx: *Eip1559Tx, priv32: *u8, out_raw: *u8, out_cap: usize) -> isize {
+    var pay: [512]u8 = [0; 512]
+    var p: isize = 0
+    p = rlp_encode_u64(tx.chain_id, &pay[0], p as usize, 512); if p < 0 { return -1 }
+    p = rlp_encode_u64(tx.nonce, &pay[0], p as usize, 512); if p < 0 { return -1 }
+    p = rlp_encode_u64(tx.max_priority_fee, &pay[0], p as usize, 512); if p < 0 { return -1 }
+    p = rlp_encode_u64(tx.max_fee, &pay[0], p as usize, 512); if p < 0 { return -1 }
+    p = rlp_encode_u64(tx.gas_limit, &pay[0], p as usize, 512); if p < 0 { return -1 }
+    p = rlp_encode_bytes(&tx.to20[0], 20, &pay[0], p as usize, 512); if p < 0 { return -1 }
+    p = rlp_encode_u256(&tx.value, &pay[0], p as usize, 512); if p < 0 { return -1 }
+    p = rlp_encode_bytes(&pay[0], 0, &pay[0], p as usize, 512); if p < 0 { return -1 } // data = ""
+    if (p as usize) + 1 > 512 { return -1 }
+    pay[p as usize] = 0xC0; p += 1 // accessList = []
+
+    var unsigned: [540]u8 = [0; 540]
+    unsigned[0] = 0x02
+    let ulen = rlp_wrap_list(&pay[0], p as usize, ((&unsigned[0] as usize) + 1) as *u8, 539)
+    if ulen < 0 { return -2 }
+
+    var digest: [32]u8 = [0; 32]
+    keccak256_hash(&unsigned[0], (ulen as usize) + 1, &digest[0])
+
+    var r: [32]u8 = [0; 32]
+    var s: [32]u8 = [0; 32]
+    var recid: u8 = 0
+    if !secp_sign(priv32, &digest[0], &r[0], &s[0], &recid) { return -3 }
+
+    // Append yParity, r, s (strip leading zero bytes per RLP canonical integer encoding)
+    var r_off: usize = 0; while r_off < 32 && r[r_off] == 0 { r_off += 1 }
+    var s_off: usize = 0; while s_off < 32 && s[s_off] == 0 { s_off += 1 }
+    p = rlp_encode_u64((recid & 1) as u64, &pay[0], p as usize, 512); if p < 0 { return -4 }
+    p = rlp_encode_bytes(((&r[0] as usize) + r_off) as *u8, 32 - r_off, &pay[0], p as usize, 512); if p < 0 { return -4 }
+    p = rlp_encode_bytes(((&s[0] as usize) + s_off) as *u8, 32 - s_off, &pay[0], p as usize, 512); if p < 0 { return -4 }
+
+    if out_cap < 2 { return -5 }
+    out_raw[0] = 0x02
+    let flen = rlp_wrap_list(&pay[0], p as usize, ((out_raw as usize) + 1) as *u8, out_cap - 1)
+    if flen < 0 { return -5 }
+    return flen + 1
+}
+
+// EIP-191 personal_sign digest: keccak256("\x19Ethereum Signed Message:\n" + len + msg)
+fn eth_personal_sign_hash(msg: *u8, len: usize, out32: *u8) -> void {
+    var buf: [512]u8 = [0; 512]
+    var sb = strbuf_init(&buf[0], 512)
+    let _w1 = strbuf_push_byte(&sb, 0x19)
+    let _w2 = strbuf_push_str(&sb, "Ethereum Signed Message:\n")
+    let _w3 = strbuf_push_u64(&sb, len as u64)
+    let _w4 = strbuf_push_bytes(&sb, msg, len)
+    keccak256_hash(&buf[0], sb.len, out32)
+}
+
+// ======================= JSON-RPC CLIENT (EVM / SOLANA / BTC) =======================
+
+fn rpc_build_request(sb: *StrBuf, method: str, params_json: str, id: u64) -> usize {
+    strbuf_clear(sb)
+    let _w1 = strbuf_push_str(sb, "\{\"jsonrpc\":\"2.0\",\"method\":\"")
+    let _w2 = strbuf_push_str(sb, method)
+    let _w3 = strbuf_push_str(sb, "\",\"params\":")
+    let _w4 = strbuf_push_str(sb, params_json)
+    let _w5 = strbuf_push_str(sb, ",\"id\":")
+    let _w6 = strbuf_push_u64(sb, id)
+    let _w7 = strbuf_push_str(sb, "\}")
+    return sb.len
+}
+
+fn rpc_call_http_ipv4(a: u8, b: u8, c: u8, d: u8, port: u16, host: str, path: str,
+                      method: str, params_json: str, id: u64,
+                      out_body: *u8, out_cap: usize) -> isize {
+    var req: [1024]u8 = [0; 1024]
+    var sb = strbuf_init(&req[0], 1024)
+    let rlen = rpc_build_request(&sb, method, params_json, id)
+    let body = str{ ptr: &req[0] as ptr, len: rlen }
+    var raw: [4096]u8 = [0; 4096]
+    let n = http_post_json_ipv4(a, b, c, d, port, host, path, body, &raw[0], 4096)
+    if n <= 0 { return n }
+    let boff = http_body_offset(&raw[0], n as usize)
+    if boff < 0 { return -7 }
+    var blen = (n as usize) - (boff as usize)
+    if blen > out_cap { blen = out_cap }
+    var i: usize = 0
+    while i < blen { out_body[i] = raw[(boff as usize) + i]; i += 1 }
+    if blen < out_cap { out_body[blen] = 0 }
+    return blen as isize
+}
+
+fn rpc_call_https_ipv4(a: u8, b: u8, c: u8, d: u8, port: u16, host: str, path: str,
+                       method: str, params_json: str, id: u64,
+                       out_body: *u8, out_cap: usize, verify_cert: bool) -> isize {
+    var req: [1024]u8 = [0; 1024]
+    var sb = strbuf_init(&req[0], 1024)
+    let rlen = rpc_build_request(&sb, method, params_json, id)
+    let body = str{ ptr: &req[0] as ptr, len: rlen }
+    return tls_post_json_ipv4_ex(a, b, c, d, port, host, path, body, out_body, out_cap, verify_cert)
+}
+
+fn eth_rpc_block_number_http(a: u8, b: u8, c: u8, d: u8, port: u16, host: str, path: str,
+                             out_hex: *u8, out_cap: usize) -> isize {
+    var resp: [1024]u8 = [0; 1024]
+    let n = rpc_call_http_ipv4(a, b, c, d, port, host, path, "eth_blockNumber", "[]", 1, &resp[0], 1023)
+    if n <= 0 { return n }
+    let doc = str{ ptr: &resp[0] as ptr, len: n as usize }
+    return json_copy_str(doc, "result", out_hex, out_cap)
+}
+
+fn sol_rpc_get_slot_http(a: u8, b: u8, c: u8, d: u8, port: u16, host: str, path: str) -> i64 {
+    var resp: [1024]u8 = [0; 1024]
+    let n = rpc_call_http_ipv4(a, b, c, d, port, host, path, "getSlot", "[]", 1, &resp[0], 1023)
+    if n <= 0 { return -1 }
+    let doc = str{ ptr: &resp[0] as ptr, len: n as usize }
+    return json_get_i64(doc, "result", -2)
+}
+
+fn btc_rpc_block_count_http(a: u8, b: u8, c: u8, d: u8, port: u16, host: str, path: str) -> i64 {
+    var resp: [1024]u8 = [0; 1024]
+    let n = rpc_call_http_ipv4(a, b, c, d, port, host, path, "getblockcount", "[]", 1, &resp[0], 1023)
+    if n <= 0 { return -1 }
+    let doc = str{ ptr: &resp[0] as ptr, len: n as usize }
+    return json_get_i64(doc, "result", -2)
+}

@@ -1,0 +1,23 @@
+// examples/wasm_contract.cz — Contoh modul smart contract / WebAssembly pure Cz-lang.
+// Compile: cz build examples/wasm_contract.cz --target=wasm32 --out=build/contract.wasm
+fn add_fee(amount: i64, bps: i64) -> i64 {
+    return amount + (amount * bps) / 10000
+}
+
+fn fib(n: i32) -> i32 {
+    if n <= 1 { return n }
+    var a: i32 = 0
+    var b: i32 = 1
+    var i: i32 = 2
+    while i <= n {
+        let t = a + b
+        a = b
+        b = t
+        i += 1
+    }
+    return b
+}
+
+fn main() -> i32 {
+    return fib(10)
+}
