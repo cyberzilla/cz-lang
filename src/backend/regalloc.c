@@ -74,6 +74,10 @@ bool regalloc_linear_scan(const IrFunc *fn, RegAllocResult *out) {
 }
 
 bool regalloc_linear_scan_n(const IrFunc *fn, uint32_t max_regs, RegAllocResult *out) {
+    return regalloc_linear_scan_ex(fn, max_regs, true, out);
+}
+
+bool regalloc_linear_scan_ex(const IrFunc *fn, uint32_t max_regs, bool allow_64bit, RegAllocResult *out) {
     memset(out, 0, sizeof(*out));
     if (!fn || fn->slot_count == 0) return true;
     if (max_regs > CZ_REGALLOC_MAX_REGS) max_regs = CZ_REGALLOC_MAX_REGS;
@@ -100,7 +104,8 @@ bool regalloc_linear_scan_n(const IrFunc *fn, uint32_t max_regs, RegAllocResult 
         const IrSlot *sl = &fn->slots[s];
         if (sl->is_param || !sl->type) continue;
         if (type_is_aggregate(sl->type) || type_is_float(sl->type) || sl->type->kind == TY_VOID) continue;
-        if (sl->type->size == 1u || sl->type->size == 2u || sl->type->size == 4u || sl->type->size == 8u) {
+        if (sl->type->size == 1u || sl->type->size == 2u || sl->type->size == 4u ||
+            (allow_64bit && sl->type->size == 8u)) {
             eligible[s] = true;
         }
     }

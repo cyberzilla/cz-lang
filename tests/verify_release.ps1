@@ -2285,11 +2285,15 @@ with tempfile.TemporaryDirectory() as td:
         for t in ts: t.join(timeout=1)
 '@ | Set-Content -Path $v45Py -Encoding utf8NoBOM
     $v45Exe = Join-Path $tmpDir 'v45_suite.exe'
+    $v45X86 = Join-Path $tmpDir 'v45_suite_x86.exe'
     $v45Elf = Join-Path $tmpDir 'v45_suite_x64'
     & $cz build $v45Src "--out=$v45Exe"
+    & $cz build $v45Src --target=win-x86 "--out=$v45X86"
     & $cz build $v45Src --target=linux-x64 "--out=$v45Elf"
     $v45WinOut = (& python $v45Py $v45Exe 2>&1 | Out-String).Trim()
     Assert-True ($LASTEXITCODE -eq 0 -and $v45WinOut.Contains('rpc.cz.local') -and $v45WinOut.Contains('V45_OK')) "v4.5 SChannel WSS/ping/Host + DNS + ABI decoder + URL RPC (win-x64)"
+    $v45X86Out = (& python $v45Py $v45X86 2>&1 | Out-String).Trim()
+    Assert-True ($LASTEXITCODE -eq 0 -and $v45X86Out.Contains('rpc.cz.local') -and $v45X86Out.Contains('V45_OK')) "v5.3 SChannel WSS/ping/Host + DNS + ABI decoder + URL RPC live (win-x86)"
     $wV45Py = Convert-ToWslPath $v45Py
     $wV45Elf = Convert-ToWslPath $v45Elf
     $v45LinOut = (& $wsl.Source -e bash -c "chmod +x '$wV45Elf' && python3 '$wV45Py' '$wV45Elf'" 2>&1 | Out-String).Trim()

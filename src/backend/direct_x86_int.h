@@ -81,6 +81,7 @@ void x32_emit_helpers(DirectBin *c, X32FixList *fl, size_t h_offs[X32H_COUNT], b
 bool x32_emit_module(
     const IrModule *mod,
     bool is_win_stdcall,
+    uint32_t opt_level,
     DirectBin *code,
     X32FixList *fl,
     size_t *fn_offs,

@@ -643,7 +643,7 @@ bool direct_emit_pe32(const IrModule *mod, uint32_t opt_level, uint32_t subsyste
 
     x32_emit_helpers(&code, &fl, h_offs, mod->needs_fmt_rt);
     if (has_ui) p32_emit_ui(&code, &fl, &ul, h_offs, &wp_off);
-    bool ok = x32_emit_module(mod, true, &code, &fl, fn_offs, lbl_offs, diags);
+    bool ok = x32_emit_module(mod, true, opt_level, &code, &fl, fn_offs, lbl_offs, diags);
     if (!ok) goto cleanup;
 
     Pe32Dll grps[16]; uint32_t gcnt = 0; memset(grps, 0, sizeof(grps));

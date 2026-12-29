@@ -18,6 +18,7 @@ typedef struct RegAllocResult {
 
 bool regalloc_linear_scan(const IrFunc *fn, RegAllocResult *out);
 bool regalloc_linear_scan_n(const IrFunc *fn, uint32_t max_regs, RegAllocResult *out);
+bool regalloc_linear_scan_ex(const IrFunc *fn, uint32_t max_regs, bool allow_64bit, RegAllocResult *out);
 void regalloc_destroy(RegAllocResult *res);
 
 const char *regalloc_phys_name64(int8_t reg_idx);

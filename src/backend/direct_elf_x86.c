@@ -591,7 +591,7 @@ bool direct_emit_elf32_x86(const IrModule *mod, uint32_t opt_level, DirectBin *o
     free(used_ext);
     if (!ok) goto cleanup;
 
-    ok = x32_emit_module(mod, false, &code, &fl, fn_offs, lbl_offs, diags);
+    ok = x32_emit_module(mod, false, opt_level, &code, &fl, fn_offs, lbl_offs, diags);
     if (!ok) goto cleanup;
 
     bool has_dyn = (dt.dyn_cnt > 0);

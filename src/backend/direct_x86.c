@@ -1,4 +1,5 @@
 #include "direct_x86_int.h"
+#include "regalloc.h"
 
 /*
  * Shared IA-32 (x86-32 + SSE2) IR-to-machine-code emitter.
@@ -230,11 +231,46 @@ void x32_emit_helpers(DirectBin *c, X32FixList *fl, size_t h_offs[X32H_COUNT], b
     if (needs_fmt_rt) x32_emit_fmt_helpers(c, fl, h_offs);
 }
 
+static uint8_t x32_phys_reg(int8_t ri) {
+    /* 0 -> ebx(3), 1 -> esi(6), 2 -> edi(7) */
+    if (ri == 0) return 3u;
+    if (ri == 1) return 6u;
+    if (ri == 2) return 7u;
+    return 0xFFu;
+}
+static int8_t x32_rget(const RegAllocResult *ra, int32_t slot) {
+    return (ra && ra->slot_reg && slot >= 0) ? ra->slot_reg[slot] : -1;
+}
 static void x32_emit_load_slot(DirectBin *c, int32_t off) {
     db_bytes(c, "\x8B\x85", 2); db_u32(c, (uint32_t)off);
 }
 static void x32_emit_store_slot(DirectBin *c, int32_t off) {
     db_bytes(c, "\x89\x85", 2); db_u32(c, (uint32_t)off);
+}
+static void x32_ld32(DirectBin *c, const RegAllocResult *ra, int32_t slot, int32_t off) {
+    uint8_t pr = x32_phys_reg(x32_rget(ra, slot));
+    if (pr != 0xFFu) { db_u8(c, 0x89u); db_u8(c, (uint8_t)(0xC0u | (pr << 3))); } /* mov eax, pr */
+    else x32_emit_load_slot(c, off);
+}
+static void x32_st32(DirectBin *c, const RegAllocResult *ra, int32_t slot, int32_t off) {
+    uint8_t pr = x32_phys_reg(x32_rget(ra, slot));
+    if (pr != 0xFFu) { db_u8(c, 0x89u); db_u8(c, (uint8_t)(0xC0u | pr)); } /* mov pr, eax */
+    else x32_emit_store_slot(c, off);
+}
+static void x32_ld_ecx32(DirectBin *c, const RegAllocResult *ra, int32_t slot, int32_t off) {
+    uint8_t pr = x32_phys_reg(x32_rget(ra, slot));
+    if (pr != 0xFFu) { db_u8(c, 0x89u); db_u8(c, (uint8_t)(0xC1u | (pr << 3))); } /* mov ecx, pr */
+    else { db_bytes(c, "\x8B\x8D", 2); db_u32(c, (uint32_t)off); }
+}
+static void x32_push32(DirectBin *c, const RegAllocResult *ra, int32_t slot, int32_t off) {
+    uint8_t pr = x32_phys_reg(x32_rget(ra, slot));
+    if (pr != 0xFFu) db_u8(c, (uint8_t)(0x50u + pr));
+    else { db_bytes(c, "\xFF\xB5", 2); db_u32(c, (uint32_t)off); }
+}
+static void x32_cmp_eax32(DirectBin *c, const RegAllocResult *ra, int32_t slot, int32_t off) {
+    uint8_t pr = x32_phys_reg(x32_rget(ra, slot));
+    if (pr != 0xFFu) { db_u8(c, 0x39u); db_u8(c, (uint8_t)(0xC0u | (pr << 3))); } /* cmp eax, pr */
+    else { db_bytes(c, "\x3B\x85", 2); db_u32(c, (uint32_t)off); }
 }
 static void x32_emit_load_slot64(DirectBin *c, int32_t off) {
     db_bytes(c, "\x8B\x85", 2); db_u32(c, (uint32_t)off);
@@ -248,6 +284,7 @@ static void x32_emit_store_slot64(DirectBin *c, int32_t off) {
 bool x32_emit_module(
     const IrModule *mod,
     bool is_win_stdcall,
+    uint32_t opt_level,
     DirectBin *code,
     X32FixList *fl,
     size_t *fn_offs,
@@ -260,9 +297,13 @@ bool x32_emit_module(
         fn_offs[fi] = code->len;
         lbl_offs[fi] = (size_t *)calloc(fn->label_count ? fn->label_count : 1u, sizeof(size_t));
         bool ret_agg = x32_is_agg(fn->ret_type);
+        RegAllocResult ra;
+        memset(&ra, 0, sizeof(ra));
+        if (opt_level > 0) (void)regalloc_linear_scan_ex(fn, 3u, false, &ra);
         int32_t *soff = (int32_t *)calloc(fn->slot_count ? fn->slot_count : 1u, sizeof(int32_t));
         int32_t frame = 32; /* [ebp-12..-1]=saved ebx/esi/edi, [ebp-32..-13]=scratch (CW/x87 temp) */
         for (uint32_t s = 0; s < fn->slot_count; s++) {
+            if (x32_rget(&ra, (int32_t)s) >= 0) { soff[s] = 0; continue; }
             uint32_t sz = x32_size(fn->slots[s].type);
             uint32_t al = (sz >= 8u) ? 8u : 4u;
             frame = (int32_t)align_up((size_t)frame + sz, al);
@@ -325,12 +366,15 @@ bool x32_emit_module(
                 case IR_CONST_INT:
                 case IR_CONST_BOOL:
                 case IR_CONST_NULL:
-                    db_u8(code, 0xB8u); db_u32(code, (uint32_t)(in->imm_u64 & 0xFFFFFFFFu));
                     if (x32_is_i64(dt)) {
+                        db_u8(code, 0xB8u); db_u32(code, (uint32_t)(in->imm_u64 & 0xFFFFFFFFu));
                         db_u8(code, 0xBAu); db_u32(code, (uint32_t)(in->imm_u64 >> 32));
                         x32_emit_store_slot64(code, sd);
                     } else {
-                        x32_emit_store_slot(code, sd);
+                        uint8_t pr = x32_phys_reg(x32_rget(&ra, in->dst));
+                        uint32_t iv = (uint32_t)(in->imm_u64 & 0xFFFFFFFFu);
+                        if (pr != 0xFFu) { db_u8(code, (uint8_t)(0xB8u + pr)); db_u32(code, iv); }
+                        else { db_u8(code, 0xB8u); db_u32(code, iv); x32_emit_store_slot(code, sd); }
                     }
                     break;
                 case IR_CONST_FLOAT:
@@ -350,90 +394,94 @@ bool x32_emit_module(
                     break;
                 }
                 case IR_ZERO_MEM:
-                    db_bytes(code, "\x8D\xBD", 2); db_u32(code, (uint32_t)sd);
+                    db_bytes(code, "\x57\x8D\xBD", 3); db_u32(code, (uint32_t)sd);
                     db_u8(code, 0xB9u); db_u32(code, (uint32_t)in->imm_u64);
-                    db_bytes(code, "\x31\xC0\xF3\xAA", 4);
+                    db_bytes(code, "\x31\xC0\xF3\xAA\x5F", 5);
                     break;
                 case IR_COPY: {
                     uint32_t sz = x32_size(dt);
                     if (x32_is_agg(dt)) {
-                        db_bytes(code, "\x8D\xB5", 2); db_u32(code, (uint32_t)sa);
+                        db_bytes(code, "\x56\x57\x8D\xB5", 4); db_u32(code, (uint32_t)sa);
                         db_bytes(code, "\x8D\xBD", 2); db_u32(code, (uint32_t)sd);
                         db_u8(code, 0xB9u); db_u32(code, sz);
-                        db_bytes(code, "\xF3\xA4", 2);
+                        db_bytes(code, "\xF3\xA4\x5F\x5E", 4);
                     } else if (sz == 8u) {
                         x32_emit_load_slot64(code, sa); x32_emit_store_slot64(code, sd);
                     } else {
-                        x32_emit_load_slot(code, sa); x32_emit_store_slot(code, sd);
+                        x32_ld32(code, &ra, in->a, sa); x32_st32(code, &ra, in->dst, sd);
                     }
                     break;
                 }
                 case IR_ADDR_OF:
                     db_bytes(code, "\x8D\x85", 2); db_u32(code, (uint32_t)sa);
-                    x32_emit_store_slot(code, sd);
+                    x32_st32(code, &ra, in->dst, sd);
                     break;
                 case IR_FIELD_PTR:
-                    x32_emit_load_slot(code, sa);
+                    x32_ld32(code, &ra, in->a, sa);
                     if (in->imm_u64 != 0) { db_u8(code, 0x05u); db_u32(code, (uint32_t)in->imm_u64); }
-                    x32_emit_store_slot(code, sd);
+                    x32_st32(code, &ra, in->dst, sd);
                     break;
                 case IR_INDEX_PTR:
-                    x32_emit_load_slot(code, sb);
+                    x32_ld32(code, &ra, in->b, sb);
                     db_bytes(code, "\x69\xC0", 2); db_u32(code, (uint32_t)in->imm_u64);
-                    db_bytes(code, "\x03\x85", 2); db_u32(code, (uint32_t)sa);
-                    x32_emit_store_slot(code, sd);
+                    {
+                        uint8_t pr = x32_phys_reg(x32_rget(&ra, in->a));
+                        if (pr != 0xFFu) { db_u8(code, 0x01u); db_u8(code, (uint8_t)(0xC0u | (pr << 3))); }
+                        else { db_bytes(code, "\x03\x85", 2); db_u32(code, (uint32_t)sa); }
+                    }
+                    x32_st32(code, &ra, in->dst, sd);
                     break;
                 case IR_STR_PTR:
                     x32_emit_load_slot(code, sa);
-                    x32_emit_store_slot(code, sd);
+                    x32_st32(code, &ra, in->dst, sd);
                     break;
                 case IR_STR_LEN:
                     x32_emit_load_slot(code, sa + 4);
-                    x32_emit_store_slot(code, sd);
+                    x32_st32(code, &ra, in->dst, sd);
                     break;
                 case IR_LOAD: {
                     const Type *lt = dt ? dt : in->src_type;
                     uint32_t sz = x32_size(lt);
-                    x32_emit_load_slot(code, sa);
+                    x32_ld32(code, &ra, in->a, sa);
                     db_bytes(code, "\x89\xC1", 2); /* ecx = ptr */
                     if (x32_is_agg(lt)) {
-                        db_bytes(code, "\x89\xCE", 2);
+                        db_bytes(code, "\x56\x57\x89\xCE", 4);
                         db_bytes(code, "\x8D\xBD", 2); db_u32(code, (uint32_t)sd);
                         db_u8(code, 0xB9u); db_u32(code, sz);
-                        db_bytes(code, "\xF3\xA4", 2);
+                        db_bytes(code, "\xF3\xA4\x5F\x5E", 4);
                     } else if (sz == 1u) {
                         db_bytes(code, (lt && lt->is_signed) ? "\x0F\xBE\x01" : "\x0F\xB6\x01", 3);
-                        x32_emit_store_slot(code, sd);
+                        x32_st32(code, &ra, in->dst, sd);
                     } else if (sz == 2u) {
                         db_bytes(code, (lt && lt->is_signed) ? "\x0F\xBF\x01" : "\x0F\xB7\x01", 3);
-                        x32_emit_store_slot(code, sd);
+                        x32_st32(code, &ra, in->dst, sd);
                     } else if (sz == 8u) {
                         db_bytes(code, "\x8B\x01\x8B\x51\x04", 5);
                         x32_emit_store_slot64(code, sd);
                     } else {
                         db_bytes(code, "\x8B\x01", 2);
-                        x32_emit_store_slot(code, sd);
+                        x32_st32(code, &ra, in->dst, sd);
                     }
                     break;
                 }
                 case IR_STORE: {
                     const Type *vt = in->src_type ? in->src_type : fn->slots[in->b].type;
                     uint32_t sz = x32_size(vt);
-                    x32_emit_load_slot(code, sa);
+                    x32_ld32(code, &ra, in->a, sa);
                     db_bytes(code, "\x89\xC1", 2); /* ecx = ptr */
                     if (x32_is_agg(vt)) {
-                        db_bytes(code, "\x89\xCF", 2);
+                        db_bytes(code, "\x56\x57\x89\xCF", 4);
                         db_bytes(code, "\x8D\xB5", 2); db_u32(code, (uint32_t)sb);
                         db_u8(code, 0xB9u); db_u32(code, sz);
-                        db_bytes(code, "\xF3\xA4", 2);
+                        db_bytes(code, "\xF3\xA4\x5F\x5E", 4);
                     } else if (sz == 1u) {
-                        x32_emit_load_slot(code, sb); db_bytes(code, "\x88\x01", 2);
+                        x32_ld32(code, &ra, in->b, sb); db_bytes(code, "\x88\x01", 2);
                     } else if (sz == 2u) {
-                        x32_emit_load_slot(code, sb); db_bytes(code, "\x66\x89\x01", 3);
+                        x32_ld32(code, &ra, in->b, sb); db_bytes(code, "\x66\x89\x01", 3);
                     } else if (sz == 8u) {
                         x32_emit_load_slot64(code, sb); db_bytes(code, "\x89\x01\x89\x51\x04", 5);
                     } else {
-                        x32_emit_load_slot(code, sb); db_bytes(code, "\x89\x01", 2);
+                        x32_ld32(code, &ra, in->b, sb); db_bytes(code, "\x89\x01", 2);
                     }
                     break;
                 }
@@ -444,7 +492,7 @@ bool x32_emit_module(
                     if (src64 && dst64) {
                         x32_emit_load_slot64(code, sa); x32_emit_store_slot64(code, sd);
                     } else if (!src64 && dst64) {
-                        x32_emit_load_slot(code, sa);
+                        x32_ld32(code, &ra, in->a, sa);
                         uint32_t ssz = x32_size(at);
                         if (ssz == 1u) db_bytes(code, (at && at->is_signed) ? "\x0F\xBE\xC0" : "\x0F\xB6\xC0", 3);
                         else if (ssz == 2u) db_bytes(code, (at && at->is_signed) ? "\x0F\xBF\xC0" : "\x0F\xB7\xC0", 3);
@@ -452,12 +500,12 @@ bool x32_emit_module(
                         else db_bytes(code, "\x31\xD2", 2);
                         x32_emit_store_slot64(code, sd);
                     } else {
-                        x32_emit_load_slot(code, sa);
+                        x32_ld32(code, &ra, in->a, sa);
                         uint32_t dsz = x32_size(dt);
                         if (dt && dt->kind == TY_BOOL) db_bytes(code, "\x85\xC0\x0F\x95\xC0\x0F\xB6\xC0", 8);
                         else if (dsz == 1u) db_bytes(code, dt->is_signed ? "\x0F\xBE\xC0" : "\x0F\xB6\xC0", 3);
                         else if (dsz == 2u) db_bytes(code, dt->is_signed ? "\x0F\xBF\xC0" : "\x0F\xB7\xC0", 3);
-                        x32_emit_store_slot(code, sd);
+                        x32_st32(code, &ra, in->dst, sd);
                     }
                     break;
                 }
@@ -475,7 +523,7 @@ bool x32_emit_module(
                             db_bytes(code, "\x83\xC4\x10", 3);
                         } else if (in->op == IR_SHL || in->op == IR_SHR) {
                             x32_emit_load_slot64(code, sa);
-                            db_bytes(code, "\x8B\x8D", 2); db_u32(code, (uint32_t)sb);
+                            x32_ld_ecx32(code, &ra, in->b, sb);
                             x32_call_h(code, fl, (in->op == IR_SHL) ? X32H_SHL64 : (sg ? X32H_SAR64 : X32H_SHR64));
                         } else if (in->op == IR_MUL) {
                             /* 64x64->64: alo*blo + ((alo*bhi + ahi*blo) << 32) */
@@ -500,8 +548,8 @@ bool x32_emit_module(
                         }
                         x32_emit_store_slot64(code, sd);
                     } else {
-                        x32_emit_load_slot(code, sa);
-                        db_bytes(code, "\x8B\x8D", 2); db_u32(code, (uint32_t)sb);
+                        x32_ld32(code, &ra, in->a, sa);
+                        x32_ld_ecx32(code, &ra, in->b, sb);
                         if (in->op == IR_ADD)      db_bytes(code, "\x01\xC8", 2);
                         else if (in->op == IR_SUB) db_bytes(code, "\x29\xC8", 2);
                         else if (in->op == IR_MUL) db_bytes(code, "\x0F\xAF\xC1", 3);
@@ -515,7 +563,7 @@ bool x32_emit_module(
                             else    db_bytes(code, "\x31\xD2\xF7\xF1", 4);
                             if (in->op == IR_MOD) db_bytes(code, "\x89\xD0", 2);
                         }
-                        x32_emit_store_slot(code, sd);
+                        x32_st32(code, &ra, in->dst, sd);
                     }
                     break;
                 }
@@ -525,14 +573,14 @@ bool x32_emit_module(
                         db_bytes(code, "\xF7\xD8\xF7\xD2\x83\xC0\x01\x83\xD2\x00", 10);
                         x32_emit_store_slot64(code, sd);
                     } else {
-                        x32_emit_load_slot(code, sa); db_bytes(code, "\xF7\xD8", 2); x32_emit_store_slot(code, sd);
+                        x32_ld32(code, &ra, in->a, sa); db_bytes(code, "\xF7\xD8", 2); x32_st32(code, &ra, in->dst, sd);
                     }
                     break;
                 case IR_NOT:
-                    x32_emit_load_slot(code, sa);
+                    x32_ld32(code, &ra, in->a, sa);
                     if (dt && dt->kind == TY_BOOL) db_bytes(code, "\x83\xF0\x01", 3);
                     else db_bytes(code, "\xF7\xD0", 2);
-                    x32_emit_store_slot(code, sd);
+                    x32_st32(code, &ra, in->dst, sd);
                     break;
                 case IR_FADD: case IR_FSUB: case IR_FMUL: case IR_FDIV: {
                     bool is64 = x32_is_f64(dt);
@@ -558,7 +606,7 @@ bool x32_emit_module(
                         db_bytes(code, "\xDF\xAD", 2); db_u32(code, (uint32_t)sa);
                         db_bytes(code, d64 ? "\xDD\x9D" : "\xD9\x9D", 2); db_u32(code, (uint32_t)sd);
                     } else {
-                        x32_emit_load_slot(code, sa);
+                        x32_ld32(code, &ra, in->a, sa);
                         if (at && !at->is_signed && at->kind == TY_U32) {
                             db_bytes(code, "\x31\xD2", 2); x32_emit_store_slot64(code, -24);
                             db_bytes(code, "\xDF\xAD", 2); db_u32(code, (uint32_t)-24);
@@ -582,7 +630,7 @@ bool x32_emit_module(
                     } else {
                         db_bytes(code, s64 ? "\xF2\x0F\x10\x85" : "\xF3\x0F\x10\x85", 4); db_u32(code, (uint32_t)sa);
                         db_bytes(code, s64 ? "\xF2\x0F\x2C\xC0" : "\xF3\x0F\x2C\xC0", 4);
-                        x32_emit_store_slot(code, sd);
+                        x32_st32(code, &ra, in->dst, sd);
                     }
                     break;
                 }
@@ -613,7 +661,7 @@ bool x32_emit_module(
                     else if (in->op == IR_FCMP_NE) db_bytes(code, "\x0F\x95\xC0\x0F\x9A\xC4\x08\xE0\x0F\xB6\xC0", 11);
                     else if (in->op == IR_FCMP_GT || in->op == IR_FCMP_LT) db_bytes(code, "\x0F\x97\xC0\x0F\xB6\xC0", 6);
                     else db_bytes(code, "\x0F\x93\xC0\x0F\xB6\xC0", 6);
-                    x32_emit_store_slot(code, sd);
+                    x32_st32(code, &ra, in->dst, sd);
                     break;
                 }
                 case IR_CMP_EQ: case IR_CMP_NE: case IR_CMP_LT:
@@ -640,8 +688,8 @@ bool x32_emit_module(
                             db_bytes(code, "\x0F\xB6\xC0", 3);
                         }
                     } else {
-                        x32_emit_load_slot(code, sa);
-                        db_bytes(code, "\x3B\x85", 2); db_u32(code, (uint32_t)sb);
+                        x32_ld32(code, &ra, in->a, sa);
+                        x32_cmp_eax32(code, &ra, in->b, sb);
                         uint8_t scc = 0x94u;
                         if (in->op == IR_CMP_NE)      scc = 0x95u;
                         else if (in->op == IR_CMP_LT) scc = sg ? 0x9Cu : 0x92u;
@@ -650,7 +698,7 @@ bool x32_emit_module(
                         else if (in->op == IR_CMP_GE) scc = sg ? 0x9Du : 0x93u;
                         db_u8(code, 0x0Fu); db_u8(code, scc); db_bytes(code, "\xC0\x0F\xB6\xC0", 4);
                     }
-                    x32_emit_store_slot(code, sd);
+                    x32_st32(code, &ra, in->dst, sd);
                     break;
                 }
                 case IR_JMP:
@@ -658,7 +706,7 @@ bool x32_emit_module(
                     break;
                 case IR_JMP_IF:
                 case IR_JMP_UNLESS:
-                    x32_emit_load_slot(code, sa);
+                    x32_ld32(code, &ra, in->a, sa);
                     db_bytes(code, "\x85\xC0", 2);
                     db_u8(code, 0x0Fu); db_u8(code, (in->op == IR_JMP_IF) ? 0x85u : 0x84u);
                     x32_fix_push(fl, X32F_JMP_LABEL, code->len, fi, in->label_id); db_u32(code, 0);
@@ -666,16 +714,16 @@ bool x32_emit_module(
                 case IR_LOAD_GLOBAL:
                     db_u8(code, 0xB9u); x32_fix_push(fl, X32F_ABS_GLOBAL, code->len, fi, in->sym_index); db_u32(code, 0);
                     if (x32_is_i64(dt) || x32_is_f64(dt)) { db_bytes(code, "\x8B\x01\x8B\x51\x04", 5); x32_emit_store_slot64(code, sd); }
-                    else { db_bytes(code, "\x8B\x01", 2); x32_emit_store_slot(code, sd); }
+                    else { db_bytes(code, "\x8B\x01", 2); x32_st32(code, &ra, in->dst, sd); }
                     break;
                 case IR_STORE_GLOBAL:
                     db_u8(code, 0xB9u); x32_fix_push(fl, X32F_ABS_GLOBAL, code->len, fi, in->sym_index); db_u32(code, 0);
                     if (x32_is_i64(st) || x32_is_f64(st)) { x32_emit_load_slot64(code, sa); db_bytes(code, "\x89\x01\x89\x51\x04", 5); }
-                    else { x32_emit_load_slot(code, sa); db_bytes(code, "\x89\x01", 2); }
+                    else { x32_ld32(code, &ra, in->a, sa); db_bytes(code, "\x89\x01", 2); }
                     break;
                 case IR_ADDR_GLOBAL:
                     db_u8(code, 0xB8u); x32_fix_push(fl, X32F_ABS_GLOBAL, code->len, fi, in->sym_index); db_u32(code, 0);
-                    x32_emit_store_slot(code, sd);
+                    x32_st32(code, &ra, in->dst, sd);
                     break;
                 case IR_CALL: {
                     const IrFunc *callee = &mod->funcs[in->sym_index];
@@ -692,7 +740,7 @@ bool x32_emit_module(
                             db_bytes(code, "\xFF\xB5", 2); db_u32(code, (uint32_t)soff[as]);
                             abytes += 8u;
                         } else {
-                            db_bytes(code, "\xFF\xB5", 2); db_u32(code, (uint32_t)soff[as]);
+                            x32_push32(code, &ra, as, soff[as]);
                             abytes += 4u;
                         }
                     }
@@ -703,7 +751,7 @@ bool x32_emit_module(
                         if (x32_is_f64(callee->ret_type)) { db_bytes(code, "\xF2\x0F\x11\x85", 4); db_u32(code, (uint32_t)sd); }
                         else if (x32_is_f32(callee->ret_type)) { db_bytes(code, "\xF3\x0F\x11\x85", 4); db_u32(code, (uint32_t)sd); }
                         else if (x32_is_i64(callee->ret_type)) x32_emit_store_slot64(code, sd);
-                        else x32_emit_store_slot(code, sd);
+                        else x32_st32(code, &ra, in->dst, sd);
                     }
                     break;
                 }
@@ -721,7 +769,7 @@ bool x32_emit_module(
                             db_bytes(code, "\xFF\xB5", 2); db_u32(code, (uint32_t)soff[as]);
                             abytes += 8u;
                         } else {
-                            db_bytes(code, "\xFF\xB5", 2); db_u32(code, (uint32_t)soff[as]);
+                            x32_push32(code, &ra, as, soff[as]);
                             abytes += 4u;
                         }
                     }
@@ -737,7 +785,7 @@ bool x32_emit_module(
                     }
                     if (ext->ret_type && ext->ret_type->kind != TY_VOID && in->dst >= 0) {
                         if (x32_is_i64(ext->ret_type)) x32_emit_store_slot64(code, sd);
-                        else x32_emit_store_slot(code, sd);
+                        else x32_st32(code, &ra, in->dst, sd);
                     }
                     break;
                 }
@@ -751,7 +799,7 @@ bool x32_emit_module(
                         if (x32_is_f64(fn->ret_type)) { db_bytes(code, "\xF2\x0F\x10\x85", 4); db_u32(code, (uint32_t)sa); }
                         else if (x32_is_f32(fn->ret_type)) { db_bytes(code, "\xF3\x0F\x10\x85", 4); db_u32(code, (uint32_t)sa); }
                         else if (x32_is_i64(fn->ret_type)) x32_emit_load_slot64(code, sa);
-                        else x32_emit_load_slot(code, sa);
+                        else x32_ld32(code, &ra, in->a, sa);
                     }
                     db_bytes(code, "\x8D\x65\xF4\x5F\x5E\x5B\x5D\xC3", 8);
                     break;
@@ -774,7 +822,7 @@ bool x32_emit_module(
                         db_bytes(code, "\xFF\xB5", 2); db_u32(code, (uint32_t)(sa + 4));
                         db_bytes(code, "\xFF\xB5", 2); db_u32(code, (uint32_t)sa);
                     } else {
-                        x32_emit_load_slot(code, sa);
+                        x32_ld32(code, &ra, in->a, sa);
                         if (at && at->is_signed) db_u8(code, 0x99u); else db_bytes(code, "\x31\xD2", 2);
                         db_bytes(code, "\x52\x50", 2);
                     }
@@ -802,7 +850,7 @@ bool x32_emit_module(
                     db_bytes(code, "\x83\xC4\x08", 3);
                     break;
                 case IR_UI_SET_VALUE:
-                    db_bytes(code, "\xFF\xB5", 2); db_u32(code, (uint32_t)sa);
+                    x32_push32(code, &ra, in->a, sa);
                     db_u8(code, 0x68u); db_u32(code, (uint32_t)in->imm_u64);
                     x32_call_h(code, fl, X32H_UI_SET_VALUE);
                     db_bytes(code, "\x83\xC4\x08", 3);
@@ -824,6 +872,7 @@ bool x32_emit_module(
         }
         /* Epilogue fallback */
         db_bytes(code, "\x31\xC0\x31\xD2\x8D\x65\xF4\x5F\x5E\x5B\x5D\xC3", 12);
+        regalloc_destroy(&ra);
         free(soff);
     }
     return true;

@@ -1,5 +1,25 @@
 # Changelog — Cz-lang
 
+## [5.3.0] - 2026-12-30
+
+Rilis **Cz-lang v5.3.0 — Frontend Modular Split, x86 Register Allocation & Live `win-x86` SChannel TLS/WSS Verification**: membuka ruang pemeliharaan di bawah batas CI `2,200 LOC` dengan memecah `sema.c` dan `parser.c`, menambahkan *linear scan register allocation* 32-bit IA-32 (`ebx`/`esi`/`edi`), serta memverifikasi penuh SChannel TLS/WSS + Host/SNI override + Auto-DNS + EVM ABI secara live di `win-x86`.
+
+### Refactor Modular Frontend (Ruang Napas LOC)
+- **`src/frontend/sema.c` (`2,130 → 1,321 LOC`)**: dipecah menjadi `sema.c` + `sema_expr.c` (`789 LOC`) + `sema_internal.h`.
+- **`src/frontend/parser.c` (`2,063 → 1,480 LOC`)**: dipecah menjadi `parser.c` + `parser_expr.c` (`561 LOC`) + `parser_internal.h`.
+- Seluruh file `.c` di `src/frontend/` kini **`<= 1,480 LOC`** tanpa perubahan perilaku.
+
+### Register Allocation 32-bit x86 (`src/backend/regalloc.{h,c}`, `src/backend/direct_x86.c`)
+- Menambah `regalloc_linear_scan_ex(fn, max_regs, allow_64bit, &ra)` agar slot skalar `<= 4B` pada IA-32 dialokasikan ke `ebx`/`esi`/`edi` (sementara `i64`/`u64`/float/agg tetap di stack dengan `push`/`pop` penjaga di sekitar `rep movsb`/`rep stosb`).
+- Pengurangan ukuran biner `--opt=1` terukur:
+  - `sci_calc_x86.exe`: `75,776 → 63,488 B` (**-16.2%**)
+  - `net_diag_x86.exe`: `19,456 → 18,432 B` (**-5.3%**)
+  - `sci_calc/test_cli` (`win-x86`): `67,584 → 49,152 B` (`opt=0 → opt=1`, **-27.3%**)
+  - `crypto_barcode_demo` (`win-x86` / `linux-x86`): `617,472 → 270,848 B` / `626,780 → 278,528 B` (`opt=0 → opt=1`, **`CRYPTO_BARCODE_ALL_OK`**)
+
+### Verifikasi Live SChannel TLS/WSS di `win-x86` (`tests/verify_release.ps1`)
+- Menjalankan suite `v45_suite.cz` penuh terhadap server loopback lokal Python di target PE32 `win-x86`: `VHOST:{"jsonrpc": "2.0", "id": 4, "result": "rpc.cz.local"}`, **`V45_OK` (`rc=0`)** — membuktikan handshake/encrypt/decrypt SChannel 32-bit (`ScHandle=8B`, `SCHANNEL_CRED=56B`), `wss://` ping/pong, Host/SNI override, Auto-DNS dual-stack, dan EVM ABI decoder bekerja end-to-end.
+
 ## [5.2.0] - 2026-12-29
 
 Rilis **Cz-lang v5.2.0 — Full `linux-x86` X11 Wire UI & 32-bit Stdlib ABI Parity**: menutup seluruh kesenjangan lokal `v5.1.0` dengan menambahkan UI X11 native murni zero-dependency pada `linux-x86` (paritas penuh lintas 5 target native: `win-x64`, `win-x86`, `linux-x64`, `linux-x86`, `linux-arm64`), memperbaiki 5 bug ABI 32-bit di `std/` dan syscall `lseek`, serta memverifikasi pixel render X11 secara langsung di WSLg Xwayland (`X0`).
