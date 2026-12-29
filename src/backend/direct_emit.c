@@ -1833,6 +1833,40 @@ static void emit_direct_ui_stubs(DirectBin *c, FixList *fixes, const DirectUiLay
     db_call_iat_fix(c, fixes, SIAT_FILL_RECT);
     db_bytes(c, "\x48\x8B\x8D", 3); db_u32(c, (uint32_t)-144);
     db_call_iat_fix(c, fixes, SIAT_DELETE_OBJECT);
+    /* Active indicator for TAB (10: 2px bottom accent bar on active segment) & LIST (11: 20px left bar on active row) */
+    db_bytes(c, "\x41\x83\x3E\x0A", 4);
+    size_t pe_not_tab = db_jcc_rel32(c, 0x85);
+    db_bytes(c, "\x41\x8B\x46\x10\x31\xD2\xB9\x03\x00\x00\x00\xF7\xF1\x89\xC2", 15); /* edx=seg=w/3 */
+    db_bytes(c, "\x41\x8B\x4E\x1C\x83\xE1\x03\x0F\xAF\xCA\x41\x03\x4E\x08", 14); /* ecx=x+sel*seg */
+    db_bytes(c, "\x89\x8D", 2); db_u32(c, (uint32_t)-160);
+    db_bytes(c, "\x01\xD1\x89\x8D", 4); db_u32(c, (uint32_t)-152);
+    db_bytes(c, "\x41\x8B\x46\x0C\x41\x03\x46\x14\x89\x85", 10); db_u32(c, (uint32_t)-148);
+    db_bytes(c, "\x83\xE8\x03\x89\x85", 5); db_u32(c, (uint32_t)-156);
+    db_u8(c, 0xB9); db_u32(c, acc_col);
+    db_call_iat_fix(c, fixes, SIAT_CREATE_SOLID_BRUSH);
+    db_bytes(c, "\x48\x89\x85", 3); db_u32(c, (uint32_t)-144);
+    db_bytes(c, "\x4C\x89\xE1\x48\x8D\x95", 6); db_u32(c, (uint32_t)-160);
+    db_bytes(c, "\x4C\x8B\x85", 3); db_u32(c, (uint32_t)-144);
+    db_call_iat_fix(c, fixes, SIAT_FILL_RECT);
+    db_bytes(c, "\x48\x8B\x8D", 3); db_u32(c, (uint32_t)-144);
+    db_call_iat_fix(c, fixes, SIAT_DELETE_OBJECT);
+    db_patch_here(c, pe_not_tab);
+    db_bytes(c, "\x41\x83\x3E\x0B", 4);
+    size_t pe_not_lst = db_jcc_rel32(c, 0x85);
+    db_bytes(c, "\x41\x8B\x46\x08\x89\x85", 6); db_u32(c, (uint32_t)-160);
+    db_bytes(c, "\x83\xC0\x04\x89\x85", 5); db_u32(c, (uint32_t)-152);
+    db_bytes(c, "\x41\x8B\x46\x1C\x83\xE0\x03\x6B\xC0\x14\x41\x03\x46\x0C\x83\xC0\x02", 17);
+    db_bytes(c, "\x89\x85", 2); db_u32(c, (uint32_t)-156);
+    db_bytes(c, "\x83\xC0\x12\x89\x85", 5); db_u32(c, (uint32_t)-148);
+    db_u8(c, 0xB9); db_u32(c, acc_col);
+    db_call_iat_fix(c, fixes, SIAT_CREATE_SOLID_BRUSH);
+    db_bytes(c, "\x48\x89\x85", 3); db_u32(c, (uint32_t)-144);
+    db_bytes(c, "\x4C\x89\xE1\x48\x8D\x95", 6); db_u32(c, (uint32_t)-160);
+    db_bytes(c, "\x4C\x8B\x85", 3); db_u32(c, (uint32_t)-144);
+    db_call_iat_fix(c, fixes, SIAT_FILL_RECT);
+    db_bytes(c, "\x48\x8B\x8D", 3); db_u32(c, (uint32_t)-144);
+    db_call_iat_fix(c, fixes, SIAT_DELETE_OBJECT);
+    db_patch_here(c, pe_not_lst);
     size_t after_bg2 = db_jmp_rel32(c);
 
     /* checkbox box at [rbp-160] */
@@ -2669,6 +2703,24 @@ static void emit_direct_lx_ui_stubs(
     db_bytes(c, "\x41\xB8", 2); db_u32(c, brd_rgb);
     db_bytes(c, "\x41\xB9\x43\x00\x00\x00", 6); /* PolyRectangle */
     db_call_to(c, box_off);
+    /* Active indicator for TAB (10) & LIST (11) in Linux x64 direct X11 */
+    db_bytes(c, "\x41\x83\x3C\x24\x0A", 5);
+    size_t lx_not_tab = db_jcc_rel32(c, 0x85);
+    db_bytes(c, "\x41\x8B\x44\x24\x10\x31\xD2\xB9\x03\x00\x00\x00\xF7\xF1\x89\xC2", 16);
+    db_bytes(c, "\x41\x8B\x7C\x24\x1C\x83\xE7\x03\x0F\xAF\xFA\x41\x03\x7C\x24\x08", 16);
+    db_bytes(c, "\x41\x8B\x74\x24\x0C\x41\x03\x74\x24\x14\x83\xEE\x03\xB9\x03\x00\x00\x00", 18);
+    db_bytes(c, "\x41\xB8", 2); db_u32(c, acc_rgb);
+    db_bytes(c, "\x41\xB9\x46\x00\x00\x00", 6);
+    db_call_to(c, box_off);
+    db_patch_here(c, lx_not_tab);
+    db_bytes(c, "\x41\x83\x3C\x24\x0B", 5);
+    size_t lx_not_lst = db_jcc_rel32(c, 0x85);
+    db_bytes(c, "\x41\x8B\x7C\x24\x08\x41\x8B\x74\x24\x1C\x83\xE6\x03\x6B\xF6\x14\x41\x03\x74\x24\x0C\x83\xC6\x02", 24);
+    db_bytes(c, "\xBA\x04\x00\x00\x00\xB9\x12\x00\x00\x00", 10);
+    db_bytes(c, "\x41\xB8", 2); db_u32(c, acc_rgb);
+    db_bytes(c, "\x41\xB9\x46\x00\x00\x00", 6);
+    db_call_to(c, box_off);
+    db_patch_here(c, lx_not_lst);
     db_bytes(c, "\x41\x8B\x7C\x24\x08\x83\xC7\x0A\x41\x8B\x74\x24\x0C\x83\xC6\x14\x4C\x89\xEA", 19);
     db_bytes(c, "\x41\x8B\x4C\x24\x18\x41\x89\xD8", 8);
     db_call_to(c, txt_off);
@@ -4002,6 +4054,24 @@ static void a64_emit_lx_ui_stubs(
     a64_sub_imm(c, 2, 2, 1); a64_sub_imm(c, 3, 3, 1);
     a64_mov_imm64(c, 4, brd_rgb); a64_movz(c, 5, 67, 0);
     a64_bl_to(c, box_off);
+    /* Active indicator for TAB (10) & LIST (11) in Linux ARM64 direct X11 */
+    a64_i(c, 0xB9400269u); a64_i(c, 0x7100293Fu);
+    size_t a_ntab = a64_bcond_ph(c, 1u);
+    a64_i(c, 0xB9401269u); a64_movz(c, 10, 3, 0); a64_i(c, 0x9ACA0922u); /* x2 = w/3 */
+    a64_i(c, 0xB9401E6Bu); a64_i(c, 0x9240056Bu); /* x11 = flags & 3 */
+    a64_i(c, 0x9B027D6Cu); a64_i(c, 0xB9400A6Du); a64_add_reg(c, 0, 12, 13);
+    a64_i(c, 0xB9400E6Eu); a64_i(c, 0xB940166Fu); a64_add_reg(c, 1, 14, 15); a64_sub_imm(c, 1, 1, 3);
+    a64_movz(c, 3, 3, 0); a64_mov_imm64(c, 4, acc_rgb); a64_movz(c, 5, 70, 0);
+    a64_bl_to(c, box_off);
+    a64_patch_cb(c, a_ntab, c->len);
+    a64_i(c, 0xB9400269u); a64_i(c, 0x71002D3Fu);
+    size_t a_nlst = a64_bcond_ph(c, 1u);
+    a64_i(c, 0xB9400A60u);
+    a64_i(c, 0xB9401E6Bu); a64_i(c, 0x9240056Bu); a64_movz(c, 12, 20, 0); a64_i(c, 0x9B0C7D6Cu);
+    a64_i(c, 0xB9400E6Du); a64_add_reg(c, 1, 12, 13); a64_add_imm(c, 1, 1, 2);
+    a64_movz(c, 2, 4, 0); a64_movz(c, 3, 18, 0); a64_mov_imm64(c, 4, acc_rgb); a64_movz(c, 5, 70, 0);
+    a64_bl_to(c, box_off);
+    a64_patch_cb(c, a_nlst, c->len);
     a64_i(c, 0xB9400A60u); a64_add_imm(c, 0, 0, 10);
     a64_i(c, 0xB9400E61u); a64_add_imm(c, 1, 1, 20);
     a64_mov_reg(c, 2, 20); a64_i(c, 0xB9401A63u);
@@ -4867,6 +4937,36 @@ bool direct_emit_elf64_arm64(const IrModule *mod, uint32_t opt_level, DirectBin 
 
     if (!ok) goto a64_cleanup;
 
+    /* Detect referenced external dynamic .so symbols for AArch64 (zero ld/gcc/zig needed!). */
+    bool ext_used[256]; memset(ext_used, 0, sizeof(ext_used));
+    for (size_t i = 0; i < fl.count; i++) {
+        if (fl.items[i].kind == A64F_BL_SYS && fl.items[i].target < 256u) ext_used[fl.items[i].target] = true;
+    }
+    uint32_t dyn_ext_ids[128]; uint32_t dyn_cnt = 0;
+    int32_t ext_to_dyn[256]; for (uint32_t i = 0; i < 256u; i++) ext_to_dyn[i] = -1;
+    char dyn_libs[16][64]; uint32_t dyn_lib_cnt = 0;
+    size_t dyn_stub_offs[128];
+    for (uint32_t i = 0; i < mod->extern_count && i < 256u && dyn_cnt < 128u; i++) {
+        if (!ext_used[i]) continue;
+        StrView sn = mod->externs[i].sym_name;
+        if (is_cz_linux_syscall(sn)) continue;
+        ext_to_dyn[i] = (int32_t)dyn_cnt;
+        dyn_ext_ids[dyn_cnt] = i;
+        dyn_stub_offs[dyn_cnt] = code.len;
+        /* AArch64 PLT trampoline: adrp x16, got_slot; ldr x16, [x16, #off]; br x16 */
+        a64_i(&code, 0x90000010u);
+        a64_i(&code, 0xF9400210u);
+        a64_i(&code, 0xD61F0200u);
+        dyn_cnt++;
+        StrView ln = mod->externs[i].lib_name;
+        char lbuf[64];
+        if (ln.len == 0 || str_eq_cstr(ln, "linux")) snprintf(lbuf, sizeof(lbuf), "libc.so.6");
+        else { size_t cl = ln.len < 63u ? ln.len : 63u; memcpy(lbuf, ln.data, cl); lbuf[cl] = '\0'; }
+        bool seen_lib = false;
+        for (uint32_t li = 0; li < dyn_lib_cnt; li++) { if (strcmp(dyn_libs[li], lbuf) == 0) { seen_lib = true; break; } }
+        if (!seen_lib && dyn_lib_cnt < 16u) snprintf(dyn_libs[dyn_lib_cnt++], 64u, "%s", lbuf);
+    }
+
     uint64_t text_va = 0x401000ULL;
     size_t text_file_off = 0x1000u;
     size_t ro_file_off = text_file_off + align_up(code.len, 0x1000u);
@@ -4893,6 +4993,40 @@ bool direct_emit_elf64_arm64(const IrModule *mod, uint32_t opt_level, DirectBin 
         db_bytes(&ro, X11_KEYMAP_SHIFT, sizeof(X11_KEYMAP_SHIFT));
     }
 
+    size_t interp_off = 0, dynstr_off = 0, dynstr_sz = 0, dynsym_off = 0, hash_off = 0, rela_off = 0;
+    uint32_t lib_str_offs[16]; memset(lib_str_offs, 0, sizeof(lib_str_offs));
+    uint32_t sym_str_offs[128]; memset(sym_str_offs, 0, sizeof(sym_str_offs));
+    if (dyn_cnt > 0) {
+        interp_off = ro.len;
+        db_bytes(&ro, "/lib/ld-linux-aarch64.so.1\0", 27);
+        dynstr_off = ro.len;
+        db_u8(&ro, 0);
+        for (uint32_t li = 0; li < dyn_lib_cnt; li++) {
+            lib_str_offs[li] = (uint32_t)(ro.len - dynstr_off);
+            db_bytes(&ro, dyn_libs[li], strlen(dyn_libs[li]) + 1u);
+        }
+        for (uint32_t k = 0; k < dyn_cnt; k++) {
+            StrView sn = mod->externs[dyn_ext_ids[k]].sym_name;
+            sym_str_offs[k] = (uint32_t)(ro.len - dynstr_off);
+            db_bytes(&ro, sn.data, sn.len); db_u8(&ro, 0);
+        }
+        dynstr_sz = ro.len - dynstr_off;
+        db_pad_to(&ro, 8u);
+        dynsym_off = ro.len;
+        db_zeros(&ro, 24u);
+        for (uint32_t k = 0; k < dyn_cnt; k++) {
+            db_u32(&ro, sym_str_offs[k]); db_u8(&ro, 0x12u); db_u8(&ro, 0u);
+            db_u16(&ro, 0u); db_u64(&ro, 0u); db_u64(&ro, 0u);
+        }
+        db_pad_to(&ro, 4u);
+        hash_off = ro.len;
+        db_u32(&ro, 1u); db_u32(&ro, dyn_cnt + 1u); db_u32(&ro, 1u); db_u32(&ro, 0u);
+        for (uint32_t k = 1; k <= dyn_cnt; k++) db_u32(&ro, (k < dyn_cnt) ? (k + 1u) : 0u);
+        db_pad_to(&ro, 8u);
+        rela_off = ro.len;
+        db_zeros(&ro, (size_t)dyn_cnt * 24u);
+    }
+
     size_t rw_file_off = ro_file_off + align_up(ro.len, 0x1000u);
     uint64_t rw_va = ro_va + align_up(ro.len, 0x1000u);
     DirectBin rw; memset(&rw, 0, sizeof(rw));
@@ -4913,6 +5047,38 @@ bool direct_emit_elf64_arm64(const IrModule *mod, uint32_t opt_level, DirectBin 
         }
         sym_vas[A64S_UI_TEXTS] = rw_va + rw.len;
         for (uint32_t i = 0; i < ui_layout.count; i++) db_bytes(&rw, ui_layout.leaves[i].text, 256u);
+    }
+    size_t got_off = 0, dyn_off = 0, dyn_sz = 0;
+    if (dyn_cnt > 0) {
+        db_pad_to(&rw, 8u);
+        got_off = rw.len;
+        db_zeros(&rw, (size_t)dyn_cnt * 8u);
+        db_pad_to(&rw, 8u);
+        dyn_off = rw.len;
+        for (uint32_t li = 0; li < dyn_lib_cnt; li++) { db_u64(&rw, 1ULL); db_u64(&rw, (uint64_t)lib_str_offs[li]); }
+        db_u64(&rw, 4ULL); db_u64(&rw, ro_va + hash_off);
+        db_u64(&rw, 5ULL); db_u64(&rw, ro_va + dynstr_off);
+        db_u64(&rw, 6ULL); db_u64(&rw, ro_va + dynsym_off);
+        db_u64(&rw, 7ULL); db_u64(&rw, ro_va + rela_off);
+        db_u64(&rw, 8ULL); db_u64(&rw, (uint64_t)dyn_cnt * 24ULL);
+        db_u64(&rw, 9ULL); db_u64(&rw, 24ULL);
+        db_u64(&rw, 10ULL); db_u64(&rw, (uint64_t)dynstr_sz);
+        db_u64(&rw, 11ULL); db_u64(&rw, 24ULL);
+        db_u64(&rw, 0x6ffffffbULL); db_u64(&rw, 1ULL); /* DF_1_NOW */
+        db_u64(&rw, 0ULL); db_u64(&rw, 0ULL);
+        dyn_sz = rw.len - dyn_off;
+        for (uint32_t k = 0; k < dyn_cnt; k++) {
+            uint64_t gslot_va = rw_va + got_off + (uint64_t)k * 8ULL;
+            size_t re = rela_off + (size_t)k * 24u;
+            patch_u64(&ro, re + 0u, gslot_va);
+            patch_u64(&ro, re + 8u, ((uint64_t)(k + 1u) << 32) | 1025ULL); /* R_AARCH64_GLOB_DAT */
+            patch_u64(&ro, re + 16u, 0ULL);
+            uint64_t pc_va = text_va + dyn_stub_offs[k];
+            int64_t pd = ((int64_t)(gslot_va & ~0xFFFULL) - (int64_t)(pc_va & ~0xFFFULL)) >> 12;
+            uint32_t immlo = (uint32_t)pd & 3u, immhi = ((uint32_t)pd >> 2) & 0x7FFFFu;
+            patch_u32(&code, dyn_stub_offs[k], 0x90000010u | (immlo << 29) | (immhi << 5));
+            patch_u32(&code, dyn_stub_offs[k] + 4u, 0xF9400210u | ((((uint32_t)gslot_va & 0xFFFu) >> 3) << 10));
+        }
     }
     size_t rw_filesz = rw.len;
     sym_vas[A64S_FMT_POS] = rw_va + align_up(rw.len, 8u);
@@ -4948,6 +5114,7 @@ bool direct_emit_elf64_arm64(const IrModule *mod, uint32_t opt_level, DirectBin 
             else if (str_eq_cstr(sn, "cz_linux_nanosleep")) t_off = s_slp;
             else if (str_eq_cstr(sn, "cz_linux_poll"))      t_off = s_poll;
             else if (str_eq_cstr(sn, "cz_linux_exit")) t_off = s_exit;
+            else if (fx->target < 256u && ext_to_dyn[fx->target] >= 0) t_off = dyn_stub_offs[ext_to_dyn[fx->target]];
             else {
                 SourceSpan sp = { str_view("", 0), 1, 1, 0, 1 };
                 if (diags) diag_error(diags, 52, sp, str_view("", 0),
@@ -4967,20 +5134,37 @@ bool direct_emit_elf64_arm64(const IrModule *mod, uint32_t opt_level, DirectBin 
         db_u64(out, 64u);
         db_u64(out, 0u);
         db_u32(out, 0u);
-        db_u16(out, 64u); db_u16(out, 56u); db_u16(out, 3u);
+        uint16_t phnum = (dyn_cnt > 0) ? 7u : 3u;
+        db_u16(out, 64u); db_u16(out, 56u); db_u16(out, phnum);
         db_u16(out, 0u); db_u16(out, 0u); db_u16(out, 0u);
-        /* PT_LOAD 1: RX .text */
+        if (dyn_cnt > 0) {
+            db_u32(out, 6u); db_u32(out, 4u);
+            db_u64(out, 64u); db_u64(out, 0x400040ULL); db_u64(out, 0x400040ULL);
+            db_u64(out, (uint64_t)phnum * 56ULL); db_u64(out, (uint64_t)phnum * 56ULL); db_u64(out, 8u);
+            db_u32(out, 3u); db_u32(out, 4u);
+            db_u64(out, ro_file_off + interp_off); db_u64(out, ro_va + interp_off); db_u64(out, ro_va + interp_off);
+            db_u64(out, 27u); db_u64(out, 27u); db_u64(out, 1u);
+            db_u32(out, 1u); db_u32(out, 4u);
+            db_u64(out, 0u); db_u64(out, 0x400000ULL); db_u64(out, 0x400000ULL);
+            db_u64(out, 0x1000u); db_u64(out, 0x1000u); db_u64(out, 0x1000u);
+        }
+        /* PT_LOAD: RX .text */
         db_u32(out, 1u); db_u32(out, 5u);
         db_u64(out, text_file_off); db_u64(out, text_va); db_u64(out, text_va);
         db_u64(out, code.len); db_u64(out, code.len); db_u64(out, 0x1000u);
-        /* PT_LOAD 2: R .rodata */
+        /* PT_LOAD: R .rodata */
         db_u32(out, 1u); db_u32(out, 4u);
         db_u64(out, ro_file_off); db_u64(out, ro_va); db_u64(out, ro_va);
         db_u64(out, ro.len ? ro.len : 1u); db_u64(out, ro.len ? ro.len : 1u); db_u64(out, 0x1000u);
-        /* PT_LOAD 3: RW .data/.bss */
+        /* PT_LOAD: RW .data/.bss */
         db_u32(out, 1u); db_u32(out, 6u);
         db_u64(out, rw_file_off); db_u64(out, rw_va); db_u64(out, rw_va);
         db_u64(out, rw_filesz); db_u64(out, rw_memsz); db_u64(out, 0x1000u);
+        if (dyn_cnt > 0) {
+            db_u32(out, 2u); db_u32(out, 6u);
+            db_u64(out, rw_file_off + dyn_off); db_u64(out, rw_va + dyn_off); db_u64(out, rw_va + dyn_off);
+            db_u64(out, dyn_sz); db_u64(out, dyn_sz); db_u64(out, 8u);
+        }
 
         db_pad_to(out, text_file_off);
         db_bytes(out, code.data, code.len);

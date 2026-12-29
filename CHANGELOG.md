@@ -1,5 +1,16 @@
 # Changelog — Cz-lang
 
+## [3.0.0] - 2026-12-29
+
+Rilis **Cz-lang v3.0.0 — Full Dynamic `.so` FFI Parity (x86-64 & AArch64) & Direct-Emit UI Highlighting**: menyamakan kemampuan dynamic linking `.so` tanpa linker eksternal ke target `linux-arm64 --direct` serta merapikan indikator visual aktif `tab` & `list` langsung di ketiga emitter machine-code (`win-x64`, `linux-x64`, `linux-arm64`).
+
+### Fitur Utama
+- **Dynamic `.so` FFI di `linux-arm64 --direct` (`src/backend/direct_emit.c`)**:
+  - Ketika program `--target=linux-arm64` memanggil simbol `extern` non-syscall (mis. `libc.so.6`, `libm.so.6`), emitter otomatis menghasilkan ELF64 AArch64 dinamis 7-`phnum` (`PT_PHDR`, `PT_INTERP` `/lib/ld-linux-aarch64.so.1`, `PT_LOAD` page-0/RX/R/RW, `PT_DYNAMIC`, `.dynstr`, `.dynsym`, SysV `.hash`, `.rela` `R_AARCH64_GLOB_DAT (1025)`, `.got`, trampoline PLT 12-byte `adrp x16; ldr x16, [x16, #off]; br x16`, `DF_1_NOW`).
+  - Memfilter simbol yang benar-benar dipakai (`ext_used[256]`) sehingga binary yang hanya memakai `cz_linux_*` syscall tetap murni static zero-libc 3-`phnum`.
+- **Indikator Visual Aktif `tab` & `list` di `direct_emit.c`**:
+  - Menambah garis aksen bawah segmen aktif untuk widget `tab` dan penanda baris aktif untuk widget `list` langsung di PE64 Win32, ELF64 x86-64 X11, dan ELF64 AArch64 X11 (selaras dengan `pal/` dan `preview.c`).
+
 ## [2.9.0] - 2026-12-29
 
 Rilis **Cz-lang v2.9.0 — Ergonomic Buffers, Interactive GUI Controls, Timers & Real-World NetDiag**: menambal seluruh temuan ergonomi dan paritas runtime saat membangun aplikasi jaringan nyata pertama (`examples/net_diag/`).

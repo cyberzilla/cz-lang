@@ -810,6 +810,26 @@ fn main() -> i32 {
     if (-not $ndProc.HasExited) { $ndProc.WaitForExit(3000) | Out-Null }
     if (-not $ndProc.HasExited) { $ndProc.Kill() }
     Assert-True ($ndPvOut -match 'csum=9' -and $ndPvOut -match 'PREVIEW_OK:nodes=15,handlers=2') "v2.9 net_diag live Windows TCP loopback out='$ndPvOut'"
+
+    # 26. v3.0.0: Dynamic .so FFI parity on linux-arm64 --direct (ELF64 header/dynamic/rela verification) + static phnum=3 preserved
+    $dynA64Elf = Join-Path $tmpDir 'dyn_so_v30_a64.elf'
+    & $cz build $dynSrc --target=linux-arm64 "--out=$dynA64Elf"
+    $wdynA = Convert-ToWslPath $dynA64Elf
+    $a64DynInfo = (& $wsl.Source -e bash -c "readelf -h -l -d -r --use-dynamic '$wdynA'" 2>&1 | Out-String)
+    Assert-True ($LASTEXITCODE -eq 0 -and
+                 $a64DynInfo -match 'AArch64' -and
+                 $a64DynInfo -match 'Number of program headers:\s*7' -and
+                 $a64DynInfo -match 'ld-linux-aarch64\.so\.1' -and
+                 $a64DynInfo -match '\[libc\.so\.6\]' -and
+                 $a64DynInfo -match '\[libm\.so\.6\]' -and
+                 $a64DynInfo -match 'R_AARCH64_GLOB_DA' -and
+                 $a64DynInfo -match '00000401' -and
+                 $a64DynInfo -match 'puts' -and
+                 $a64DynInfo -match 'strlen' -and
+                 $a64DynInfo -match 'sqrt' -and
+                 $a64DynInfo -match 'NOW') 'v3.0 linux-arm64 direct emits valid dynamic ELF64 (PT_INTERP/NEEDED/R_AARCH64_GLOB_DAT/DF_1_NOW)'
+    $stA64Ph = (& $wsl.Source -e bash -c "readelf -h /tmp/cz_v29_arr_a64 | grep -i 'program headers:'" 2>&1 | Out-String).Trim()
+    Assert-True ($LASTEXITCODE -eq 0 -and $stA64Ph -match ':\s*3$') "v3.0 static zero-libc ARM64 ELF64 keeps phnum=3 ('$stA64Ph')"
 }
 
 Write-Host "release_e2e tests: $pass passed, $fail failed"

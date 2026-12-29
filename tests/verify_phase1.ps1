@@ -18,7 +18,7 @@ function Assert-True($cond, $msg) {
 
 # 1. Version flag
 $ver = & $cz --version
-Assert-True ($LASTEXITCODE -eq 0 -and $ver.Trim() -match '^cz (0|1|2)\.') "cz --version output='$ver'"
+Assert-True ($LASTEXITCODE -eq 0 -and $ver.Trim() -match '^cz [0-9]+\.[0-9]+\.[0-9]+$') "cz --version output='$ver'"
 
 # 2. emit-asm NASM default inspection
 $nasmAsm = Join-Path $tmpDir 'hello_nasm.asm'
