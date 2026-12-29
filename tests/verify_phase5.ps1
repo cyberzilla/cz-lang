@@ -119,9 +119,16 @@ if ($wsl) {
     Assert-True ($gCode -eq 42) "WSL golden 02_const_fold exit=$gCode (expected 42)"
 }
 
-# 5. Negative: Linux *.czi UI cleanly reports CZ051 (deferred past v0.5)
-$uiErr = (& $cz build (Join-Path $root 'examples/ui_counter/main.czi') --target=linux-x64 2>&1 | Out-String)
-Assert-True ($LASTEXITCODE -ne 0 -and $uiErr -match 'CZ051') 'linux-x64 rejects *.czi with CZ051'
+# 5. Native zero-libc Linux X11 UI (*.czi + *.cz handlers) cross-compiles to static ELF64
+$uiElf = Join-Path $tmpDir 'linux_ui_form.elf'
+& $cz build (Join-Path $root 'examples/ui_form/main.cz') --target=linux-x64 "--out=$uiElf"
+Assert-True ($LASTEXITCODE -eq 0 -and (Test-Path $uiElf)) 'linux-x64 builds examples/ui_form/main.cz zero-libc X11 ELF64'
+if (Test-Path $uiElf) {
+    $ub = [System.IO.File]::ReadAllBytes($uiElf)
+    $uElf64 = ($ub.Length -gt 20 -and $ub[0] -eq 0x7F -and $ub[1] -eq 0x45 -and $ub[2] -eq 0x4C -and $ub[3] -eq 0x46 -and $ub[4] -eq 2)
+    Assert-True $uElf64 "linux-x64 X11 UI binary is valid static ELF64 ($($ub.Length) bytes)"
+    Write-Host "[e2e] linux_ui_form.elf size: $($ub.Length) bytes (zero-libc X11 ELF64)"
+}
 
 Write-Host "phase5_e2e tests: $pass passed, $fail failed"
 if ($fail -ne 0) { exit 1 }

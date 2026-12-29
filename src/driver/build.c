@@ -1,5 +1,9 @@
 #include "build.h"
+#include "design.h"
+#include "lsp.h"
+#include "pkg.h"
 #include "preview.h"
+#include "../backend/direct_emit.h"
 
 #include "../common/arena.h"
 #include "../common/diag.h"
@@ -508,8 +512,7 @@ static bool target_is_linux(const BuildOptions *opts) {
            (strcmp(opts->target, "linux-x64") == 0 || strcmp(opts->target, "linux-arm64") == 0);
 }
 
-static bool find_linux_pal_src_for(bool is_arm64, StrBuf *out) {
-    const char *fname = is_arm64 ? "cz_sys_arm64.S" : "cz_sys_linux.S";
+static bool find_linux_pal_file(const char *fname, StrBuf *out) {
     StrBuf cand;
     strbuf_init(&cand);
     strbuf_push_fmt(&cand, "pal/linux/%s", fname);
@@ -671,6 +674,33 @@ static bool compile_internal(
     if (opts->asm_tool == ASM_TOOL_ML64) dialect = ASM_DIALECT_MASM;
 #endif
 
+    if (opts->cmd == CMD_BUILD || opts->cmd == CMD_RUN) {
+        if (opts->asm_tool == ASM_TOOL_DIRECT) {
+            if (is_arm64) {
+                SourceSpan sp = { file_view, 1, 1, 0, 1 };
+                diag_error(diags_out, 52, sp, src_view, "--direct saat ini mendukung win-x64 dan linux-x64");
+                goto win_cleanup;
+            }
+            if (out_exe_override) { strbuf_clear(out_exe_path); strbuf_push_cstr(out_exe_path, out_exe_override); }
+            else if (opts->out_path) { strbuf_clear(out_exe_path); strbuf_push_cstr(out_exe_path, opts->out_path); }
+            else derive_path(input_path, is_linux ? ".elf" : ".exe", out_exe_path);
+
+            DirectBin dbin;
+            bool dok = is_linux ? direct_emit_elf64_x64(&ir, &dbin, diags_out)
+                                : direct_emit_pe64(&ir, &dbin, diags_out);
+            if (!dok) { direct_bin_destroy(&dbin); goto win_cleanup; }
+            if (!write_entire_file(out_exe_path->data, (const char *)dbin.data, dbin.len)) {
+                SourceSpan sp = { file_view, 1, 1, 0, 1 };
+                diag_error(diags_out, 76, sp, src_view, "gagal menulis binary langsung: %s", out_exe_path->data);
+                direct_bin_destroy(&dbin);
+                goto win_cleanup;
+            }
+            direct_bin_destroy(&dbin);
+            ok = true;
+            goto win_cleanup;
+        }
+    }
+
     BackendOpts bopts = { dialect, opts->subsystem, opts->opt_level };
     if (!backend->emit(&ir, &bopts, &asm_buf, diags_out)) goto win_cleanup;
 
@@ -716,18 +746,30 @@ static bool compile_internal(
                        is_arm64 ? "linux-arm64" : "linux-x64");
             goto build_cleanup;
         }
-        StrBuf pal_src;
+        StrBuf pal_src, ui_x11_src;
         strbuf_init(&pal_src);
-        bool have_pal = find_linux_pal_src_for(is_arm64, &pal_src);
+        strbuf_init(&ui_x11_src);
+        bool have_pal = find_linux_pal_file(is_arm64 ? "cz_sys_arm64.S" : "cz_sys_linux.S", &pal_src);
+        bool have_x11 = (ui_doc_ptr != NULL) && find_linux_pal_file("cz_ui_x11.c", &ui_x11_src);
+        if (ui_doc_ptr != NULL && !have_x11) {
+            SourceSpan sp = { file_view, 1, 1, 0, 1 };
+            diag_error(diags_out, 74, sp, src_view, "pal/linux/cz_ui_x11.c tidak ditemukan");
+            strbuf_destroy(&pal_src); strbuf_destroy(&ui_x11_src);
+            goto build_cleanup;
+        }
         strbuf_push_fmt(&cmd,
-                        "\"%s\" cc -target %s -nostdlib -static -Wl,-e,_start -o \"%s\" \"%s\"%s%s%s",
+                        "\"%s\" cc -target %s -O2 -fno-sanitize=undefined -fno-stack-protector -fno-builtin -nostdlib -static -Wl,-e,_start -o \"%s\" \"%s\"%s%s%s%s%s%s",
                         zig_path.data,
                         is_arm64 ? "aarch64-linux-musl" : "x86_64-linux-musl",
                         out_exe_path->data, asm_path.data,
                         have_pal ? " \"" : "",
                         have_pal ? pal_src.data : "",
-                        have_pal ? "\"" : "");
+                        have_pal ? "\"" : "",
+                        have_x11 ? " \"" : "",
+                        have_x11 ? ui_x11_src.data : "",
+                        have_x11 ? "\"" : "");
         strbuf_destroy(&pal_src);
+        strbuf_destroy(&ui_x11_src);
         if (run_process(cmd.data) != 0) {
             SourceSpan sp = { file_view, 1, 1, 0, 1 };
             diag_error(diags_out, 75, sp, src_view, "gagal cross-compile ELF64: %s", out_exe_path->data);
@@ -1144,6 +1186,11 @@ int driver_execute(const BuildOptions *opts) {
         int prc = driver_preview(&eff, eff.input_path);
         strbuf_destroy(&m_entry); strbuf_destroy(&m_target); strbuf_destroy(&m_out);
         return prc;
+    }
+    if (eff.cmd == CMD_DESIGN) {
+        int drc = driver_design(&eff, eff.input_path);
+        strbuf_destroy(&m_entry); strbuf_destroy(&m_target); strbuf_destroy(&m_out);
+        return drc;
     }
 
     DiagList diags;

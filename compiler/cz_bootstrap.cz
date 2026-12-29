@@ -226,6 +226,11 @@ const TK_COLON: i32 = 38
 const TK_SEMI: i32 = 39
 const TK_DOT: i32 = 40
 const TK_AMP: i32 = 41
+const TK_PIPE: i32 = 42
+const TK_CARET: i32 = 43
+const TK_TILDE: i32 = 44
+const TK_SHL: i32 = 45
+const TK_SHR: i32 = 46
 const TK_UNKNOWN: i32 = 49
 const TK_KW_FN: i32 = 60
 const TK_KW_LET: i32 = 61
@@ -371,6 +376,8 @@ fn tokenize(src: *u8, len: usize, out: *TokList) -> bool {
         else if c == 62 && nxt == 61 { kind = TK_GE; adv = 2 }
         else if c == 38 && nxt == 38 { kind = TK_AND; adv = 2 }
         else if c == 124 && nxt == 124 { kind = TK_OR; adv = 2 }
+        else if c == 60 && nxt == 60 { kind = TK_SHL; adv = 2 }
+        else if c == 62 && nxt == 62 { kind = TK_SHR; adv = 2 }
         else if c == 45 && nxt == 62 { kind = TK_ARROW; adv = 2 }
         else if c == 43 && nxt == 61 { kind = TK_PLUSEQ; adv = 2 }
         else if c == 45 && nxt == 61 { kind = TK_MINUSEQ; adv = 2 }
@@ -394,6 +401,9 @@ fn tokenize(src: *u8, len: usize, out: *TokList) -> bool {
         else if c == 59 { kind = TK_SEMI }
         else if c == 46 { kind = TK_DOT }
         else if c == 38 { kind = TK_AMP }
+        else if c == 124 { kind = TK_PIPE }
+        else if c == 94 { kind = TK_CARET }
+        else if c == 126 { kind = TK_TILDE }
         i += adv
         col += adv as i32
         if !tk_push(out, kind, start, adv, sline, scol, 0) { return false }
@@ -538,10 +548,14 @@ fn par_set_type(pool: *AstPool, idx: i32, tr: *TypeRef) -> void {
 fn par_prec(kind: i32) -> i32 {
     if kind == TK_OR { return 1 }
     if kind == TK_AND { return 2 }
-    if kind == TK_EQEQ || kind == TK_NE { return 3 }
-    if kind == TK_LT || kind == TK_LE || kind == TK_GT || kind == TK_GE { return 4 }
-    if kind == TK_PLUS || kind == TK_MINUS { return 5 }
-    if kind == TK_STAR || kind == TK_SLASH || kind == TK_PERCENT { return 6 }
+    if kind == TK_PIPE { return 3 }
+    if kind == TK_CARET { return 4 }
+    if kind == TK_AMP { return 5 }
+    if kind == TK_EQEQ || kind == TK_NE { return 6 }
+    if kind == TK_LT || kind == TK_LE || kind == TK_GT || kind == TK_GE { return 7 }
+    if kind == TK_SHL || kind == TK_SHR { return 8 }
+    if kind == TK_PLUS || kind == TK_MINUS { return 9 }
+    if kind == TK_STAR || kind == TK_SLASH || kind == TK_PERCENT { return 10 }
     return 0
 }
 
@@ -622,7 +636,7 @@ fn par_primary(p: *ParCtx) -> i32 {
         par_expect(p, TK_RPAREN)
         return par_postfix(p, inner)
     }
-    if t.kind == TK_MINUS || t.kind == TK_BANG || t.kind == TK_AMP || t.kind == TK_STAR {
+    if t.kind == TK_MINUS || t.kind == TK_BANG || t.kind == TK_TILDE || t.kind == TK_AMP || t.kind == TK_STAR {
         p.pos += 1
         let rhs = par_primary(p)
         if rhs < 0 { return -1 }
@@ -1213,7 +1227,7 @@ fn sm_check_expr(s: *SemaState, idx: i32) -> i32 {
         }
     } else if n.kind == ND_UNOP {
         let ot = sm_check_expr(s, n.first)
-        if n.op == TK_MINUS { ty = ot }
+        if n.op == TK_MINUS || n.op == TK_TILDE { ty = ot }
         else if n.op == TK_BANG { ty = TY_BOOL }
         else if n.op == TK_AMP {
             if sm_is_lval(s, n.first) == 0 { ty = sm_err(s, 31, n.line) }
@@ -1500,6 +1514,12 @@ const IR_LOAD_PTR: i32 = 26
 const IR_STORE_PTR: i32 = 27
 const IR_ZERO_SLOT: i32 = 28
 const IR_CAST: i32 = 29
+const IR_BAND: i32 = 30
+const IR_BOR: i32 = 31
+const IR_BXOR: i32 = 32
+const IR_SHL: i32 = 33
+const IR_SHR: i32 = 34
+const IR_BNOT: i32 = 35
 
 struct IrInstr {
     op: i32,
@@ -1617,6 +1637,11 @@ fn ir_bin_op(op: i32) -> i32 {
     if op == TK_STAR || op == TK_STAREQ { return IR_MUL }
     if op == TK_SLASH || op == TK_SLASHEQ { return IR_DIV }
     if op == TK_PERCENT { return IR_MOD }
+    if op == TK_AMP { return IR_BAND }
+    if op == TK_PIPE { return IR_BOR }
+    if op == TK_CARET { return IR_BXOR }
+    if op == TK_SHL { return IR_SHL }
+    if op == TK_SHR { return IR_SHR }
     if op == TK_EQEQ { return IR_EQ }
     if op == TK_NE { return IR_NE }
     if op == TK_LT { return IR_LT }
@@ -1702,6 +1727,7 @@ fn ir_lower_expr(m: *IrMod, idx: i32) -> i32 {
         let dst = ir_new_slot(m, ann.ty_id)
         var op = IR_NEG
         if n.op == TK_BANG { op = IR_NOT }
+        else if n.op == TK_TILDE { op = IR_BNOT }
         let ins = ir_emit(m, op)
         ins.dst = dst; ins.a = v; ins.ty_id = ann.ty_id
         return dst
@@ -2215,13 +2241,22 @@ fn em_instr(ctx: *EmCtx, ins: *IrInstr) -> void {
         return
     }
     if op == IR_NEG { em_ld(ctx, ins.a); em_s(b, "    neg rax\n"); em_st(ctx, ins.dst); return }
+    if op == IR_BNOT { em_ld(ctx, ins.a); em_s(b, "    not rax\n"); em_norm_rax(ctx, ins.ty_id); em_st(ctx, ins.dst); return }
     if op == IR_NOT { em_ld(ctx, ins.a); em_s(b, "    test rax, rax\n    sete al\n    movzx rax, al\n"); em_st(ctx, ins.dst); return }
-    if op >= IR_ADD && op <= IR_GE {
+    if (op >= IR_ADD && op <= IR_GE) || (op >= IR_BAND && op <= IR_SHR) {
         em_ld(ctx, ins.a)
         em_ld_rcx(ctx, ins.b)
         if op == IR_ADD { em_s(b, "    add rax, rcx\n") }
         else if op == IR_SUB { em_s(b, "    sub rax, rcx\n") }
         else if op == IR_MUL { em_s(b, "    imul rax, rcx\n") }
+        else if op == IR_BAND { em_s(b, "    and rax, rcx\n") }
+        else if op == IR_BOR { em_s(b, "    or rax, rcx\n") }
+        else if op == IR_BXOR { em_s(b, "    xor rax, rcx\n") }
+        else if op == IR_SHL { em_s(b, "    shl rax, cl\n") }
+        else if op == IR_SHR {
+            if ins.is_unsigned != 0 { em_s(b, "    shr rax, cl\n") }
+            else { em_s(b, "    sar rax, cl\n") }
+        }
         else if op == IR_DIV {
             if ins.is_unsigned != 0 { em_s(b, "    xor rdx, rdx\n    div rcx\n") }
             else { em_s(b, "    cqo\n    idiv rcx\n") }

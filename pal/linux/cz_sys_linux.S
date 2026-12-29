@@ -50,6 +50,20 @@ cz_linux_munmap:
     syscall
     ret
 
+.globl cz_linux_socket
+cz_linux_socket:
+    # (rdi = domain, rsi = type, rdx = protocol) -> rax = fd
+    mov eax, 41         # SYS_socket (41)
+    syscall
+    ret
+
+.globl cz_linux_connect
+cz_linux_connect:
+    # (rdi = fd, rsi = sockaddr*, rdx = addrlen) -> rax = 0 on success
+    mov eax, 42         # SYS_connect (42)
+    syscall
+    ret
+
 .globl cz_linux_exit
 cz_linux_exit:
     # (rdi = code) -> noreturn

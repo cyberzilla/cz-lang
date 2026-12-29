@@ -100,6 +100,30 @@ try {
             Assert-True ($pc -eq 42 -and $pout -eq 'SELF_IR_OK') "stage3-built v1_by_s3.exe out='$pout' exit=$pc (expected SELF_IR_OK / 42)"
         }
     }
+
+    # Verify new bitwise parity in stage3 (&, |, ^, ~, <<, >>)
+    if (Test-Path $s3Exe) {
+        $bwIn = 'build/bootstrap/bw_test.cz'
+        @'
+fn main() -> i32 {
+    let a: u32 = (3 << 4) | 0x05
+    let b: u32 = (a ^ 0xFF) & 0xFF
+    let c: u32 = (~(0 as u32)) & 0x0F
+    let d: u32 = (a >> 2) + c
+    return (b - 202 + d - 28) as i32
+}
+'@ | Set-Content -Path $bwIn -Encoding utf8NoBOM
+        $bwAsm = 'build/bootstrap/bw_test.asm'
+        $bwObj = Join-Path $bootDir 'bw_test.obj'
+        $bwExe = Join-Path $bootDir 'bw_test.exe'
+        $ob = (& $s3Exe $bwIn $bwAsm | Out-String).Trim()
+        Assert-True ($LASTEXITCODE -eq 0 -and $ob -match '^BOOT_OK:') "stage3 compiles bitwise test -> out='$ob'"
+        if (Assemble-And-Link (Join-Path $root $bwAsm) $bwObj $bwExe) {
+            & $bwExe
+            $brc = $LASTEXITCODE
+            Assert-True ($brc -eq 0) "stage3-built bw_test.exe exit=$brc (expected 0)"
+        }
+    }
 } finally {
     Pop-Location
 }

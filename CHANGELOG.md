@@ -1,5 +1,33 @@
 # Changelog — Cz-lang
 
+## [2.0.0] - 2026-12-29
+
+Rilis mayor **Cz-lang v2.0.0 — Full Ecosystem & Zero-Limit Architecture**: menghapus seluruh batasan utama roadmap v1.x (XMM FFI, register allocator ARM64, UI native Linux X11 zero-libc, visual form designer dua arah, emitter PE64/ELF64 langsung tanpa tool eksternal, paritas bitwise self-hosting, fondasi syntax v2.0, LSP server, dan package manager lokal SHA-256).
+
+### Fitur Utama
+- **XMM Float/Double FFI Trampoline (`src/driver/preview.c`)**: trampoline W^X MS x64 ABI (hingga 16 argumen), menyalin `args[0..3]` ke GPR & `XMM0–XMM3` dan menangkap nilai balik `RAX`/`XMM0`. Teruji live terhadap `ucrtbase.dll` (`sqrt`, `pow`, `ldexp`, `fmaf`).
+- **ARM64 Linear-Scan Register Allocator (`src/backend/regalloc.{h,c}`, `emit_arm64.c`)**: alokasi hingga 10 register callee-saved AArch64 (`x19–x28`). Referensi stack loop turun dari `46 -> 10` (`--opt=0` → `--opt=1`), teruji live di `qemu-aarch64`.
+- **Zero-libc Native Linux X11 UI Runtime (`pal/linux/cz_ui_x11.c`, `emit_x64_linux.c`, `emit_arm64.c`)**: protokol inti X11 langsung lewat `AF_UNIX` (`/tmp/.X11-unix/X0`) menggunakan syscall mentah (`socket`/`connect` ditambahkan ke `cz_sys_linux.S` & `cz_sys_arm64.S`). ABI identik 48-byte dengan Win32 `cz_ui_win.c`, bebas `libX11`/GTK/Qt/libc. Menghapus error `CZ051` di `linux-x64` (`50,224 B`) & `linux-arm64` (`52,792 B`). Teruji koneksi & event loop live pada WSLg `:0`.
+- **Two-Way Visual Form Designer (`cz design`, `src/driver/design.{h,c}`)**: editor visual Win32/GDI dengan toolbar (`+Label`, `+Btn`, `+Input`, `+Check`, `Up`, `Down`, `Del`, `Theme`, `Undo`, `Save`), drag reorder, property inspector inline, shortcut `Ctrl+S`/`Ctrl+Z`/`Del`, dan serialisasi round-trip bersih ke `*.czi` (`--headless-test`).
+- **Direct PE64 & ELF64 Machine-Code Emitter (`--direct` / `--asm=direct`, `src/backend/direct_emit.{h,c}`)**: menghasilkan `direct_hello.exe` (`1,536 B` PE64) dan `direct_cf.elf` (`8,193 B` ELF64) langsung dari IR tanpa `ml64`, `link`, `nasm`, atau `zig`.
+- **Paritas Self-Hosting (`compiler/cz_bootstrap.cz`)**: operator bitwise lengkap (`&`, `|`, `^`, `~`, `<<`, `>>`) lulus 3-stage reproducible bootstrap (`stage2 == stage3` bit-for-bit).
+- **Fondasi v2.0 (Generics, Traits, Async/Await, LSP, Package Manager)**:
+  - Grammar & frontend (`lexer.{h,c}`, `ast.h`, `parser.c`, `sema.c`, `ir_gen.c`): `trait`, `impl ... for`, `async fn`, `await`, dan `fn name<T>(...)` / `name<T>(...)`.
+  - **LSP Server (`cz lsp`, `src/driver/lsp.{h,c}`)**: JSON-RPC 2.0 `Content-Length` stdio (`initialize`, `didOpen`/`didChange`/`didSave` diagnostics `CZxxx`, `documentSymbol`, `completion`, `hover`, `definition`, `shutdown`).
+  - **Package Manager (`cz pkg`, `src/driver/pkg.{h,c}`)**: `add`/`list`/`lock`/`verify` berbasis `cz.toml` + `cz.lock` dengan implementasi SHA-256 murni C11 (FIPS 180-4, zero dependency).
+
+### Perbaikan & Audit
+- **Keamanan String MSVC `/W4 /WX`**: mengganti seluruh `strcpy` di `direct_emit.c` dan `lsp.c` dengan `memcpy`/`snprintf` berbatas ukuran.
+- **Hardening Parser**: menambah *forward-progress guard* di `parse_program_for_target` (`src/frontend/parser.c`) mencegah infinite loop pada input rusak.
+- **Linux X11 Setup Buffer**: menangani handshake X11 WSLg > 4 KB dengan buffer 16 KB + drain sink.
+- **Linux Zero-libc Cross-Compile**: menambahkan `-O2 -fno-sanitize=undefined` di `src/driver/build.c` agar runtime `cz_ui_x11.c` bebas simbol `__ubsan_*`.
+
+### Catatan Batasan yang Jujur
+- `trait`/`impl`, `async/await`, dan parameter tipe `<T>` sudah diterima secara sintaksis & menurunkan `await` secara sinkron (belum ada monomorphization penuh atau async state-machine executor non-blocking).
+- `--direct` mendukung subset integer/pointer/struct/string/branch/loop/call/syscall (belum mendukung float, `IR_ASM`, `IR_FMT_*`, atau UI `*.czi`).
+- `cz_ui_x11.c` terhubung ke `/tmp/.X11-unix/X0` tanpa autentikasi `MIT-MAGIC-COOKIE-1` dan memakai bitmap font X11 default.
+- `cz design` saat ini berjalan di Windows (Win32/GDI).
+
 ## [1.1.0] - 2026-12-29
 
 Rilis **Live Preview & Zero-Limit Runtime**: jalankan UI maupun CLI langsung di memori tanpa kompilasi `.exe`, FFI DLL Win32 dinamis, batas preview dinamis, serta kontrol interaktif `input` dan `checkbox`.

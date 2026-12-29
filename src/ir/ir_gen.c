@@ -560,6 +560,8 @@ static int32_t lower_expr(IrGenCtx *ctx, const Expr *e) {
             free(slots);
             return dst;
         }
+        case EXPR_AWAIT:
+            return lower_expr(ctx, e->as.unary.operand);
         case EXPR_SIZEOF: {
             int32_t dst = new_slot(fn, ctx->sema->ty_usize, false, 0);
             IrInstr *ins = emit(fn, IR_CONST_INT);

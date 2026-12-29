@@ -920,6 +920,11 @@ static Type *check_expr(SemaCtx *ctx, Expr *e, Type *expected) {
         case EXPR_NULL:
             t = ctx->res->ty_null;
             break;
+        case EXPR_AWAIT: {
+            Type *inner = check_expr(ctx, e->as.unary.operand, NULL);
+            e->resolved_type = inner;
+            return inner;
+        }
         case EXPR_SIZEOF:
             e->as.sizeof_expr.resolved_target = resolve_typeref(ctx, e->as.sizeof_expr.target);
             if (e->as.sizeof_expr.resolved_target) ensure_type_layout(ctx, e->as.sizeof_expr.resolved_target);
@@ -1775,7 +1780,8 @@ bool sema_analyze_with_ui(Program *program, const CziDoc *ui_doc, StrView source
     /* Pass 1c: register top-level const, state, extern fn, and fn signatures. */
     for (size_t i = 0; i < program->decl_count; i++) {
         Decl *d = program->decls[i];
-        if (d->kind == DECL_STRUCT || d->kind == DECL_ENUM || d->kind == DECL_USE || d->kind == DECL_EVENT) continue;
+        if (d->kind == DECL_STRUCT || d->kind == DECL_ENUM || d->kind == DECL_USE ||
+            d->kind == DECL_EVENT || d->kind == DECL_TRAIT || d->kind == DECL_IMPL) continue;
 
         Symbol sym;
         memset(&sym, 0, sizeof(sym));

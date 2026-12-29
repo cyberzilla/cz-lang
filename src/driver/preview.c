@@ -31,6 +31,21 @@
 #define PV_TIMER_ID      1
 #define PV_POLL_MS       250
 #define PV_MAX_CALLS     256
+#define PV_FFI_MAX_ARGS  16u
+
+typedef struct CzFfiCall {
+    void *proc;
+    uint64_t args[PV_FFI_MAX_ARGS];
+    uint64_t ret_gpr;
+    uint64_t ret_xmm;
+} CzFfiCall;
+
+_Static_assert(offsetof(CzFfiCall, proc) == 0u, "CzFfiCall.proc offset mismatch");
+_Static_assert(offsetof(CzFfiCall, args) == 8u, "CzFfiCall.args offset mismatch");
+_Static_assert(offsetof(CzFfiCall, ret_gpr) == 136u, "CzFfiCall.ret_gpr offset mismatch");
+_Static_assert(offsetof(CzFfiCall, ret_xmm) == 144u, "CzFfiCall.ret_xmm offset mismatch");
+
+typedef void (*CzFfiTrampFn)(CzFfiCall *call);
 
 typedef uint64_t (*CzFfiFn12)(
     uint64_t, uint64_t, uint64_t, uint64_t,
@@ -634,6 +649,61 @@ static size_t pv_fmt_append(PvProgram *p, const char *s, size_t len) {
     return len;
 }
 
+static CzFfiTrampFn pv_get_ffi_trampoline(void) {
+#if defined(_M_X64) || defined(__x86_64__)
+    static CzFfiTrampFn cached = NULL;
+    static bool initialized = false;
+    if (initialized) return cached;
+    initialized = true;
+
+    /* MS x64 ABI W^X trampoline: mirrors args[0..3] into both GPR & XMM,
+     * copies args[4..15] onto stack, invokes call->proc, captures rax & xmm0. */
+    static const uint8_t code[] = {
+        0x53,                                     /* push rbx */
+        0x56,                                     /* push rsi */
+        0x57,                                     /* push rdi */
+        0x48, 0x81, 0xEC, 0x80, 0x00, 0x00, 0x00, /* sub rsp, 0x80 */
+        0x48, 0x89, 0xCB,                         /* mov rbx, rcx */
+        0xB9, 0x0C, 0x00, 0x00, 0x00,             /* mov ecx, 12 */
+        0x48, 0x8D, 0x73, 0x28,                   /* lea rsi, [rbx + 40] */
+        0x48, 0x8D, 0x7C, 0x24, 0x20,             /* lea rdi, [rsp + 32] */
+        0xFC,                                     /* cld */
+        0xF3, 0x48, 0xA5,                         /* rep movsq */
+        0x48, 0x8B, 0x4B, 0x08,                   /* mov rcx, [rbx + 8] */
+        0x48, 0x8B, 0x53, 0x10,                   /* mov rdx, [rbx + 16] */
+        0x4C, 0x8B, 0x43, 0x18,                   /* mov r8,  [rbx + 24] */
+        0x4C, 0x8B, 0x4B, 0x20,                   /* mov r9,  [rbx + 32] */
+        0x66, 0x48, 0x0F, 0x6E, 0xC1,             /* movq xmm0, rcx */
+        0x66, 0x48, 0x0F, 0x6E, 0xCA,             /* movq xmm1, rdx */
+        0x66, 0x49, 0x0F, 0x6E, 0xD0,             /* movq xmm2, r8 */
+        0x66, 0x49, 0x0F, 0x6E, 0xD9,             /* movq xmm3, r9 */
+        0xFF, 0x13,                               /* call qword ptr [rbx] */
+        0x48, 0x89, 0x83, 0x88, 0x00, 0x00, 0x00, /* mov [rbx + 136], rax */
+        0x66, 0x48, 0x0F, 0x7E, 0xC1,             /* movq rcx, xmm0 */
+        0x48, 0x89, 0x8B, 0x90, 0x00, 0x00, 0x00, /* mov [rbx + 144], rcx */
+        0x48, 0x81, 0xC4, 0x80, 0x00, 0x00, 0x00, /* add rsp, 0x80 */
+        0x5F,                                     /* pop rdi */
+        0x5E,                                     /* pop rsi */
+        0x5B,                                     /* pop rbx */
+        0xC3                                      /* ret */
+    };
+
+    void *mem = VirtualAlloc(NULL, sizeof(code), MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    if (!mem) return NULL;
+    memcpy(mem, code, sizeof(code));
+    DWORD old_prot = 0;
+    if (!VirtualProtect(mem, sizeof(code), PAGE_EXECUTE_READ, &old_prot)) {
+        VirtualFree(mem, 0, MEM_RELEASE);
+        return NULL;
+    }
+    FlushInstructionCache(GetCurrentProcess(), mem, sizeof(code));
+    memcpy(&cached, &mem, sizeof(cached));
+    return cached;
+#else
+    return NULL;
+#endif
+}
+
 static uint64_t vm_call_extern(PvProgram *p, const IrFunc *fn, const IrInstr *ins, uint8_t *mem, const size_t *offs) {
     if (ins->sym_index >= p->ir.extern_count) return 0;
     const IrExtern *ext = &p->ir.externs[ins->sym_index];
@@ -649,6 +719,12 @@ static uint64_t vm_call_extern(PvProgram *p, const IrFunc *fn, const IrInstr *in
         return 0;
     }
 
+    if (ins->arg_count > PV_FFI_MAX_ARGS) {
+        fprintf(stderr, "[cz preview] warn: simbol FFI '%.*s' melebihi %u argumen (%u)\n",
+                (int)ext->sym_name.len, ext->sym_name.data, (unsigned)PV_FFI_MAX_ARGS, ins->arg_count);
+        return 0;
+    }
+
     FARPROC proc = pv_resolve_extern(p, ext);
     if (!proc) {
         fprintf(stderr, "[cz preview] warn: simbol FFI tidak ditemukan: %.*s (%.*s)\n",
@@ -657,22 +733,30 @@ static uint64_t vm_call_extern(PvProgram *p, const IrFunc *fn, const IrInstr *in
         return 0;
     }
 
-    uint64_t a[12];
-    memset(a, 0, sizeof(a));
-    uint32_t ac = ins->arg_count < 12u ? ins->arg_count : 12u;
-    for (uint32_t i = 0; i < ac; i++) {
+    CzFfiCall call;
+    memset(&call, 0, sizeof(call));
+    memcpy(&call.proc, &proc, sizeof(call.proc));
+    for (uint32_t i = 0; i < ins->arg_count; i++) {
         const Type *at = fn->slots[ins->args[i]].type;
         if (type_needs_indirect_abi(at)) {
-            a[i] = (uint64_t)(uintptr_t)(mem + offs[ins->args[i]]);
+            call.args[i] = (uint64_t)(uintptr_t)(mem + offs[ins->args[i]]);
         } else {
-            a[i] = vm_read_scalar(mem + offs[ins->args[i]], at);
+            call.args[i] = vm_read_scalar(mem + offs[ins->args[i]], at);
         }
     }
 
-    /* Generic MS x64 ABI trampoline (RCX, RDX, R8, R9, then 8 stack QWORDs). */
-    CzFfiFn12 fn12 = NULL;
-    memcpy(&fn12, &proc, sizeof(fn12));
-    uint64_t rv = fn12(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11]);
+    CzFfiTrampFn tramp = pv_get_ffi_trampoline();
+    uint64_t rv = 0;
+    if (tramp) {
+        tramp(&call);
+        rv = (ins->type && type_is_float(ins->type)) ? call.ret_xmm : call.ret_gpr;
+    } else {
+        CzFfiFn12 fn12 = NULL;
+        memcpy(&fn12, &proc, sizeof(fn12));
+        rv = fn12(call.args[0], call.args[1], call.args[2], call.args[3],
+                  call.args[4], call.args[5], call.args[6], call.args[7],
+                  call.args[8], call.args[9], call.args[10], call.args[11]);
+    }
     if (ins->type && ins->type->kind == TY_BOOL) return (rv & 0xFFFFFFFFu) ? 1u : 0u;
     return rv;
 }

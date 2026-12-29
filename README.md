@@ -1,8 +1,8 @@
-# Cz-lang v1.0.0
+# Cz-lang v2.0.0
 
 **Cz-lang** adalah bahasa pemrograman sistem native *zero-CRT* dengan disiplin dua ekstensi file:
-- `*.cz` — logika, modul, struct/packed struct, enum/match, akses hardware/FFI, dan event handler.
-- `*.czi` (*Cz Interface*) — tata letak UI deklaratif murni (*design-first*, bebas logika imperatif, dapat dijalankan sendiri tanpa kode aksi).
+- `*.cz` — logika, modul, struct/packed struct, enum/match, akses hardware/FFI, event handler, serta fondasi `trait`/`impl`/`async`/`await`/generic `<T>`.
+- `*.czi` (*Cz Interface*) — tata letak UI deklaratif murni (*design-first*, bebas logika imperatif, mendukung Win32/GDI & native Linux X11 zero-libc).
 
 Seluruh compiler bootstrap (`build/cz.exe`) ditulis dalam **C11 murni tanpa dependensi eksternal**, dan compiler mandiri (`compiler/cz_bootstrap.cz`) telah lulus **3-stage reproducible bootstrap** (`SHA256(stage2) == SHA256(stage3)`).
 
@@ -28,21 +28,32 @@ cd my_app
 # CLI Windows x64 zero-CRT (~2 KB untuk hello.cz)
 .\build\cz.exe run examples/hello.cz
 
-# Live UI Preview & Eksekusi CLI tanpa compile ke .exe (Dynamic Win32 FFI + auto hot-reload / F5!)
+# Live UI Preview & Eksekusi CLI tanpa compile ke .exe (Dynamic XMM Win32 FFI + auto hot-reload / F5!)
 .\build\cz.exe preview examples/ui_counter/main.czi
 .\build\cz.exe preview examples/ui_counter/main.cz
 .\build\cz.exe preview examples/ui_form/main.cz
 .\build\cz.exe preview examples/hello.cz
 
-# Layout UI deklaratif murni (*.czi berdiri sendiri)
-.\build\cz.exe build examples/ui_counter/main.czi --out=build/counter.exe
+# Visual Form Designer dua arah (drag reorder, inspector, Undo, Ctrl+S -> *.czi)
+.\build\cz.exe design examples/ui_form/main.czi
 
-# UI terikat event handler (*.cz + *.czi)
+# Emit executable langsung dari IR tanpa ml64/link/zig (--direct)
+.\build\cz.exe build examples/hello.cz --direct --out=build/hello_direct.exe
+.\build\cz.exe build tests/golden/02_const_fold.cz --target=linux-x64 --direct --out=build/cf_direct.elf
+
+# Layout UI deklaratif murni (*.czi berdiri sendiri) & terikat event handler (*.cz + *.czi)
+.\build\cz.exe build examples/ui_counter/main.czi --out=build/counter.exe
 .\build\cz.exe build examples/ui_counter/main.cz --out=build/counter_app.exe
 
-# Cross-compile ELF64 zero-libc dari Windows (gunakan proyek `use std.sys`, mis. hasil `cz init`)
-.\build\cz.exe build my_app\main.cz --target=linux-x64 --out=build/my_app.elf
-.\build\cz.exe build my_app\main.cz --target=linux-arm64 --out=build/my_app_arm64.elf
+# Cross-compile ELF64 zero-libc termasuk UI native X11 (*.czi tanpa libX11!)
+.\build\cz.exe build examples/ui_form/main.cz --target=linux-x64 --out=build/form_x64.elf
+.\build\cz.exe build examples/ui_form/main.cz --target=linux-arm64 --out=build/form_arm64.elf
+
+# Tooling v2.0: LSP server (JSON-RPC stdio) & package manager lokal SHA-256
+.\build\cz.exe lsp --self-test
+.\build\cz.exe pkg add mydep path/to/mydep
+.\build\cz.exe pkg lock
+.\build\cz.exe pkg verify
 
 # Paket rilis portabel (dist/cz-lang-v1.0.0-win-x64.zip + SHA256SUMS.txt + smoke test)
 .\scripts\package_release.ps1

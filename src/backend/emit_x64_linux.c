@@ -429,10 +429,11 @@ static bool emit_linux_function(
     size_t total_frame = align_up(local_bytes + out_area, 16u);
     size_t frame_size = total_frame - saved_regs_bytes;
 
-    strbuf_push_fmt(out, "cz_fn_%.*s:\n", (int)fn->name.len, fn->name.data);
+    if (fn->is_event) strbuf_push_fmt(out, "cz_ev_%u:\n", fn_idx);
+    else              strbuf_push_fmt(out, "cz_fn_%.*s:\n", (int)fn->name.len, fn->name.data);
     strbuf_push_cstr(out, "    push rbp\n    mov rbp, rsp\n");
     if (ra) {
-        for (uint32_t r = 0; r < CZ_REGALLOC_MAX_REGS; r++) {
+        for (uint32_t r = 0; r < CZ_REGALLOC_X64_REGS; r++) {
             if (ra->used_reg[r]) strbuf_push_fmt(out, "    push %s\n", regalloc_phys_name64((int8_t)r));
         }
     }
@@ -773,11 +774,37 @@ static bool emit_linux_function(
                 break;
             }
             case IR_LOAD_GLOBAL:
+                if (d->is_gas) strbuf_push_fmt(out, "    lea rcx, [rip + cz_state_%u]\n", ins->sym_index);
+                else           strbuf_push_fmt(out, "    lea rcx, [rel cz_state_%u]\n", ins->sym_index);
+                emit_load_scalar_addr(out, d, "rax", ins->type, "rcx");
+                emit_store_slot_rax_lnx(out, d, fn, offsets, ra, ins->dst);
+                break;
+
             case IR_STORE_GLOBAL:
+                if (d->is_gas) strbuf_push_fmt(out, "    lea rcx, [rip + cz_state_%u]\n", ins->sym_index);
+                else           strbuf_push_fmt(out, "    lea rcx, [rel cz_state_%u]\n", ins->sym_index);
+                emit_load_slot_lnx(out, d, "rax", fn, offsets, ra, ins->a);
+                emit_store_rax_addr(out, d, ins->src_type, "rcx");
+                break;
+
             case IR_ADDR_GLOBAL:
-            case IR_UI_SET_TEXT:
+                if (d->is_gas) strbuf_push_fmt(out, "    lea rax, [rip + cz_state_%u]\n", ins->sym_index);
+                else           strbuf_push_fmt(out, "    lea rax, [rel cz_state_%u]\n", ins->sym_index);
+                emit_store_slot_rax_lnx(out, d, fn, offsets, ra, ins->dst);
+                break;
+
+            case IR_UI_SET_TEXT: {
+                size_t s_off = offsets[ins->a];
+                strbuf_push_fmt(out, "    mov edi, %llu\n", (unsigned long long)ins->imm_u64);
+                strbuf_push_fmt(out, "    mov rsi, %s [rbp - %zu]\n", d->qword_ptr, s_off);
+                strbuf_push_fmt(out, "    mov rdx, %s [rbp - %zu]\n", d->qword_ptr, s_off - 8u);
+                strbuf_push_cstr(out, "    call cz_ui_set_text\n");
+                break;
+            }
+
             case IR_UI_MARK_DIRTY:
-                /* Phase 6+ Linux UI backend (Wayland/X11) deferred per blueprint. */
+                strbuf_push_fmt(out, "    mov edi, %llu\n", (unsigned long long)ins->imm_u64);
+                strbuf_push_cstr(out, "    call cz_ui_mark_dirty\n");
                 break;
             case IR_RET:
                 if (ins->a >= 0) {
@@ -799,7 +826,7 @@ static bool emit_linux_function(
     strbuf_push_fmt(out, "cz_epilogue_%u:\n", fn_idx);
     if (frame_size > 0) strbuf_push_fmt(out, "    add rsp, %zu\n", frame_size);
     if (ra) {
-        for (int32_t r = (int32_t)CZ_REGALLOC_MAX_REGS - 1; r >= 0; r--) {
+        for (int32_t r = (int32_t)CZ_REGALLOC_X64_REGS - 1; r >= 0; r--) {
             if (ra->used_reg[r]) strbuf_push_fmt(out, "    pop %s\n", regalloc_phys_name64((int8_t)r));
         }
     }
@@ -809,19 +836,129 @@ static bool emit_linux_function(
     return true;
 }
 
-bool emit_x64_linux(const IrModule *mod, const BackendOpts *opts, StrBuf *out_asm, DiagList *diags) {
-    if (!mod || !opts || !out_asm) return false;
-    if (mod->ui_doc != NULL) {
-        if (diags) {
-            SourceSpan sp = { str_view("", 0), 1, 1, 0, 1 };
-            diag_error(diags, 51, sp, str_view("", 0),
-                       "UI *.czi untuk target linux-x64 (X11/Wayland) dijadwalkan pasca v0.5");
-        }
-        return false;
+typedef struct LnxFlatUiNode {
+    int32_t kind, parent_idx, widget_id, padding, gap, font_size, font_bold;
+    uint32_t color_rgb;
+    StrView text;
+} LnxFlatUiNode;
+
+static void lnx_flatten_czi(const CziNode *n, int32_t parent_idx, LnxFlatUiNode **arr, size_t *count, size_t *cap) {
+    LnxFlatUiNode f;
+    memset(&f, 0, sizeof(f));
+    if (str_eq_cstr(n->kind, "column"))        f.kind = 1;
+    else if (str_eq_cstr(n->kind, "row"))      f.kind = 2;
+    else if (str_eq_cstr(n->kind, "label"))    f.kind = 3;
+    else if (str_eq_cstr(n->kind, "button"))   f.kind = 4;
+    else if (str_eq_cstr(n->kind, "input"))    f.kind = 5;
+    else if (str_eq_cstr(n->kind, "checkbox")) f.kind = 6;
+    else                                       f.kind = 1;
+    f.parent_idx = parent_idx;
+    f.widget_id = n->widget_id;
+    f.color_rgb = 0xFFFFFFFFu;
+    const CziProp *p;
+    if ((p = czi_find_prop(n->props, n->prop_count, "padding")) && p->kind == CZI_VAL_INT) f.padding = (int32_t)p->int_val;
+    if ((p = czi_find_prop(n->props, n->prop_count, "gap")) && p->kind == CZI_VAL_INT) f.gap = (int32_t)p->int_val;
+    if ((p = czi_find_prop(n->props, n->prop_count, "size")) && p->kind == CZI_VAL_INT) f.font_size = (int32_t)p->int_val;
+    if ((p = czi_find_prop(n->props, n->prop_count, "weight")) && str_eq_cstr(p->str_val, "bold")) f.font_bold = 1;
+    if ((p = czi_find_prop(n->props, n->prop_count, "color")) && p->kind == CZI_VAL_COLOR) f.color_rgb = p->color_rgba;
+    if ((p = czi_find_prop(n->props, n->prop_count, "text")) && p->kind == CZI_VAL_STRING) f.text = p->str_val;
+    if (*count == *cap) {
+        size_t nc = *cap ? *cap * 2u : 16u;
+        LnxFlatUiNode *grown = (LnxFlatUiNode *)realloc(*arr, nc * sizeof(LnxFlatUiNode));
+        if (!grown) return;
+        *arr = grown; *cap = nc;
     }
+    int32_t my_idx = (int32_t)(*count);
+    (*arr)[(*count)++] = f;
+    for (size_t i = 0; i < n->child_count; i++) lnx_flatten_czi(n->children[i], my_idx, arr, count, cap);
+}
+
+static void lnx_emit_bytes_label(StrBuf *out, const LinuxDialect *d, const char *label, StrView text) {
+    strbuf_push_fmt(out, "%s:", label);
+    size_t total = text.len + 1u;
+    for (size_t b = 0; b < total; b++) {
+        if (b % 16u == 0u) strbuf_push_fmt(out, b == 0u ? " %s " : "\n    %s ", d->dir_byte);
+        else               strbuf_push_cstr(out, ", ");
+        strbuf_push_fmt(out, "%u", (b < text.len) ? (unsigned)(unsigned char)text.data[b] : 0u);
+    }
+    strbuf_push_char(out, '\n');
+}
+
+static void emit_linux_ui_descriptors(StrBuf *out, const IrModule *mod, const LinuxDialect *d) {
+    if (!mod->ui_doc || mod->ui_doc->decl_count == 0) return;
+    const CziDecl *win = NULL;
+    for (size_t i = 0; i < mod->ui_doc->decl_count; i++) {
+        if (!mod->ui_doc->decls[i]->is_component) { win = mod->ui_doc->decls[i]; break; }
+    }
+    if (!win) return;
+    LnxFlatUiNode *nodes = NULL;
+    size_t ncount = 0, ncap = 0;
+    for (size_t c = 0; c < win->child_count; c++) lnx_flatten_czi(win->children[c], -1, &nodes, &ncount, &ncap);
+    const CziProp *tp = czi_find_prop(win->props, win->prop_count, "title");
+    const CziProp *wp = czi_find_prop(win->props, win->prop_count, "width");
+    const CziProp *hp = czi_find_prop(win->props, win->prop_count, "height");
+    const CziProp *th = czi_find_prop(win->props, win->prop_count, "theme");
+    StrView title = (tp && tp->kind == CZI_VAL_STRING) ? tp->str_val : win->name;
+    int32_t width = (wp && wp->kind == CZI_VAL_INT) ? (int32_t)wp->int_val : 400;
+    int32_t height = (hp && hp->kind == CZI_VAL_INT) ? (int32_t)hp->int_val : 260;
+    int32_t dark = (th && str_eq_cstr(th->str_val, "light")) ? 0 : 1;
+    const char *d32 = d->is_gas ? ".long" : "dd";
+    const char *d64 = d->dir_quad;
+
+    strbuf_push_cstr(out, d->sec_rodata);
+    lnx_emit_bytes_label(out, d, "cz_ui_title_0", title);
+    for (size_t i = 0; i < ncount; i++) {
+        if (nodes[i].text.len > 0) {
+            char lbl[32];
+            snprintf(lbl, sizeof(lbl), "cz_ui_txt_%zu", i);
+            lnx_emit_bytes_label(out, d, lbl, nodes[i].text);
+        }
+    }
+    strbuf_push_char(out, '\n');
+
+    strbuf_push_cstr(out, d->sec_data);
+    strbuf_push_cstr(out, d->dir_align8);
+    strbuf_push_cstr(out, "cz_ui_nodes_0:\n");
+    for (size_t i = 0; i < ncount; i++) {
+        const LnxFlatUiNode *fn = &nodes[i];
+        int32_t click_idx = -1;
+        if (fn->widget_id >= 0) {
+            for (uint32_t fi = 0; fi < mod->func_count; fi++) {
+                if (mod->funcs[fi].is_event && mod->funcs[fi].event_widget_id == fn->widget_id) {
+                    click_idx = (int32_t)fi;
+                    break;
+                }
+            }
+        }
+        strbuf_push_fmt(out, "    %s %d, %d, %d, %d, %d, %d, %d, %u\n",
+                        d32, fn->kind, fn->parent_idx, fn->widget_id, fn->padding,
+                        fn->gap, fn->font_size, fn->font_bold, fn->color_rgb);
+        if (fn->text.len > 0) strbuf_push_fmt(out, "    %s cz_ui_txt_%zu\n", d64, i);
+        else                  strbuf_push_fmt(out, "    %s 0\n", d64);
+        if (click_idx >= 0)   strbuf_push_fmt(out, "    %s cz_ev_%d\n", d64, click_idx);
+        else                  strbuf_push_fmt(out, "    %s 0\n", d64);
+    }
+    int32_t load_idx = -1;
+    for (uint32_t fi = 0; fi < mod->func_count; fi++) {
+        if (mod->funcs[fi].is_event && mod->funcs[fi].event_widget_id < 0) { load_idx = (int32_t)fi; break; }
+    }
+    strbuf_push_cstr(out, "cz_ui_win_0:\n");
+    strbuf_push_fmt(out, "    %s cz_ui_title_0\n", d64);
+    strbuf_push_fmt(out, "    %s %d, %d, %d, 0\n", d32, width, height, dark);
+    if (load_idx >= 0) strbuf_push_fmt(out, "    %s cz_ev_%d\n", d64, load_idx);
+    else               strbuf_push_fmt(out, "    %s 0\n", d64);
+    if (ncount > 0)    strbuf_push_fmt(out, "    %s cz_ui_nodes_0\n", d64);
+    else               strbuf_push_fmt(out, "    %s 0\n", d64);
+    strbuf_push_fmt(out, "    %s %zu, 0\n\n", d32, ncount);
+    free(nodes);
+}
+
+bool emit_x64_linux(const IrModule *mod, const BackendOpts *opts, StrBuf *out_asm, DiagList *diags) {
+    (void)diags;
+    if (!mod || !opts || !out_asm) return false;
 
     LinuxDialect d = get_linux_dialect(opts->dialect);
-    strbuf_push_cstr(out_asm, "# Generated by Cz-lang v0.6 (linux-x64, SysV AMD64 ABI, ELF64, zero-CRT)\n");
+    strbuf_push_cstr(out_asm, "# Generated by Cz-lang v2.0 (linux-x64, SysV AMD64 ABI, ELF64, zero-CRT)\n");
     if (d.is_gas) {
         strbuf_push_cstr(out_asm, ".intel_syntax noprefix\n\n");
     } else {
@@ -835,9 +972,24 @@ bool emit_x64_linux(const IrModule *mod, const BackendOpts *opts, StrBuf *out_as
         if (d.is_gas) strbuf_push_fmt(out_asm, ".extern %.*s\n", (int)ex->sym_name.len, ex->sym_name.data);
         else          strbuf_push_fmt(out_asm, "extern %.*s\n", (int)ex->sym_name.len, ex->sym_name.data);
     }
+    if (mod->ui_doc != NULL) {
+        const char *ext_kw = d.is_gas ? ".extern" : "extern";
+        strbuf_push_fmt(out_asm, "%s cz_ui_run\n%s cz_ui_set_text\n%s cz_ui_mark_dirty\n",
+                        ext_kw, ext_kw, ext_kw);
+    }
     strbuf_push_char(out_asm, '\n');
 
     emit_string_pool(out_asm, mod, &d);
+    if (mod->global_count > 0) {
+        strbuf_push_cstr(out_asm, d.sec_data);
+        strbuf_push_cstr(out_asm, d.dir_align8);
+        for (uint32_t g = 0; g < mod->global_count; g++) {
+            strbuf_push_fmt(out_asm, "cz_state_%u: %s %llu\n", mod->globals[g].id, d.dir_quad,
+                            (unsigned long long)mod->globals[g].init_u64);
+        }
+        strbuf_push_char(out_asm, '\n');
+    }
+    if (mod->ui_doc != NULL) emit_linux_ui_descriptors(out_asm, mod, &d);
     if (mod->needs_fmt_rt) emit_fmt_runtime_linux(out_asm, &d);
     else                   strbuf_push_cstr(out_asm, d.sec_text);
 
@@ -845,7 +997,13 @@ bool emit_x64_linux(const IrModule *mod, const BackendOpts *opts, StrBuf *out_as
         if (!emit_linux_function(out_asm, mod, i, &d, opts->opt_level)) return false;
     }
 
-    if (mod->main_func_index >= 0) {
+    if (mod->ui_doc != NULL) {
+        strbuf_push_fmt(out_asm, "%s _start\n_start:\n", d.dir_global);
+        strbuf_push_cstr(out_asm, "    xor ebp, ebp\n    and rsp, -16\n");
+        if (d.is_gas) strbuf_push_cstr(out_asm, "    lea rdi, [rip + cz_ui_win_0]\n");
+        else          strbuf_push_cstr(out_asm, "    lea rdi, [rel cz_ui_win_0]\n");
+        strbuf_push_cstr(out_asm, "    call cz_ui_run\n    mov edi, eax\n    mov eax, 60\n    syscall\n    ud2\n");
+    } else if (mod->main_func_index >= 0) {
         const IrFunc *main_fn = &mod->funcs[mod->main_func_index];
         strbuf_push_fmt(out_asm, "%s _start\n_start:\n", d.dir_global);
         strbuf_push_cstr(out_asm, "    xor ebp, ebp\n");

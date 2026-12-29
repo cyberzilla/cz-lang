@@ -48,7 +48,8 @@ typedef enum ExprKind {
     EXPR_FIELD,
     EXPR_INDEX,
     EXPR_SIZEOF,
-    EXPR_STRUCT_LIT
+    EXPR_STRUCT_LIT,
+    EXPR_AWAIT
 } ExprKind;
 
 typedef struct Expr Expr;
@@ -317,7 +318,9 @@ typedef enum DeclKind {
     DECL_ENUM,
     DECL_USE,
     DECL_STATE,
-    DECL_EVENT
+    DECL_EVENT,
+    DECL_TRAIT,
+    DECL_IMPL
 } DeclKind;
 
 typedef struct Decl {
@@ -344,6 +347,9 @@ typedef struct Decl {
             size_t param_count;
             TypeRef *ret_type; /* NULL means void */
             Stmt *body;
+            bool is_async;
+            StrView *type_params; /* e.g. fn id<T>(x: T) -> T */
+            size_t type_param_count;
         } fn_decl;
 
         struct {
@@ -376,6 +382,18 @@ typedef struct Decl {
             int32_t resolved_widget_id; /* -1 for window lifecycle */
             Stmt *body;
         } event_decl;
+
+        struct {
+            StrView *method_names;
+            size_t method_count;
+        } trait_decl;
+
+        struct {
+            StrView trait_name;
+            StrView target_name;
+            struct Decl **methods;
+            size_t method_count;
+        } impl_decl;
     } as;
 } Decl;
 

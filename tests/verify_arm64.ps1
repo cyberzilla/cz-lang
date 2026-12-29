@@ -118,9 +118,52 @@ if ($haveQemu -and (Test-Path $goldArm)) {
     Assert-True ($gCode -eq 42) "qemu-aarch64 golden 02_const_fold exit=$gCode (expected 42)"
 }
 
-# 4. Negative: linux-arm64 rejects *.czi UI cleanly with CZ051
-$uiErr = (& $cz build (Join-Path $root 'examples/ui_counter/main.czi') --target=linux-arm64 2>&1 | Out-String)
-Assert-True ($LASTEXITCODE -ne 0 -and $uiErr -match 'CZ051') 'linux-arm64 rejects *.czi with CZ051'
+# 3b. Verify ARM64 linear-scan regalloc (x19-x28) cuts stack frame references significantly
+$raSrc = Join-Path $tmpDir 'arm64_ra.cz'
+@'
+fn main() -> i32 {
+    var acc: i64 = 0
+    var i: i64 = 1
+    while i <= 20 {
+        let a = i * 3
+        let b = a + 7
+        let c = b ^ i
+        acc = acc + c
+        i = i + 1
+    }
+    return (acc % 100) as i32
+}
+'@ | Set-Content -Path $raSrc -Encoding utf8NoBOM
+$raO0 = Join-Path $tmpDir 'arm64_ra_o0.s'
+$raO1 = Join-Path $tmpDir 'arm64_ra_o1.s'
+& $cz emit-asm $raSrc --target=linux-arm64 --opt=0 "--out=$raO0"
+& $cz emit-asm $raSrc --target=linux-arm64 --opt=1 "--out=$raO1"
+$cO0 = ([regex]::Matches((Get-Content $raO0 -Raw), 'sub x16, x29')).Count
+$cO1 = ([regex]::Matches((Get-Content $raO1 -Raw), 'sub x16, x29')).Count
+$usesX19 = (Get-Content $raO1 -Raw) -match '\bx19\b'
+Assert-True ($usesX19 -and $cO1 -lt $cO0) "ARM64 regalloc x19-x28 reduces stack refs: opt=0 ($cO0) -> opt=1 ($cO1)"
+Write-Host "[e2e] linux-arm64 regalloc stack refs: opt=0 ($cO0) -> opt=1 ($cO1)"
+if ($haveQemu) {
+    $raElf0 = Join-Path $tmpDir 'arm64_ra_o0.elf'
+    $raElf1 = Join-Path $tmpDir 'arm64_ra_o1.elf'
+    & $cz build $raSrc --target=linux-arm64 --opt=0 "--out=$raElf0"
+    & $cz build $raSrc --target=linux-arm64 --opt=1 "--out=$raElf1"
+    $w0 = Convert-ToWslPath $raElf0; $w1 = Convert-ToWslPath $raElf1
+    & $wsl.Source -e bash -c "chmod +x '$w0' '$w1' && qemu-aarch64 '$w0'"; $r0 = $LASTEXITCODE
+    & $wsl.Source -e bash -c "qemu-aarch64 '$w1'"; $r1 = $LASTEXITCODE
+    Assert-True ($r0 -eq $r1 -and $r1 -gt 0) "qemu-aarch64 regalloc opt=0 ($r0) == opt=1 ($r1)"
+}
+
+# 4. Native zero-libc Linux AArch64 X11 UI (*.czi + *.cz handlers) cross-compiles to static ELF64
+$uiArmElf = Join-Path $tmpDir 'arm64_ui_form.elf'
+& $cz build (Join-Path $root 'examples/ui_form/main.cz') --target=linux-arm64 "--out=$uiArmElf"
+Assert-True ($LASTEXITCODE -eq 0 -and (Test-Path $uiArmElf)) 'linux-arm64 builds examples/ui_form/main.cz zero-libc X11 ELF64'
+if (Test-Path $uiArmElf) {
+    $ub = [System.IO.File]::ReadAllBytes($uiArmElf)
+    $uOk = ($ub.Length -gt 20 -and $ub[0] -eq 0x7F -and $ub[1] -eq 0x45 -and $ub[2] -eq 0x4C -and $ub[3] -eq 0x46 -and $ub[4] -eq 2 -and $ub[18] -eq 0xB7 -and $ub[19] -eq 0x00)
+    Assert-True $uOk "linux-arm64 X11 UI binary is valid static ELF64 EM_AARCH64 ($($ub.Length) bytes)"
+    Write-Host "[e2e] arm64_ui_form.elf size: $($ub.Length) bytes (zero-libc X11 AArch64 ELF64)"
+}
 
 Write-Host "arm64_e2e tests: $pass passed, $fail failed"
 if ($fail -ne 0) { exit 1 }

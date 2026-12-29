@@ -20,17 +20,33 @@ typedef struct LiveInterval {
     int8_t reg;
 } LiveInterval;
 
-static const char *REG_NAMES_64[CZ_REGALLOC_MAX_REGS] = { "rbx", "r12", "r13", "r14", "r15" };
-static const char *REG_NAMES_32[CZ_REGALLOC_MAX_REGS] = { "ebx", "r12d", "r13d", "r14d", "r15d" };
+static const char *REG_NAMES_64[CZ_REGALLOC_X64_REGS] = { "rbx", "r12", "r13", "r14", "r15" };
+static const char *REG_NAMES_32[CZ_REGALLOC_X64_REGS] = { "ebx", "r12d", "r13d", "r14d", "r15d" };
+static const char *ARM64_NAMES_64[CZ_REGALLOC_ARM64_REGS] = {
+    "x19", "x20", "x21", "x22", "x23", "x24", "x25", "x26", "x27", "x28"
+};
+static const char *ARM64_NAMES_32[CZ_REGALLOC_ARM64_REGS] = {
+    "w19", "w20", "w21", "w22", "w23", "w24", "w25", "w26", "w27", "w28"
+};
 
 const char *regalloc_phys_name64(int8_t reg_idx) {
-    if (reg_idx < 0 || (uint32_t)reg_idx >= CZ_REGALLOC_MAX_REGS) return NULL;
+    if (reg_idx < 0 || (uint32_t)reg_idx >= CZ_REGALLOC_X64_REGS) return NULL;
     return REG_NAMES_64[reg_idx];
 }
 
 const char *regalloc_phys_name32(int8_t reg_idx) {
-    if (reg_idx < 0 || (uint32_t)reg_idx >= CZ_REGALLOC_MAX_REGS) return NULL;
+    if (reg_idx < 0 || (uint32_t)reg_idx >= CZ_REGALLOC_X64_REGS) return NULL;
     return REG_NAMES_32[reg_idx];
+}
+
+const char *regalloc_arm64_name64(int8_t reg_idx) {
+    if (reg_idx < 0 || (uint32_t)reg_idx >= CZ_REGALLOC_ARM64_REGS) return NULL;
+    return ARM64_NAMES_64[reg_idx];
+}
+
+const char *regalloc_arm64_name32(int8_t reg_idx) {
+    if (reg_idx < 0 || (uint32_t)reg_idx >= CZ_REGALLOC_ARM64_REGS) return NULL;
+    return ARM64_NAMES_32[reg_idx];
 }
 
 static int cmp_interval_start(const void *a, const void *b) {
@@ -54,8 +70,13 @@ static void record_pos(bool *eligible, bool *seen, uint32_t *first, uint32_t *la
 }
 
 bool regalloc_linear_scan(const IrFunc *fn, RegAllocResult *out) {
+    return regalloc_linear_scan_n(fn, CZ_REGALLOC_X64_REGS, out);
+}
+
+bool regalloc_linear_scan_n(const IrFunc *fn, uint32_t max_regs, RegAllocResult *out) {
     memset(out, 0, sizeof(*out));
     if (!fn || fn->slot_count == 0) return true;
+    if (max_regs > CZ_REGALLOC_MAX_REGS) max_regs = CZ_REGALLOC_MAX_REGS;
 
     out->slot_reg = (int8_t *)malloc(fn->slot_count * sizeof(int8_t));
     if (!out->slot_reg) return false;
@@ -143,7 +164,8 @@ bool regalloc_linear_scan(const IrFunc *fn, RegAllocResult *out) {
         }
         qsort(ivs, iv_count, sizeof(LiveInterval), cmp_interval_start);
 
-        bool reg_busy[CZ_REGALLOC_MAX_REGS] = { false, false, false, false, false };
+        bool reg_busy[CZ_REGALLOC_MAX_REGS];
+        memset(reg_busy, 0, sizeof(reg_busy));
         LiveInterval *active[CZ_REGALLOC_MAX_REGS];
         uint32_t active_count = 0;
 
@@ -162,7 +184,7 @@ bool regalloc_linear_scan(const IrFunc *fn, RegAllocResult *out) {
             active_count = w;
 
             int8_t free_reg = -1;
-            for (uint32_t r = 0; r < CZ_REGALLOC_MAX_REGS; r++) {
+            for (uint32_t r = 0; r < max_regs; r++) {
                 if (!reg_busy[r]) { free_reg = (int8_t)r; break; }
             }
 

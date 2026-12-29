@@ -38,7 +38,11 @@ static const KwEntry CZ_KEYWORDS[] = {
     { "window",    TOK_KW_WINDOW },
     { "component", TOK_KW_COMPONENT },
     { "state",     TOK_KW_STATE },
-    { "on",        TOK_KW_ON }
+    { "on",        TOK_KW_ON },
+    { "trait",     TOK_KW_TRAIT },
+    { "impl",      TOK_KW_IMPL },
+    { "async",     TOK_KW_ASYNC },
+    { "await",     TOK_KW_AWAIT }
 };
 
 static bool is_alpha(unsigned char c) {
@@ -720,6 +724,10 @@ const char *token_kind_name(TokenKind kind) {
         case TOK_KW_COMPONENT: return "KW_COMPONENT";
         case TOK_KW_STATE: return "KW_STATE";
         case TOK_KW_ON: return "KW_ON";
+        case TOK_KW_TRAIT: return "KW_TRAIT";
+        case TOK_KW_IMPL: return "KW_IMPL";
+        case TOK_KW_ASYNC: return "KW_ASYNC";
+        case TOK_KW_AWAIT: return "KW_AWAIT";
         case TOK_HASH_IF: return "HASH_IF";
         case TOK_HASH_ELIF: return "HASH_ELIF";
         case TOK_HASH_ELSE: return "HASH_ELSE";

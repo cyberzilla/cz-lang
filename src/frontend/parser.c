@@ -117,7 +117,8 @@ static void sync_top(Parser *p) {
     p->panic = false;
     while (!at_eof(p)) {
         TokenKind k = cur(p)->kind;
-        if (k == TOK_KW_FN || k == TOK_KW_EXTERN || k == TOK_KW_CONST ||
+        if (k == TOK_KW_FN || k == TOK_KW_ASYNC || k == TOK_KW_TRAIT || k == TOK_KW_IMPL ||
+            k == TOK_KW_EXTERN || k == TOK_KW_CONST ||
             k == TOK_KW_STRUCT || k == TOK_KW_PACKED || k == TOK_KW_ENUM ||
             k == TOK_KW_USE || k == TOK_KW_ON || k == TOK_KW_STATE ||
             k == TOK_HASH_IF || k == TOK_HASH_ELIF || k == TOK_HASH_ELSE || k == TOK_HASH_ENDIF) {
@@ -794,8 +795,32 @@ static Expr *parse_primary(Parser *p) {
             if (p->allow_struct_lit && check(p, TOK_LBRACE)) {
                 return parse_struct_lit(p, t->lexeme, t->span);
             }
+            /* Accept turbofish-free generic fn call syntax: `id<i32>(x)` */
+            if (check(p, TOK_LT)) {
+                size_t saved = p->pos;
+                advance(p); /* '<' */
+                uint32_t depth = 1u;
+                while (!at_eof(p) && depth > 0) {
+                    TokenKind tk = cur(p)->kind;
+                    if (tk == TOK_LT) depth++;
+                    else if (tk == TOK_GT) depth--;
+                    else if (tk == TOK_TERM || tk == TOK_SEMI || tk == TOK_LBRACE || tk == TOK_RBRACE) { depth = 999u; break; }
+                    advance(p);
+                }
+                if (depth != 0 || !check(p, TOK_LPAREN)) {
+                    p->pos = saved;
+                }
+            }
             Expr *e = alloc_expr(p, EXPR_IDENT, t->span);
             e->as.ident.name = t->lexeme;
+            return e;
+        }
+        case TOK_KW_AWAIT: {
+            advance(p);
+            Expr *inner = parse_expr_bp(p, 11);
+            Expr *e = alloc_expr(p, EXPR_AWAIT, t->span);
+            e->as.unary.op = TOK_KW_AWAIT;
+            e->as.unary.operand = inner;
             return e;
         }
         case TOK_KW_SIZEOF: {
@@ -1576,9 +1601,35 @@ static Decl *parse_top_decl(Parser *p) {
             return d;
         }
 
+        case TOK_KW_ASYNC:
         case TOK_KW_FN: {
+            bool is_async = (t->kind == TOK_KW_ASYNC);
             advance(p);
+            if (is_async) expect(p, TOK_KW_FN, 10, "diharapkan 'fn' setelah 'async'");
             const Token *name = expect(p, TOK_IDENT, 10, "diharapkan nama fungsi");
+            StrView *tparams = NULL;
+            size_t tparam_count = 0;
+            if (match(p, TOK_LT)) {
+                StrView *tmp_tp = NULL;
+                size_t tc = 0, tcap = 0;
+                while (!check(p, TOK_GT) && !at_eof(p)) {
+                    const Token *tp = expect(p, TOK_IDENT, 10, "diharapkan nama type parameter");
+                    if (tc == tcap) {
+                        size_t nc = tcap ? tcap * 2u : 4u;
+                        StrView *g = (StrView *)realloc(tmp_tp, nc * sizeof(StrView));
+                        if (g) { tmp_tp = g; tcap = nc; }
+                    }
+                    if (tc < tcap) tmp_tp[tc++] = tp->lexeme;
+                    if (!match(p, TOK_COMMA)) break;
+                }
+                expect(p, TOK_GT, 11, "diharapkan '>' penutup parameter generik");
+                if (tc > 0) {
+                    tparams = (StrView *)arena_alloc(p->arena, tc * sizeof(StrView), 8u);
+                    if (tparams) memcpy(tparams, tmp_tp, tc * sizeof(StrView));
+                    tparam_count = tc;
+                }
+                free(tmp_tp);
+            }
             Param *params = NULL;
             size_t param_count = 0;
             parse_params(p, &params, &param_count);
@@ -1592,6 +1643,82 @@ static Decl *parse_top_decl(Parser *p) {
             d->as.fn_decl.param_count = param_count;
             d->as.fn_decl.ret_type = ret_type;
             d->as.fn_decl.body = body;
+            d->as.fn_decl.is_async = is_async;
+            d->as.fn_decl.type_params = tparams;
+            d->as.fn_decl.type_param_count = tparam_count;
+            return d;
+        }
+
+        case TOK_KW_TRAIT: {
+            advance(p);
+            const Token *tname = expect(p, TOK_IDENT, 10, "diharapkan nama trait");
+            expect(p, TOK_LBRACE, 11, "diharapkan '{' pembuka trait");
+            StrView *mnames = NULL;
+            size_t mc = 0, mcap = 0;
+            skip_terms(p);
+            while (!check(p, TOK_RBRACE) && !at_eof(p)) {
+                expect(p, TOK_KW_FN, 10, "diharapkan deklarasi 'fn' di dalam trait");
+                const Token *mn = expect(p, TOK_IDENT, 10, "diharapkan nama metode trait");
+                Param *dp = NULL; size_t dpc = 0;
+                parse_params(p, &dp, &dpc);
+                if (match(p, TOK_ARROW)) (void)parse_type(p);
+                if (mc == mcap) {
+                    size_t nc = mcap ? mcap * 2u : 4u;
+                    StrView *g = (StrView *)realloc(mnames, nc * sizeof(StrView));
+                    if (g) { mnames = g; mcap = nc; }
+                }
+                if (mc < mcap) mnames[mc++] = mn->lexeme;
+                skip_terms(p);
+            }
+            expect(p, TOK_RBRACE, 11, "diharapkan '}' penutup trait");
+            Decl *d = alloc_decl(p, DECL_TRAIT, t->span);
+            d->name = tname->lexeme;
+            if (mc > 0) {
+                d->as.trait_decl.method_names = (StrView *)arena_alloc(p->arena, mc * sizeof(StrView), 8u);
+                if (d->as.trait_decl.method_names) memcpy(d->as.trait_decl.method_names, mnames, mc * sizeof(StrView));
+                d->as.trait_decl.method_count = mc;
+            }
+            free(mnames);
+            return d;
+        }
+
+        case TOK_KW_IMPL: {
+            advance(p);
+            const Token *first = expect(p, TOK_IDENT, 10, "diharapkan nama trait atau tipe setelah 'impl'");
+            StrView trait_name = str_view("", 0);
+            StrView target_name = first->lexeme;
+            if (match(p, TOK_KW_FOR)) {
+                trait_name = first->lexeme;
+                const Token *tn = expect(p, TOK_IDENT, 10, "diharapkan nama tipe target setelah 'for'");
+                target_name = tn->lexeme;
+            }
+            expect(p, TOK_LBRACE, 11, "diharapkan '{' pembuka impl");
+            Decl **methods = NULL;
+            size_t mc = 0, mcap = 0;
+            skip_terms(p);
+            while (!check(p, TOK_RBRACE) && !at_eof(p)) {
+                Decl *md = parse_top_decl(p);
+                if (md) {
+                    if (mc == mcap) {
+                        size_t nc = mcap ? mcap * 2u : 4u;
+                        Decl **g = (Decl **)realloc(methods, nc * sizeof(Decl *));
+                        if (g) { methods = g; mcap = nc; }
+                    }
+                    if (mc < mcap) methods[mc++] = md;
+                }
+                skip_terms(p);
+            }
+            expect(p, TOK_RBRACE, 11, "diharapkan '}' penutup impl");
+            Decl *d = alloc_decl(p, DECL_IMPL, t->span);
+            d->name = target_name;
+            d->as.impl_decl.trait_name = trait_name;
+            d->as.impl_decl.target_name = target_name;
+            if (mc > 0) {
+                d->as.impl_decl.methods = (Decl **)arena_alloc(p->arena, mc * sizeof(Decl *), 8u);
+                if (d->as.impl_decl.methods) memcpy(d->as.impl_decl.methods, methods, mc * sizeof(Decl *));
+                d->as.impl_decl.method_count = mc;
+            }
+            free(methods);
             return d;
         }
 
@@ -1713,9 +1840,11 @@ bool parse_program_for_target(
 
     skip_terms(&p);
     while (!at_eof(&p)) {
+        size_t before_pos = p.pos;
         if (handle_cond_directive(&p)) {
             if (p.panic) sync_top(&p);
             skip_terms(&p);
+            if (p.pos == before_pos && !at_eof(&p)) advance(&p);
             continue;
         }
         if (!is_cond_active(&p)) {
@@ -1735,6 +1864,7 @@ bool parse_program_for_target(
         }
         if (p.panic) sync_top(&p);
         skip_terms(&p);
+        if (p.pos == before_pos && !at_eof(&p)) advance(&p);
     }
 
     if (p.cond_depth != 0) {

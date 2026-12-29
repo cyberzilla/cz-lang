@@ -1,14 +1,19 @@
 #include "driver/build.h"
+#include "driver/lsp.h"
+#include "driver/pkg.h"
 
 #include <stdio.h>
 #include <string.h>
 
 static void print_usage(void) {
-    puts("Cz-lang compiler v1.1.0");
+    puts("Cz-lang compiler v2.0.0");
     puts("Pemakaian:");
     puts("  cz init [dir]");
     puts("  cz preview [file.czi|file.cz|cz.toml] [--headless-test]");
-    puts("  cz build [file.cz|file.czi|cz.toml] [--target=win-x64|linux-x64|linux-arm64] [--asm=auto|nasm|ml64] [--mode=cli|gui] [--opt=0|1] [--out=<path>]");
+    puts("  cz design [file.czi|file.cz|cz.toml] [--headless-test]");
+    puts("  cz lsp [--self-test]");
+    puts("  cz pkg <list|add <nama> <path>|lock|verify> [--manifest=cz.toml]");
+    puts("  cz build [file.cz|file.czi|cz.toml] [--target=win-x64|linux-x64|linux-arm64] [--asm=auto|nasm|ml64|direct] [--direct] [--mode=cli|gui] [--opt=0|1] [--out=<path>]");
     puts("  cz run [file.cz|file.czi|cz.toml] [opsi build]");
     puts("  cz emit-asm [file.cz|file.czi|cz.toml] [--target=win-x64|linux-x64|linux-arm64] [--asm=auto|nasm|ml64] [--opt=0|1] [--out=<path>]");
     puts("  cz test [dir] [--opt=0|1]");
@@ -38,8 +43,15 @@ int main(int argc, char **argv) {
         return 0;
     }
     if (strcmp(cmd, "--version") == 0 || strcmp(cmd, "-v") == 0) {
-        puts("cz 1.1.0");
+        puts("cz 2.0.0");
         return 0;
+    }
+    if (strcmp(cmd, "lsp") == 0) {
+        bool st = (argc >= 3 && strcmp(argv[2], "--self-test") == 0);
+        return driver_lsp(st);
+    }
+    if (strcmp(cmd, "pkg") == 0) {
+        return driver_pkg(argc - 2, (const char *const *)(argv + 2));
     }
     if (strcmp(cmd, "build") == 0)         opts.cmd = CMD_BUILD;
     else if (strcmp(cmd, "run") == 0)      opts.cmd = CMD_RUN;
@@ -47,6 +59,7 @@ int main(int argc, char **argv) {
     else if (strcmp(cmd, "test") == 0)     opts.cmd = CMD_TEST;
     else if (strcmp(cmd, "init") == 0)     opts.cmd = CMD_INIT;
     else if (strcmp(cmd, "preview") == 0)  opts.cmd = CMD_PREVIEW;
+    else if (strcmp(cmd, "design") == 0)   opts.cmd = CMD_DESIGN;
     else {
         fprintf(stderr, "error[CZ072]: subperintah tidak dikenal: %s\n", cmd);
         print_usage();
@@ -60,6 +73,7 @@ int main(int argc, char **argv) {
         else if (strcmp(arg, "--asm=auto") == 0) opts.asm_tool = ASM_TOOL_AUTO;
         else if (strcmp(arg, "--asm=nasm") == 0) opts.asm_tool = ASM_TOOL_NASM;
         else if (strcmp(arg, "--asm=ml64") == 0) opts.asm_tool = ASM_TOOL_ML64;
+        else if (strcmp(arg, "--asm=direct") == 0 || strcmp(arg, "--direct") == 0) opts.asm_tool = ASM_TOOL_DIRECT;
         else if (strcmp(arg, "--mode=cli") == 0) { opts.subsystem = SUBSYSTEM_CONSOLE; opts.mode_explicit = true; }
         else if (strcmp(arg, "--mode=gui") == 0) { opts.subsystem = SUBSYSTEM_WINDOWS; opts.mode_explicit = true; }
         else if (strcmp(arg, "--opt=0") == 0)    { opts.opt_level = 0; opts.opt_explicit = true; }

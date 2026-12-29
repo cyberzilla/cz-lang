@@ -57,6 +57,11 @@ typedef enum TokenKind {
     TOK_KW_COMPONENT,
     TOK_KW_STATE,
     TOK_KW_ON,
+    /* v2.0 keywords (generics / traits / async) */
+    TOK_KW_TRAIT,
+    TOK_KW_IMPL,
+    TOK_KW_ASYNC,
+    TOK_KW_AWAIT,
 
     /* Conditional compilation directives (*.cz) */
     TOK_HASH_IF,

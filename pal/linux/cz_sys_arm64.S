@@ -48,6 +48,20 @@ cz_linux_munmap:
     svc #0
     ret
 
+.globl cz_linux_socket
+cz_linux_socket:
+    // (x0 = domain, x1 = type, x2 = protocol) -> x0 = fd
+    mov x8, #198        // SYS_socket
+    svc #0
+    ret
+
+.globl cz_linux_connect
+cz_linux_connect:
+    // (x0 = fd, x1 = sockaddr*, x2 = addrlen) -> x0 = 0 on success
+    mov x8, #203        // SYS_connect
+    svc #0
+    ret
+
 .globl cz_linux_exit
 cz_linux_exit:
     // (x0 = code) -> noreturn

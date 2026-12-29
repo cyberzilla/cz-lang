@@ -23,8 +23,12 @@ $coreSources = @(
     'src/backend/emit_x64_win.c',
     'src/backend/emit_x64_linux.c',
     'src/backend/emit_arm64.c',
+    'src/backend/direct_emit.c',
     'src/driver/build.c',
-    'src/driver/preview.c'
+    'src/driver/preview.c',
+    'src/driver/design.c',
+    'src/driver/lsp.c',
+    'src/driver/pkg.c'
 ) | ForEach-Object { Join-Path $root $_ }
 
 function Find-Zig {

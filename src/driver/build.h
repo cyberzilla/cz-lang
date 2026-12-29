@@ -12,6 +12,9 @@ typedef enum CliCommand {
     CMD_TEST,
     CMD_INIT,
     CMD_PREVIEW,
+    CMD_DESIGN,
+    CMD_LSP,
+    CMD_PKG,
     CMD_HELP,
     CMD_VERSION
 } CliCommand;
@@ -19,7 +22,8 @@ typedef enum CliCommand {
 typedef enum AsmToolChoice {
     ASM_TOOL_AUTO = 0,
     ASM_TOOL_NASM,
-    ASM_TOOL_ML64
+    ASM_TOOL_ML64,
+    ASM_TOOL_DIRECT
 } AsmToolChoice;
 
 typedef struct BuildOptions {

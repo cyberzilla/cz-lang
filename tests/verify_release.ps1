@@ -145,6 +145,32 @@ Assert-True ($LASTEXITCODE -eq 0 -and $pvCzOut -match 'PREVIEW_OK:nodes=8,handle
 $pvCliOut = (& $cz preview (Join-Path $root 'examples/hello.cz') 2>&1 | Out-String).Trim()
 Assert-True ($LASTEXITCODE -eq 0 -and $pvCliOut -eq 'Halo dari Cz-lang!') "cz preview hello.cz (live Win32 FFI, no .exe) out='$pvCliOut' rc=$LASTEXITCODE"
 
+# 4b. XMM float/double + mixed GPR/XMM dynamic FFI trampoline in `cz preview`
+$ffiFloatSrc = Join-Path $tmpDir 'ffi_xmm_test.cz'
+@'
+use std.sys
+
+extern "ucrtbase.dll" fn sqrt(x: f64) -> f64
+extern "ucrtbase.dll" fn pow(x: f64, y: f64) -> f64
+extern "ucrtbase.dll" fn ldexp(x: f64, exp: i32) -> f64
+extern "ucrtbase.dll" fn fmaf(a: f32, b: f32, c: f32) -> f32
+
+fn main() -> i32 {
+    let s = sqrt(81.0) as i32
+    let p = pow(2.0, 10.0) as i32
+    let l = ldexp(3.0, 4) as i32
+    let f = fmaf(2.0 as f32, 3.0 as f32, 4.0 as f32) as i32
+    if s != 9 { return 1 }
+    if p != 1024 { return 2 }
+    if l != 48 { return 3 }
+    if f != 10 { return 4 }
+    sys.println("XMM_FFI_OK")
+    return 0
+}
+'@ | Set-Content -Path $ffiFloatSrc -Encoding utf8NoBOM
+$pvXmmOut = (& $cz preview $ffiFloatSrc 2>&1 | Out-String).Trim()
+Assert-True ($LASTEXITCODE -eq 0 -and $pvXmmOut -eq 'XMM_FFI_OK') "cz preview XMM float/double FFI out='$pvXmmOut' rc=$LASTEXITCODE"
+
 # 5. New widgets (`input` + `checkbox`) in both live preview and native zero-CRT PE64 GUI build
 $pvFormOut = (& $cz preview (Join-Path $root 'examples/ui_form/main.cz') --headless-test 2>&1 | Out-String).Trim()
 Assert-True ($LASTEXITCODE -eq 0 -and $pvFormOut -match 'PREVIEW_OK:nodes=8,handlers=3' -and $pvFormOut -match 'PREVIEW_WIDGET:lblStatus=Port dibersihkan') "cz preview ui_form (input+checkbox) out='$pvFormOut'"
@@ -152,6 +178,89 @@ Assert-True ($LASTEXITCODE -eq 0 -and $pvFormOut -match 'PREVIEW_OK:nodes=8,hand
 $formExe = Join-Path $tmpDir 'device_form.exe'
 & $cz build (Join-Path $root 'examples/ui_form/main.cz') "--out=$formExe"
 Assert-True ($LASTEXITCODE -eq 0 -and (Test-Path $formExe)) 'examples/ui_form/main.cz compiles to native PE64 GUI'
+
+# 6. Two-way Visual Form Designer (`cz design --headless-test`) round-trip check
+$dzOut = (& $cz design (Join-Path $root 'examples/ui_form/main.czi') --headless-test 2>&1 | Out-String).Trim()
+Assert-True ($LASTEXITCODE -eq 0 -and $dzOut -match 'DESIGN_OK:nodes=9,roundtrip=pass') "cz design round-trip out='$dzOut' rc=$LASTEXITCODE"
+
+# 7. Direct zero-tool PE64 & ELF64 emitters (`--direct`, zero ml64/link/zig!)
+$dirPe = Join-Path $tmpDir 'direct_hello.exe'
+& $cz build (Join-Path $root 'examples/hello.cz') --direct "--out=$dirPe"
+Assert-True ($LASTEXITCODE -eq 0 -and (Test-Path $dirPe)) 'direct PE64 emitter builds examples/hello.cz'
+if (Test-Path $dirPe) {
+    $dpOut = (& $dirPe | Out-String).Trim()
+    Assert-True ($LASTEXITCODE -eq 0 -and $dpOut -eq 'Halo dari Cz-lang!') "direct PE64 executes cleanly out='$dpOut' rc=$LASTEXITCODE"
+    Write-Host "[e2e] direct_hello.exe size: $((Get-Item $dirPe).Length) bytes (zero-tool PE64)"
+}
+if ($wsl) {
+    $dirElf = Join-Path $tmpDir 'direct_cf.elf'
+    & $cz build (Join-Path $root 'tests/golden/02_const_fold.cz') --target=linux-x64 --direct "--out=$dirElf"
+    Assert-True ($LASTEXITCODE -eq 0 -and (Test-Path $dirElf)) 'direct ELF64 emitter builds 02_const_fold.cz'
+    if (Test-Path $dirElf) {
+        $wde = Convert-ToWslPath $dirElf
+        & $wsl.Source -e bash -c "chmod +x '$wde' && '$wde'"
+        $deRc = $LASTEXITCODE
+        Assert-True ($deRc -eq 42) "direct ELF64 executes in WSL exit=$deRc (expected 42)"
+        Write-Host "[e2e] direct_cf.elf size: $((Get-Item $dirElf).Length) bytes (zero-tool ELF64)"
+    }
+}
+
+# 8. v2.0 LSP server (`cz lsp --self-test`)
+$lspOut = (& $cz lsp --self-test 2>&1 | Out-String).Trim()
+Assert-True ($LASTEXITCODE -eq 0 -and $lspOut -eq 'LSP_OK:caps=4,diags=ok,syms=ok,completion=ok') "cz lsp --self-test out='$lspOut' rc=$LASTEXITCODE"
+
+# 9. v2.0 Package Manager (`cz pkg add/list/lock/verify` with pure-C11 SHA-256)
+$pkgProj = Join-Path $tmpDir 'pkg_demo'
+$depLib = Join-Path $tmpDir 'mydep'
+New-Item -ItemType Directory -Force -Path $depLib | Out-Null
+'fn helper() -> i32 { return 9 }' | Set-Content -Path (Join-Path $depLib 'main.cz') -Encoding utf8NoBOM
+& $cz init $pkgProj | Out-Null
+Push-Location $pkgProj
+try {
+    $pa = (& $cz pkg add mydep $depLib | Out-String).Trim()
+    Assert-True ($LASTEXITCODE -eq 0 -and $pa -match '^PKG_ADDED:mydep=') "cz pkg add out='$pa'"
+    $pl = (& $cz pkg lock | Out-String).Trim()
+    Assert-True ($LASTEXITCODE -eq 0 -and $pl -eq 'PKG_LOCKED:1') "cz pkg lock out='$pl'"
+    $pv = (& $cz pkg verify | Out-String).Trim()
+    Assert-True ($LASTEXITCODE -eq 0 -and $pv -eq 'PKG_VERIFY_OK:1') "cz pkg verify out='$pv'"
+    'fn helper() -> i32 { return 99 }' | Set-Content -Path (Join-Path $depLib 'main.cz') -Encoding utf8NoBOM
+    $pvb = (& $cz pkg verify 2>&1 | Out-String).Trim()
+    Assert-True ($LASTEXITCODE -ne 0 -and $pvb -match 'integritas') "cz pkg verify catches tampered dep out='$pvb'"
+} finally {
+    Pop-Location
+}
+
+# 10. v2.0 syntax check: trait / impl / async / await / generic fn<T> parse cleanly
+$v2Src = Join-Path $tmpDir 'v2_syntax.cz'
+@'
+trait Display {
+    fn show(x: i32) -> i32
+}
+
+struct Meter {
+    val: i32
+}
+
+impl Display for Meter {
+    fn show(x: i32) -> i32 { return x }
+}
+
+async fn fetch_val() -> i32 {
+    return 42
+}
+
+fn id<T>(x: i32) -> i32 {
+    return x
+}
+
+fn main() -> i32 {
+    let v = await fetch_val()
+    return v - id<i32>(42)
+}
+'@ | Set-Content -Path $v2Src -Encoding utf8NoBOM
+$v2Exe = Join-Path $tmpDir 'v2_syntax.exe'
+$v2Err = (& $cz build $v2Src "--out=$v2Exe" 2>&1 | Out-String).Trim()
+Assert-True ($LASTEXITCODE -eq 0 -and (Test-Path $v2Exe)) "v2.0 trait/impl/async/await/generic fn parses & builds cleanly out='$v2Err'"
 
 Write-Host "release_e2e tests: $pass passed, $fail failed"
 if ($fail -ne 0) { exit 1 }

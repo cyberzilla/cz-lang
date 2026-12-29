@@ -1,0 +1,23 @@
+#ifndef CZ_BACKEND_DIRECT_EMIT_H
+#define CZ_BACKEND_DIRECT_EMIT_H
+
+#include "../common/diag.h"
+#include "../ir/ir.h"
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+typedef struct DirectBin {
+    uint8_t *data;
+    size_t len;
+    size_t cap;
+} DirectBin;
+
+void direct_bin_destroy(DirectBin *bin);
+
+/* Emit a standalone zero-CRT executable straight from IR (no assembler/linker needed). */
+bool direct_emit_pe64(const IrModule *mod, DirectBin *out, DiagList *diags);
+bool direct_emit_elf64_x64(const IrModule *mod, DirectBin *out, DiagList *diags);
+
+#endif /* CZ_BACKEND_DIRECT_EMIT_H */
