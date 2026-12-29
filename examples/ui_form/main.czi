@@ -1,0 +1,16 @@
+// Contoh UI lengkap dengan widget input teks, checkbox, label, dan tombol.
+// Dapat dijalankan instan dengan: cz preview examples/ui_form/main.cz
+
+window DeviceForm(title: "Cz Device Config", width: 400, height: 290, theme: dark) {
+    column(padding: 20, gap: 10) {
+        label(id: lblTitle, text: "Konfigurasi Perangkat", size: 16, weight: bold)
+        input(id: txtPort, text: "COM3")
+        checkbox(id: chkAuto, text: "Koneksi otomatis saat startup", checked: true)
+        label(id: lblStatus, text: "Status: Siap", color: #94a3b8)
+
+        row(gap: 10) {
+            button(id: btnTest, text: "Uji Koneksi")
+            button(id: btnClear, text: "Bersihkan")
+        }
+    }
+}

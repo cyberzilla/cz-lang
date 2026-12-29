@@ -1019,11 +1019,13 @@ static void flatten_czi(
 ) {
     FlatUiNode f;
     memset(&f, 0, sizeof(f));
-    if (str_eq_cstr(n->kind, "column"))      f.kind = 1;
-    else if (str_eq_cstr(n->kind, "row"))    f.kind = 2;
-    else if (str_eq_cstr(n->kind, "label"))  f.kind = 3;
-    else if (str_eq_cstr(n->kind, "button")) f.kind = 4;
-    else                                     f.kind = 1;
+    if (str_eq_cstr(n->kind, "column"))        f.kind = 1;
+    else if (str_eq_cstr(n->kind, "row"))      f.kind = 2;
+    else if (str_eq_cstr(n->kind, "label"))    f.kind = 3;
+    else if (str_eq_cstr(n->kind, "button"))   f.kind = 4;
+    else if (str_eq_cstr(n->kind, "input"))    f.kind = 5;
+    else if (str_eq_cstr(n->kind, "checkbox")) f.kind = 6;
+    else                                       f.kind = 1;
 
     f.parent_idx = parent_idx;
     f.widget_id = n->widget_id;

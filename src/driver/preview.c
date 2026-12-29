@@ -10,7 +10,6 @@
 #include "../ir/ir_gen.h"
 #include "../ir/ir_opt.h"
 
-#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -21,18 +20,23 @@
 #endif
 #include <windows.h>
 
-#define PV_NODE_COLUMN 1
-#define PV_NODE_ROW    2
-#define PV_NODE_LABEL  3
-#define PV_NODE_BUTTON 4
+#define PV_NODE_COLUMN   1
+#define PV_NODE_ROW      2
+#define PV_NODE_LABEL    3
+#define PV_NODE_BUTTON   4
+#define PV_NODE_INPUT    5
+#define PV_NODE_CHECKBOX 6
 
-#define PV_MAX_NODES   128
-#define PV_TEXT_CAP    256
-#define PV_FMT_CAP     16384
-#define PV_TIMER_ID    1
-#define PV_POLL_MS     250
-#define PV_MAX_CALLS   64
-#define PV_MAX_WATCH   16
+#define PV_TEXT_CAP      512
+#define PV_TIMER_ID      1
+#define PV_POLL_MS       250
+#define PV_MAX_CALLS     256
+
+typedef uint64_t (*CzFfiFn12)(
+    uint64_t, uint64_t, uint64_t, uint64_t,
+    uint64_t, uint64_t, uint64_t, uint64_t,
+    uint64_t, uint64_t, uint64_t, uint64_t
+);
 
 typedef struct PvNode {
     int32_t kind;
@@ -42,8 +46,9 @@ typedef struct PvNode {
     int32_t gap;
     int32_t font_size;
     int32_t font_bold;
+    int32_t checked;
     uint32_t color_rgb;
-    int32_t event_fn_idx; /* -1 if unbound */
+    int32_t event_fn_idx;
     char id_name[64];
     char text[PV_TEXT_CAP];
     RECT rect;
@@ -55,10 +60,22 @@ typedef struct PvLoadedFile {
     FILETIME mtime;
 } PvLoadedFile;
 
+typedef struct PvDllEntry {
+    char *lib_name;
+    HMODULE mod;
+} PvDllEntry;
+
+typedef struct PvProcEntry {
+    char *lib_name;
+    char *sym_name;
+    FARPROC proc;
+} PvProcEntry;
+
 typedef struct PvProgram {
     Arena arena;
-    PvLoadedFile files[PV_MAX_WATCH];
+    PvLoadedFile *files;
     size_t file_count;
+    size_t file_cap;
     SemaResult sema;
     IrModule ir;
     CziDoc ui_doc;
@@ -68,13 +85,24 @@ typedef struct PvProgram {
     int32_t height;
     int32_t dark_theme;
     int32_t on_load_fn_idx;
-    PvNode nodes[PV_MAX_NODES];
+    PvNode *nodes;
     int32_t node_count;
+    int32_t node_cap;
     /* Runtime state owned by VM */
     uint8_t *global_mem;
     size_t *global_offs;
-    char fmt_buf[PV_FMT_CAP];
+    char *fmt_buf;
     size_t fmt_pos;
+    size_t fmt_cap;
+    /* Dynamic FFI caches */
+    PvDllEntry *dlls;
+    size_t dll_count;
+    size_t dll_cap;
+    PvProcEntry *procs;
+    size_t proc_count;
+    size_t proc_cap;
+    bool exit_requested;
+    int exit_code;
 } PvProgram;
 
 typedef struct PvCtx {
@@ -84,6 +112,7 @@ typedef struct PvCtx {
     HWND hwnd;
     int32_t hover_idx;
     int32_t press_idx;
+    int32_t focus_idx;
     int32_t tracking_mouse;
     bool has_error;
 } PvCtx;
@@ -195,7 +224,13 @@ static bool pv_has_file(const PvProgram *p, const char *path) {
 }
 
 static bool pv_add_file(PvProgram *p, const char *path, char *src) {
-    if (p->file_count >= PV_MAX_WATCH) return false;
+    if (p->file_count == p->file_cap) {
+        size_t nc = p->file_cap ? p->file_cap * 2u : 16u;
+        PvLoadedFile *grown = (PvLoadedFile *)realloc(p->files, nc * sizeof(PvLoadedFile));
+        if (!grown) return false;
+        p->files = grown;
+        p->file_cap = nc;
+    }
     PvLoadedFile *lf = &p->files[p->file_count++];
     size_t plen = strlen(path);
     lf->path = (char *)malloc(plen + 1u);
@@ -283,7 +318,13 @@ static bool pv_load_cz(
 }
 
 static void pv_flatten_czi_node(PvProgram *p, const CziNode *cn, int32_t parent_idx) {
-    if (p->node_count >= PV_MAX_NODES) return;
+    if (p->node_count == p->node_cap) {
+        int32_t nc = p->node_cap ? p->node_cap * 2 : 32;
+        PvNode *grown = (PvNode *)realloc(p->nodes, (size_t)nc * sizeof(PvNode));
+        if (!grown) return;
+        p->nodes = grown;
+        p->node_cap = nc;
+    }
     int32_t idx = p->node_count++;
     PvNode *n = &p->nodes[idx];
     memset(n, 0, sizeof(*n));
@@ -292,11 +333,13 @@ static void pv_flatten_czi_node(PvProgram *p, const CziNode *cn, int32_t parent_
     n->color_rgb = 0xFFFFFFFFu;
     n->event_fn_idx = -1;
 
-    if (str_eq_cstr(cn->kind, "column"))      n->kind = PV_NODE_COLUMN;
-    else if (str_eq_cstr(cn->kind, "row"))    n->kind = PV_NODE_ROW;
-    else if (str_eq_cstr(cn->kind, "label"))  n->kind = PV_NODE_LABEL;
-    else if (str_eq_cstr(cn->kind, "button")) n->kind = PV_NODE_BUTTON;
-    else                                      n->kind = PV_NODE_COLUMN;
+    if (str_eq_cstr(cn->kind, "column"))        n->kind = PV_NODE_COLUMN;
+    else if (str_eq_cstr(cn->kind, "row"))      n->kind = PV_NODE_ROW;
+    else if (str_eq_cstr(cn->kind, "label"))    n->kind = PV_NODE_LABEL;
+    else if (str_eq_cstr(cn->kind, "button"))   n->kind = PV_NODE_BUTTON;
+    else if (str_eq_cstr(cn->kind, "input"))    n->kind = PV_NODE_INPUT;
+    else if (str_eq_cstr(cn->kind, "checkbox")) n->kind = PV_NODE_CHECKBOX;
+    else                                        n->kind = PV_NODE_COLUMN;
 
     if (cn->id.len > 0) pv_copy_cstr(n->id_name, sizeof(n->id_name), cn->id.data, cn->id.len);
 
@@ -307,6 +350,7 @@ static void pv_flatten_czi_node(PvProgram *p, const CziNode *cn, int32_t parent_
     if ((pr = czi_find_prop(cn->props, cn->prop_count, "weight")) != NULL && str_eq_cstr(pr->str_val, "bold")) n->font_bold = 1;
     if ((pr = czi_find_prop(cn->props, cn->prop_count, "color")) != NULL)   n->color_rgb = pr->color_rgba & 0x00FFFFFFu;
     if ((pr = czi_find_prop(cn->props, cn->prop_count, "text")) != NULL)    pv_copy_cstr(n->text, sizeof(n->text), pr->str_val.data, pr->str_val.len);
+    if ((pr = czi_find_prop(cn->props, cn->prop_count, "checked")) != NULL && pr->kind == CZI_VAL_BOOL && pr->bool_val) n->checked = 1;
 
     for (size_t i = 0; i < cn->child_count; i++) {
         pv_flatten_czi_node(p, cn->children[i], idx);
@@ -315,6 +359,17 @@ static void pv_flatten_czi_node(PvProgram *p, const CziNode *cn, int32_t parent_
 
 static void pv_program_destroy(PvProgram *p) {
     if (!p) return;
+    for (size_t i = 0; i < p->proc_count; i++) {
+        free(p->procs[i].lib_name);
+        free(p->procs[i].sym_name);
+    }
+    free(p->procs);
+    for (size_t i = 0; i < p->dll_count; i++) {
+        free(p->dlls[i].lib_name);
+    }
+    free(p->dlls);
+    free(p->fmt_buf);
+    free(p->nodes);
     free(p->global_mem);
     free(p->global_offs);
     ir_module_destroy(&p->ir);
@@ -323,8 +378,65 @@ static void pv_program_destroy(PvProgram *p) {
         free(p->files[i].path);
         free(p->files[i].src);
     }
+    free(p->files);
     arena_destroy(&p->arena);
     free(p);
+}
+
+static char *pv_dup_view(StrView v) {
+    char *s = (char *)malloc(v.len + 1u);
+    if (!s) return NULL;
+    if (v.len > 0) memcpy(s, v.data, v.len);
+    s[v.len] = '\0';
+    return s;
+}
+
+static FARPROC pv_resolve_extern(PvProgram *p, const IrExtern *ext) {
+    for (size_t i = 0; i < p->proc_count; i++) {
+        if (strlen(p->procs[i].sym_name) == ext->sym_name.len &&
+            memcmp(p->procs[i].sym_name, ext->sym_name.data, ext->sym_name.len) == 0 &&
+            strlen(p->procs[i].lib_name) == ext->lib_name.len &&
+            memcmp(p->procs[i].lib_name, ext->lib_name.data, ext->lib_name.len) == 0) {
+            return p->procs[i].proc;
+        }
+    }
+
+    char *lib_c = pv_dup_view(ext->lib_name);
+    char *sym_c = pv_dup_view(ext->sym_name);
+    if (!lib_c || !sym_c) { free(lib_c); free(sym_c); return NULL; }
+
+    HMODULE mod = NULL;
+    for (size_t i = 0; i < p->dll_count; i++) {
+        if (_stricmp(p->dlls[i].lib_name, lib_c) == 0) { mod = p->dlls[i].mod; break; }
+    }
+    if (!mod) {
+        mod = LoadLibraryA(lib_c);
+        if (p->dll_count == p->dll_cap) {
+            size_t nc = p->dll_cap ? p->dll_cap * 2u : 8u;
+            PvDllEntry *g = (PvDllEntry *)realloc(p->dlls, nc * sizeof(PvDllEntry));
+            if (g) { p->dlls = g; p->dll_cap = nc; }
+        }
+        if (p->dll_count < p->dll_cap) {
+            p->dlls[p->dll_count].lib_name = pv_dup_view(ext->lib_name);
+            p->dlls[p->dll_count].mod = mod;
+            p->dll_count++;
+        }
+    }
+    FARPROC proc = mod ? GetProcAddress(mod, sym_c) : NULL;
+    if (p->proc_count == p->proc_cap) {
+        size_t nc = p->proc_cap ? p->proc_cap * 2u : 16u;
+        PvProcEntry *g = (PvProcEntry *)realloc(p->procs, nc * sizeof(PvProcEntry));
+        if (g) { p->procs = g; p->proc_cap = nc; }
+    }
+    if (p->proc_count < p->proc_cap) {
+        p->procs[p->proc_count].lib_name = lib_c;
+        p->procs[p->proc_count].sym_name = sym_c;
+        p->procs[p->proc_count].proc = proc;
+        p->proc_count++;
+    } else {
+        free(lib_c); free(sym_c);
+    }
+    return proc;
 }
 
 static PvProgram *pv_load_program(const char *input_path, int opt_level, DiagList *diags) {
@@ -335,6 +447,8 @@ static PvProgram *pv_load_program(const char *input_path, int opt_level, DiagLis
     p->width = 400;
     p->height = 260;
     p->dark_theme = 1;
+    p->fmt_cap = 65536u;
+    p->fmt_buf = (char *)malloc(p->fmt_cap);
     pv_copy_cstr(p->title, sizeof(p->title), "Cz-lang Preview", 15);
 
     PvDeclVec all_decls;
@@ -382,12 +496,6 @@ static PvProgram *pv_load_program(const char *input_path, int opt_level, DiagLis
         }
     }
 
-    if (!p->has_ui) {
-        SourceSpan sp = { str_from_cstr(input_path), 1, 1, 0, 1 };
-        diag_error(diags, 40, sp, sv, "cz preview membutuhkan file *.czi atau file *.cz dengan `use ui \"...czi\"`");
-        goto fail;
-    }
-
     Program prog;
     memset(&prog, 0, sizeof(prog));
     prog.arena = &p->arena;
@@ -400,7 +508,12 @@ static PvProgram *pv_load_program(const char *input_path, int opt_level, DiagLis
     if (!ir_generate_with_ui(&prog, &p->sema, ui_ptr, sv, diags, &p->ir)) goto fail;
     if (opt_level > 0) ir_optimize(&p->ir);
 
-    /* Allocate global `state` storage with initial values */
+    if (!p->has_ui && p->ir.main_func_index < 0) {
+        SourceSpan sp = { str_from_cstr(input_path), 1, 1, 0, 1 };
+        diag_error(diags, 34, sp, sv, "cz preview membutuhkan *.czi, `use ui`, atau `fn main()`");
+        goto fail;
+    }
+
     if (p->ir.global_count > 0) {
         p->global_offs = (size_t *)calloc(p->ir.global_count, sizeof(size_t));
         size_t total = 0;
@@ -422,36 +535,36 @@ static PvProgram *pv_load_program(const char *input_path, int opt_level, DiagLis
         }
     }
 
-    /* Flatten first window declaration into PvNode table */
-    for (size_t i = 0; i < p->ui_doc.decl_count; i++) {
-        const CziDecl *wd = p->ui_doc.decls[i];
-        if (wd->is_component) continue;
-        const CziProp *pr = NULL;
-        if ((pr = czi_find_prop(wd->props, wd->prop_count, "title")) != NULL) {
-            pv_copy_cstr(p->title, sizeof(p->title), pr->str_val.data, pr->str_val.len);
-        } else {
-            pv_copy_cstr(p->title, sizeof(p->title), wd->name.data, wd->name.len);
+    if (p->has_ui) {
+        for (size_t i = 0; i < p->ui_doc.decl_count; i++) {
+            const CziDecl *wd = p->ui_doc.decls[i];
+            if (wd->is_component) continue;
+            const CziProp *pr = NULL;
+            if ((pr = czi_find_prop(wd->props, wd->prop_count, "title")) != NULL) {
+                pv_copy_cstr(p->title, sizeof(p->title), pr->str_val.data, pr->str_val.len);
+            } else {
+                pv_copy_cstr(p->title, sizeof(p->title), wd->name.data, wd->name.len);
+            }
+            if ((pr = czi_find_prop(wd->props, wd->prop_count, "width")) != NULL && pr->int_val > 100)  p->width = (int32_t)pr->int_val;
+            if ((pr = czi_find_prop(wd->props, wd->prop_count, "height")) != NULL && pr->int_val > 80)  p->height = (int32_t)pr->int_val;
+            if ((pr = czi_find_prop(wd->props, wd->prop_count, "theme")) != NULL && str_eq_cstr(pr->str_val, "light")) p->dark_theme = 0;
+            for (size_t c = 0; c < wd->child_count; c++) {
+                pv_flatten_czi_node(p, wd->children[c], -1);
+            }
+            break;
         }
-        if ((pr = czi_find_prop(wd->props, wd->prop_count, "width")) != NULL && pr->int_val > 100)  p->width = (int32_t)pr->int_val;
-        if ((pr = czi_find_prop(wd->props, wd->prop_count, "height")) != NULL && pr->int_val > 80)  p->height = (int32_t)pr->int_val;
-        if ((pr = czi_find_prop(wd->props, wd->prop_count, "theme")) != NULL && str_eq_cstr(pr->str_val, "light")) p->dark_theme = 0;
-        for (size_t c = 0; c < wd->child_count; c++) {
-            pv_flatten_czi_node(p, wd->children[c], -1);
-        }
-        break;
-    }
 
-    /* Bind `on Window.load` and `on Window.id.click` IR functions */
-    for (uint32_t f = 0; f < p->ir.func_count; f++) {
-        const IrFunc *fn = &p->ir.funcs[f];
-        if (!fn->is_event) continue;
-        if (fn->event_widget_id < 0) {
-            p->on_load_fn_idx = (int32_t)f;
-        } else {
-            for (int32_t n = 0; n < p->node_count; n++) {
-                if (p->nodes[n].widget_id == fn->event_widget_id) {
-                    p->nodes[n].event_fn_idx = (int32_t)f;
-                    break;
+        for (uint32_t f = 0; f < p->ir.func_count; f++) {
+            const IrFunc *fn = &p->ir.funcs[f];
+            if (!fn->is_event) continue;
+            if (fn->event_widget_id < 0) {
+                p->on_load_fn_idx = (int32_t)f;
+            } else {
+                for (int32_t n = 0; n < p->node_count; n++) {
+                    if (p->nodes[n].widget_id == fn->event_widget_id) {
+                        p->nodes[n].event_fn_idx = (int32_t)f;
+                        break;
+                    }
                 }
             }
         }
@@ -466,7 +579,7 @@ fail:
     return NULL;
 }
 
-/* ============================= ZERO-DEPENDENCY IR VM ============================= */
+/* ============================= IR VM + DYNAMIC WIN32 FFI ============================= */
 
 static uint32_t vm_slot_sz(const Type *t) {
     return (t && t->size > 0) ? t->size : 8u;
@@ -483,6 +596,7 @@ static uint64_t vm_read_scalar(const uint8_t *mem, const Type *t) {
 
 static void vm_write_scalar(uint8_t *mem, const Type *t, uint64_t val) {
     uint32_t sz = vm_slot_sz(t);
+    if (t && t->kind == TY_BOOL) val = val ? 1u : 0u;
     if (sz == 1u)      { uint8_t v = (uint8_t)val; memcpy(mem, &v, 1); }
     else if (sz == 2u) { uint16_t v = (uint16_t)val; memcpy(mem, &v, 2); }
     else if (sz == 4u) { uint32_t v = (uint32_t)val; memcpy(mem, &v, 4); }
@@ -507,11 +621,60 @@ static int32_t pv_find_widget(const PvProgram *p, int32_t widget_id) {
 }
 
 static size_t pv_fmt_append(PvProgram *p, const char *s, size_t len) {
-    size_t copied = 0;
-    while (copied < len && p->fmt_pos < PV_FMT_CAP - 1u) {
-        p->fmt_buf[p->fmt_pos++] = s[copied++];
+    if (p->fmt_pos + len + 1u >= p->fmt_cap) {
+        size_t nc = p->fmt_cap ? p->fmt_cap * 2u : 65536u;
+        while (nc < p->fmt_pos + len + 1u) nc *= 2u;
+        char *g = (char *)realloc(p->fmt_buf, nc);
+        if (!g) return 0;
+        p->fmt_buf = g;
+        p->fmt_cap = nc;
     }
-    return copied;
+    if (len > 0) memcpy(p->fmt_buf + p->fmt_pos, s, len);
+    p->fmt_pos += len;
+    return len;
+}
+
+static uint64_t vm_call_extern(PvProgram *p, const IrFunc *fn, const IrInstr *ins, uint8_t *mem, const size_t *offs) {
+    if (ins->sym_index >= p->ir.extern_count) return 0;
+    const IrExtern *ext = &p->ir.externs[ins->sym_index];
+
+    /* Intercept ExitProcess so preview/CLI VM returns cleanly instead of killing cz.exe. */
+    if (str_eq_cstr(ext->sym_name, "ExitProcess")) {
+        int code = 0;
+        if (ins->arg_count > 0) {
+            code = (int)(uint32_t)vm_read_scalar(mem + offs[ins->args[0]], fn->slots[ins->args[0]].type);
+        }
+        p->exit_code = code;
+        p->exit_requested = true;
+        return 0;
+    }
+
+    FARPROC proc = pv_resolve_extern(p, ext);
+    if (!proc) {
+        fprintf(stderr, "[cz preview] warn: simbol FFI tidak ditemukan: %.*s (%.*s)\n",
+                (int)ext->sym_name.len, ext->sym_name.data,
+                (int)ext->lib_name.len, ext->lib_name.data);
+        return 0;
+    }
+
+    uint64_t a[12];
+    memset(a, 0, sizeof(a));
+    uint32_t ac = ins->arg_count < 12u ? ins->arg_count : 12u;
+    for (uint32_t i = 0; i < ac; i++) {
+        const Type *at = fn->slots[ins->args[i]].type;
+        if (type_needs_indirect_abi(at)) {
+            a[i] = (uint64_t)(uintptr_t)(mem + offs[ins->args[i]]);
+        } else {
+            a[i] = vm_read_scalar(mem + offs[ins->args[i]], at);
+        }
+    }
+
+    /* Generic MS x64 ABI trampoline (RCX, RDX, R8, R9, then 8 stack QWORDs). */
+    CzFfiFn12 fn12 = NULL;
+    memcpy(&fn12, &proc, sizeof(fn12));
+    uint64_t rv = fn12(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11]);
+    if (ins->type && ins->type->kind == TY_BOOL) return (rv & 0xFFFFFFFFu) ? 1u : 0u;
+    return rv;
 }
 
 static uint64_t vm_exec_func(
@@ -523,7 +686,7 @@ static uint64_t vm_exec_func(
     int depth
 ) {
     PvProgram *p = ctx->prog;
-    if (!p || fn_idx >= p->ir.func_count || depth >= PV_MAX_CALLS) return 0;
+    if (!p || p->exit_requested || fn_idx >= p->ir.func_count || depth >= PV_MAX_CALLS) return 0;
     const IrFunc *fn = &p->ir.funcs[fn_idx];
 
     size_t *offs = (size_t *)calloc(fn->slot_count ? fn->slot_count : 1u, sizeof(size_t));
@@ -559,8 +722,7 @@ static uint64_t vm_exec_func(
 
     uint64_t ret_scalar = 0;
     int32_t pc = 0;
-    uint32_t steps = 0;
-    while (pc >= 0 && (uint32_t)pc < fn->instr_count && steps++ < 500000u) {
+    while (!p->exit_requested && pc >= 0 && (uint32_t)pc < fn->instr_count) {
         const IrInstr *ins = &fn->instrs[pc++];
         switch (ins->op) {
             case IR_NOP:
@@ -631,11 +793,9 @@ static uint64_t vm_exec_func(
                 vm_write_float(mem + offs[ins->dst], ins->type, d);
                 break;
             }
-            case IR_FTOI: {
-                double d = vm_read_float(mem + offs[ins->a], ins->src_type);
-                vm_write_scalar(mem + offs[ins->dst], ins->type, (uint64_t)(int64_t)d);
+            case IR_FTOI:
+                vm_write_scalar(mem + offs[ins->dst], ins->type, (uint64_t)(int64_t)vm_read_float(mem + offs[ins->a], ins->src_type));
                 break;
-            }
             case IR_FCAST:
                 vm_write_float(mem + offs[ins->dst], ins->type, vm_read_float(mem + offs[ins->a], ins->src_type));
                 break;
@@ -741,7 +901,7 @@ static uint64_t vm_exec_func(
                 }
                 break;
             case IR_FMT_BEGIN: {
-                if (p->fmt_pos > 12288u) p->fmt_pos = 0;
+                if (p->fmt_pos > p->fmt_cap / 2u) p->fmt_pos = 0;
                 uint64_t base = (uint64_t)(uintptr_t)(p->fmt_buf + p->fmt_pos);
                 uint64_t zero = 0;
                 memcpy(mem + offs[ins->dst], &base, 8);
@@ -781,7 +941,7 @@ static uint64_t vm_exec_func(
                 break;
             }
             case IR_FMT_FINISH:
-                if (p->fmt_pos < PV_FMT_CAP - 1u) p->fmt_buf[p->fmt_pos++] = '\0';
+                (void)pv_fmt_append(p, "", 1u);
                 break;
             case IR_UI_SET_TEXT: {
                 int32_t idx = pv_find_widget(p, (int32_t)ins->imm_u64);
@@ -800,17 +960,22 @@ static uint64_t vm_exec_func(
                 }
                 break;
             case IR_CALL: {
-                const uint8_t *cargs[32];
-                uint32_t ac = ins->arg_count < 32u ? ins->arg_count : 32u;
-                for (uint32_t a = 0; a < ac; a++) cargs[a] = mem + offs[ins->args[a]];
+                const uint8_t **cargs = ins->arg_count
+                    ? (const uint8_t **)malloc(ins->arg_count * sizeof(const uint8_t *))
+                    : NULL;
+                for (uint32_t a = 0; a < ins->arg_count; a++) cargs[a] = mem + offs[ins->args[a]];
                 uint8_t *rdst = (ins->dst >= 0) ? (mem + offs[ins->dst]) : NULL;
-                vm_exec_func(ctx, ins->sym_index, cargs, ac, rdst, depth + 1);
+                vm_exec_func(ctx, ins->sym_index, cargs, ins->arg_count, rdst, depth + 1);
+                free(cargs);
                 break;
             }
-            case IR_EXTERN_CALL:
-                /* External OS calls are skipped in pure preview mode to stay sandboxed/light. */
-                if (ins->dst >= 0) memset(mem + offs[ins->dst], 0, vm_slot_sz(ins->type));
+            case IR_EXTERN_CALL: {
+                uint64_t rv = vm_call_extern(p, fn, ins, mem, offs);
+                if (ins->dst >= 0 && !p->exit_requested) {
+                    vm_write_scalar(mem + offs[ins->dst], ins->type, rv);
+                }
                 break;
+            }
             case IR_ASM:
                 break;
             case IR_RET:
@@ -835,8 +1000,9 @@ done:
 
 static int32_t pv_measure_height(const PvProgram *p, int32_t idx) {
     const PvNode *n = &p->nodes[idx];
-    if (n->kind == PV_NODE_LABEL) return (n->font_size > 0 ? n->font_size : 14) + 12;
-    if (n->kind == PV_NODE_BUTTON) return 38;
+    if (n->kind == PV_NODE_LABEL)    return (n->font_size > 0 ? n->font_size : 14) + 12;
+    if (n->kind == PV_NODE_BUTTON || n->kind == PV_NODE_INPUT) return 38;
+    if (n->kind == PV_NODE_CHECKBOX) return 30;
     if (n->kind == PV_NODE_ROW) {
         int32_t max_h = 0;
         for (int32_t i = 0; i < p->node_count; i++) {
@@ -899,11 +1065,15 @@ static void pv_relayout(PvCtx *ctx) {
     }
 }
 
-static int32_t pv_hit_button(const PvCtx *ctx, int x, int y) {
+static int32_t pv_hit_interactive(const PvCtx *ctx, int x, int y) {
     if (!ctx || !ctx->prog) return -1;
     POINT pt = { x, y };
     for (int32_t i = 0; i < ctx->prog->node_count; i++) {
-        if (ctx->prog->nodes[i].kind == PV_NODE_BUTTON && PtInRect(&ctx->prog->nodes[i].rect, pt)) return i;
+        int32_t k = ctx->prog->nodes[i].kind;
+        if ((k == PV_NODE_BUTTON || k == PV_NODE_INPUT || k == PV_NODE_CHECKBOX) &&
+            PtInRect(&ctx->prog->nodes[i].rect, pt)) {
+            return i;
+        }
     }
     return -1;
 }
@@ -938,6 +1108,7 @@ static bool pv_try_reload(PvCtx *ctx) {
     ctx->prog = next;
     ctx->hover_idx = -1;
     ctx->press_idx = -1;
+    ctx->focus_idx = -1;
     ctx->has_error = false;
     pv_relayout(ctx);
     if (next->on_load_fn_idx >= 0) vm_exec_func(ctx, (uint32_t)next->on_load_fn_idx, NULL, 0, NULL, 0);
@@ -992,8 +1163,7 @@ static void pv_paint(PvCtx *ctx, HWND hwnd) {
         RECT r = n->rect;
         if (n->kind == PV_NODE_LABEL) {
             int32_t fs = n->font_size > 0 ? n->font_size : 14;
-            int fh = -MulDiv(fs, dpi_y, 72);
-            HFONT font = CreateFontW(fh, 0, 0, 0, n->font_bold ? FW_SEMIBOLD : FW_NORMAL, FALSE, FALSE, FALSE,
+            HFONT font = CreateFontW(-MulDiv(fs, dpi_y, 72), 0, 0, 0, n->font_bold ? FW_SEMIBOLD : FW_NORMAL, FALSE, FALSE, FALSE,
                                      DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
                                      CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
             HFONT oldf = (HFONT)SelectObject(hdc, font);
@@ -1007,8 +1177,7 @@ static void pv_paint(PvCtx *ctx, HWND hwnd) {
             wchar_t wbuf[PV_TEXT_CAP];
             int wl = pv_utf8_to_wide(n->text, wbuf, PV_TEXT_CAP);
             DrawTextW(hdc, wbuf, wl, &r, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-            SelectObject(hdc, oldf);
-            DeleteObject(font);
+            SelectObject(hdc, oldf); DeleteObject(font);
         } else if (n->kind == PV_NODE_BUTTON) {
             COLORREF fill = btn_bg, text_c = fg_col;
             if (i == ctx->press_idx) { fill = btn_press; text_c = RGB(255, 255, 255); }
@@ -1028,8 +1197,60 @@ static void pv_paint(PvCtx *ctx, HWND hwnd) {
             wchar_t wbuf[PV_TEXT_CAP];
             int wl = pv_utf8_to_wide(n->text, wbuf, PV_TEXT_CAP);
             DrawTextW(hdc, wbuf, wl, &r, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-            SelectObject(hdc, oldf);
-            DeleteObject(font);
+            SelectObject(hdc, oldf); DeleteObject(font);
+        } else if (n->kind == PV_NODE_INPUT) {
+            COLORREF fill = dark ? RGB(15, 23, 42) : RGB(255, 255, 255);
+            COLORREF border = (i == ctx->focus_idx) ? btn_press : btn_border;
+            HBRUSH bb = CreateSolidBrush(fill);
+            HPEN bp = CreatePen(PS_SOLID, (i == ctx->focus_idx) ? 2 : 1, border);
+            HBRUSH ob = (HBRUSH)SelectObject(hdc, bb);
+            HPEN op = (HPEN)SelectObject(hdc, bp);
+            RoundRect(hdc, r.left, r.top, r.right, r.bottom, 6, 6);
+            SelectObject(hdc, ob); SelectObject(hdc, op);
+            DeleteObject(bb); DeleteObject(bp);
+            RECT tr = r; tr.left += 10; tr.right -= 10;
+            HFONT font = CreateFontW(-MulDiv(12, dpi_y, 72), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+                                     DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                                     CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
+            HFONT oldf = (HFONT)SelectObject(hdc, font);
+            SetTextColor(hdc, fg_col);
+            wchar_t wbuf[PV_TEXT_CAP + 2];
+            int wl = pv_utf8_to_wide(n->text, wbuf, PV_TEXT_CAP);
+            if (i == ctx->focus_idx && wl < PV_TEXT_CAP) { wbuf[wl++] = L'|'; wbuf[wl] = 0; }
+            DrawTextW(hdc, wbuf, wl, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+            SelectObject(hdc, oldf); DeleteObject(font);
+        } else if (n->kind == PV_NODE_CHECKBOX) {
+            HBRUSH lbg = CreateSolidBrush(bg_col);
+            FillRect(hdc, &r, lbg);
+            DeleteObject(lbg);
+            int cy = (r.top + r.bottom) / 2;
+            RECT box = { r.left + 2, cy - 9, r.left + 20, cy + 9 };
+            COLORREF fill = n->checked ? btn_press : (dark ? RGB(30, 41, 59) : RGB(255, 255, 255));
+            HBRUSH cb = CreateSolidBrush(fill);
+            HPEN cp = CreatePen(PS_SOLID, 1, n->checked ? btn_press : btn_border);
+            HBRUSH ob = (HBRUSH)SelectObject(hdc, cb);
+            HPEN op = (HPEN)SelectObject(hdc, cp);
+            RoundRect(hdc, box.left, box.top, box.right, box.bottom, 4, 4);
+            SelectObject(hdc, ob); SelectObject(hdc, op);
+            DeleteObject(cb); DeleteObject(cp);
+            if (n->checked) {
+                HPEN kp = CreatePen(PS_SOLID, 2, RGB(255, 255, 255));
+                HPEN okp = (HPEN)SelectObject(hdc, kp);
+                MoveToEx(hdc, box.left + 4, box.top + 9, NULL);
+                LineTo(hdc, box.left + 8, box.top + 13);
+                LineTo(hdc, box.left + 14, box.top + 5);
+                SelectObject(hdc, okp); DeleteObject(kp);
+            }
+            RECT tr = r; tr.left += 28;
+            HFONT font = CreateFontW(-MulDiv(12, dpi_y, 72), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+                                     DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                                     CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
+            HFONT oldf = (HFONT)SelectObject(hdc, font);
+            SetTextColor(hdc, fg_col);
+            wchar_t wbuf[PV_TEXT_CAP];
+            int wl = pv_utf8_to_wide(n->text, wbuf, PV_TEXT_CAP);
+            DrawTextW(hdc, wbuf, wl, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+            SelectObject(hdc, oldf); DeleteObject(font);
         }
     }
     EndPaint(hwnd, &ps);
@@ -1059,7 +1280,7 @@ static LRESULT CALLBACK pv_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 TrackMouseEvent(&tme);
                 ctx->tracking_mouse = 1;
             }
-            int32_t hit = pv_hit_button(ctx, (int)(short)LOWORD(lp), (int)(short)HIWORD(lp));
+            int32_t hit = pv_hit_interactive(ctx, (int)(short)LOWORD(lp), (int)(short)HIWORD(lp));
             if (hit != ctx->hover_idx) {
                 int32_t old = ctx->hover_idx;
                 ctx->hover_idx = hit;
@@ -1077,8 +1298,14 @@ static LRESULT CALLBACK pv_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             return 0;
         case WM_LBUTTONDOWN: {
-            int32_t hit = pv_hit_button(ctx, (int)(short)LOWORD(lp), (int)(short)HIWORD(lp));
-            if (hit >= 0) {
+            int32_t hit = pv_hit_interactive(ctx, (int)(short)LOWORD(lp), (int)(short)HIWORD(lp));
+            int32_t old_f = ctx->focus_idx;
+            ctx->focus_idx = (hit >= 0 && ctx->prog->nodes[hit].kind == PV_NODE_INPUT) ? hit : -1;
+            if (old_f != ctx->focus_idx) {
+                if (old_f >= 0) InvalidateRect(hwnd, &ctx->prog->nodes[old_f].rect, FALSE);
+                if (ctx->focus_idx >= 0) InvalidateRect(hwnd, &ctx->prog->nodes[ctx->focus_idx].rect, FALSE);
+            }
+            if (hit >= 0 && (ctx->prog->nodes[hit].kind == PV_NODE_BUTTON || ctx->prog->nodes[hit].kind == PV_NODE_CHECKBOX)) {
                 ctx->press_idx = hit;
                 SetCapture(hwnd);
                 InvalidateRect(hwnd, &ctx->prog->nodes[hit].rect, FALSE);
@@ -1091,13 +1318,37 @@ static LRESULT CALLBACK pv_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             ReleaseCapture();
             if (pressed >= 0 && ctx->prog) {
                 InvalidateRect(hwnd, &ctx->prog->nodes[pressed].rect, FALSE);
-                int32_t hit = pv_hit_button(ctx, (int)(short)LOWORD(lp), (int)(short)HIWORD(lp));
-                if (hit == pressed && ctx->prog->nodes[pressed].event_fn_idx >= 0) {
-                    vm_exec_func(ctx, (uint32_t)ctx->prog->nodes[pressed].event_fn_idx, NULL, 0, NULL, 0);
+                int32_t hit = pv_hit_interactive(ctx, (int)(short)LOWORD(lp), (int)(short)HIWORD(lp));
+                if (hit == pressed) {
+                    if (ctx->prog->nodes[pressed].kind == PV_NODE_CHECKBOX) {
+                        ctx->prog->nodes[pressed].checked = ctx->prog->nodes[pressed].checked ? 0 : 1;
+                        InvalidateRect(hwnd, &ctx->prog->nodes[pressed].rect, FALSE);
+                    }
+                    if (ctx->prog->nodes[pressed].event_fn_idx >= 0) {
+                        vm_exec_func(ctx, (uint32_t)ctx->prog->nodes[pressed].event_fn_idx, NULL, 0, NULL, 0);
+                        if (ctx->prog->exit_requested) PostQuitMessage(ctx->prog->exit_code);
+                    }
                 }
             }
             return 0;
         }
+        case WM_CHAR:
+            if (ctx->focus_idx >= 0 && ctx->prog && ctx->prog->nodes[ctx->focus_idx].kind == PV_NODE_INPUT) {
+                char *buf = ctx->prog->nodes[ctx->focus_idx].text;
+                size_t len = strlen(buf);
+                unsigned int ch = (unsigned int)wp;
+                if (ch == 8u) {
+                    while (len > 0 && (((unsigned char)buf[len - 1u]) & 0xC0u) == 0x80u) len--;
+                    if (len > 0) len--;
+                    buf[len] = '\0';
+                    InvalidateRect(hwnd, &ctx->prog->nodes[ctx->focus_idx].rect, FALSE);
+                } else if (ch >= 32u && ch < 127u && len + 1u < PV_TEXT_CAP) {
+                    buf[len++] = (char)ch;
+                    buf[len] = '\0';
+                    InvalidateRect(hwnd, &ctx->prog->nodes[ctx->focus_idx].rect, FALSE);
+                }
+            }
+            return 0;
         case WM_DESTROY:
             KillTimer(hwnd, PV_TIMER_ID);
             PostQuitMessage(0);
@@ -1128,13 +1379,25 @@ int driver_preview(const BuildOptions *opts, const char *input_path) {
     ctx.prog = prog;
     ctx.hover_idx = -1;
     ctx.press_idx = -1;
+    ctx.focus_idx = -1;
     g_pv = &ctx;
+
+    /* Pure CLI mode (no *.czi): execute fn main() directly in memory with live Win32 FFI! */
+    if (!prog->has_ui) {
+        uint64_t rv = vm_exec_func(&ctx, (uint32_t)prog->ir.main_func_index, NULL, 0, NULL, 0);
+        int rc = prog->exit_requested ? prog->exit_code : (int)(int32_t)rv;
+        pv_program_destroy(prog);
+        g_pv = NULL;
+        return rc;
+    }
 
     if (opts->headless_test) {
         if (prog->on_load_fn_idx >= 0) vm_exec_func(&ctx, (uint32_t)prog->on_load_fn_idx, NULL, 0, NULL, 0);
         int32_t fired = 0;
         for (int32_t i = 0; i < prog->node_count; i++) {
-            if (prog->nodes[i].kind == PV_NODE_BUTTON && prog->nodes[i].event_fn_idx >= 0) {
+            int32_t k = prog->nodes[i].kind;
+            if ((k == PV_NODE_BUTTON || k == PV_NODE_CHECKBOX) && prog->nodes[i].event_fn_idx >= 0) {
+                if (k == PV_NODE_CHECKBOX) prog->nodes[i].checked = prog->nodes[i].checked ? 0 : 1;
                 vm_exec_func(&ctx, (uint32_t)prog->nodes[i].event_fn_idx, NULL, 0, NULL, 0);
                 fired++;
             }
@@ -1145,9 +1408,10 @@ int driver_preview(const BuildOptions *opts, const char *input_path) {
             }
         }
         printf("PREVIEW_OK:nodes=%d,handlers=%d\n", prog->node_count, fired);
+        int rc = prog->exit_requested ? prog->exit_code : 0;
         pv_program_destroy(prog);
         g_pv = NULL;
-        return 0;
+        return rc;
     }
 
     HINSTANCE hinst = GetModuleHandleW(NULL);
@@ -1180,7 +1444,7 @@ int driver_preview(const BuildOptions *opts, const char *input_path) {
     SetTimer(ctx.hwnd, PV_TIMER_ID, PV_POLL_MS, NULL);
     ShowWindow(ctx.hwnd, SW_SHOW);
     UpdateWindow(ctx.hwnd);
-    fprintf(stderr, "[cz preview] live preview aktif (tanpa compile ke .exe, auto hot-reload / F5): %s\n", input_path);
+    fprintf(stderr, "[cz preview] live preview + FFI aktif (tanpa compile ke .exe, auto hot-reload / F5): %s\n", input_path);
 
     MSG msg;
     while (GetMessageW(&msg, NULL, 0, 0) > 0) {
@@ -1188,9 +1452,10 @@ int driver_preview(const BuildOptions *opts, const char *input_path) {
         DispatchMessageW(&msg);
     }
 
+    int rc = ctx.prog ? ctx.prog->exit_code : 0;
     pv_program_destroy(ctx.prog);
     g_pv = NULL;
-    return 0;
+    return rc;
 }
 
 #else

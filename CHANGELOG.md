@@ -1,5 +1,23 @@
 # Changelog — Cz-lang
 
+## [1.1.0] - 2026-12-29
+
+Rilis **Live Preview & Zero-Limit Runtime**: jalankan UI maupun CLI langsung di memori tanpa kompilasi `.exe`, FFI DLL Win32 dinamis, batas preview dinamis, serta kontrol interaktif `input` dan `checkbox`.
+
+### Fitur Baru
+- **Live UI Previewer (`cz preview`)**: IR bytecode VM in-memory dengan window native Win32/GDI, hot-reload otomatis (250 ms) & `F5`, serta flag `--headless-test` untuk CI.
+- **Dynamic Win32 DLL FFI di `cz preview`**: resolusi runtime `LoadLibraryA` + `GetProcAddress` (cached), dukungan hingga 12 argumen integer/pointer MS x64 ABI, dan intersepsi aman `ExitProcess`.
+- **Mode CLI Tanpa `.exe`**: `cz preview <file.cz>` (contoh: `cz preview examples/hello.cz`) mengeksekusi `fn main()` langsung di memori dengan panggilan FFI Win32 live.
+- **Kapasitas Dinamis di `preview.c`**: alokasi tumbuh dinamis untuk `nodes`, `files`, `cargs`, dan `fmt_buf` (mulai 64 KB); batas langkah eksekusi 500k dihapus; `PV_MAX_CALLS` dinaikkan ke 256 dan `PV_TEXT_CAP` ke 512.
+- **Widget `input` & `checkbox` End-to-End**: dukungan penuh di `pal/win/cz_ui_win.c` (`CZ_UI_MAX_NODES` 256, `CZ_UI_TEXT_CAP` 512), `emit_x64_win.c`, `preview.c`, dan `std/ui.cz`, plus demo baru `examples/ui_form/{main.czi,main.cz}`.
+
+### Perbaikan
+- **Zero-CRT MSVC `pal/win/cz_ui_win.c`**: menyatukan buffer stack `wchar_t wbuf` di `paint_ui` (menghindari `__chkstk`) dan memakai `cz_zero_bytes` berbasis `volatile` di `cz_ui_run` (menghindari intrinsik `memset` pada `/O2 /GS- /Zl`).
+
+### Pengujian & Paket
+- **146/146 lulus** pada Zig (`-Werror`) dan MSVC (`/W4 /WX`), termasuk verifikasi live FFI CLI (`examples/hello.cz`) serta preview & native build `examples/ui_form/main.cz`.
+- Ukuran PE64 GUI *zero-CRT* (`counter_standalone.exe` / `counter_bound.exe`): MSVC `11,264 B` / `12,288 B`; Zig `13,824 B` / `14,848 B`.
+
 ## [1.0.0] - 2026-12-29
 
 Rilis publik perdana **Cz-lang** dengan disiplin 2 ekstensi (`*.cz` & `*.czi`), compiler bootstrap C11 *zero-dependency*, backend lintas arsitektur (*zero-CRT*), dan bukti *3-stage reproducible self-hosting*.

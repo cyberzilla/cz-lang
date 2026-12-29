@@ -1,0 +1,26 @@
+// Binding event untuk DeviceForm (bisa dijalankan via `cz preview` maupun `cz build`).
+
+use ui "main.czi"
+
+state checks: i64 = 0
+state auto_on: bool = true
+
+on DeviceForm.load {
+    DeviceForm.lblStatus.text = "Status: Siap (Edit port & coba klik)"
+}
+
+on DeviceForm.chkAuto.click {
+    auto_on = !auto_on
+    DeviceForm.lblStatus.text = "Auto-connect: {auto_on}"
+}
+
+on DeviceForm.btnTest.click {
+    checks += 1
+    DeviceForm.lblStatus.text = "Pengujian ke-{checks} (auto={auto_on})"
+}
+
+on DeviceForm.btnClear.click {
+    checks = 0
+    DeviceForm.txtPort.text = ""
+    DeviceForm.lblStatus.text = "Port dibersihkan"
+}

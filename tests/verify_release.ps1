@@ -141,6 +141,18 @@ Assert-True ($LASTEXITCODE -eq 0 -and $pvCziOut -match 'PREVIEW_OK:nodes=8,handl
 $pvCzOut = (& $cz preview (Join-Path $root 'examples/ui_counter/main.cz') --headless-test 2>&1 | Out-String).Trim()
 Assert-True ($LASTEXITCODE -eq 0 -and $pvCzOut -match 'PREVIEW_OK:nodes=8,handlers=3' -and $pvCzOut -match 'PREVIEW_WIDGET:lblStatus=Direset') "cz preview main.cz executes state+events without .exe out='$pvCzOut'"
 
+# 4. Live Dynamic Win32 FFI in CLI IR VM mode (`cz preview examples/hello.cz` -> zero .exe!)
+$pvCliOut = (& $cz preview (Join-Path $root 'examples/hello.cz') 2>&1 | Out-String).Trim()
+Assert-True ($LASTEXITCODE -eq 0 -and $pvCliOut -eq 'Halo dari Cz-lang!') "cz preview hello.cz (live Win32 FFI, no .exe) out='$pvCliOut' rc=$LASTEXITCODE"
+
+# 5. New widgets (`input` + `checkbox`) in both live preview and native zero-CRT PE64 GUI build
+$pvFormOut = (& $cz preview (Join-Path $root 'examples/ui_form/main.cz') --headless-test 2>&1 | Out-String).Trim()
+Assert-True ($LASTEXITCODE -eq 0 -and $pvFormOut -match 'PREVIEW_OK:nodes=8,handlers=3' -and $pvFormOut -match 'PREVIEW_WIDGET:lblStatus=Port dibersihkan') "cz preview ui_form (input+checkbox) out='$pvFormOut'"
+
+$formExe = Join-Path $tmpDir 'device_form.exe'
+& $cz build (Join-Path $root 'examples/ui_form/main.cz') "--out=$formExe"
+Assert-True ($LASTEXITCODE -eq 0 -and (Test-Path $formExe)) 'examples/ui_form/main.cz compiles to native PE64 GUI'
+
 Write-Host "release_e2e tests: $pass passed, $fail failed"
 if ($fail -ne 0) { exit 1 }
 exit 0

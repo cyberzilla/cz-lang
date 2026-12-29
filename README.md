@@ -28,9 +28,11 @@ cd my_app
 # CLI Windows x64 zero-CRT (~2 KB untuk hello.cz)
 .\build\cz.exe run examples/hello.cz
 
-# Live UI Preview ala VB6 (tanpa compile ke .exe, auto hot-reload / tekan F5!)
+# Live UI Preview & Eksekusi CLI tanpa compile ke .exe (Dynamic Win32 FFI + auto hot-reload / F5!)
 .\build\cz.exe preview examples/ui_counter/main.czi
 .\build\cz.exe preview examples/ui_counter/main.cz
+.\build\cz.exe preview examples/ui_form/main.cz
+.\build\cz.exe preview examples/hello.cz
 
 # Layout UI deklaratif murni (*.czi berdiri sendiri)
 .\build\cz.exe build examples/ui_counter/main.czi --out=build/counter.exe

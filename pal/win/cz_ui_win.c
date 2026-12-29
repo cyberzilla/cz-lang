@@ -16,13 +16,15 @@
 #include <stdint.h>
 
 /* Node kinds matching codegen table emitted by emit_x64_win.c */
-#define CZ_UI_COLUMN 1
-#define CZ_UI_ROW    2
-#define CZ_UI_LABEL  3
-#define CZ_UI_BUTTON 4
+#define CZ_UI_COLUMN   1
+#define CZ_UI_ROW      2
+#define CZ_UI_LABEL    3
+#define CZ_UI_BUTTON   4
+#define CZ_UI_INPUT    5
+#define CZ_UI_CHECKBOX 6
 
-#define CZ_UI_TEXT_CAP 256
-#define CZ_UI_MAX_NODES 128
+#define CZ_UI_TEXT_CAP  512
+#define CZ_UI_MAX_NODES 256
 
 typedef void (*CzUiCallback)(void);
 
@@ -66,6 +68,8 @@ static RECT g_rects[CZ_UI_MAX_NODES];
 static char g_texts[CZ_UI_MAX_NODES][CZ_UI_TEXT_CAP];
 static int32_t g_hover_idx;
 static int32_t g_press_idx;
+static int32_t g_focus_idx;
+static int32_t g_checked[CZ_UI_MAX_NODES];
 static int32_t g_tracking_mouse;
 
 static uint32_t cz_rgb_to_colorref(uint32_t rgb) {
@@ -73,6 +77,11 @@ static uint32_t cz_rgb_to_colorref(uint32_t rgb) {
     uint32_t g = (rgb >> 8) & 0xFFu;
     uint32_t b = rgb & 0xFFu;
     return RGB(r, g, b);
+}
+
+static void cz_zero_bytes(void *dst, size_t n) {
+    volatile unsigned char *p = (volatile unsigned char *)dst;
+    for (size_t i = 0; i < n; i++) p[i] = 0;
 }
 
 static size_t cz_cstr_len(const char *s) {
@@ -128,8 +137,11 @@ static int32_t measure_node_height(int32_t idx) {
         int32_t fs = n->font_size > 0 ? n->font_size : 14;
         return fs + 12;
     }
-    if (n->kind == CZ_UI_BUTTON) {
+    if (n->kind == CZ_UI_BUTTON || n->kind == CZ_UI_INPUT) {
         return 38;
+    }
+    if (n->kind == CZ_UI_CHECKBOX) {
+        return 30;
     }
     if (n->kind == CZ_UI_ROW) {
         int32_t max_h = 0;
@@ -207,11 +219,12 @@ static void relayout(HWND hwnd) {
     }
 }
 
-static int32_t hit_test_button(int x, int y) {
+static int32_t hit_test_interactive(int x, int y) {
     if (!g_win) return -1;
     POINT pt = { x, y };
     for (int32_t i = 0; i < g_win->node_count && i < CZ_UI_MAX_NODES; i++) {
-        if (g_win->nodes[i].kind == CZ_UI_BUTTON && PtInRect(&g_rects[i], pt)) {
+        int32_t k = g_win->nodes[i].kind;
+        if ((k == CZ_UI_BUTTON || k == CZ_UI_INPUT || k == CZ_UI_CHECKBOX) && PtInRect(&g_rects[i], pt)) {
             return i;
         }
     }
@@ -240,6 +253,9 @@ static void paint_ui(HWND hwnd) {
     int dpi_y = GetDeviceCaps(hdc, LOGPIXELSY);
     if (dpi_y <= 0) dpi_y = 96;
 
+    /* Single shared stack buffer keeps frame well below Windows 4 KB __chkstk threshold. */
+    wchar_t wbuf[CZ_UI_TEXT_CAP + 2];
+
     for (int32_t i = 0; i < g_win->node_count && i < CZ_UI_MAX_NODES; i++) {
         const CzUiNodeDesc *n = &g_win->nodes[i];
         RECT r = g_rects[i];
@@ -259,7 +275,6 @@ static void paint_ui(HWND hwnd) {
             FillRect(hdc, &r, lbg);
             DeleteObject(lbg);
 
-            wchar_t wbuf[CZ_UI_TEXT_CAP];
             int wlen = cz_utf8_to_wide(g_texts[i], wbuf, CZ_UI_TEXT_CAP);
             DrawTextW(hdc, wbuf, wlen, &r, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
             SelectObject(hdc, oldf);
@@ -286,9 +301,68 @@ static void paint_ui(HWND hwnd) {
                                      CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
             HFONT oldf = (HFONT)SelectObject(hdc, font);
             SetTextColor(hdc, text_c);
-            wchar_t wbuf[CZ_UI_TEXT_CAP];
             int wlen = cz_utf8_to_wide(g_texts[i], wbuf, CZ_UI_TEXT_CAP);
             DrawTextW(hdc, wbuf, wlen, &r, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            SelectObject(hdc, oldf);
+            DeleteObject(font);
+        } else if (n->kind == CZ_UI_INPUT) {
+            COLORREF fill = dark ? RGB(15, 23, 42) : RGB(255, 255, 255);
+            COLORREF border = (i == g_focus_idx) ? btn_press : btn_border;
+            HBRUSH bb = CreateSolidBrush(fill);
+            HPEN bp = CreatePen(PS_SOLID, (i == g_focus_idx) ? 2 : 1, border);
+            HBRUSH oldb = (HBRUSH)SelectObject(hdc, bb);
+            HPEN oldp = (HPEN)SelectObject(hdc, bp);
+            RoundRect(hdc, r.left, r.top, r.right, r.bottom, 6, 6);
+            SelectObject(hdc, oldb); SelectObject(hdc, oldp);
+            DeleteObject(bb); DeleteObject(bp);
+
+            RECT tr = r;
+            tr.left += 10; tr.right -= 10;
+            HFONT font = CreateFontW(-MulDiv(12, dpi_y, 72), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+                                     DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                                     CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
+            HFONT oldf = (HFONT)SelectObject(hdc, font);
+            SetTextColor(hdc, fg_col);
+            int wlen = cz_utf8_to_wide(g_texts[i], wbuf, CZ_UI_TEXT_CAP);
+            if (i == g_focus_idx && wlen < CZ_UI_TEXT_CAP) { wbuf[wlen++] = L'|'; wbuf[wlen] = 0; }
+            DrawTextW(hdc, wbuf, wlen, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+            SelectObject(hdc, oldf);
+            DeleteObject(font);
+        } else if (n->kind == CZ_UI_CHECKBOX) {
+            HBRUSH lbg = CreateSolidBrush(bg_col);
+            FillRect(hdc, &r, lbg);
+            DeleteObject(lbg);
+
+            int cy = (r.top + r.bottom) / 2;
+            RECT box = { r.left + 2, cy - 9, r.left + 20, cy + 9 };
+            COLORREF fill = g_checked[i] ? btn_press : (dark ? RGB(30, 41, 59) : RGB(255, 255, 255));
+            HBRUSH cb = CreateSolidBrush(fill);
+            HPEN cp = CreatePen(PS_SOLID, 1, g_checked[i] ? btn_press : btn_border);
+            HBRUSH oldb = (HBRUSH)SelectObject(hdc, cb);
+            HPEN oldp = (HPEN)SelectObject(hdc, cp);
+            RoundRect(hdc, box.left, box.top, box.right, box.bottom, 4, 4);
+            SelectObject(hdc, oldb); SelectObject(hdc, oldp);
+            DeleteObject(cb); DeleteObject(cp);
+
+            if (g_checked[i]) {
+                HPEN kp = CreatePen(PS_SOLID, 2, RGB(255, 255, 255));
+                HPEN okp = (HPEN)SelectObject(hdc, kp);
+                MoveToEx(hdc, box.left + 4, box.top + 9, NULL);
+                LineTo(hdc, box.left + 8, box.top + 13);
+                LineTo(hdc, box.left + 14, box.top + 5);
+                SelectObject(hdc, okp);
+                DeleteObject(kp);
+            }
+
+            RECT tr = r;
+            tr.left += 28;
+            HFONT font = CreateFontW(-MulDiv(12, dpi_y, 72), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+                                     DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                                     CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
+            HFONT oldf = (HFONT)SelectObject(hdc, font);
+            SetTextColor(hdc, fg_col);
+            int wlen = cz_utf8_to_wide(g_texts[i], wbuf, CZ_UI_TEXT_CAP);
+            DrawTextW(hdc, wbuf, wlen, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
             SelectObject(hdc, oldf);
             DeleteObject(font);
         }
@@ -323,7 +397,7 @@ static LRESULT CALLBACK cz_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 TrackMouseEvent(&tme);
                 g_tracking_mouse = 1;
             }
-            int32_t hit = hit_test_button(x, y);
+            int32_t hit = hit_test_interactive(x, y);
             if (hit != g_hover_idx) {
                 int32_t old = g_hover_idx;
                 g_hover_idx = hit;
@@ -345,8 +419,14 @@ static LRESULT CALLBACK cz_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_LBUTTONDOWN: {
             int x = (int)(short)LOWORD(lp);
             int y = (int)(short)HIWORD(lp);
-            int32_t hit = hit_test_button(x, y);
-            if (hit >= 0) {
+            int32_t hit = hit_test_interactive(x, y);
+            int32_t old_focus = g_focus_idx;
+            g_focus_idx = (hit >= 0 && g_win->nodes[hit].kind == CZ_UI_INPUT) ? hit : -1;
+            if (old_focus != g_focus_idx) {
+                if (old_focus >= 0) InvalidateRect(hwnd, &g_rects[old_focus], FALSE);
+                if (g_focus_idx >= 0) InvalidateRect(hwnd, &g_rects[g_focus_idx], FALSE);
+            }
+            if (hit >= 0 && (g_win->nodes[hit].kind == CZ_UI_BUTTON || g_win->nodes[hit].kind == CZ_UI_CHECKBOX)) {
                 g_press_idx = hit;
                 SetCapture(hwnd);
                 InvalidateRect(hwnd, &g_rects[hit], FALSE);
@@ -362,9 +442,34 @@ static LRESULT CALLBACK cz_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             ReleaseCapture();
             if (pressed >= 0) {
                 InvalidateRect(hwnd, &g_rects[pressed], FALSE);
-                int32_t hit = hit_test_button(x, y);
-                if (hit == pressed && g_win->nodes[pressed].on_click) {
-                    g_win->nodes[pressed].on_click();
+                int32_t hit = hit_test_interactive(x, y);
+                if (hit == pressed) {
+                    if (g_win->nodes[pressed].kind == CZ_UI_CHECKBOX) {
+                        g_checked[pressed] = g_checked[pressed] ? 0 : 1;
+                        InvalidateRect(hwnd, &g_rects[pressed], FALSE);
+                    }
+                    if (g_win->nodes[pressed].on_click) {
+                        g_win->nodes[pressed].on_click();
+                    }
+                }
+            }
+            return 0;
+        }
+
+        case WM_CHAR: {
+            if (g_focus_idx >= 0 && g_win && g_win->nodes[g_focus_idx].kind == CZ_UI_INPUT) {
+                char *buf = g_texts[g_focus_idx];
+                size_t len = cz_cstr_len(buf);
+                unsigned int ch = (unsigned int)wp;
+                if (ch == 8u) {
+                    while (len > 0 && (((unsigned char)buf[len - 1u]) & 0xC0u) == 0x80u) len--;
+                    if (len > 0) len--;
+                    buf[len] = '\0';
+                    InvalidateRect(hwnd, &g_rects[g_focus_idx], FALSE);
+                } else if (ch >= 32u && ch < 127u && len + 1u < CZ_UI_TEXT_CAP) {
+                    buf[len++] = (char)ch;
+                    buf[len] = '\0';
+                    InvalidateRect(hwnd, &g_rects[g_focus_idx], FALSE);
                 }
             }
             return 0;
@@ -382,7 +487,9 @@ int32_t cz_ui_run(const CzUiWindowDesc *desc) {
     g_win = desc;
     g_hover_idx = -1;
     g_press_idx = -1;
+    g_focus_idx = -1;
     g_tracking_mouse = 0;
+    cz_zero_bytes(g_checked, sizeof(g_checked));
 
     for (int32_t i = 0; i < desc->node_count && i < CZ_UI_MAX_NODES; i++) {
         const char *init = desc->nodes[i].text_utf8;
@@ -391,8 +498,7 @@ int32_t cz_ui_run(const CzUiWindowDesc *desc) {
 
     HINSTANCE hinst = GetModuleHandleW(NULL);
     WNDCLASSEXW wc;
-    unsigned char *wcp = (unsigned char *)&wc;
-    for (size_t i = 0; i < sizeof(wc); i++) wcp[i] = 0;
+    cz_zero_bytes(&wc, sizeof(wc));
     wc.cbSize = sizeof(wc);
     wc.style = CS_HREDRAW | CS_VREDRAW;
     wc.lpfnWndProc = cz_wnd_proc;
