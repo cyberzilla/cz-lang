@@ -791,6 +791,35 @@ static void emit_fmt_stubs(DirectBin *c, FixList *fixes, FmtStubOffs *out) {
     db_u8(c, 0xC3);
 }
 
+typedef struct LineEntry {
+    size_t off;
+    uint32_t line;
+} LineEntry;
+
+typedef struct LineList {
+    LineEntry *items;
+    size_t count;
+    size_t cap;
+} LineList;
+
+static void line_push(LineList *ll, size_t off, uint32_t line) {
+    if (!ll || line == 0) return;
+    if (ll->count > 0 && ll->items[ll->count - 1u].line == line) return;
+    if (ll->count > 0 && ll->items[ll->count - 1u].off == off) {
+        ll->items[ll->count - 1u].line = line;
+        return;
+    }
+    if (ll->count == ll->cap) {
+        size_t nc = ll->cap ? ll->cap * 2u : 64u;
+        LineEntry *g = (LineEntry *)realloc(ll->items, nc * sizeof(LineEntry));
+        if (!g) return;
+        ll->items = g; ll->cap = nc;
+    }
+    ll->items[ll->count].off = off;
+    ll->items[ll->count].line = line;
+    ll->count++;
+}
+
 static bool emit_direct_code(
     const IrModule *mod,
     bool is_win,
@@ -799,6 +828,7 @@ static bool emit_direct_code(
     FixList *fixes,
     size_t *fn_offs,
     size_t **label_offs_out,
+    LineList *lines_out,
     DiagList *diags
 ) {
     for (uint32_t fi = 0; fi < mod->func_count; fi++) {
@@ -956,8 +986,14 @@ static bool emit_direct_code(
         size_t ret_jmp_cnt = 0, ret_jmp_cap = 0;
         (void)epi_label;
 
+        if (lines_out && fn->instr_count > 0 && fn->instrs[0].line > 0) {
+            line_push(lines_out, fn_offs[fi], fn->instrs[0].line);
+        }
         for (uint32_t i = 0; i < fn->instr_count; i++) {
             const IrInstr *ins = &fn->instrs[i];
+            if (lines_out && ins->op != IR_NOP && ins->op != IR_LABEL && ins->line > 0) {
+                line_push(lines_out, code->len, ins->line);
+            }
             switch (ins->op) {
                 case IR_NOP: break;
                 case IR_LABEL:
@@ -2253,7 +2289,7 @@ bool direct_emit_pe64(const IrModule *mod, uint32_t opt_level, uint32_t subsyste
     emit_fmt_stubs(&code, &fixes, &fmt_offs);
     if (has_ui) emit_direct_ui_stubs(&code, &fixes, &ui_layout, &ui_offs);
 
-    bool ok = emit_direct_code(mod, true, opt_level, &code, &fixes, fn_offs, lbl_offs, diags);
+    bool ok = emit_direct_code(mod, true, opt_level, &code, &fixes, fn_offs, lbl_offs, NULL, diags);
     if (!ok) goto cleanup;
 
     /* Group externs + synthetic Win32 imports by DLL name. */
@@ -3193,10 +3229,32 @@ static bool is_cz_linux_syscall(StrView sn) {
            str_eq_cstr(sn, "cz_linux_exit");
 }
 
+static void db_uleb128(DirectBin *b, uint64_t v) {
+    do {
+        uint8_t byte = (uint8_t)(v & 0x7Fu);
+        v >>= 7u;
+        if (v != 0) byte |= 0x80u;
+        db_u8(b, byte);
+    } while (v != 0);
+}
+
+static void db_sleb128(DirectBin *b, int64_t v) {
+    bool more = true;
+    while (more) {
+        uint8_t byte = (uint8_t)(v & 0x7Fu);
+        v >>= 7;
+        bool sign = (byte & 0x40u) != 0;
+        if ((v == 0 && !sign) || (v == -1 && sign)) more = false;
+        else byte |= 0x80u;
+        db_u8(b, byte);
+    }
+}
+
 static void append_elf64_symtab(
     DirectBin *out,
     const IrModule *mod,
     const size_t *fn_offs,
+    const LineList *lines,
     uint64_t text_file_off,
     uint64_t text_va,
     size_t text_len
@@ -3204,11 +3262,14 @@ static void append_elf64_symtab(
     if (!out || !mod || !fn_offs || out->len < 64u) return;
     DirectBin strtab; memset(&strtab, 0, sizeof(strtab));
     DirectBin symtab; memset(&symtab, 0, sizeof(symtab));
-    static const char shstr[] = "\0.text\0.symtab\0.strtab\0.shstrtab\0";
+    DirectBin dbg_ab; memset(&dbg_ab, 0, sizeof(dbg_ab));
+    DirectBin dbg_in; memset(&dbg_in, 0, sizeof(dbg_in));
+    DirectBin dbg_ln; memset(&dbg_ln, 0, sizeof(dbg_ln));
+    bool has_dbg = (lines && lines->count > 0);
+    static const char shstr_no_dbg[] = "\0.text\0.symtab\0.strtab\0.shstrtab\0";
+    static const char shstr_dbg[] = "\0.text\0.symtab\0.strtab\0.debug_abbrev\0.debug_info\0.debug_line\0.shstrtab\0";
     db_u8(&strtab, 0u);
-    /* STN_UNDEF (24B) */
     for (int i = 0; i < 24; i++) db_u8(&symtab, 0u);
-    /* _start symbol at text_va */
     uint32_t st_name = (uint32_t)strtab.len;
     db_bytes(&strtab, "_start", 7u);
     db_u32(&symtab, st_name); db_u8(&symtab, 0x12u); db_u8(&symtab, 0u);
@@ -3219,13 +3280,84 @@ static void append_elf64_symtab(
         uint32_t nm = (uint32_t)strtab.len;
         db_bytes(&strtab, fn->name.data, fn->name.len);
         db_u8(&strtab, 0u);
-        db_u32(&symtab, nm); db_u8(&symtab, 0x12u); db_u8(&symtab, 0u); /* STB_GLOBAL|STT_FUNC */
+        db_u32(&symtab, nm); db_u8(&symtab, 0x12u); db_u8(&symtab, 0u);
         db_u16(&symtab, 1u); db_u64(&symtab, text_va + fn_offs[fi]); db_u64(&symtab, 0u);
+    }
+    if (has_dbg) {
+        const char *fname = "main.cz";
+        size_t flen = 7u;
+        if (mod->source_file.len > 0) {
+            fname = mod->source_file.data;
+            flen = mod->source_file.len;
+            for (size_t k = flen; k > 0; k--) {
+                if (fname[k - 1u] == '/' || fname[k - 1u] == '\\') { fname += k; flen -= k; break; }
+            }
+            if (flen == 0) { fname = "main.cz"; flen = 7u; }
+        }
+        /* .debug_abbrev: abbrev 1 = DW_TAG_compile_unit (0x11), no children */
+        db_uleb128(&dbg_ab, 1u); db_uleb128(&dbg_ab, 0x11u); db_u8(&dbg_ab, 0u);
+        db_uleb128(&dbg_ab, 0x10u); db_uleb128(&dbg_ab, 0x17u); /* DW_AT_stmt_list, DW_FORM_sec_offset */
+        db_uleb128(&dbg_ab, 0x11u); db_uleb128(&dbg_ab, 0x01u); /* DW_AT_low_pc, DW_FORM_addr */
+        db_uleb128(&dbg_ab, 0x12u); db_uleb128(&dbg_ab, 0x01u); /* DW_AT_high_pc, DW_FORM_addr */
+        db_uleb128(&dbg_ab, 0x03u); db_uleb128(&dbg_ab, 0x08u); /* DW_AT_name, DW_FORM_string */
+        db_u8(&dbg_ab, 0u); db_u8(&dbg_ab, 0u); db_u8(&dbg_ab, 0u);
+        /* .debug_info: DWARF v4 CU referencing stmt_list=0 */
+        size_t cu_body_len = 2u + 4u + 1u + 1u + 4u + 8u + 8u + flen + 1u;
+        db_u32(&dbg_in, (uint32_t)cu_body_len);
+        db_u16(&dbg_in, 4u); db_u32(&dbg_in, 0u); db_u8(&dbg_in, 8u);
+        db_uleb128(&dbg_in, 1u);
+        db_u32(&dbg_in, 0u);
+        db_u64(&dbg_in, text_va);
+        db_u64(&dbg_in, text_va + text_len);
+        db_bytes(&dbg_in, fname, flen); db_u8(&dbg_in, 0u);
+        /* .debug_line: DWARF v4 line number program */
+        DirectBin hdr; memset(&hdr, 0, sizeof(hdr));
+        db_u8(&hdr, 1u); db_u8(&hdr, 1u); db_u8(&hdr, 1u);
+        db_u8(&hdr, (uint8_t)-5); db_u8(&hdr, 14u); db_u8(&hdr, 13u);
+        static const uint8_t std_op_len[12] = {0,1,1,1,1,0,0,0,1,0,0,1};
+        db_bytes(&hdr, std_op_len, 12u);
+        db_u8(&hdr, 0u); /* include_directories end */
+        db_bytes(&hdr, fname, flen); db_u8(&hdr, 0u);
+        db_uleb128(&hdr, 0u); db_uleb128(&hdr, 0u); db_uleb128(&hdr, 0u);
+        db_u8(&hdr, 0u); /* file_names end */
+        DirectBin prog; memset(&prog, 0, sizeof(prog));
+        uint64_t cur_addr = text_va + lines->items[0].off;
+        int64_t cur_line = 1;
+        /* DW_LNE_set_address (extended opcode 2, len 9) */
+        db_u8(&prog, 0u); db_uleb128(&prog, 9u); db_u8(&prog, 2u); db_u64(&prog, cur_addr);
+        for (size_t i = 0; i < lines->count; i++) {
+            uint64_t addr = text_va + lines->items[i].off;
+            int64_t dl = (int64_t)lines->items[i].line - cur_line;
+            uint64_t da = addr - cur_addr;
+            if (da > 0) { db_u8(&prog, 2u); db_uleb128(&prog, da); } /* DW_LNS_advance_pc */
+            if (dl != 0) { db_u8(&prog, 3u); db_sleb128(&prog, dl); } /* DW_LNS_advance_line */
+            db_u8(&prog, 1u); /* DW_LNS_copy */
+            cur_addr = addr; cur_line = (int64_t)lines->items[i].line;
+        }
+        uint64_t end_addr = text_va + text_len;
+        if (end_addr > cur_addr) { db_u8(&prog, 2u); db_uleb128(&prog, end_addr - cur_addr); }
+        db_u8(&prog, 0u); db_uleb128(&prog, 1u); db_u8(&prog, 1u); /* DW_LNE_end_sequence */
+        uint32_t unit_len = (uint32_t)(2u + 4u + hdr.len + prog.len);
+        db_u32(&dbg_ln, unit_len);
+        db_u16(&dbg_ln, 4u);
+        db_u32(&dbg_ln, (uint32_t)hdr.len);
+        db_bytes(&dbg_ln, hdr.data, hdr.len);
+        db_bytes(&dbg_ln, prog.data, prog.len);
+        direct_bin_destroy(&hdr);
+        direct_bin_destroy(&prog);
     }
     db_pad_to(out, align_up(out->len, 8u));
     uint64_t sym_off = out->len; db_bytes(out, symtab.data, symtab.len);
     uint64_t str_off = out->len; db_bytes(out, strtab.data, strtab.len);
-    uint64_t shs_off = out->len; db_bytes(out, shstr, sizeof(shstr));
+    uint64_t da_off = 0, di_off = 0, dl_off = 0;
+    if (has_dbg) {
+        da_off = out->len; db_bytes(out, dbg_ab.data, dbg_ab.len);
+        di_off = out->len; db_bytes(out, dbg_in.data, dbg_in.len);
+        dl_off = out->len; db_bytes(out, dbg_ln.data, dbg_ln.len);
+    }
+    const char *shstr = has_dbg ? shstr_dbg : shstr_no_dbg;
+    size_t shstr_sz = has_dbg ? sizeof(shstr_dbg) : sizeof(shstr_no_dbg);
+    uint64_t shs_off = out->len; db_bytes(out, shstr, shstr_sz);
     db_pad_to(out, align_up(out->len, 8u));
     uint64_t shoff = out->len;
     /* [0] SHT_NULL */
@@ -3242,17 +3374,36 @@ static void append_elf64_symtab(
     db_u32(out, 15u); db_u32(out, 3u); db_u64(out, 0u);
     db_u64(out, 0u); db_u64(out, str_off); db_u64(out, strtab.len);
     db_u32(out, 0u); db_u32(out, 0u); db_u64(out, 1u); db_u64(out, 0u);
-    /* [4] .shstrtab */
-    db_u32(out, 23u); db_u32(out, 3u); db_u64(out, 0u);
-    db_u64(out, 0u); db_u64(out, shs_off); db_u64(out, sizeof(shstr));
-    db_u32(out, 0u); db_u32(out, 0u); db_u64(out, 1u); db_u64(out, 0u);
-    /* Patch e_shoff (40), e_shentsize (58), e_shnum (60), e_shstrndx (62) */
+    uint16_t shnum = 5u, shstrndx = 4u;
+    if (has_dbg) {
+        /* [4] .debug_abbrev (offset 23) */
+        db_u32(out, 23u); db_u32(out, 1u); db_u64(out, 0u);
+        db_u64(out, 0u); db_u64(out, da_off); db_u64(out, dbg_ab.len);
+        db_u32(out, 0u); db_u32(out, 0u); db_u64(out, 1u); db_u64(out, 0u);
+        /* [5] .debug_info (offset 37) */
+        db_u32(out, 37u); db_u32(out, 1u); db_u64(out, 0u);
+        db_u64(out, 0u); db_u64(out, di_off); db_u64(out, dbg_in.len);
+        db_u32(out, 0u); db_u32(out, 0u); db_u64(out, 1u); db_u64(out, 0u);
+        /* [6] .debug_line (offset 49) */
+        db_u32(out, 49u); db_u32(out, 1u); db_u64(out, 0u);
+        db_u64(out, 0u); db_u64(out, dl_off); db_u64(out, dbg_ln.len);
+        db_u32(out, 0u); db_u32(out, 0u); db_u64(out, 1u); db_u64(out, 0u);
+        /* [7] .shstrtab (offset 61) */
+        db_u32(out, 61u); db_u32(out, 3u); db_u64(out, 0u);
+        db_u64(out, 0u); db_u64(out, shs_off); db_u64(out, shstr_sz);
+        db_u32(out, 0u); db_u32(out, 0u); db_u64(out, 1u); db_u64(out, 0u);
+        shnum = 8u; shstrndx = 7u;
+    } else {
+        db_u32(out, 23u); db_u32(out, 3u); db_u64(out, 0u);
+        db_u64(out, 0u); db_u64(out, shs_off); db_u64(out, shstr_sz);
+        db_u32(out, 0u); db_u32(out, 0u); db_u64(out, 1u); db_u64(out, 0u);
+    }
     for (int i = 0; i < 8; i++) out->data[40 + i] = (uint8_t)((shoff >> (i * 8)) & 0xFFu);
     out->data[58] = 64u; out->data[59] = 0u;
-    out->data[60] = 5u;  out->data[61] = 0u;
-    out->data[62] = 4u;  out->data[63] = 0u;
-    direct_bin_destroy(&symtab);
-    direct_bin_destroy(&strtab);
+    out->data[60] = (uint8_t)(shnum & 0xFFu); out->data[61] = (uint8_t)(shnum >> 8);
+    out->data[62] = (uint8_t)(shstrndx & 0xFFu); out->data[63] = (uint8_t)(shstrndx >> 8);
+    direct_bin_destroy(&symtab); direct_bin_destroy(&strtab);
+    direct_bin_destroy(&dbg_ab); direct_bin_destroy(&dbg_in); direct_bin_destroy(&dbg_ln);
 }
 
 bool direct_emit_elf64_x64(const IrModule *mod, uint32_t opt_level, DirectBin *out, DiagList *diags) {
@@ -3327,7 +3478,8 @@ bool direct_emit_elf64_x64(const IrModule *mod, uint32_t opt_level, DirectBin *o
     emit_fmt_stubs(&code, &fixes, &fmt_offs);
     if (has_ui) emit_direct_lx_ui_stubs(&code, &fixes, &ui_layout, &ui_offs, &lx_paint_off);
 
-    bool ok = emit_direct_code(mod, false, opt_level, &code, &fixes, fn_offs, lbl_offs, diags);
+    LineList lines; memset(&lines, 0, sizeof(lines));
+    bool ok = emit_direct_code(mod, false, opt_level, &code, &fixes, fn_offs, lbl_offs, &lines, diags);
     if (!ok) goto cleanup;
 
     /* Detect referenced external dynamic .so symbols (zero ld/gcc/zig needed!). */
@@ -3629,7 +3781,7 @@ bool direct_emit_elf64_x64(const IrModule *mod, uint32_t opt_level, DirectBin *o
         db_bytes(out, ro.data, ro.len);
         db_pad_to(out, rw_file_off);
         if (rw_filesz > 0) db_bytes(out, rw.data, rw_filesz);
-        append_elf64_symtab(out, mod, fn_offs, text_file_off, text_va, code.len);
+        append_elf64_symtab(out, mod, fn_offs, &lines, text_file_off, text_va, code.len);
     }
 
     free(str_vas);
@@ -3637,6 +3789,7 @@ bool direct_emit_elf64_x64(const IrModule *mod, uint32_t opt_level, DirectBin *o
     direct_bin_destroy(&rw);
     direct_bin_destroy(&ro);
 cleanup:
+    free(lines.items);
     free(ui_layout.leaves);
     for (uint32_t fi = 0; fi < mod->func_count; fi++) free(lbl_offs[fi]);
     free(lbl_offs); free(fn_offs); free(fixes.items);
@@ -4809,6 +4962,7 @@ bool direct_emit_elf64_arm64(const IrModule *mod, uint32_t opt_level, DirectBin 
     a64_emit_fmt_stubs(&code, &fl, &fmt_offs);
     if (has_ui) a64_emit_lx_ui_stubs(&code, &fl, &ui_layout, &ui_offs, &lx_paint_off);
 
+    LineList lines; memset(&lines, 0, sizeof(lines));
     bool ok = true;
     for (uint32_t fi = 0; fi < mod->func_count && ok; fi++) {
         const IrFunc *fn = &mod->funcs[fi];
@@ -4877,8 +5031,12 @@ bool direct_emit_elf64_arm64(const IrModule *mod, uint32_t opt_level, DirectBin 
         }
 
         size_t *ret_jmps = NULL; size_t rj_cnt = 0, rj_cap = 0;
+        if (fn->instr_count > 0 && fn->instrs[0].line > 0) {
+            line_push(&lines, fn_offs[fi], fn->instrs[0].line);
+        }
         for (uint32_t i = 0; i < fn->instr_count && ok; i++) {
             const IrInstr *ins = &fn->instrs[i];
+            if (ins->op != IR_NOP && ins->op != IR_LABEL && ins->line > 0) line_push(&lines, code.len, ins->line);
             switch (ins->op) {
                 case IR_NOP: break;
                 case IR_LABEL: if (ins->label_id < fn->label_count) lbl_offs[fi][ins->label_id] = code.len; break;
@@ -5404,12 +5562,13 @@ bool direct_emit_elf64_arm64(const IrModule *mod, uint32_t opt_level, DirectBin 
         db_bytes(out, ro.data, ro.len);
         db_pad_to(out, rw_file_off);
         if (rw_filesz > 0) db_bytes(out, rw.data, rw_filesz);
-        append_elf64_symtab(out, mod, fn_offs, text_file_off, text_va, code.len);
+        append_elf64_symtab(out, mod, fn_offs, &lines, text_file_off, text_va, code.len);
     }
 
     free(str_vas); free(glob_vas);
     direct_bin_destroy(&rw); direct_bin_destroy(&ro);
 a64_cleanup:
+    free(lines.items);
     free(ui_layout.leaves);
     for (uint32_t fi = 0; fi < mod->func_count; fi++) free(lbl_offs[fi]);
     free(lbl_offs); free(fn_offs); free(fl.items);

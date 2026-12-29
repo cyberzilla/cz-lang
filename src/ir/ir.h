@@ -124,6 +124,7 @@ typedef struct IrInstr {
     StrView raw_asm;    /* IR_ASM */
     int32_t *args;
     uint32_t arg_count;
+    uint32_t line;      /* source line for DWARF .debug_line */
 } IrInstr;
 
 typedef struct IrGlobal {
@@ -146,6 +147,7 @@ typedef struct IrFunc {
     uint32_t instr_count;
     uint32_t instr_cap;
     uint32_t label_count;
+    uint32_t cur_line;
 } IrFunc;
 
 typedef struct IrString {
@@ -175,6 +177,7 @@ typedef struct IrModule {
     uint32_t string_cap;
     int32_t main_func_index;
     const CziDoc *ui_doc;
+    StrView source_file;
     bool needs_fmt_rt;
 } IrModule;
 

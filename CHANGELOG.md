@@ -1,5 +1,19 @@
 # Changelog — Cz-lang
 
+## [3.5.0] - 2026-12-29
+
+Rilis **Cz-lang v3.5.0 — DWARF v4 `.debug_line`, Native HTTPS/TLS (`std/tls.cz`) & HTTP Package Registry (`cz pkg fetch`)**: menutup tiga celah besar tersisa dengan implementasi murni tanpa ketergantungan eksternal — line table DWARF v4 penuh untuk `addr2line`/`readelf -wL`/`gdb`, klien HTTPS/TLS lintas OS (`winhttp.dll` Windows / `libssl.so.3` Linux), dan klien registry paket HTTP/direktori dengan verifikasi SHA-256 otomatis.
+
+### Fitur Utama
+- **DWARF v4 `.debug_abbrev`, `.debug_info` & `.debug_line` (`src/ir/{ir.h,ir_gen.c}`, `src/backend/direct_emit.c`)**:
+  - Melacak nomor baris sumber (`IrInstr.line`) dan nama file (`IrModule.source_file`) langsung dari AST ke kedua emitter `--direct` (`linux-x64` & `linux-arm64`).
+  - Memancarkan unit kompilasi DWARF v4 lengkap dengan ULEB128/SLEB128 sehingga `readelf -wL` & `addr2line -e <elf> -f <addr>` menampilkan nama file `.cz` dan baris sumber asli sambil mempertahankan `phnum=3` untuk binary statis.
+- **Native HTTPS/TLS 1.2/1.3 (`std/tls.cz`, 16 modul embedded, `347,131 B`)**:
+  - API lintas OS `tls_get_ipv4_ex` (plus `tls_get` / `tls_get_ex` di Windows), memakai `winhttp.dll` bawaan Windows dan `libssl.so.3` via dynamic `.so` FFI di Linux (dengan verifikasi sertifikat CA default aktif dan opsi dev `verify_cert: false` untuk loopback self-signed).
+  - Terverifikasi live HTTPS loopback `HTTPS_TLS_OK` di Windows & Linux x64.
+- **HTTP & Directory Package Registry (`src/driver/pkg.c`, `build.ps1`)**:
+  - Menambah `cz pkg fetch <nama> --registry=<url_atau_dir> [--cache=.cz_cache]` menggunakan socket WinSock2/POSIX native, membaca `index.txt` (`nama|versi|sha256|rel_path`), memverifikasi FIPS 180-4 SHA-256 sebelum instalasi (menolak paket tamper dengan `CZ070`), serta memperbarui `cz.toml`.
+
 ## [3.4.0] - 2026-12-29
 
 Rilis **Cz-lang v3.4.0 — UDP Sockets, DNS RFC 1035 Resolver, Native SQLite3 (`std/sqlite.cz`) & ELF64 `.symtab` Debug Symbols**: menambahkan resolusi DNS UDP zero-libc lintas OS, driver SQLite3 native tanpa dependensi eksternal (`winsqlite3.dll` Windows / `libsqlite3.so.0` Linux dynamic `.so`), serta tabel simbol ELF64 (`.text`, `.symtab`, `.strtab`, `.shstrtab`) pada kedua emitter `--direct` (`linux-x64` & `linux-arm64`).

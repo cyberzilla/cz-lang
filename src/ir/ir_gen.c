@@ -237,6 +237,7 @@ static IrInstr *emit(IrFunc *fn, IrOp op) {
     ins->dst = -1;
     ins->a = -1;
     ins->b = -1;
+    ins->line = fn->cur_line;
     return ins;
 }
 
@@ -1006,6 +1007,7 @@ static void lower_for(IrGenCtx *ctx, const Stmt *s) {
 static void lower_stmt(IrGenCtx *ctx, const Stmt *s) {
     if (!s || ctx->failed) return;
     IrFunc *fn = ctx->cur_fn;
+    if (s->span.line > 0) fn->cur_line = s->span.line;
 
     switch (s->kind) {
         case STMT_BLOCK:
@@ -1245,7 +1247,10 @@ bool ir_generate_with_ui(
             fn->ret_type = sym->type;
             fn->param_count = (uint32_t)d->as.fn_decl.param_count;
             fn->is_main = (sym->id == sema->main_sym_id);
-            if (fn->is_main) out_mod->main_func_index = (int32_t)fn_idx;
+            if (fn->is_main) {
+                out_mod->main_func_index = (int32_t)fn_idx;
+                if (d->span.file.len > 0) out_mod->source_file = d->span.file;
+            }
             ctx.sym_to_fn[sym->id] = fn_idx;
             fn_idx++;
         }
@@ -1269,6 +1274,7 @@ bool ir_generate_with_ui(
         const Decl *d = program->decls[i];
         if (d->kind != DECL_FN && d->kind != DECL_EVENT) continue;
         IrFunc *fn = &out_mod->funcs[fn_idx++];
+        fn->cur_line = d->span.line;
         ctx.cur_fn = fn;
         ctx.defer_count = 0;
         ctx.scope_depth = 0;

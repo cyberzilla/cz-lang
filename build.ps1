@@ -91,14 +91,14 @@ foreach ($t in $targets) {
             '-Wall', '-Wextra', '-Wpedantic', '-Werror',
             '-I', (Join-Path $root 'src'),
             '-o', $outExe
-        ) + $coreSources + @($t.Src) + @('-luser32', '-lgdi32')
+        ) + $coreSources + @($t.Src) + @('-luser32', '-lgdi32', '-lws2_32')
         & $zig @zigArgs
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     } else {
         $vcvars = Find-MsvcEnv
         if (-not $vcvars) { throw 'vcvars64.bat tidak ditemukan.' }
         $srcList = (($coreSources + @($t.Src)) | ForEach-Object { "`"$_`"" }) -join ' '
-        $cmdLine = "`"$vcvars`" >nul && cl.exe /nologo /std:c11 /O2 /W4 /WX /I`"$root\src`" /Fe:`"$outExe`" /Fo:`"$buildDir\\`" $srcList /link user32.lib gdi32.lib"
+        $cmdLine = "`"$vcvars`" >nul && cl.exe /nologo /std:c11 /O2 /W4 /WX /I`"$root\src`" /Fe:`"$outExe`" /Fo:`"$buildDir\\`" $srcList /link user32.lib gdi32.lib ws2_32.lib"
         cmd.exe /c $cmdLine
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     }

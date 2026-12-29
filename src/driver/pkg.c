@@ -6,6 +6,25 @@
 #include <stdlib.h>
 #include <string.h>
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <direct.h>
+#define pkg_mkdir(p) _mkdir(p)
+#define pkg_close_sock(s) closesocket((SOCKET)(s))
+#else
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#define pkg_mkdir(p) mkdir((p), 0755)
+#define pkg_close_sock(s) close((int)(s))
+#endif
+
 /* ============================= PURE C11 SHA-256 (FIPS 180-4) ============================= */
 
 static const uint32_t SHA256_K[64] = {
@@ -187,17 +206,201 @@ static bool pkg_has_deps_section(const char *raw) {
     return strstr(raw, "[dependencies]") != NULL;
 }
 
+static char *pkg_http_get(const char *url, size_t *out_len) {
+    if (strncmp(url, "http://", 7) != 0) return NULL;
+    const char *hp = url + 7;
+    const char *sl = strchr(hp, '/');
+    char host_port[128];
+    const char *path = sl ? sl : "/";
+    size_t hplen = sl ? (size_t)(sl - hp) : strlen(hp);
+    if (hplen == 0 || hplen >= sizeof(host_port)) return NULL;
+    memcpy(host_port, hp, hplen);
+    host_port[hplen] = '\0';
+    char host[64];
+    int port = 80;
+    char *col = strchr(host_port, ':');
+    if (col) {
+        *col = '\0';
+        port = atoi(col + 1);
+        if (port <= 0 || port > 65535) return NULL;
+    }
+    if (strlen(host_port) >= sizeof(host)) return NULL;
+    memcpy(host, host_port, strlen(host_port) + 1u);
+
+#ifdef _WIN32
+    WSADATA wsa;
+    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) return NULL;
+    SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (s == INVALID_SOCKET) { WSACleanup(); return NULL; }
+#else
+    int s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (s < 0) return NULL;
+#endif
+    struct sockaddr_in sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sin_family = AF_INET;
+    sa.sin_port = htons((unsigned short)port);
+    if (inet_pton(AF_INET, host, &sa.sin_addr) != 1) {
+        pkg_close_sock(s);
+#ifdef _WIN32
+        WSACleanup();
+#endif
+        return NULL;
+    }
+    if (connect(s, (struct sockaddr *)&sa, sizeof(sa)) != 0) {
+        pkg_close_sock(s);
+#ifdef _WIN32
+        WSACleanup();
+#endif
+        return NULL;
+    }
+    char req[512];
+    int rlen = snprintf(req, sizeof(req), "GET %s HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n\r\n", path, host);
+    if (rlen <= 0 || (size_t)rlen >= sizeof(req) || send(s, req, (int)rlen, 0) != rlen) {
+        pkg_close_sock(s);
+#ifdef _WIN32
+        WSACleanup();
+#endif
+        return NULL;
+    }
+    StrBuf resp;
+    strbuf_init(&resp);
+    char chunk[1024];
+    for (;;) {
+        int n = recv(s, chunk, sizeof(chunk), 0);
+        if (n <= 0) break;
+        strbuf_push_bytes(&resp, chunk, (size_t)n);
+    }
+    pkg_close_sock(s);
+#ifdef _WIN32
+    WSACleanup();
+#endif
+    if (!resp.data || resp.len < 12u || strstr(resp.data, " 200 ") == NULL) {
+        strbuf_destroy(&resp);
+        return NULL;
+    }
+    const char *sep = strstr(resp.data, "\r\n\r\n");
+    if (!sep) { strbuf_destroy(&resp); return NULL; }
+    size_t blen = resp.len - (size_t)((sep + 4) - resp.data);
+    char *body = (char *)malloc(blen + 1u);
+    if (!body) { strbuf_destroy(&resp); return NULL; }
+    if (blen > 0) memcpy(body, sep + 4, blen);
+    body[blen] = '\0';
+    strbuf_destroy(&resp);
+    if (out_len) *out_len = blen;
+    return body;
+}
+
+static char *pkg_reg_read(const char *reg, const char *rel, size_t *out_len) {
+    char url[512];
+    size_t rl = strlen(reg);
+    while (rl > 0 && reg[rl - 1] == '/') rl--;
+    snprintf(url, sizeof(url), "%.*s/%s", (int)rl, reg, rel);
+    if (strncmp(url, "http://", 7) == 0) return pkg_http_get(url, out_len);
+    return pkg_read_file(url, out_len);
+}
+
 int driver_pkg(int argc, const char *const *argv) {
     if (argc < 1) {
-        puts("Pemakaian: cz pkg <list|add <nama> <path>|lock|verify> [--manifest=cz.toml]");
+        puts("Pemakaian: cz pkg <list|add <nama> <path>|fetch <nama> --registry=<url_atau_dir>|lock|verify> [--manifest=cz.toml]");
         return 1;
     }
     const char *sub = argv[0];
     const char *manifest = "cz.toml";
     const char *lock_path = "cz.lock";
+    const char *registry = NULL;
+    const char *cache_dir = ".cz_cache";
     for (int i = 1; i < argc; i++) {
         if (strncmp(argv[i], "--manifest=", 11) == 0) manifest = argv[i] + 11;
         else if (strncmp(argv[i], "--lock=", 7) == 0) lock_path = argv[i] + 7;
+        else if (strncmp(argv[i], "--registry=", 11) == 0) registry = argv[i] + 11;
+        else if (strncmp(argv[i], "--cache=", 8) == 0) cache_dir = argv[i] + 8;
+    }
+
+    if (strcmp(sub, "fetch") == 0) {
+        if (argc < 2 || !registry) {
+            fprintf(stderr, "error[CZ072]: pemakaian: cz pkg fetch <nama> --registry=<url_atau_dir> [--cache=.cz_cache]\n");
+            return 1;
+        }
+        const char *want_name = argv[1];
+        size_t ilen = 0;
+        char *idx = pkg_reg_read(registry, "index.txt", &ilen);
+        if (!idx) {
+            fprintf(stderr, "error[CZ070]: gagal membaca index.txt dari registry: %s\n", registry);
+            return 1;
+        }
+        char want_ver[32] = "", want_sha[65] = "", rel_path[260] = "";
+        bool found = false;
+        char *p = idx;
+        while (*p && !found) {
+            char line[512];
+            size_t li = 0;
+            while (*p && *p != '\n' && li + 1u < sizeof(line)) line[li++] = *p++;
+            while (*p && *p != '\n') p++;
+            if (*p == '\n') p++;
+            line[li] = '\0';
+            trim_ws(line);
+            if (line[0] == '\0' || line[0] == '#') continue;
+            char *b1 = strchr(line, '|');
+            if (!b1) continue;
+            *b1 = '\0';
+            char *b2 = strchr(b1 + 1, '|');
+            if (!b2) continue;
+            *b2 = '\0';
+            char *b3 = strchr(b2 + 1, '|');
+            if (!b3) continue;
+            *b3 = '\0';
+            if (strcmp(line, want_name) == 0) {
+                snprintf(want_ver, sizeof(want_ver), "%s", b1 + 1);
+                snprintf(want_sha, sizeof(want_sha), "%s", b2 + 1);
+                snprintf(rel_path, sizeof(rel_path), "%s", b3 + 1);
+                found = true;
+            }
+        }
+        free(idx);
+        if (!found) {
+            fprintf(stderr, "error[CZ070]: paket '%s' tidak ada di registry\n", want_name);
+            return 1;
+        }
+        size_t plen = 0;
+        char *payload = pkg_reg_read(registry, rel_path, &plen);
+        if (!payload) {
+            fprintf(stderr, "error[CZ070]: gagal mengunduh paket '%s' (%s)\n", want_name, rel_path);
+            return 1;
+        }
+        char got_sha[65];
+        cz_sha256_hex((const uint8_t *)payload, plen, got_sha);
+        if (strcmp(got_sha, want_sha) != 0) {
+            fprintf(stderr, "error[CZ070]: SHA-256 mismatch untuk '%s' (want %s, got %s)\n", want_name, want_sha, got_sha);
+            free(payload);
+            return 1;
+        }
+        (void)pkg_mkdir(cache_dir);
+        char pkg_dir[320], dst_file[380];
+        snprintf(pkg_dir, sizeof(pkg_dir), "%s/%s", cache_dir, want_name);
+        (void)pkg_mkdir(pkg_dir);
+        snprintf(dst_file, sizeof(dst_file), "%s/main.cz", pkg_dir);
+        bool ok = pkg_write_file(dst_file, payload, plen);
+        free(payload);
+        if (!ok) {
+            fprintf(stderr, "error[CZ070]: gagal menulis cache paket: %s\n", dst_file);
+            return 1;
+        }
+        size_t mlen = 0;
+        char *mraw = pkg_read_file(manifest, &mlen);
+        if (mraw) {
+            StrBuf sb;
+            strbuf_init(&sb);
+            strbuf_push_bytes(&sb, mraw, mlen);
+            if (sb.len > 0 && sb.data[sb.len - 1] != '\n') strbuf_push_char(&sb, '\n');
+            if (!pkg_has_deps_section(mraw)) strbuf_push_cstr(&sb, "\n[dependencies]\n");
+            strbuf_push_fmt(&sb, "%s = \"%s\"\n", want_name, pkg_dir);
+            (void)pkg_write_file(manifest, sb.data, sb.len);
+            strbuf_destroy(&sb);
+            free(mraw);
+        }
+        printf("PKG_FETCHED:%s@%s sha256=%s path=%s\n", want_name, want_ver, got_sha, dst_file);
+        return 0;
     }
 
     if (strcmp(sub, "add") == 0) {

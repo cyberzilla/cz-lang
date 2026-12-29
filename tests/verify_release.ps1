@@ -1164,6 +1164,104 @@ fn main() -> i32 {
     $wpyDns = Convert-ToWslPath $pyDns
     $v34Lo = (& $wsl.Source -e bash -c "cp '$wdnsX' /tmp/cz_v34_dx && cp '$wdnsA' /tmp/cz_v34_da && cp '$wsqlX' /tmp/cz_v34_sx && chmod +x /tmp/cz_v34_dx /tmp/cz_v34_da /tmp/cz_v34_sx && python3 '$wpyDns' & D1=`$!; sleep 0.25; echo DX:`$(/tmp/cz_v34_dx); wait `$D1 2>/dev/null || true; python3 '$wpyDns' & D2=`$!; sleep 0.25; echo DA:`$(qemu-aarch64 /tmp/cz_v34_da); wait `$D2 2>/dev/null || true; echo SX:`$(/tmp/cz_v34_sx); echo SYMX:`$(readelf -s /tmp/cz_v34_dx | grep -c 'net_dns_parse_a' || true); echo SYMA:`$(readelf -s /tmp/cz_v34_da | grep -c 'net_dns_parse_a' || true)" 2>&1 | Out-String).Trim()
     Assert-True ($v34Lo -match 'DX:DNS_OK:10\.20\.30\.40' -and $v34Lo -match 'DA:DNS_OK:10\.20\.30\.40' -and $v34Lo -match 'SX:SQLITE_SUM:42' -and $v34Lo -match 'SYMX:[1-9]' -and $v34Lo -match 'SYMA:[1-9]') "v3.4 DNS (x64+arm64) + SQLite (libsqlite3.so.0) + ELF64 .symtab out='$v34Lo'"
+
+    # 31. v3.5.0: DWARF v4 .debug_line (x64+arm64), std.tls (winhttp.dll + libssl.so.3), cz pkg fetch HTTP registry + SHA-256 tamper reject
+    $dbgSrc = Join-Path $tmpDir 'dbg_v35.cz'
+    @'
+fn helper(x: i32) -> i32 {
+    let y: i32 = x * 2
+    return y + 10
+}
+fn main() -> i32 {
+    let a: i32 = 16
+    let b: i32 = helper(a)
+    return b
+}
+'@ | Set-Content -Path $dbgSrc -Encoding utf8NoBOM
+    $dbgX = Join-Path $tmpDir 'dbg_v35_x64.elf'
+    $dbgA = Join-Path $tmpDir 'dbg_v35_a64.elf'
+    & $cz build $dbgSrc --target=linux-x64 "--out=$dbgX"
+    & $cz build $dbgSrc --target=linux-arm64 "--out=$dbgA"
+    $wdbgX = Convert-ToWslPath $dbgX
+    $wdbgA = Convert-ToWslPath $dbgA
+    $dwOut = (& $wsl.Source -e bash -c "cp '$wdbgX' /tmp/cz_v35_dx && cp '$wdbgA' /tmp/cz_v35_da && echo LX:`$(readelf -wL /tmp/cz_v35_dx | grep -c 'dbg_v35\.cz' || true) && echo LA:`$(readelf -wL /tmp/cz_v35_da | grep -c 'dbg_v35\.cz' || true) && HA=`$(readelf -s /tmp/cz_v35_dx | awk '`$8==`"helper`"{print `"0x`"`$2}') && echo A2L:`$(addr2line -e /tmp/cz_v35_dx -f `$HA | tr '\n' ' ') && echo PHX:`$(readelf -h /tmp/cz_v35_dx | awk '/Number of program headers:/{print `$NF}')" 2>&1 | Out-String).Trim()
+    Assert-True ($dwOut -match 'LX:[4-9]' -and $dwOut -match 'LA:[4-9]' -and $dwOut -match 'A2L:helper dbg_v35\.cz:' -and $dwOut -match 'PHX:3') "v3.5 DWARF v4 .debug_line + addr2line + static phnum=3 out='$dwOut'"
+
+    $tlsSrc = Join-Path $tmpDir 'tls_v35.cz'
+    @'
+use std.sys
+use std.tls
+fn main() -> i32 {
+    var buf: [2048]u8 = [0; 2048]
+    let n = tls_get_ipv4_ex(127, 0, 0, 1, 4589, "127.0.0.1", "/tls_ok", &buf[0], 2048, false)
+    if n <= 0 { sys.println("TLS_ERR:{n}"); return 1 }
+    sys.println(str{ ptr: &buf[0] as ptr, len: n as usize })
+    return 0
+}
+'@ | Set-Content -Path $tlsSrc -Encoding utf8NoBOM
+    $tlsW = Join-Path $tmpDir 'tls_v35.exe'
+    $tlsX = Join-Path $tmpDir 'tls_v35_x64.elf'
+    & $cz build $tlsSrc "--out=$tlsW"
+    & $cz build $tlsSrc --target=linux-x64 "--out=$tlsX"
+    $certP = Join-Path $tmpDir 'cz_v35_c.pem'
+    $keyP  = Join-Path $tmpDir 'cz_v35_k.pem'
+    $wcert = Convert-ToWslPath $certP
+    $wkey  = Convert-ToWslPath $keyP
+    $wtlsX = Convert-ToWslPath $tlsX
+    $pyTls = Join-Path $tmpDir 'tls_srv_v35.py'
+    @'
+import ssl, http.server, sys
+cert, key = sys.argv[1], sys.argv[2]
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        b = b'HTTPS_TLS_OK'
+        self.send_response(200)
+        self.send_header('Content-Length', str(len(b)))
+        self.end_headers()
+        self.wfile.write(b)
+    def log_message(self, *a): pass
+srv = http.server.HTTPServer(('127.0.0.1', 4589), H)
+srv.allow_reuse_address = True
+srv.timeout = 4.0
+ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+ctx.load_cert_chain(cert, key)
+srv.socket = ctx.wrap_socket(srv.socket, server_side=True)
+srv.handle_request()
+'@ | Set-Content -Path $pyTls -Encoding utf8NoBOM
+    $wpyTls = Convert-ToWslPath $pyTls
+    $tlsLo = (& $wsl.Source -e bash -c "openssl req -x509 -newkey rsa:2048 -keyout '$wkey' -out '$wcert' -days 1 -nodes -subj '/CN=127.0.0.1' >/dev/null 2>&1 && cp '$wtlsX' /tmp/cz_v35_tx && chmod +x /tmp/cz_v35_tx && python3 '$wpyTls' '$wcert' '$wkey' & TP=`$!; sleep 0.4; /tmp/cz_v35_tx; wait `$TP 2>/dev/null || true" 2>&1 | Out-String).Trim()
+    Assert-True ($tlsLo -match 'HTTPS_TLS_OK') "v3.5 std.tls HTTPS live linux-x64 (libssl.so.3) out='$tlsLo'"
+    $tpw = Start-Process -FilePath python -ArgumentList $pyTls, $certP, $keyP -PassThru -NoNewWindow
+    Start-Sleep -Milliseconds 400
+    $tlsWo = if (Test-Path $tlsW) { (& $tlsW | Out-String).Trim() } else { '' }
+    if (-not $tpw.HasExited) { $tpw.WaitForExit(3000) | Out-Null }
+    if (-not $tpw.HasExited) { $tpw.Kill() }
+    Assert-True ($tlsWo -eq 'HTTPS_TLS_OK') "v3.5 std.tls HTTPS live win-x64 (winhttp.dll) out='$tlsWo'"
+
+    $regD = Join-Path $tmpDir 'cz_reg_v35'
+    $prjD = Join-Path $tmpDir 'cz_prj_v35'
+    if (Test-Path $regD) { Remove-Item -Recurse -Force $regD }
+    if (Test-Path $prjD) { Remove-Item -Recurse -Force $prjD }
+    New-Item -ItemType Directory -Force -Path $regD, $prjD | Out-Null
+    [System.IO.File]::WriteAllText((Join-Path $regD 'greet.cz'), "fn greet() -> i32 { return 42 }`n", (New-Object System.Text.UTF8Encoding($false)))
+    $gSha = (Get-FileHash -Algorithm SHA256 (Join-Path $regD 'greet.cz')).Hash.ToLowerInvariant()
+    [System.IO.File]::WriteAllText((Join-Path $regD 'index.txt'), "greet|1.0.0|$gSha|greet.cz`nbadpkg|1.0.0|0000000000000000000000000000000000000000000000000000000000000000|greet.cz`n", (New-Object System.Text.UTF8Encoding($false)))
+    [System.IO.File]::WriteAllText((Join-Path $prjD 'cz.toml'), "[package]`nname = `"demo`"`nversion = `"0.1.0`"`n", (New-Object System.Text.UTF8Encoding($false)))
+    $rProc = Start-Process -FilePath python -ArgumentList '-m', 'http.server', '4591', '--bind', '127.0.0.1', '--directory', $regD -PassThru -NoNewWindow
+    Start-Sleep -Milliseconds 350
+    Push-Location $prjD
+    try {
+        $fOk = (& $cz pkg fetch greet --registry=http://127.0.0.1:4591 2>&1 | Out-String).Trim()
+        $fRc = $LASTEXITCODE
+        $lOk = (& $cz pkg lock 2>&1 | Out-String).Trim()
+        $vOk = (& $cz pkg verify 2>&1 | Out-String).Trim()
+        $tErr = (& $cz pkg fetch badpkg --registry=http://127.0.0.1:4591 2>&1 | Out-String).Trim()
+        $tRc = $LASTEXITCODE
+    } finally {
+        Pop-Location
+        if (-not $rProc.HasExited) { $rProc.Kill() }
+    }
+    Assert-True ($fRc -eq 0 -and $fOk -match 'PKG_FETCHED:greet@1\.0\.0' -and $lOk -match 'PKG_LOCKED:1' -and $vOk -match 'PKG_VERIFY_OK:1' -and $tRc -ne 0 -and $tErr -match 'SHA-256 mismatch') "v3.5 cz pkg fetch HTTP registry + lock/verify + tamper reject"
 }
 
 Write-Host "release_e2e tests: $pass passed, $fail failed"
