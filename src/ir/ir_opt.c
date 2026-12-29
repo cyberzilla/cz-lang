@@ -302,3 +302,180 @@ void ir_optimize(IrModule *mod) {
         (void)optimize_func(&mod->funcs[f]);
     }
 }
+
+static uint64_t str_fnv1a(StrView s) {
+    uint64_t h = 14695981039346656037ULL;
+    for (size_t i = 0; i < s.len; i++) {
+        h ^= (uint64_t)(unsigned char)s.data[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+/*
+ * Inter-procedural tree-shaking (call-graph reachability from main + UI events)
+ * plus compaction of unused globals, unused externs (preserving ExitProcess),
+ * and deduplication/pruning of string literals.
+ */
+void ir_shake_unused(IrModule *mod) {
+    if (!mod || (mod->main_func_index < 0 && !mod->ui_doc)) return;
+
+    uint32_t fn_n = mod->func_count;
+    bool *fn_live = (bool *)calloc(fn_n ? fn_n : 1u, sizeof(bool));
+    uint32_t *q = (uint32_t *)malloc((fn_n ? fn_n : 1u) * sizeof(uint32_t));
+    int32_t *fn_map = (int32_t *)malloc((fn_n ? fn_n : 1u) * sizeof(int32_t));
+    if (!fn_live || !q || !fn_map) {
+        free(fn_live); free(q); free(fn_map);
+        return;
+    }
+    for (uint32_t i = 0; i < fn_n; i++) fn_map[i] = -1;
+
+    uint32_t head = 0, tail = 0;
+    if (mod->main_func_index >= 0 && (uint32_t)mod->main_func_index < fn_n) {
+        fn_live[mod->main_func_index] = true;
+        q[tail++] = (uint32_t)mod->main_func_index;
+    }
+    for (uint32_t i = 0; i < fn_n; i++) {
+        if (mod->funcs[i].is_event && !fn_live[i]) {
+            fn_live[i] = true;
+            q[tail++] = i;
+        }
+    }
+    while (head < tail) {
+        uint32_t fi = q[head++];
+        const IrFunc *fn = &mod->funcs[fi];
+        for (uint32_t k = 0; k < fn->instr_count; k++) {
+            const IrInstr *ins = &fn->instrs[k];
+            if (ins->op == IR_CALL && ins->sym_index < fn_n && !fn_live[ins->sym_index]) {
+                fn_live[ins->sym_index] = true;
+                q[tail++] = ins->sym_index;
+            }
+        }
+    }
+
+    uint32_t new_fn_n = 0;
+    for (uint32_t i = 0; i < fn_n; i++) {
+        if (fn_live[i]) {
+            fn_map[i] = (int32_t)new_fn_n;
+            if (new_fn_n != i) mod->funcs[new_fn_n] = mod->funcs[i];
+            new_fn_n++;
+        } else {
+            free(mod->funcs[i].slots);
+            free(mod->funcs[i].instrs);
+        }
+    }
+    mod->func_count = new_fn_n;
+    if (mod->main_func_index >= 0) {
+        mod->main_func_index = fn_map[mod->main_func_index];
+    }
+
+    uint32_t gl_n = mod->global_count;
+    uint32_t ex_n = mod->extern_count;
+    uint32_t st_n = mod->string_count;
+    bool *gl_live = (bool *)calloc(gl_n ? gl_n : 1u, sizeof(bool));
+    bool *ex_live = (bool *)calloc(ex_n ? ex_n : 1u, sizeof(bool));
+    int32_t *gl_map = (int32_t *)malloc((gl_n ? gl_n : 1u) * sizeof(int32_t));
+    int32_t *ex_map = (int32_t *)malloc((ex_n ? ex_n : 1u) * sizeof(int32_t));
+    int32_t *st_map = (int32_t *)malloc((st_n ? st_n : 1u) * sizeof(int32_t));
+    size_t hcap = 64u;
+    while (hcap < (size_t)st_n * 2u) hcap *= 2u;
+    int32_t *ht = (int32_t *)malloc(hcap * sizeof(int32_t));
+    IrString *new_strs = st_n ? (IrString *)malloc((size_t)st_n * sizeof(IrString)) : NULL;
+    if (!gl_live || !ex_live || !gl_map || !ex_map || !st_map || !ht || (st_n && !new_strs)) {
+        free(fn_live); free(q); free(fn_map);
+        free(gl_live); free(ex_live); free(gl_map); free(ex_map);
+        free(st_map); free(ht); free(new_strs);
+        return;
+    }
+    for (uint32_t i = 0; i < gl_n; i++) gl_map[i] = -1;
+    for (uint32_t i = 0; i < ex_n; i++) {
+        ex_map[i] = -1;
+        if (str_eq_cstr(mod->externs[i].sym_name, "ExitProcess")) ex_live[i] = true;
+    }
+    for (uint32_t i = 0; i < st_n; i++) st_map[i] = -1;
+    for (size_t i = 0; i < hcap; i++) ht[i] = -1;
+
+    bool uses_fmt = false;
+    uint32_t new_st_n = 0;
+    for (uint32_t fi = 0; fi < new_fn_n; fi++) {
+        IrFunc *fn = &mod->funcs[fi];
+        for (uint32_t k = 0; k < fn->instr_count; k++) {
+            IrInstr *ins = &fn->instrs[k];
+            if (ins->op == IR_CALL && ins->sym_index < fn_n) {
+                ins->sym_index = (uint32_t)fn_map[ins->sym_index];
+            } else if ((ins->op == IR_LOAD_GLOBAL || ins->op == IR_STORE_GLOBAL || ins->op == IR_ADDR_GLOBAL) &&
+                       ins->sym_index < gl_n) {
+                gl_live[ins->sym_index] = true;
+            } else if (ins->op == IR_EXTERN_CALL && ins->sym_index < ex_n) {
+                ex_live[ins->sym_index] = true;
+            } else if (ins->op == IR_CONST_STR && ins->str_id < st_n) {
+                uint32_t old_id = ins->str_id;
+                if (st_map[old_id] < 0) {
+                    StrView sv = mod->strings[old_id].data;
+                    size_t slot = (size_t)(str_fnv1a(sv) & (uint64_t)(hcap - 1u));
+                    int32_t found = -1;
+                    while (ht[slot] >= 0) {
+                        int32_t cand = ht[slot];
+                        if (str_eq(new_strs[cand].data, sv)) { found = cand; break; }
+                        slot = (slot + 1u) & (hcap - 1u);
+                    }
+                    if (found < 0) {
+                        found = (int32_t)new_st_n;
+                        new_strs[new_st_n].id = new_st_n;
+                        new_strs[new_st_n].data = sv;
+                        ht[slot] = found;
+                        new_st_n++;
+                    }
+                    st_map[old_id] = found;
+                }
+                ins->str_id = (uint32_t)st_map[old_id];
+            } else if (ins->op == IR_FMT_BEGIN) {
+                uses_fmt = true;
+            }
+        }
+    }
+
+    uint32_t new_gl_n = 0;
+    for (uint32_t i = 0; i < gl_n; i++) {
+        if (gl_live[i]) {
+            gl_map[i] = (int32_t)new_gl_n;
+            if (new_gl_n != i) mod->globals[new_gl_n] = mod->globals[i];
+            mod->globals[new_gl_n].id = new_gl_n;
+            new_gl_n++;
+        }
+    }
+    uint32_t new_ex_n = 0;
+    for (uint32_t i = 0; i < ex_n; i++) {
+        if (ex_live[i]) {
+            ex_map[i] = (int32_t)new_ex_n;
+            if (new_ex_n != i) mod->externs[new_ex_n] = mod->externs[i];
+            new_ex_n++;
+        }
+    }
+    for (uint32_t fi = 0; fi < new_fn_n; fi++) {
+        IrFunc *fn = &mod->funcs[fi];
+        for (uint32_t k = 0; k < fn->instr_count; k++) {
+            IrInstr *ins = &fn->instrs[k];
+            if ((ins->op == IR_LOAD_GLOBAL || ins->op == IR_STORE_GLOBAL || ins->op == IR_ADDR_GLOBAL) &&
+                ins->sym_index < gl_n) {
+                ins->sym_index = (uint32_t)gl_map[ins->sym_index];
+            } else if (ins->op == IR_EXTERN_CALL && ins->sym_index < ex_n) {
+                ins->sym_index = (uint32_t)ex_map[ins->sym_index];
+            }
+        }
+    }
+
+    mod->global_count = new_gl_n;
+    mod->extern_count = new_ex_n;
+    if (st_n) {
+        free(mod->strings);
+        mod->strings = new_strs;
+        mod->string_count = new_st_n;
+        mod->string_cap = st_n;
+    }
+    mod->needs_fmt_rt = uses_fmt;
+
+    free(fn_live); free(q); free(fn_map);
+    free(gl_live); free(ex_live); free(gl_map); free(ex_map);
+    free(st_map); free(ht);
+}

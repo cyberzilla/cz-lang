@@ -1,0 +1,233 @@
+// examples/sci_calc/main.cz — Event binding UI untuk Kalkulator Saintifik & Konverter Unit.
+use ui "main.czi"
+use sci_math
+
+state deg_mode: bool = true
+state last_ans: f64 = 0.0
+state mem_val: f64 = 0.0
+state conv_cat: i32 = 0
+state unit_from: i32 = 2
+state unit_to: i32 = 3
+
+fn set_expr_text(s: str) -> void {
+    SciCalc.inpExpr.text = s
+}
+
+fn append_tok(tok: str) -> void {
+    let cur = SciCalc.inpExpr.text
+    var buf: [256]u8 = [0; 256]
+    var n: usize = 0
+    // Ganti "0" awal saat user mengetik digit/fungsi/konstanta
+    let replace_zero = cur.len == 1 && *(cur.ptr as *u8) == 48 && tok.len > 0 && *(tok.ptr as *u8) != 46
+    if !replace_zero {
+        let cp = cur.ptr as *u8
+        var i: usize = 0
+        while i < cur.len && n < 250 { buf[n] = cp[i]; n += 1; i += 1 }
+    }
+    let tp = tok.ptr as *u8
+    var j: usize = 0
+    while j < tok.len && n < 250 { buf[n] = tp[j]; n += 1; j += 1 }
+    set_expr_text(str{ ptr: &buf[0] as ptr, len: n })
+}
+
+fn update_info() -> void {
+    var mbuf: [64]u8 = [0; 64]
+    let mn = sc_fmt_f64(mem_val, &mbuf[0], 63)
+    let mstr = str{ ptr: &mbuf[0] as ptr, len: mn }
+    if deg_mode {
+        SciCalc.btnDeg.text = "DEG"
+        SciCalc.lblInfo.text = "Mode: DEG | Mem: {mstr} | Ketik ekspresi atau pakai tombol"
+    } else {
+        SciCalc.btnDeg.text = "RAD"
+        SciCalc.lblInfo.text = "Mode: RAD | Mem: {mstr} | Ketik ekspresi atau pakai tombol"
+    }
+}
+
+fn do_eval() -> bool {
+    let raw = SciCalc.inpExpr.text
+    var copy: [256]u8 = [0; 256]
+    var clen = raw.len
+    if clen > 250 { clen = 250 }
+    let rp = raw.ptr as *u8
+    var i: usize = 0
+    while i < clen { copy[i] = rp[i]; i += 1 }
+    let expr = str{ ptr: &copy[0] as ptr, len: clen }
+
+    var val: f64 = 0.0
+    let ec = sc_eval_expr(expr, deg_mode, last_ans, &val)
+    if ec != SC_OK {
+        SciCalc.lblExpr.text = "Ekspresi: {expr}"
+        SciCalc.lblRes.text = sc_err_text(ec)
+        return false
+    }
+    last_ans = val
+    var fbuf: [64]u8 = [0; 64]
+    let fn_len = sc_fmt_f64(val, &fbuf[0], 63)
+    let res_s = str{ ptr: &fbuf[0] as ptr, len: fn_len }
+    SciCalc.lblExpr.text = "{expr} ="
+    SciCalc.lblRes.text = "= {res_s}"
+    return true
+}
+
+fn sync_unit_labels() -> void {
+    let nf = sc_unit_name(conv_cat, unit_from)
+    let nt = sc_unit_name(conv_cat, unit_to)
+    SciCalc.btnFrom.text = "Dari: {nf}"
+    SciCalc.btnTo.text = "Ke: {nt}"
+}
+
+fn do_convert() -> void {
+    let raw = SciCalc.inpExpr.text
+    var val = last_ans
+    if raw.len > 0 {
+        var ev: f64 = 0.0
+        if sc_eval_expr(raw, deg_mode, last_ans, &ev) == SC_OK {
+            val = ev
+        }
+    }
+    let out_v = sc_convert_unit(conv_cat, unit_from, unit_to, val)
+    var ibuf: [64]u8 = [0; 64]
+    var obuf: [64]u8 = [0; 64]
+    let ilen = sc_fmt_f64(val, &ibuf[0], 63)
+    let olen = sc_fmt_f64(out_v, &obuf[0], 63)
+    let is_s = str{ ptr: &ibuf[0] as ptr, len: ilen }
+    let os_s = str{ ptr: &obuf[0] as ptr, len: olen }
+    let nf = sc_unit_name(conv_cat, unit_from)
+    let nt = sc_unit_name(conv_cat, unit_to)
+    SciCalc.lblConv.text = "{is_s} {nf} = {os_s} {nt}"
+}
+
+fn set_default_units(cat: i32) -> void {
+    conv_cat = cat
+    if cat == 0 { unit_from = 2; unit_to = 3 }      // m -> km
+    else if cat == 1 { unit_from = 2; unit_to = 5 } // kg -> lb
+    else if cat == 2 { unit_from = 0; unit_to = 1 } // C -> F
+    else if cat == 3 { unit_from = 2; unit_to = 3 } // MB -> GB
+    else if cat == 4 { unit_from = 0; unit_to = 1 } // deg -> rad
+    else { unit_from = 1; unit_to = 0 }             // km/h -> m/s
+    sync_unit_labels()
+}
+
+on SciCalc.load {
+    set_default_units(0)
+    update_info()
+    do_convert()
+}
+
+on SciCalc.btnDeg.click { deg_mode = !deg_mode; update_info() }
+on SciCalc.btnMC.click  { mem_val = 0.0; update_info() }
+on SciCalc.btnMR.click  {
+    var mbuf: [64]u8 = [0; 64]
+    let mn = sc_fmt_f64(mem_val, &mbuf[0], 63)
+    append_tok(str{ ptr: &mbuf[0] as ptr, len: mn })
+}
+on SciCalc.btnMPlus.click {
+    if do_eval() { mem_val = mem_val + last_ans; update_info() }
+}
+on SciCalc.btnAns.click { append_tok("ans") }
+
+on SciCalc.btnSin.click  { append_tok("sin(") }
+on SciCalc.btnCos.click  { append_tok("cos(") }
+on SciCalc.btnTan.click  { append_tok("tan(") }
+on SciCalc.btnLn.click   { append_tok("ln(") }
+on SciCalc.btnLog.click  { append_tok("log(") }
+on SciCalc.btnAsin.click { append_tok("asin(") }
+on SciCalc.btnAcos.click { append_tok("acos(") }
+on SciCalc.btnAtan.click { append_tok("atan(") }
+on SciCalc.btnSqrt.click { append_tok("sqrt(") }
+on SciCalc.btnPow.click  { append_tok("^") }
+
+on SciCalc.btnLP.click   { append_tok("(") }
+on SciCalc.btnRP.click   { append_tok(")") }
+on SciCalc.btnPi.click   { append_tok("pi") }
+on SciCalc.btnE.click    { append_tok("e") }
+on SciCalc.btnFact.click { append_tok("!") }
+
+on SciCalc.btn7.click { append_tok("7") }
+on SciCalc.btn8.click { append_tok("8") }
+on SciCalc.btn9.click { append_tok("9") }
+on SciCalc.btnDiv.click { append_tok("/") }
+on SciCalc.btnC.click {
+    set_expr_text("0")
+    SciCalc.lblExpr.text = "Ekspresi: siap"
+    SciCalc.lblRes.text = "= 0"
+}
+
+on SciCalc.btn4.click { append_tok("4") }
+on SciCalc.btn5.click { append_tok("5") }
+on SciCalc.btn6.click { append_tok("6") }
+on SciCalc.btnMul.click { append_tok("*") }
+on SciCalc.btnDel.click {
+    let cur = SciCalc.inpExpr.text
+    if cur.len <= 1 {
+        set_expr_text("0")
+    } else {
+        var buf: [256]u8 = [0; 256]
+        var n = cur.len - 1
+        if n > 250 { n = 250 }
+        let cp = cur.ptr as *u8
+        var i: usize = 0
+        while i < n { buf[i] = cp[i]; i += 1 }
+        set_expr_text(str{ ptr: &buf[0] as ptr, len: n })
+    }
+}
+
+on SciCalc.btn1.click { append_tok("1") }
+on SciCalc.btn2.click { append_tok("2") }
+on SciCalc.btn3.click { append_tok("3") }
+on SciCalc.btnSub.click { append_tok("-") }
+on SciCalc.btnInv.click {
+    if do_eval() {
+        if last_ans == 0.0 {
+            SciCalc.lblRes.text = sc_err_text(SC_ERR_DIV0)
+        } else {
+            last_ans = 1.0 / last_ans
+            var fbuf: [64]u8 = [0; 64]
+            let flen = sc_fmt_f64(last_ans, &fbuf[0], 63)
+            let rs = str{ ptr: &fbuf[0] as ptr, len: flen }
+            set_expr_text(rs)
+            SciCalc.lblRes.text = "= {rs}"
+        }
+    }
+}
+
+on SciCalc.btn0.click   { append_tok("0") }
+on SciCalc.btnDot.click { append_tok(".") }
+on SciCalc.btnPct.click { append_tok("%") }
+on SciCalc.btnAdd.click { append_tok("+") }
+on SciCalc.btnEq.click  {
+    if do_eval() {
+        do_convert()
+    }
+}
+
+on SciCalc.tabConv.change {
+    set_default_units(SciCalc.tabConv.value as i32)
+    do_convert()
+}
+
+on SciCalc.btnFrom.click {
+    let cnt = sc_unit_count(conv_cat)
+    unit_from = (unit_from + 1) % cnt
+    sync_unit_labels()
+    do_convert()
+}
+
+on SciCalc.btnTo.click {
+    let cnt = sc_unit_count(conv_cat)
+    unit_to = (unit_to + 1) % cnt
+    sync_unit_labels()
+    do_convert()
+}
+
+on SciCalc.btnSwap.click {
+    let t = unit_from
+    unit_from = unit_to
+    unit_to = t
+    sync_unit_labels()
+    do_convert()
+}
+
+on SciCalc.btnConv.click {
+    do_convert()
+}

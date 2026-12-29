@@ -6,16 +6,16 @@
 #include <string.h>
 
 static void print_usage(void) {
-    puts("Cz-lang compiler v5.0.0");
+    puts("Cz-lang compiler v5.1.0");
     puts("Pemakaian:");
     puts("  cz init [dir]");
     puts("  cz preview [file.czi|file.cz|cz.toml] [--headless-test]");
     puts("  cz design [file.czi|file.cz|cz.toml] [--headless-test]");
     puts("  cz lsp [--self-test]");
     puts("  cz pkg <list|add <nama> <path>|lock|verify> [--manifest=cz.toml]");
-    puts("  cz build [file.cz|file.czi|cz.toml] [--target=win-x64|linux-x64|linux-arm64|wasm32] [--asm=auto|nasm|ml64|direct] [--direct] [--mode=cli|gui] [--opt=0|1] [--out=<path>]");
+    puts("  cz build [file.cz|file.czi|cz.toml] [--target=win-x64|win-x86|linux-x64|linux-x86|linux-arm64|wasm32] [--asm=auto|nasm|ml64|direct] [--direct] [--mode=cli|gui] [--opt=0|1] [--out=<path>]");
     puts("  cz run [file.cz|file.czi|cz.toml] [opsi build]");
-    puts("  cz emit-asm [file.cz|file.czi|cz.toml] [--target=win-x64|linux-x64|linux-arm64] [--asm=auto|nasm|ml64] [--opt=0|1] [--out=<path>]");
+    puts("  cz emit-asm [file.cz|file.czi|cz.toml] [--target=win-x64|win-x86|linux-x64|linux-x86|linux-arm64] [--asm=auto|nasm|ml64] [--opt=0|1] [--out=<path>]");
     puts("  cz test [dir] [--opt=0|1]");
     puts("  cz --help | --version");
 }
@@ -43,7 +43,7 @@ int main(int argc, char **argv) {
         return 0;
     }
     if (strcmp(cmd, "--version") == 0 || strcmp(cmd, "-v") == 0) {
-        puts("cz 5.0.0");
+        puts("cz 5.1.0");
         return 0;
     }
     if (strcmp(cmd, "lsp") == 0) {

@@ -33,6 +33,7 @@ typedef enum FixKind {
     FIX_CALL_SYS_IAT,
     FIX_LEA_UI_NODES,
     FIX_LEA_UI_TEXTS,
+    FIX_LEA_UI_INIT_STRS,
     FIX_LEA_UI_HWND,
     FIX_LEA_UI_FOCUS,
     FIX_LEA_UI_CLS,

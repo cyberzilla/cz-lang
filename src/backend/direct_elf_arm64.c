@@ -69,6 +69,7 @@ enum A64SymId {
     A64S_LX_KEYMAP_S,
     A64S_UI_NODES,
     A64S_UI_TEXTS,
+    A64S_UI_INIT_STRS,
     A64S_COUNT
 };
 
@@ -890,6 +891,30 @@ static void a64_emit_lx_ui_stubs(
     a64_i(c, 0xB9002FEDu); a64_i(c, 0xB90033ECu);
     a64_add_imm(c, 0, 31, 0); a64_movz(c, 1, 56, 0);
     a64_bl_to(c, wr_off);
+    /* Unpack compact NUL-terminated initial widget texts from ro -> rw .bss ui_texts[i * 512] */
+    a64_adr_sym(c, fl, 9, A64S_UI_INIT_STRS);
+    a64_adr_sym(c, fl, 10, A64S_UI_TEXTS);
+    a64_movz(c, 12, 0, 0);
+    a64_movz(c, 13, (uint16_t)ul->count, 0);
+    size_t uo = c->len;
+    a64_i(c, 0x6B0D019Fu);
+    size_t ud = c->len; a64_i(c, 0x54000002u);
+    a64_movz(c, 15, 0, 0);
+    size_t ui = c->len;
+    a64_i(c, 0x3840152Eu);
+    size_t un = c->len; a64_i(c, 0x3400000Eu);
+    a64_i(c, 0x7107FDFFu);
+    size_t us = c->len; a64_i(c, 0x54000002u);
+    a64_i(c, 0x382F694Eu);
+    a64_i(c, 0x110005EFu);
+    a64_patch_cb(c, us, c->len);
+    a64_i(c, 0x14000000u | (((int32_t)(ui - c->len) >> 2) & 0x3FFFFFFu));
+    a64_patch_cb(c, un, c->len);
+    a64_i(c, 0x382F695Fu);
+    a64_i(c, 0x9108014Au);
+    a64_i(c, 0x1100058Cu);
+    a64_i(c, 0x14000000u | (((int32_t)(uo - c->len) >> 2) & 0x3FFFFFFu));
+    a64_patch_cb(c, ud, c->len);
     if (ul->load_fn_idx >= 0) {
         a64_fix(fl, A64F_BL_FN, c->len, 0, (uint32_t)ul->load_fn_idx, 0);
         a64_i(c, 0x94000000u);
@@ -1217,7 +1242,7 @@ bool direct_emit_elf64_arm64(const IrModule *mod, uint32_t opt_level, DirectBin 
     a64_movz(&code, 8, 29, 0); a64_i(&code, 0xD4000001u); a64_i(&code, 0xD65F03C0u);
     size_t s_exit = code.len;  a64_movz(&code, 8, 93, 0);  a64_i(&code, 0xD4000001u); a64_i(&code, 0xD4200000u);
 
-    a64_emit_fmt_stubs(&code, &fl, &fmt_offs);
+    if (mod->needs_fmt_rt) a64_emit_fmt_stubs(&code, &fl, &fmt_offs);
     if (has_ui) a64_emit_lx_ui_stubs(&code, &fl, &ui_layout, &ui_offs, &lx_paint_off);
 
     LineList lines; memset(&lines, 0, sizeof(lines));
@@ -1643,6 +1668,14 @@ bool direct_emit_elf64_arm64(const IrModule *mod, uint32_t opt_level, DirectBin 
         db_bytes(&ro, X11_KEYMAP_NORM, sizeof(X11_KEYMAP_NORM));
         sym_vas[A64S_LX_KEYMAP_S] = ro_va + ro.len;
         db_bytes(&ro, X11_KEYMAP_SHIFT, sizeof(X11_KEYMAP_SHIFT));
+        sym_vas[A64S_UI_INIT_STRS] = ro_va + ro.len;
+        for (uint32_t i = 0; i < ui_layout.count; i++) {
+            const char *tx = ui_layout.leaves[i].text;
+            size_t tlen = 0;
+            while (tlen < CZ_UI_TEXT_CAP - 1u && tx[tlen] != '\0') tlen++;
+            if (tlen > 0) db_bytes(&ro, tx, tlen);
+            db_u8(&ro, 0);
+        }
     }
 
     size_t interp_off = 0, dynstr_off = 0, dynstr_sz = 0, dynsym_off = 0, hash_off = 0, rela_off = 0;
@@ -1695,8 +1728,6 @@ bool direct_emit_elf64_arm64(const IrModule *mod, uint32_t opt_level, DirectBin 
             db_u32(&rw, (uint32_t)lf->w); db_u32(&rw, (uint32_t)lf->h);
             db_u32(&rw, lf->rgb); db_u32(&rw, (uint32_t)lf->flags);
         }
-        sym_vas[A64S_UI_TEXTS] = rw_va + rw.len;
-        for (uint32_t i = 0; i < ui_layout.count; i++) db_bytes(&rw, ui_layout.leaves[i].text, CZ_UI_TEXT_CAP);
     }
     size_t got_off = 0, dyn_off = 0, dyn_sz = 0;
     if (dt.dyn_cnt > 0) {
@@ -1735,7 +1766,9 @@ bool direct_emit_elf64_arm64(const IrModule *mod, uint32_t opt_level, DirectBin 
     sym_vas[A64S_FMT_BUF] = sym_vas[A64S_FMT_POS] + 8u;
     sym_vas[A64S_LX_STATE] = sym_vas[A64S_FMT_BUF] + 16384u;
     sym_vas[A64S_LX_SETUP] = sym_vas[A64S_LX_STATE] + 32u;
-    size_t rw_memsz = align_up(rw.len, 8u) + 8u + 16384u + 32u + (has_ui ? 16384u : 0u);
+    sym_vas[A64S_UI_TEXTS] = sym_vas[A64S_LX_SETUP] + (has_ui ? 16384u : 0u);
+    size_t ui_texts_sz = has_ui ? ((size_t)ui_layout.count * CZ_UI_TEXT_CAP) : 0u;
+    size_t rw_memsz = align_up(rw.len, 8u) + 8u + 16384u + 32u + (has_ui ? 16384u : 0u) + ui_texts_sz;
 
     for (size_t i = 0; i < fl.count; i++) {
         const A64Fix *fx = &fl.items[i];

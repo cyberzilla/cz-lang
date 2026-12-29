@@ -4,5 +4,6 @@
 #include "ir.h"
 
 void ir_optimize(IrModule *mod);
+void ir_shake_unused(IrModule *mod);
 
 #endif /* CZ_IR_IR_OPT_H */

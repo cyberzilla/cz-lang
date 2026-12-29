@@ -1,5 +1,39 @@
 # Changelog — Cz-lang
 
+## [5.1.0] - 2026-12-29
+
+Rilis **Cz-lang v5.1.0 — Tree-Shaking DCE, BSS UI Buffers, `direct_pe64` GDI+ Fixes, Scientific Calculator & Native 32-bit x86 (`win-x86` PE32 & `linux-x86` ELF32)**: memangkas ukuran biner native secara drastis tanpa GC (zero-CRT deterministik), menambahkan aplikasi kalkulator saintifik + konverter unit, dan menghadirkan dukungan penuh arsitektur IA-32/x86 + SSE2 di Windows dan Linux.
+
+### Optimasi Ukuran Biner (Zero-CRT Tree-Shaking)
+- **Inter-Procedural Tree-Shaking DCE (`ir_shake_unused()` di `src/ir/ir_opt.{h,c}`, `src/driver/build.c`)**:
+  - Melakukan BFS reachability call-graph dari `main` dan seluruh handler UI (`on_load`/`on_timer`/event widget), memangkas fungsi/global/extern tak terpakai (mempertahankan `ExitProcess`), deduplikasi & pruning string literal via FNV-1a, serta menghitung ulang `needs_fmt_rt`. (Target `wasm32` dikecualikan agar fungsi export library tetap utuh.)
+- **Conditional `fmt` Runtime & `.bss` `ui_texts`**: memindahkan buffer `ui_texts` dari data terinisialisasi di disk ke `.bss` dengan unpack ringkas NUL-terminated pada `direct_pe64.c`, `direct_elf_x64.c`, dan `direct_elf_arm64.c`, serta hanya memancarkan stub `fmt` saat `mod->needs_fmt_rt` bernilai true.
+- **Pengukuran pengurangan ukuran (`win-x64` / Linux ELF64)**:
+  - `hello.exe`: `2,560 → 2,048 B` (`hello_x86.exe`: `2,048 B`)
+  - `net_diag.exe`: `83,456 → 22,016 B` (**-73.6%**); `net_diag_x86.exe`: `19,456 B`
+  - `net_diag_x64.elf`: `33,728 → 27,072 B` (**-19.7%**); `net_diag_arm64.elf`: `27,072 B`
+  - `sci_calc.exe`: `108,032 → 79,872 B` (**-26.1%**); `sci_calc_x86.exe`: `75,776 B`
+  - `ui_counter.exe`: `13,824 → 10,752 B` (`ui_counter_x86.exe`: `8,192 B`)
+  - `ui_form.exe`: `13,824 → 10,752 B` (`ui_form_x86.exe`: `8,704 B`)
+  - `serial_monitor.exe`: `15,872 → 10,752 B` (`serial_monitor_x86.exe`: `9,216 B`)
+
+### Dukungan Arsitektur x86 (32-bit IA-32 + SSE2)
+- **`src/frontend/sema.c`**: `sizeof(ptr) == sizeof(isize) == sizeof(usize) == 4` untuk target `x86` (serta `wasm32`).
+- **`src/backend/direct_x86.c` & `src/backend/direct_x86_int.h`**: emitter IR IA-32 + SSE2 bersama (helper 64-bit `div`/`mod`/`shl`/`shr`/`sar`, ring buffer `fmt`, probe halaman stack 4 KB untuk frame besar seperti `mlkem768_keygen` di Windows).
+- **`src/backend/direct_pe32.c` (`--target=win-x86`)**: emitter PE32 zero-CRT (`Machine=0x014C`, fixed base `0x00400000`, `SizeOfStackReserve=4MB`), import DLL stdcall Win32 sembarang, dan **UI GDI+ anti-alias penuh** (teruji visual pada 6 sampel termasuk `sci_calc_x86.exe` & `net_diag_x86.exe`).
+- **`src/backend/direct_elf_x86.c` (`--target=linux-x86`)**: emitter ELF32 zero-libc (`EM_386`, base `0x08048000`), 22 stub syscall `int 0x80`, dynamic linking `.so` (`PT_INTERP /lib/ld-linux.so.2`, `PT_DYNAMIC/DT_REL`). Teruji di `qemu-i386`: `hello`, `sci_calc/test_cli`, dan `crypto_barcode_demo` (**`CRYPTO_BARCODE_ALL_OK`** incl. X25519, BIP-340, ML-KEM-768, AES-256-GCM, 1D/2D barcode).
+
+### Perbaikan Bug & Aplikasi Referensi Baru
+- **`src/ir/ir_gen.c` (`IR_LOAD` deref `*ptr`)**: memperbaiki `ins->src_type` pada operator dereference `*ptr` dari tipe pointer menjadi tipe pointee (`e->resolved_type`) sehingga load agregat/scalar via `*ptr` di backend 32-bit (`x86` & `wasm32`) tidak membaca 4 byte alamat pointer.
+- **`src/backend/direct_x86.c`**: memindahkan scratch `IR_ITOF`/`IR_FTOI` ke `[ebp-32..-13]` agar tidak menimpa register tersimpan `ebx/esi/edi`; memperbaiki `IR_UI_GET_VALUE` agar menyimpan penuh 64-bit (`edx:eax` dengan `cdq` di `direct_pe32.c`).
+- **`src/backend/direct_pe32.c`**: memperbaiki clobber register `ebx` pada `p32_emit_tab_labels` yang membuat jendela dengan kontrol `tab` (`net_diag_x86`, `sci_calc_x86`) gagal `WM_PAINT`.
+- **`src/backend/direct_pe64.c`**: memperbaiki 4 bug render GDI+ (`pe_draw_text` clobber `r15` + overlap lokal, `pe_round_rect` clobber `xmm4/5` & `radius <= 0`, kapasitas `hit_done_jmps[64→256]`, dan split label `tab`).
+- **`examples/sci_calc/`**: aplikasi kalkulator saintifik + konverter unit 6 kategori (`Panjang`, `Massa`, `Suhu`, `Data`, `Sudut`, `Kecepatan`) dengan `test_cli.cz` teruji di seluruh 5 target native (`win-x64`, `win-x86`, `linux-x64`, `linux-x86`, `linux-arm64`).
+
+### Batasan di Luar Lingkungan / Cakupan Saat Ini
+- UI X11 langsung untuk `linux-x86` belum diimplementasikan (`direct_elf_x86.c` memancarkan diagnostik jujur `error[CZ055]`); UI GDI+ native untuk `win-x86` sudah aktif penuh.
+- Pengujian VM Windows 7 / perangkat keras x86 32-bit fisik, periferal USB/IoT fisik, RPC mainnet publik, dan remote Git berada di luar lingkungan lokal.
+
 ## [5.0.0] - 2026-12-29
 
 Rilis **Cz-lang v5.0.0 — Audit & Perfection**: menutup seluruh temuan audit `v4.3`–`v4.6` dengan verifikasi bit-exact NIST/FIPS/ISO, decoder 1D/2D murni Cz-lang, perbaikan 2 bug spec 2D, serta ABI pointer/slice 32-bit native pada `wasm32`.

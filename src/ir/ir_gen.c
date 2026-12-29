@@ -646,7 +646,7 @@ static int32_t lower_expr(IrGenCtx *ctx, const Expr *e) {
             if (op == TOK_STAR) {
                 IrInstr *ins = emit(fn, IR_LOAD);
                 ins->dst = dst; ins->a = src; ins->type = e->resolved_type;
-                ins->src_type = e->as.unary.operand->resolved_type;
+                ins->src_type = e->resolved_type;
             } else if (op == TOK_MINUS) {
                 IrInstr *ins = emit(fn, type_is_float(e->resolved_type) ? IR_FNEG : IR_NEG);
                 ins->dst = dst; ins->a = src; ins->type = e->resolved_type; ins->src_type = e->resolved_type;

@@ -1,0 +1,80 @@
+// examples/sci_calc/main.czi — Layout UI deklaratif Kalkulator Saintifik & Konverter Unit.
+// Jalankan instan: cz preview examples/sci_calc/main.cz
+// Build native   : cz build examples/sci_calc/main.cz --out=build/sci_calc.exe
+
+window SciCalc(title: "Cz Scientific Calculator & Unit Converter", width: 580, height: 705, theme: dark) {
+    column(padding: 14, gap: 6) {
+        label(id: lblTitle, text: "Cz Scientific Calculator", size: 16, weight: bold)
+        label(id: lblExpr, text: "Ekspresi: siap", size: 12, color: #94a3b8)
+        input(id: inpExpr, text: "0")
+        label(id: lblRes, text: "= 0", size: 20, weight: bold, color: #38bdf8)
+
+        row(gap: 6) {
+            button(id: btnDeg, text: "DEG")
+            button(id: btnMC, text: "MC")
+            button(id: btnMR, text: "MR")
+            button(id: btnMPlus, text: "M+")
+            button(id: btnAns, text: "ANS")
+        }
+        row(gap: 6) {
+            button(id: btnSin, text: "sin")
+            button(id: btnCos, text: "cos")
+            button(id: btnTan, text: "tan")
+            button(id: btnLn, text: "ln")
+            button(id: btnLog, text: "log")
+        }
+        row(gap: 6) {
+            button(id: btnAsin, text: "asin")
+            button(id: btnAcos, text: "acos")
+            button(id: btnAtan, text: "atan")
+            button(id: btnSqrt, text: "sqrt")
+            button(id: btnPow, text: "x^y")
+        }
+        row(gap: 6) {
+            button(id: btnLP, text: "(")
+            button(id: btnRP, text: ")")
+            button(id: btnPi, text: "pi")
+            button(id: btnE, text: "e")
+            button(id: btnFact, text: "n!")
+        }
+        row(gap: 6) {
+            button(id: btn7, text: "7")
+            button(id: btn8, text: "8")
+            button(id: btn9, text: "9")
+            button(id: btnDiv, text: "/")
+            button(id: btnC, text: "C")
+        }
+        row(gap: 6) {
+            button(id: btn4, text: "4")
+            button(id: btn5, text: "5")
+            button(id: btn6, text: "6")
+            button(id: btnMul, text: "*")
+            button(id: btnDel, text: "DEL")
+        }
+        row(gap: 6) {
+            button(id: btn1, text: "1")
+            button(id: btn2, text: "2")
+            button(id: btn3, text: "3")
+            button(id: btnSub, text: "-")
+            button(id: btnInv, text: "1/x")
+        }
+        row(gap: 6) {
+            button(id: btn0, text: "0")
+            button(id: btnDot, text: ".")
+            button(id: btnPct, text: "%")
+            button(id: btnAdd, text: "+")
+            button(id: btnEq, text: "=")
+        }
+
+        label(id: lblConvHdr, text: "Konverter Unit (pakai nilai ekspresi / hasil)", size: 13, weight: bold, color: #e2e8f0)
+        tab(id: tabConv, text: "Panjang|Massa|Suhu|Data|Sudut|Kecepatan", value: 0)
+        row(gap: 6) {
+            button(id: btnFrom, text: "Dari: m")
+            button(id: btnSwap, text: "<->")
+            button(id: btnTo, text: "Ke: km")
+            button(id: btnConv, text: "Konversi")
+        }
+        label(id: lblConv, text: "Hasil Konversi: -", size: 15, weight: bold, color: #4ade80)
+        label(id: lblInfo, text: "Mode: DEG | Mem: 0 | Zero-CRT Native UI (GDI+ / Cairo)", size: 11, color: #94a3b8)
+    }
+}

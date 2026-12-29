@@ -48,7 +48,8 @@ static Type *make_type(Arena *arena, TypeKind kind, uint32_t size, uint32_t alig
 }
 
 static uint32_t target_ptr_size(const SemaCtx *ctx) {
-    if (ctx && ctx->res && ctx->res->target_arch && strcmp(ctx->res->target_arch, "wasm32") == 0) {
+    if (ctx && ctx->res && ctx->res->target_arch &&
+        (strcmp(ctx->res->target_arch, "wasm32") == 0 || strcmp(ctx->res->target_arch, "x86") == 0)) {
         return 4u;
     }
     return 8u;
@@ -1845,7 +1846,7 @@ bool sema_analyze_with_ui(Program *program, const CziDoc *ui_doc, StrView source
     out->target_arch = tarch;
     out->arena = program->arena;
     out->main_sym_id = -1;
-    uint32_t psz = (tarch && strcmp(tarch, "wasm32") == 0) ? 4u : 8u;
+    uint32_t psz = (tarch && (strcmp(tarch, "wasm32") == 0 || strcmp(tarch, "x86") == 0)) ? 4u : 8u;
 
     out->ty_error = make_type(program->arena, TY_ERROR, 0, 1, false, NULL);
     out->ty_void  = make_type(program->arena, TY_VOID,  0, 1, false, NULL);

@@ -2476,6 +2476,59 @@ fn main() -> i32 { return check_abi() }
     Assert-True ($wAbiRes -eq '44488|5|5') "v5.0 wasm32 native 4B ptr/isize/usize & 8B str/Pair ABI ('$wAbiRes')"
 }
 
+# v5.1.0: Tree-shaking DCE size regression + sci_calc + win-x86 (PE32) + linux-x86 (ELF32 qemu-i386)
+$v51Hello = Join-Path $tmpDir 'v51_hello_x64.exe'
+$v51Net = Join-Path $tmpDir 'v51_netdiag_x64.exe'
+& $cz build (Join-Path $root 'examples/hello.cz') "--out=$v51Hello"
+& $cz build (Join-Path $root 'examples/net_diag/main.cz') "--out=$v51Net"
+$hSz = if (Test-Path $v51Hello) { (Get-Item $v51Hello).Length } else { 999999 }
+$nSz = if (Test-Path $v51Net) { (Get-Item $v51Net).Length } else { 999999 }
+Assert-True ($hSz -le 2048) "v5.1 tree-shaking hello.exe <= 2048 B ($hSz B)"
+Assert-True ($nSz -lt 30000) "v5.1 tree-shaking net_diag.exe < 30000 B ($nSz B)"
+
+$v51ScX64 = Join-Path $tmpDir 'v51_sc_x64.exe'
+& $cz build (Join-Path $root 'examples/sci_calc/test_cli.cz') "--out=$v51ScX64"
+$v51ScX64Out = if (Test-Path $v51ScX64) { (& $v51ScX64 | Out-String).Trim() } else { '' }
+Assert-True ($LASTEXITCODE -eq 0 -and $v51ScX64Out.Contains('SCI_CALC_TEST_OK')) "v5.1 sci_calc test_cli (win-x64)"
+
+$v51Hx86 = Join-Path $tmpDir 'v51_hello_x86.exe'
+$v51Scx86 = Join-Path $tmpDir 'v51_sc_x86.exe'
+$v51Cbdx86 = Join-Path $tmpDir 'v51_cbd_x86.exe'
+$v51Uix86 = Join-Path $tmpDir 'v51_ui_x86.exe'
+& $cz build (Join-Path $root 'examples/hello.cz') --target=win-x86 "--out=$v51Hx86"
+& $cz build (Join-Path $root 'examples/sci_calc/test_cli.cz') --target=win-x86 "--out=$v51Scx86"
+& $cz build (Join-Path $root 'examples/crypto_barcode_demo.cz') --target=win-x86 "--out=$v51Cbdx86"
+& $cz build (Join-Path $root 'examples/ui_counter/main.cz') --target=win-x86 "--out=$v51Uix86"
+$hx86Out = if (Test-Path $v51Hx86) { (& $v51Hx86 | Out-String).Trim() } else { '' }
+Assert-True ($LASTEXITCODE -eq 0 -and $hx86Out -eq 'Halo dari Cz-lang!') "v5.1 win-x86 PE32 hello ('$hx86Out')"
+$scx86Out = if (Test-Path $v51Scx86) { (& $v51Scx86 | Out-String).Trim() } else { '' }
+Assert-True ($LASTEXITCODE -eq 0 -and $scx86Out.Contains('SCI_CALC_TEST_OK')) "v5.1 win-x86 PE32 sci_calc test_cli"
+$cbdx86Out = if (Test-Path $v51Cbdx86) { (& $v51Cbdx86 | Out-String).Trim() } else { '' }
+Assert-True ($LASTEXITCODE -eq 0 -and $cbdx86Out.Contains('CRYPTO_BARCODE_ALL_OK')) "v5.1 win-x86 PE32 crypto_barcode_demo"
+Assert-True ((Test-Path $v51Uix86) -and (Get-Item $v51Uix86).Length -lt 16384) "v5.1 win-x86 PE32 ui_counter builds compact"
+
+if ($wsl) {
+    $q386 = (& $wsl.Source -e bash -c "command -v qemu-i386" 2>$null | Out-String).Trim()
+    if ($LASTEXITCODE -eq 0 -and $q386.Length -gt 0) {
+        $v51Hx86L = Join-Path $tmpDir 'v51_hello_x86.elf'
+        $v51Scx86L = Join-Path $tmpDir 'v51_sc_x86.elf'
+        $v51Cbdx86L = Join-Path $tmpDir 'v51_cbd_x86.elf'
+        & $cz build (Join-Path $root 'examples/hello.cz') --target=linux-x86 "--out=$v51Hx86L"
+        & $cz build (Join-Path $root 'examples/sci_calc/test_cli.cz') --target=linux-x86 "--out=$v51Scx86L"
+        & $cz build (Join-Path $root 'examples/crypto_barcode_demo.cz') --target=linux-x86 "--out=$v51Cbdx86L"
+        $wH = Convert-ToWslPath $v51Hx86L; $wS = Convert-ToWslPath $v51Scx86L; $wC = Convert-ToWslPath $v51Cbdx86L
+        $lhOut = (& $wsl.Source -e bash -c "chmod +x '$wH' && timeout 15 qemu-i386 '$wH'" 2>&1 | Out-String).Trim()
+        Assert-True ($LASTEXITCODE -eq 0 -and $lhOut -eq 'Halo dari Cz-lang!') "v5.1 linux-x86 ELF32 hello qemu-i386 ('$lhOut')"
+        $lsOut = (& $wsl.Source -e bash -c "chmod +x '$wS' && timeout 20 qemu-i386 '$wS'" 2>&1 | Out-String).Trim()
+        Assert-True ($LASTEXITCODE -eq 0 -and $lsOut.Contains('SCI_CALC_TEST_OK')) "v5.1 linux-x86 ELF32 sci_calc qemu-i386"
+        $lcOut = (& $wsl.Source -e bash -c "chmod +x '$wC' && timeout 40 qemu-i386 '$wC'" 2>&1 | Out-String).Trim()
+        Assert-True ($LASTEXITCODE -eq 0 -and $lcOut.Contains('CRYPTO_BARCODE_ALL_OK')) "v5.1 linux-x86 ELF32 crypto_barcode_demo qemu-i386"
+    }
+    $v51UiX86L = Join-Path $tmpDir 'v51_ui_x86.elf'
+    $uiDiagOut = (& $cz build (Join-Path $root 'examples/ui_counter/main.cz') --target=linux-x86 "--out=$v51UiX86L" 2>&1 | Out-String).Trim()
+    Assert-True ($LASTEXITCODE -ne 0 -and $uiDiagOut.Contains('CZ055')) "v5.1 linux-x86 UI emits honest CZ055 diagnostic"
+}
+
 Write-Host "release_e2e tests: $pass passed, $fail failed"
 if ($fail -ne 0) { exit 1 }
 exit 0

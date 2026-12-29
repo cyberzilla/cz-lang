@@ -20,7 +20,9 @@ void direct_bin_destroy(DirectBin *bin);
 /* Emit a standalone zero-CRT executable straight from IR (no assembler/linker needed). */
 bool direct_emit_pe64(const IrModule *mod, uint32_t opt_level, uint32_t subsystem, DirectBin *out, DiagList *diags);
 bool direct_emit_pe64_map(const IrModule *mod, uint32_t opt_level, uint32_t subsystem, DirectBin *out, StrBuf *map_out, DiagList *diags);
+bool direct_emit_pe32(const IrModule *mod, uint32_t opt_level, uint32_t subsystem, DirectBin *out, DiagList *diags);
 bool direct_emit_elf64_x64(const IrModule *mod, uint32_t opt_level, DirectBin *out, DiagList *diags);
+bool direct_emit_elf32_x86(const IrModule *mod, uint32_t opt_level, DirectBin *out, DiagList *diags);
 bool direct_emit_elf64_arm64(const IrModule *mod, uint32_t opt_level, DirectBin *out, DiagList *diags);
 bool direct_emit_wasm32(const IrModule *mod, DirectBin *out, DiagList *diags);
 

@@ -538,9 +538,16 @@ static bool target_is_arm64(const BuildOptions *opts) {
     return opts->target && strcmp(opts->target, "linux-arm64") == 0;
 }
 
+static bool target_is_x86(const BuildOptions *opts) {
+    return opts->target &&
+           (strcmp(opts->target, "win-x86") == 0 || strcmp(opts->target, "linux-x86") == 0);
+}
+
 static bool target_is_linux(const BuildOptions *opts) {
     return opts->target &&
-           (strcmp(opts->target, "linux-x64") == 0 || strcmp(opts->target, "linux-arm64") == 0);
+           (strcmp(opts->target, "linux-x64") == 0 ||
+            strcmp(opts->target, "linux-x86") == 0 ||
+            strcmp(opts->target, "linux-arm64") == 0);
 }
 
 #ifdef _WIN32
@@ -640,8 +647,9 @@ static bool compile_internal(
     StrBuf *out_exe_path
 ) {
     bool is_wasm = target_is_wasm(opts);
-    const BackendTarget *backend = is_wasm ? NULL : backend_find(opts->target);
-    if (!is_wasm && !backend) {
+    bool is_x86 = target_is_x86(opts);
+    const BackendTarget *backend = (is_wasm || is_x86) ? NULL : backend_find(opts->target);
+    if (!is_wasm && !is_x86 && !backend) {
         SourceSpan sp = { str_from_cstr(input_path), 1, 1, 0, 1 };
         diag_error(diags_out, 50, sp, str_view("", 0), "target belum didukung: %s", opts->target ? opts->target : "<null>");
         return false;
@@ -669,7 +677,10 @@ static bool compile_internal(
 
     bool is_linux = target_is_linux(opts);
     bool is_arm64 = target_is_arm64(opts);
-    TargetInfo tinfo = { is_wasm ? "wasm" : (is_linux ? "linux" : "windows"), is_wasm ? "wasm32" : (is_arm64 ? "aarch64" : "x86_64") };
+    TargetInfo tinfo = {
+        is_wasm ? "wasm" : (is_linux ? "linux" : "windows"),
+        is_wasm ? "wasm32" : (is_x86 ? "x86" : (is_arm64 ? "aarch64" : "x86_64"))
+    };
     StrView file_view = str_from_cstr(input_path);
     StrView src_view = str_view("", 0);
 
@@ -728,7 +739,10 @@ static bool compile_internal(
     sema.target_arch = tinfo.arch;
     if (!sema_analyze_with_ui(&prog, ui_doc_ptr, src_view, diags_out, &sema)) goto cleanup;
     if (!ir_generate_with_ui(&prog, &sema, ui_doc_ptr, src_view, diags_out, &ir)) goto cleanup;
-    if (opts->opt_level > 0) ir_optimize(&ir);
+    if (opts->opt_level > 0) {
+        ir_optimize(&ir);
+        if (!is_wasm) ir_shake_unused(&ir);
+    }
     if (opts->cmd != CMD_EMIT_ASM && ir.main_func_index < 0 && !ui_doc_ptr) {
         SourceSpan sp = { file_view, 1, 1, 0, 1 };
         diag_error(diags_out, 34, sp, src_view, "program CLI wajib memiliki fungsi 'fn main()'");
@@ -763,7 +777,7 @@ static bool compile_internal(
 #endif
 
     if (opts->cmd == CMD_BUILD || opts->cmd == CMD_RUN) {
-        if (is_wasm || opts->asm_tool == ASM_TOOL_DIRECT) {
+        if (is_wasm || is_x86 || opts->asm_tool == ASM_TOOL_DIRECT) {
             if (out_exe_override) { strbuf_clear(out_exe_path); strbuf_push_cstr(out_exe_path, out_exe_override); }
             else if (opts->out_path) { strbuf_clear(out_exe_path); strbuf_push_cstr(out_exe_path, opts->out_path); }
             else derive_path(input_path, is_wasm ? ".wasm" : (is_linux ? ".elf" : ".exe"), out_exe_path);
@@ -772,6 +786,10 @@ static bool compile_internal(
             StrBuf map_buf;
             strbuf_init(&map_buf);
             bool dok = is_wasm  ? direct_emit_wasm32(&ir, &dbin, diags_out)
+                     : (is_x86 && is_linux) ? direct_emit_elf32_x86(&ir, opts->opt_level, &dbin, diags_out)
+                     : is_x86   ? direct_emit_pe32(&ir, opts->opt_level,
+                                                   opts->mode_explicit ? (opts->subsystem == SUBSYSTEM_WINDOWS ? 2u : 3u) : 0u,
+                                                   &dbin, diags_out)
                      : is_arm64 ? direct_emit_elf64_arm64(&ir, opts->opt_level, &dbin, diags_out)
                      : is_linux ? direct_emit_elf64_x64(&ir, opts->opt_level, &dbin, diags_out)
                                 : direct_emit_pe64_map(&ir, opts->opt_level,
@@ -799,6 +817,11 @@ static bool compile_internal(
         }
     }
 
+    if (!backend) {
+        SourceSpan sp = { file_view, 1, 1, 0, 1 };
+        diag_error(diags_out, 50, sp, src_view, "emit-asm belum didukung untuk target '%s' (gunakan cz build)", opts->target ? opts->target : "<null>");
+        goto win_cleanup;
+    }
     BackendOpts bopts = { dialect, opts->subsystem, opts->opt_level };
     if (!backend->emit(&ir, &bopts, &asm_buf, diags_out)) goto win_cleanup;
 

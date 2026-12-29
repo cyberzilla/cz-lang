@@ -1,0 +1,704 @@
+// examples/sci_calc/sci_math.cz — Engine matematika saintifik (IEEE-754 f64) + parser ekspresi + konverter unit.
+// Zero-CRT murni Cz-lang; dipakai oleh UI native (main.cz) maupun pengujian CLI (test_cli.cz).
+
+use std.math
+
+const SC_TWO_PI: f64 = 6.28318530717958647692
+const SC_HALF_PI: f64 = 1.57079632679489661923
+
+const SC_OK: i32 = 0
+const SC_ERR_SYNTAX: i32 = 1
+const SC_ERR_DIV0: i32 = 2
+const SC_ERR_DOMAIN: i32 = 3
+
+struct ScParser {
+    buf: *u8,
+    len: usize,
+    pos: usize,
+    deg_mode: bool,
+    ans: f64,
+    err: i32
+}
+
+// ======================= FUNGSI MATEMATIKA SAINTIFIK (f64) =======================
+
+fn sc_is_nan(x: f64) -> bool {
+    return x != x
+}
+
+fn sc_is_inf(x: f64) -> bool {
+    return x > 1.0e308 || x < -1.0e308
+}
+
+fn sc_floor(x: f64) -> f64 {
+    if sc_is_nan(x) || sc_is_inf(x) { return x }
+    if x > 9.0e18 || x < -9.0e18 { return x }
+    let i = x as i64
+    let f = i as f64
+    if f > x { return f - 1.0 }
+    return f
+}
+
+fn sc_to_rad(x: f64, deg: bool) -> f64 {
+    if deg { return x * (MATH_PI / 180.0) }
+    return x
+}
+
+fn sc_from_rad(x: f64, deg: bool) -> f64 {
+    if deg { return x * (180.0 / MATH_PI) }
+    return x
+}
+
+fn sc_wrap_pi(x: f64) -> f64 {
+    let k = sc_floor((x + MATH_PI) / SC_TWO_PI)
+    return x - k * SC_TWO_PI
+}
+
+fn sc_sin_rad(x: f64) -> f64 {
+    var r = sc_wrap_pi(x)
+    // Reduksi ke [-pi/2, pi/2] untuk konvergensi deret Taylor sangat cepat & presisi tinggi
+    if r > SC_HALF_PI { r = MATH_PI - r }
+    else if r < -SC_HALF_PI { r = -MATH_PI - r }
+    let r2 = r * r
+    var term = r
+    var sum = r
+    var k: i32 = 1
+    while k <= 12 {
+        let d1 = (2 * k) as f64
+        let d2 = (2 * k + 1) as f64
+        term = -term * r2 / (d1 * d2)
+        sum = sum + term
+        k += 1
+    }
+    return sum
+}
+
+fn sc_cos_rad(x: f64) -> f64 {
+    return sc_sin_rad(x + SC_HALF_PI)
+}
+
+fn sc_tan_rad(x: f64, err: *i32) -> f64 {
+    let c = sc_cos_rad(x)
+    if abs_f64(c) < 1.0e-12 {
+        *err = SC_ERR_DOMAIN
+        return 0.0
+    }
+    return sc_sin_rad(x) / c
+}
+
+fn sc_atan(x: f64) -> f64 {
+    var neg = false
+    var v = x
+    if v < 0.0 { neg = true; v = -v }
+    var inv = false
+    if v > 1.0 { inv = true; v = 1.0 / v }
+    // Reduksi sudut: tan(pi/6) = 1/sqrt(3) -> |t| <= 0.268, konvergensi ~15 digit
+    let s3 = 1.73205080756887729352
+    var shift = false
+    if v > 0.2679491924311227 {
+        v = (v * s3 - 1.0) / (s3 + v)
+        shift = true
+    }
+    let v2 = v * v
+    var term = v
+    var sum = v
+    var k: i32 = 1
+    while k <= 14 {
+        term = -term * v2
+        sum = sum + term / ((2 * k + 1) as f64)
+        k += 1
+    }
+    if shift { sum = sum + (MATH_PI / 6.0) }
+    if inv { sum = SC_HALF_PI - sum }
+    if neg { sum = -sum }
+    return sum
+}
+
+fn sc_asin(x: f64, err: *i32) -> f64 {
+    if x < -1.0 || x > 1.0 { *err = SC_ERR_DOMAIN; return 0.0 }
+    if x == 1.0 { return SC_HALF_PI }
+    if x == -1.0 { return -SC_HALF_PI }
+    return sc_atan(x / sqrt_f64(1.0 - x * x))
+}
+
+fn sc_acos(x: f64, err: *i32) -> f64 {
+    if x < -1.0 || x > 1.0 { *err = SC_ERR_DOMAIN; return 0.0 }
+    return SC_HALF_PI - sc_asin(x, err)
+}
+
+fn sc_exp(x: f64) -> f64 {
+    if x > 709.0 { return 1.0e309 }
+    if x < -745.0 { return 0.0 }
+    let ln2 = 0.69314718055994530942
+    let k = sc_floor(x / ln2 + 0.5)
+    let r = x - k * ln2
+    var term: f64 = 1.0
+    var sum: f64 = 1.0
+    var i: i32 = 1
+    while i <= 20 {
+        term = term * r / (i as f64)
+        sum = sum + term
+        i += 1
+    }
+    var n = k as i64
+    if n >= 0 {
+        var j: i64 = 0
+        while j < n { sum = sum * 2.0; j += 1 }
+    } else {
+        var j: i64 = 0
+        let pos = -n
+        while j < pos { sum = sum * 0.5; j += 1 }
+    }
+    return sum
+}
+
+fn sc_ln(x: f64, err: *i32) -> f64 {
+    if x <= 0.0 { *err = SC_ERR_DOMAIN; return 0.0 }
+    let ln2 = 0.69314718055994530942
+    var m = x
+    var k: i64 = 0
+    while m >= 2.0 { m = m * 0.5; k += 1 }
+    while m < 1.0 { m = m * 2.0; k -= 1 }
+    // atanh series: ln(m) = 2 * sum y^(2n+1)/(2n+1), y = (m-1)/(m+1), |y| <= 1/3
+    let y = (m - 1.0) / (m + 1.0)
+    let y2 = y * y
+    var term = y
+    var sum = y
+    var i: i32 = 1
+    while i <= 18 {
+        term = term * y2
+        sum = sum + term / ((2 * i + 1) as f64)
+        i += 1
+    }
+    return 2.0 * sum + (k as f64) * ln2
+}
+
+fn sc_log10(x: f64, err: *i32) -> f64 {
+    let v = sc_ln(x, err)
+    if *err != SC_OK { return 0.0 }
+    return v / 2.30258509299404568402
+}
+
+fn sc_log2(x: f64, err: *i32) -> f64 {
+    let v = sc_ln(x, err)
+    if *err != SC_OK { return 0.0 }
+    return v / 0.69314718055994530942
+}
+
+fn sc_pow(base: f64, exp: f64, err: *i32) -> f64 {
+    if exp == 0.0 { return 1.0 }
+    if base == 0.0 {
+        if exp < 0.0 { *err = SC_ERR_DIV0; return 0.0 }
+        return 0.0
+    }
+    // Fast path pangkat integer (mendukung basis negatif seperti (-2)^3)
+    let fl = sc_floor(exp)
+    if abs_f64(exp - fl) < 1.0e-12 && exp >= -1000.0 && exp <= 1000.0 {
+        var n = fl as i64
+        var neg_e = false
+        if n < 0 { neg_e = true; n = -n }
+        var res: f64 = 1.0
+        var b = base
+        while n > 0 {
+            if (n & 1) != 0 { res = res * b }
+            b = b * b
+            n = n >> 1
+        }
+        if neg_e { return 1.0 / res }
+        return res
+    }
+    if base < 0.0 { *err = SC_ERR_DOMAIN; return 0.0 }
+    let lv = sc_ln(base, err)
+    if *err != SC_OK { return 0.0 }
+    return sc_exp(exp * lv)
+}
+
+fn sc_cbrt(x: f64) -> f64 {
+    if x == 0.0 { return 0.0 }
+    var neg = false
+    var v = x
+    if v < 0.0 { neg = true; v = -v }
+    var e: i32 = SC_OK
+    let r = sc_exp(sc_ln(v, &e) / 3.0)
+    if neg { return -r }
+    return r
+}
+
+fn sc_fact(x: f64, err: *i32) -> f64 {
+    let fl = sc_floor(x)
+    if x < 0.0 || abs_f64(x - fl) > 1.0e-9 || fl > 170.0 {
+        *err = SC_ERR_DOMAIN
+        return 0.0
+    }
+    let n = fl as i64
+    var acc: f64 = 1.0
+    var i: i64 = 2
+    while i <= n {
+        acc = acc * (i as f64)
+        i += 1
+    }
+    return acc
+}
+
+// ======================= PARSER & FORMATTER f64 =======================
+
+fn sc_is_space(c: u8) -> bool {
+    return c == 32 || c == 9 || c == 13 || c == 10
+}
+
+fn sc_is_digit(c: u8) -> bool {
+    return c >= 48 && c <= 57
+}
+
+fn sc_is_alpha(c: u8) -> bool {
+    return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95
+}
+
+fn sc_to_lower(c: u8) -> u8 {
+    if c >= 65 && c <= 90 { return (c + 32) as u8 }
+    return c
+}
+
+fn sc_parse_f64(s: str, out: *f64) -> bool {
+    if s.len == 0 { *out = 0.0; return false }
+    let p = s.ptr as *u8
+    var i: usize = 0
+    while i < s.len && sc_is_space(p[i]) { i += 1 }
+    if i >= s.len { *out = 0.0; return false }
+
+    var neg = false
+    if p[i] == 45 { neg = true; i += 1 }
+    else if p[i] == 43 { i += 1 }
+
+    var saw_digit = false
+    var acc: f64 = 0.0
+    while i < s.len && sc_is_digit(p[i]) {
+        saw_digit = true
+        acc = acc * 10.0 + ((p[i] - 48) as f64)
+        i += 1
+    }
+    if i < s.len && p[i] == 46 {
+        i += 1
+        var scale: f64 = 0.1
+        while i < s.len && sc_is_digit(p[i]) {
+            saw_digit = true
+            acc = acc + ((p[i] - 48) as f64) * scale
+            scale = scale * 0.1
+            i += 1
+        }
+    }
+    if !saw_digit { *out = 0.0; return false }
+
+    if i < s.len && (p[i] == 101 || p[i] == 69) {
+        let save = i
+        i += 1
+        var eneg = false
+        if i < s.len && p[i] == 45 { eneg = true; i += 1 }
+        else if i < s.len && p[i] == 43 { i += 1 }
+        var eacc: i64 = 0
+        var esaw = false
+        while i < s.len && sc_is_digit(p[i]) {
+            esaw = true
+            if eacc < 400 { eacc = eacc * 10 + ((p[i] - 48) as i64) }
+            i += 1
+        }
+        if esaw {
+            var mult: f64 = 1.0
+            var j: i64 = 0
+            while j < eacc { mult = mult * 10.0; j += 1 }
+            if eneg { acc = acc / mult } else { acc = acc * mult }
+        } else {
+            i = save
+        }
+    }
+    if neg { acc = -acc }
+    *out = acc
+    return true
+}
+
+fn sc_push_c(buf: *u8, pos: *usize, cap: usize, ch: u8) -> void {
+    if *pos < cap { buf[*pos] = ch; *pos += 1 }
+}
+
+fn sc_push_s(buf: *u8, pos: *usize, cap: usize, s: str) -> void {
+    let p = s.ptr as *u8
+    var i: usize = 0
+    while i < s.len && *pos < cap { buf[*pos] = p[i]; *pos += 1; i += 1 }
+}
+
+fn sc_push_u64(buf: *u8, pos: *usize, cap: usize, v: u64) -> void {
+    if v == 0 { sc_push_c(buf, pos, cap, 48); return }
+    var tmp: [24]u8 = [0; 24]
+    var n: usize = 0
+    var x = v
+    while x > 0 { tmp[n] = (48 + (x % 10)) as u8; x = x / 10; n += 1 }
+    while n > 0 { n -= 1; sc_push_c(buf, pos, cap, tmp[n]) }
+}
+
+fn sc_fmt_f64(val: f64, out: *u8, out_cap: usize) -> usize {
+    var pos: usize = 0
+    if out_cap == 0 { return 0 }
+    if sc_is_nan(val) { sc_push_s(out, &pos, out_cap, "NaN"); return pos }
+    if sc_is_inf(val) {
+        if val < 0.0 { sc_push_s(out, &pos, out_cap, "-Inf") }
+        else { sc_push_s(out, &pos, out_cap, "Inf") }
+        return pos
+    }
+    var v = val
+    if abs_f64(v) < 1.0e-12 {
+        sc_push_c(out, &pos, out_cap, 48)
+        return pos
+    }
+    if v < 0.0 { sc_push_c(out, &pos, out_cap, 45); v = -v }
+
+    // Notasi ilmiah untuk nilai sangat besar atau sangat kecil
+    var use_sci = (v >= 1.0e12) || (v < 1.0e-6)
+    var exp10: i32 = 0
+    if use_sci {
+        while v >= 10.0 && exp10 < 310 { v = v / 10.0; exp10 += 1 }
+        while v < 1.0 && exp10 > -310 { v = v * 10.0; exp10 -= 1 }
+    }
+
+    // Format desimal hingga 8 digit, pangkas nol trailing
+    let scale: f64 = 100000000.0
+    var scaled = v * scale + 0.5
+    var ipart = sc_floor(scaled / scale) as u64
+    var fpart = sc_floor(scaled - (ipart as f64) * scale) as u64
+    if fpart >= 100000000 { ipart += 1; fpart -= 100000000 }
+    if use_sci && ipart >= 10 {
+        ipart = 1
+        fpart = 0
+        exp10 += 1
+    }
+
+    sc_push_u64(out, &pos, out_cap, ipart)
+    if fpart > 0 {
+        var frac: [8]u8 = [48; 8]
+        var k: i32 = 7
+        var f = fpart
+        while k >= 0 {
+            frac[k as usize] = (48 + (f % 10)) as u8
+            f = f / 10
+            k -= 1
+        }
+        var end: usize = 8
+        while end > 0 && frac[end - 1] == 48 { end -= 1 }
+        sc_push_c(out, &pos, out_cap, 46)
+        var i: usize = 0
+        while i < end { sc_push_c(out, &pos, out_cap, frac[i]); i += 1 }
+    }
+    if use_sci {
+        sc_push_c(out, &pos, out_cap, 101) // 'e'
+        if exp10 >= 0 { sc_push_c(out, &pos, out_cap, 43); sc_push_u64(out, &pos, out_cap, exp10 as u64) }
+        else { sc_push_c(out, &pos, out_cap, 45); sc_push_u64(out, &pos, out_cap, (-exp10) as u64) }
+    }
+    return pos
+}
+
+fn sc_err_text(code: i32) -> str {
+    if code == SC_ERR_DIV0 { return "Error: pembagian dengan nol" }
+    if code == SC_ERR_DOMAIN { return "Error: di luar domain fungsi" }
+    if code == SC_ERR_SYNTAX { return "Error: sintaks tidak valid" }
+    return "OK"
+}
+
+// ======================= RECURSIVE-DESCENT EXPRESSION PARSER =======================
+
+fn sc_skip_ws(p: *ScParser) -> void {
+    while p.pos < p.len && sc_is_space(p.buf[p.pos]) { p.pos += 1 }
+}
+
+fn sc_id_eq(buf: *u8, start: usize, len: usize, target: str) -> bool {
+    if len != target.len { return false }
+    let tp = target.ptr as *u8
+    var i: usize = 0
+    while i < len {
+        if sc_to_lower(buf[start + i]) != tp[i] { return false }
+        i += 1
+    }
+    return true
+}
+
+fn sc_parse_number(p: *ScParser) -> f64 {
+    let start = p.pos
+    var saw = false
+    while p.pos < p.len && sc_is_digit(p.buf[p.pos]) { saw = true; p.pos += 1 }
+    if p.pos < p.len && p.buf[p.pos] == 46 {
+        p.pos += 1
+        while p.pos < p.len && sc_is_digit(p.buf[p.pos]) { saw = true; p.pos += 1 }
+    }
+    if !saw { p.err = SC_ERR_SYNTAX; return 0.0 }
+    if p.pos < p.len && (p.buf[p.pos] == 101 || p.buf[p.pos] == 69) {
+        let save = p.pos
+        p.pos += 1
+        if p.pos < p.len && (p.buf[p.pos] == 43 || p.buf[p.pos] == 45) { p.pos += 1 }
+        var es = false
+        while p.pos < p.len && sc_is_digit(p.buf[p.pos]) { es = true; p.pos += 1 }
+        if !es { p.pos = save }
+    }
+    var out: f64 = 0.0
+    let ok = sc_parse_f64(str{ ptr: (&p.buf[start]) as ptr, len: p.pos - start }, &out)
+    if !ok { p.err = SC_ERR_SYNTAX; return 0.0 }
+    return out
+}
+
+fn sc_parse_primary(p: *ScParser) -> f64 {
+    sc_skip_ws(p)
+    if p.err != SC_OK || p.pos >= p.len { p.err = SC_ERR_SYNTAX; return 0.0 }
+    let c = p.buf[p.pos]
+    if c == 40 { // '('
+        p.pos += 1
+        let v = sc_parse_expr(p)
+        sc_skip_ws(p)
+        if p.pos >= p.len || p.buf[p.pos] != 41 { p.err = SC_ERR_SYNTAX; return 0.0 }
+        p.pos += 1
+        return v
+    }
+    if sc_is_digit(c) || c == 46 {
+        return sc_parse_number(p)
+    }
+    if sc_is_alpha(c) {
+        let start = p.pos
+        while p.pos < p.len && (sc_is_alpha(p.buf[p.pos]) || sc_is_digit(p.buf[p.pos])) { p.pos += 1 }
+        let ilen = p.pos - start
+        if sc_id_eq(p.buf, start, ilen, "pi") { return MATH_PI }
+        if sc_id_eq(p.buf, start, ilen, "e") { return MATH_E }
+        if sc_id_eq(p.buf, start, ilen, "ans") { return p.ans }
+
+        sc_skip_ws(p)
+        if p.pos >= p.len || p.buf[p.pos] != 40 { p.err = SC_ERR_SYNTAX; return 0.0 }
+        p.pos += 1
+        let arg = sc_parse_expr(p)
+        sc_skip_ws(p)
+        if p.pos >= p.len || p.buf[p.pos] != 41 { p.err = SC_ERR_SYNTAX; return 0.0 }
+        p.pos += 1
+        if p.err != SC_OK { return 0.0 }
+
+        if sc_id_eq(p.buf, start, ilen, "sin") { return sc_sin_rad(sc_to_rad(arg, p.deg_mode)) }
+        if sc_id_eq(p.buf, start, ilen, "cos") { return sc_cos_rad(sc_to_rad(arg, p.deg_mode)) }
+        if sc_id_eq(p.buf, start, ilen, "tan") { return sc_tan_rad(sc_to_rad(arg, p.deg_mode), &p.err) }
+        if sc_id_eq(p.buf, start, ilen, "asin") { return sc_from_rad(sc_asin(arg, &p.err), p.deg_mode) }
+        if sc_id_eq(p.buf, start, ilen, "acos") { return sc_from_rad(sc_acos(arg, &p.err), p.deg_mode) }
+        if sc_id_eq(p.buf, start, ilen, "atan") { return sc_from_rad(sc_atan(arg), p.deg_mode) }
+        if sc_id_eq(p.buf, start, ilen, "sqrt") {
+            if arg < 0.0 { p.err = SC_ERR_DOMAIN; return 0.0 }
+            return sqrt_f64(arg)
+        }
+        if sc_id_eq(p.buf, start, ilen, "cbrt") { return sc_cbrt(arg) }
+        if sc_id_eq(p.buf, start, ilen, "ln") { return sc_ln(arg, &p.err) }
+        if sc_id_eq(p.buf, start, ilen, "log") { return sc_log10(arg, &p.err) }
+        if sc_id_eq(p.buf, start, ilen, "log2") { return sc_log2(arg, &p.err) }
+        if sc_id_eq(p.buf, start, ilen, "exp") { return sc_exp(arg) }
+        if sc_id_eq(p.buf, start, ilen, "abs") { return abs_f64(arg) }
+        if sc_id_eq(p.buf, start, ilen, "fact") { return sc_fact(arg, &p.err) }
+        p.err = SC_ERR_SYNTAX
+        return 0.0
+    }
+    p.err = SC_ERR_SYNTAX
+    return 0.0
+}
+
+fn sc_parse_postfix(p: *ScParser) -> f64 {
+    var v = sc_parse_primary(p)
+    while p.err == SC_OK {
+        sc_skip_ws(p)
+        if p.pos < p.len && p.buf[p.pos] == 33 { // '!'
+            p.pos += 1
+            v = sc_fact(v, &p.err)
+        } else if p.pos < p.len && p.buf[p.pos] == 37 { // '%' postfix
+            // Hanya perlakukan '%' sebagai persen jika tidak diikuti angka/huruf/'('
+            if p.pos + 1 >= p.len || (!sc_is_digit(p.buf[p.pos + 1]) && !sc_is_alpha(p.buf[p.pos + 1]) && p.buf[p.pos + 1] != 40) {
+                p.pos += 1
+                v = v * 0.01
+            } else {
+                break
+            }
+        } else {
+            break
+        }
+    }
+    return v
+}
+
+fn sc_parse_unary(p: *ScParser) -> f64 {
+    sc_skip_ws(p)
+    if p.pos < p.len && p.buf[p.pos] == 45 { p.pos += 1; return -sc_parse_unary(p) }
+    if p.pos < p.len && p.buf[p.pos] == 43 { p.pos += 1; return sc_parse_unary(p) }
+    return sc_parse_postfix(p)
+}
+
+fn sc_parse_power(p: *ScParser) -> f64 {
+    let base = sc_parse_unary(p)
+    if p.err != SC_OK { return 0.0 }
+    sc_skip_ws(p)
+    if p.pos < p.len && p.buf[p.pos] == 94 { // '^' (right-associative)
+        p.pos += 1
+        let exp = sc_parse_power(p)
+        if p.err != SC_OK { return 0.0 }
+        return sc_pow(base, exp, &p.err)
+    }
+    return base
+}
+
+fn sc_parse_term(p: *ScParser) -> f64 {
+    var left = sc_parse_power(p)
+    while p.err == SC_OK {
+        sc_skip_ws(p)
+        if p.pos >= p.len { break }
+        let c = p.buf[p.pos]
+        if c == 42 { p.pos += 1; left = left * sc_parse_power(p) }
+        else if c == 47 {
+            p.pos += 1
+            let r = sc_parse_power(p)
+            if p.err != SC_OK { return 0.0 }
+            if r == 0.0 { p.err = SC_ERR_DIV0; return 0.0 }
+            left = left / r
+        } else if c == 37 {
+            p.pos += 1
+            let r = sc_parse_power(p)
+            if p.err != SC_OK { return 0.0 }
+            if r == 0.0 { p.err = SC_ERR_DIV0; return 0.0 }
+            left = left - r * sc_floor(left / r)
+        } else {
+            break
+        }
+    }
+    return left
+}
+
+fn sc_parse_expr(p: *ScParser) -> f64 {
+    var left = sc_parse_term(p)
+    while p.err == SC_OK {
+        sc_skip_ws(p)
+        if p.pos >= p.len { break }
+        let c = p.buf[p.pos]
+        if c == 43 { p.pos += 1; left = left + sc_parse_term(p) }
+        else if c == 45 { p.pos += 1; left = left - sc_parse_term(p) }
+        else { break }
+    }
+    return left
+}
+
+fn sc_eval_expr(expr: str, deg_mode: bool, ans: f64, out_val: *f64) -> i32 {
+    var p = ScParser{ buf: expr.ptr as *u8, len: expr.len, pos: 0, deg_mode: deg_mode, ans: ans, err: SC_OK }
+    let v = sc_parse_expr(&p)
+    sc_skip_ws(&p)
+    if p.err == SC_OK && p.pos != p.len { p.err = SC_ERR_SYNTAX }
+    if p.err != SC_OK { *out_val = 0.0; return p.err }
+    if sc_is_nan(v) || sc_is_inf(v) { *out_val = 0.0; return SC_ERR_DOMAIN }
+    *out_val = v
+    return SC_OK
+}
+
+// ======================= KONVERTER UNIT (6 KATEGORI) =======================
+// 0: Panjang  (mm, cm, m, km, in, ft, mi) -> base meter
+// 1: Massa    (mg, g, kg, t, oz, lb)      -> base kilogram
+// 2: Suhu     (C, F, K)                   -> affine Celsius
+// 3: Data     (B, KB, MB, GB, TB)         -> base byte (biner 1024)
+// 4: Sudut    (deg, rad, grad, turn)      -> base radian
+// 5: Kecepatan(m/s, km/h, mph, knot, ft/s)-> base m/s
+
+fn sc_unit_count(cat: i32) -> i32 {
+    if cat == 0 { return 7 }
+    if cat == 1 { return 6 }
+    if cat == 2 { return 3 }
+    if cat == 3 { return 5 }
+    if cat == 4 { return 4 }
+    return 5
+}
+
+fn sc_unit_name(cat: i32, idx: i32) -> str {
+    if cat == 0 {
+        if idx == 0 { return "mm" }
+        if idx == 1 { return "cm" }
+        if idx == 2 { return "m" }
+        if idx == 3 { return "km" }
+        if idx == 4 { return "in" }
+        if idx == 5 { return "ft" }
+        return "mi"
+    }
+    if cat == 1 {
+        if idx == 0 { return "mg" }
+        if idx == 1 { return "g" }
+        if idx == 2 { return "kg" }
+        if idx == 3 { return "t" }
+        if idx == 4 { return "oz" }
+        return "lb"
+    }
+    if cat == 2 {
+        if idx == 0 { return "C" }
+        if idx == 1 { return "F" }
+        return "K"
+    }
+    if cat == 3 {
+        if idx == 0 { return "B" }
+        if idx == 1 { return "KB" }
+        if idx == 2 { return "MB" }
+        if idx == 3 { return "GB" }
+        return "TB"
+    }
+    if cat == 4 {
+        if idx == 0 { return "deg" }
+        if idx == 1 { return "rad" }
+        if idx == 2 { return "grad" }
+        return "turn"
+    }
+    if idx == 0 { return "m/s" }
+    if idx == 1 { return "km/h" }
+    if idx == 2 { return "mph" }
+    if idx == 3 { return "knot" }
+    return "ft/s"
+}
+
+fn sc_unit_factor(cat: i32, idx: i32) -> f64 {
+    if cat == 0 {
+        if idx == 0 { return 0.001 }
+        if idx == 1 { return 0.01 }
+        if idx == 2 { return 1.0 }
+        if idx == 3 { return 1000.0 }
+        if idx == 4 { return 0.0254 }
+        if idx == 5 { return 0.3048 }
+        return 1609.344
+    }
+    if cat == 1 {
+        if idx == 0 { return 0.000001 }
+        if idx == 1 { return 0.001 }
+        if idx == 2 { return 1.0 }
+        if idx == 3 { return 1000.0 }
+        if idx == 4 { return 0.028349523125 }
+        return 0.45359237
+    }
+    if cat == 3 {
+        if idx == 0 { return 1.0 }
+        if idx == 1 { return 1024.0 }
+        if idx == 2 { return 1048576.0 }
+        if idx == 3 { return 1073741824.0 }
+        return 1099511627776.0
+    }
+    if cat == 4 {
+        if idx == 0 { return MATH_PI / 180.0 }
+        if idx == 1 { return 1.0 }
+        if idx == 2 { return MATH_PI / 200.0 }
+        return SC_TWO_PI
+    }
+    // Kecepatan (base m/s)
+    if idx == 0 { return 1.0 }
+    if idx == 1 { return 1.0 / 3.6 }
+    if idx == 2 { return 0.44704 }
+    if idx == 3 { return 0.5144444444444445 }
+    return 0.3048
+}
+
+fn sc_convert_unit(cat: i32, from_idx: i32, to_idx: i32, val: f64) -> f64 {
+    if cat == 2 {
+        // Suhu (konversi affine via Celsius)
+        var c = val
+        if from_idx == 1 { c = (val - 32.0) * (5.0 / 9.0) }
+        else if from_idx == 2 { c = val - 273.15 }
+        if to_idx == 0 { return c }
+        if to_idx == 1 { return c * (9.0 / 5.0) + 32.0 }
+        return c + 273.15
+    }
+    let base = val * sc_unit_factor(cat, from_idx)
+    return base / sc_unit_factor(cat, to_idx)
+}

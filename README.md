@@ -1,4 +1,4 @@
-# Cz-lang v5.0.0
+# Cz-lang v5.1.0
 
 **Cz-lang** adalah bahasa pemrograman sistem native *zero-CRT* dengan disiplin dua ekstensi file:
 - `*.cz` — logika, modul, struct/packed struct, enum/match, akses hardware/FFI, event handler, serta fondasi `trait`/`impl`/`async`/`await`/generic `<T>`.
@@ -76,23 +76,24 @@ cd my_app
 .\build\cz.exe test tests/golden
 ```
 
-Opsi utama: `--target=win-x64|linux-x64|linux-arm64|wasm32`, `--asm=auto|nasm|ml64|direct`, `--mode=cli|gui`, `--opt=0|1`, `--out=<path>`.
+Opsi utama: `--target=win-x64|win-x86|linux-x64|linux-x86|linux-arm64|wasm32`, `--asm=auto|nasm|ml64|direct`, `--mode=cli|gui`, `--opt=0|1`, `--out=<path>`.
 
 ## Struktur Direktori
 - `docs/SPEC_v0.1.md` — spesifikasi formal grammar EBNF, keyword, presedensi operator, kode diagnostik `CZxxx`, dan ADR.
 - `src/` — compiler bootstrap C11 (`common/`, `frontend/`, `ir/`, `backend/`, `driver/`).
-  - Backend terisolasi penuh di `src/backend/`: `regalloc.c`, `emit_x64_win.c`, `emit_x64_linux.c`, `emit_arm64.c`, `direct_internal.h`, `direct_buf.c`, `direct_elf_dyn.c`, `direct_pe64.c`, `direct_elf_x64.c`, `direct_elf_arm64.c`, `direct_wasm32.c`.
+  - Backend terisolasi penuh di `src/backend/`: `regalloc.c`, `emit_x64_win.c`, `emit_x64_linux.c`, `emit_arm64.c`, `direct_internal.h`, `direct_buf.c`, `direct_elf_dyn.c`, `direct_pe64.c`, `direct_elf_x64.c`, `direct_elf_arm64.c`, `direct_x86.c`, `direct_pe32.c`, `direct_elf_x86.c`, `direct_wasm32.c`.
 - `compiler/` — implementasi compiler self-hosted dalam Cz-lang (`cz_tokens.cz`, `cz_ast.cz`, `cz_parser.cz`, `cz_czi_parser.cz`, `cz_sema.cz`, `cz_ir.cz`, `cz_emit_x64.cz`, `czc_v1.cz`, `cz_bootstrap.cz`).
 - `pal/` — Platform Abstraction Layer (`pal/win/cz_ui_win.c`, `pal/linux/cz_sys_linux.S`, `pal/linux/cz_sys_arm64.S`).
 - `std/` — 40 modul standard library embedded dalam Cz-lang: core (`mem`, `sys`, `fs`, `device`, `ui`, `arena`, `strbuf`, `json`, `math`, `fmt`, `time`), jaringan dual-stack IPv4/IPv6 (`net`, `http`, `tls`, `ws` `ws://`/`wss://`, `sqlite`), kriptografi modern & PQC (`crypto`, `csprng`, `aead`, `x25519`, `pqc`, `secp256k1`, `ed25519`), hardware/IoT & barcode/printer (`serial`, `gpio`, `i2c`, `spi`, `mqtt`, `printer` ESC/POS+ESC/P+ZPL+TSPL, `barcode`, `matrix2d` QR/DataMatrix/Aztec, `usb`, `wifi`, `bt`, `camera`, `biometric`), serta Web3 (`u256`, `encoding`, `wallet`, `web3`).
 - `scripts/` — otomasi packaging rilis (`package_release.ps1`).
-- `examples/` — contoh referensi (`hello.cz`, `serial_reader.cz`, `ui_counter/`, `web3_demo.cz`, `wasm_contract.cz`, `wasm_wasi.cz`, `crypto_barcode_demo.cz`).
+- `examples/` — contoh referensi (`hello.cz`, `serial_reader.cz`, `ui_counter/`, `ui_form/`, `net_diag/`, `serial_monitor/`, `sci_calc/`, `web3_demo.cz`, `wasm_contract.cz`, `wasm_wasi.cz`, `crypto_barcode_demo.cz`).
 - `tests/` — unit test C, skrip E2E per fase, bootstrap 3-stage, ARM64, rilis, dan `tests/golden/`.
 - `docs/RELEASE_PLAN_v1.0.md` — checklist kesiapan rilis v1.0.0.
 - `rencana_blueprint_cz_lang.md` — blueprint arsitektur dan checklist fase proyek.
 
 ## Catatan Arsitektur
-- **Zero-CRT**: entry point Windows x64 memanggil `ExitProcess`; Linux x64 memakai `SYS_exit(60)`; Linux AArch64 memakai `SYS_exit(93)`.
+- **Zero-CRT**: entry point Windows (`win-x64` PE64 / `win-x86` PE32) memanggil `ExitProcess`; Linux x64 memakai `SYS_exit(60)`; Linux x86 memakai `int 0x80` `SYS_exit(1)`; Linux AArch64 memakai `SYS_exit(93)`. Tidak ada garbage collector; memori dikelola deterministik via stack, `std/arena.cz`, `sys_alloc`/`sys_free_sized`, dan `defer`.
+- **Tree-shaking DCE (`--opt=1`)**: `ir_shake_unused()` memangkas fungsi/global/extern/string yang tidak terjangkau dari `main` dan handler UI (`net_diag.exe` 83 KB → 22 KB, `sci_calc.exe` 108 KB → 79 KB).
 - **Regalloc (`--opt=1`)**: linear scan Poletto–Sarkar atas 5 register callee-saved (`rbx, r12–r15`) pada `win-x64` dan `linux-x64` (~79,6% pengurangan trafik stack `[rbp - N]`).
 - **UTF-8 internal**: konversi UTF-16 hanya dilakukan di batas Win32 API `*W` (`pal/win/` dan `std/fs.cz`).
 - **Reproducible self-hosting**: jalankan `.\tests\verify_bootstrap.ps1` untuk membuktikan `SHA256(stage2.exe) == SHA256(stage3.exe)`.

@@ -1,0 +1,76 @@
+// examples/sci_calc/test_cli.cz — Verifikasi akurasi mesin matematika saintifik & konverter unit.
+use std.sys
+use std.math
+use sci_math
+
+fn approx_ok(label: str, got: f64, expected: f64, tol: f64) -> bool {
+    if abs_f64(got - expected) > tol {
+        var gb: [64]u8 = [0; 64]
+        var eb: [64]u8 = [0; 64]
+        let gl = sc_fmt_f64(got, &gb[0], 63)
+        let el = sc_fmt_f64(expected, &eb[0], 63)
+        sys.println("FAIL {label}: got={str{ ptr: &gb[0] as ptr, len: gl }} exp={str{ ptr: &eb[0] as ptr, len: el }}")
+        return false
+    }
+    return true
+}
+
+fn eval_ok(label: str, expr: str, deg: bool, ans: f64, expected: f64, tol: f64) -> bool {
+    var v: f64 = 0.0
+    let ec = sc_eval_expr(expr, deg, ans, &v)
+    if ec != SC_OK {
+        sys.println("FAIL {label}: err={sc_err_text(ec)}")
+        return false
+    }
+    return approx_ok(label, v, expected, tol)
+}
+
+fn main() -> i32 {
+    var ok = true
+    ok = ok && eval_ok("precedence", "2 + 3 * 4 ^ 2", true, 0.0, 50.0, 1.0e-9)
+    ok = ok && eval_ok("right_pow", "2^3^2", true, 0.0, 512.0, 1.0e-9)
+    ok = ok && eval_ok("sin30_deg", "sin(30)", true, 0.0, 0.5, 1.0e-9)
+    ok = ok && eval_ok("cos60_deg", "cos(60)", true, 0.0, 0.5, 1.0e-9)
+    ok = ok && eval_ok("tan45_deg", "tan(45)", true, 0.0, 1.0, 1.0e-9)
+    ok = ok && eval_ok("asin_half", "asin(0.5)", true, 0.0, 30.0, 1.0e-7)
+    ok = ok && eval_ok("acos_half", "acos(0.5)", true, 0.0, 60.0, 1.0e-7)
+    ok = ok && eval_ok("atan_one", "atan(1)", true, 0.0, 45.0, 1.0e-7)
+    ok = ok && eval_ok("sin_pi_rad", "sin(pi/6)", false, 0.0, 0.5, 1.0e-9)
+    ok = ok && eval_ok("ln_e", "ln(e^3)", true, 0.0, 3.0, 1.0e-9)
+    ok = ok && eval_ok("log10", "log(1000)", true, 0.0, 3.0, 1.0e-9)
+    ok = ok && eval_ok("log2", "log2(1024)", true, 0.0, 10.0, 1.0e-9)
+    ok = ok && eval_ok("sqrt_cbrt", "sqrt(144) + cbrt(27)", true, 0.0, 15.0, 1.0e-9)
+    ok = ok && eval_ok("fact", "5! + fact(4)", true, 0.0, 144.0, 1.0e-9)
+    ok = ok && eval_ok("pct_ans", "200 * 15% + ans", true, 12.0, 42.0, 1.0e-9)
+    ok = ok && eval_ok("neg_pow", "(-2)^3 + abs(-9)", true, 0.0, 1.0, 1.0e-9)
+
+    // Error handling
+    var ev: f64 = 0.0
+    if sc_eval_expr("1/0", true, 0.0, &ev) != SC_ERR_DIV0 { ok = false }
+    if sc_eval_expr("sqrt(-4)", true, 0.0, &ev) != SC_ERR_DOMAIN { ok = false }
+    if sc_eval_expr("2 + * 3", true, 0.0, &ev) != SC_ERR_SYNTAX { ok = false }
+
+    // Konverter unit (6 kategori)
+    ok = ok && approx_ok("len_km_mi", sc_convert_unit(0, 3, 6, 1.609344), 1.0, 1.0e-9)
+    ok = ok && approx_ok("len_m_ft", sc_convert_unit(0, 2, 5, 0.3048), 1.0, 1.0e-9)
+    ok = ok && approx_ok("mass_kg_lb", sc_convert_unit(1, 2, 5, 0.45359237), 1.0, 1.0e-9)
+    ok = ok && approx_ok("temp_c_f", sc_convert_unit(2, 0, 1, 100.0), 212.0, 1.0e-9)
+    ok = ok && approx_ok("temp_f_c", sc_convert_unit(2, 1, 0, 32.0), 0.0, 1.0e-9)
+    ok = ok && approx_ok("temp_c_k", sc_convert_unit(2, 0, 2, 0.0), 273.15, 1.0e-9)
+    ok = ok && approx_ok("data_gb_mb", sc_convert_unit(3, 3, 2, 1.0), 1024.0, 1.0e-9)
+    ok = ok && approx_ok("ang_deg_rad", sc_convert_unit(4, 0, 1, 180.0), MATH_PI, 1.0e-9)
+    ok = ok && approx_ok("spd_kmh_ms", sc_convert_unit(5, 1, 0, 36.0), 10.0, 1.0e-9)
+
+    // Formatter edge cases
+    var fb: [64]u8 = [0; 64]
+    let l1 = sc_fmt_f64(0.0, &fb[0], 63)
+    if l1 != 1 || fb[0] != 48 { ok = false }
+    let l2 = sc_fmt_f64(3.14159265, &fb[0], 63)
+    sys.println("FMT_PI:{str{ ptr: &fb[0] as ptr, len: l2 }}")
+    let l3 = sc_fmt_f64(1.25e15, &fb[0], 63)
+    sys.println("FMT_SCI:{str{ ptr: &fb[0] as ptr, len: l3 }}")
+
+    if !ok { return 1 }
+    sys.println("SCI_CALC_TEST_OK")
+    return 0
+}
