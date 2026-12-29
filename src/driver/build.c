@@ -5,6 +5,7 @@
 #endif
 #include "build.h"
 #include "design.h"
+#include "embedded_std.h"
 #include "lsp.h"
 #include "pkg.h"
 #include "preview.h"
@@ -395,6 +396,13 @@ static bool resolve_module_path(const char *importer_path, StrView mod_path, Str
 #endif
 
     strbuf_destroy(&rel); strbuf_destroy(&dir); strbuf_destroy(&cand);
+    /* 4. Fallback ke stdlib yang di-embed di dalam cz.exe (single-binary mandiri). */
+    const EmbeddedStdMod *emb = embedded_std_find(mod_path.data, mod_path.len);
+    if (emb) {
+        strbuf_clear(out_path);
+        strbuf_push_cstr(out_path, emb->virt_path);
+        return true;
+    }
     return false;
 }
 
@@ -427,7 +435,14 @@ static bool load_program_recursive(
     if (lm_has(loaded, path)) return true;
 
     size_t len = 0;
-    char *raw = read_entire_file(path, &len);
+    char *raw = NULL;
+    const EmbeddedStdMod *emb = embedded_std_find(path, strlen(path));
+    if (emb) {
+        raw = (char *)malloc(emb->len + 1u);
+        if (raw) { memcpy(raw, emb->data, emb->len); raw[emb->len] = '\0'; len = emb->len; }
+    } else {
+        raw = read_entire_file(path, &len);
+    }
     if (!raw) {
         SourceSpan sp = { str_from_cstr(path), 1, 1, 0, 1 };
         diag_error(diags, 70, sp, str_view("", 0), "file sumber/modul tidak ditemukan: %s", path);
@@ -707,9 +722,11 @@ static bool compile_internal(
             else derive_path(input_path, is_linux ? ".elf" : ".exe", out_exe_path);
 
             DirectBin dbin;
-            bool dok = is_arm64 ? direct_emit_elf64_arm64(&ir, &dbin, diags_out)
-                     : is_linux ? direct_emit_elf64_x64(&ir, &dbin, diags_out)
-                                : direct_emit_pe64(&ir, &dbin, diags_out);
+            bool dok = is_arm64 ? direct_emit_elf64_arm64(&ir, opts->opt_level, &dbin, diags_out)
+                     : is_linux ? direct_emit_elf64_x64(&ir, opts->opt_level, &dbin, diags_out)
+                                : direct_emit_pe64(&ir, opts->opt_level,
+                                                   opts->mode_explicit ? (opts->subsystem == SUBSYSTEM_WINDOWS ? 2u : 3u) : 0u,
+                                                   &dbin, diags_out);
             if (!dok) { direct_bin_destroy(&dbin); goto win_cleanup; }
             if (!write_entire_file(out_exe_path->data, (const char *)dbin.data, dbin.len)) {
                 SourceSpan sp = { file_view, 1, 1, 0, 1 };

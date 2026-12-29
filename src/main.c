@@ -6,7 +6,7 @@
 #include <string.h>
 
 static void print_usage(void) {
-    puts("Cz-lang compiler v2.5.0");
+    puts("Cz-lang compiler v2.6.0");
     puts("Pemakaian:");
     puts("  cz init [dir]");
     puts("  cz preview [file.czi|file.cz|cz.toml] [--headless-test]");
@@ -33,7 +33,7 @@ int main(int argc, char **argv) {
     BuildOptions opts;
     memset(&opts, 0, sizeof(opts));
     opts.target = "win-x64";
-    opts.asm_tool = ASM_TOOL_AUTO;
+    opts.asm_tool = ASM_TOOL_DIRECT;
     opts.subsystem = SUBSYSTEM_CONSOLE;
     opts.opt_level = 1;
 
@@ -43,7 +43,7 @@ int main(int argc, char **argv) {
         return 0;
     }
     if (strcmp(cmd, "--version") == 0 || strcmp(cmd, "-v") == 0) {
-        puts("cz 2.5.0");
+        puts("cz 2.6.0");
         return 0;
     }
     if (strcmp(cmd, "lsp") == 0) {

@@ -3,6 +3,7 @@
 #define _POSIX_C_SOURCE 200809L
 #endif
 #endif
+#include "embedded_std.h"
 #include "preview.h"
 
 #include "../common/arena.h"
@@ -230,6 +231,10 @@ static bool pv_resolve_mod(const char *importer, StrView mod_path, StrBuf *out) 
         }
     }
     strbuf_destroy(&rel); strbuf_destroy(&dir); strbuf_destroy(&cand);
+    {
+        const EmbeddedStdMod *emb = embedded_std_find(mod_path.data, mod_path.len);
+        if (emb) { strbuf_clear(out); strbuf_push_cstr(out, emb->virt_path); return true; }
+    }
     return false;
 found:
     strbuf_destroy(&rel); strbuf_destroy(&dir); strbuf_destroy(&cand);
@@ -288,7 +293,14 @@ static bool pv_load_cz(
 ) {
     if (pv_has_file(p, path)) return true;
     size_t len = 0;
-    char *raw = pv_read_file(path, &len);
+    char *raw = NULL;
+    const EmbeddedStdMod *emb = embedded_std_find(path, strlen(path));
+    if (emb) {
+        raw = (char *)malloc(emb->len + 1u);
+        if (raw) { memcpy(raw, emb->data, emb->len); raw[emb->len] = '\0'; len = emb->len; }
+    } else {
+        raw = pv_read_file(path, &len);
+    }
     if (!raw) {
         SourceSpan sp = { str_from_cstr(path), 1, 1, 0, 1 };
         diag_error(diags, 70, sp, str_view("", 0), "file sumber/modul tidak ditemukan: %s", path);
@@ -1659,6 +1671,10 @@ static bool lp_resolve_mod(const char *importer, StrView mod, StrBuf *out) {
         if (lp_file_exists(cand.data)) { strbuf_clear(out); strbuf_push_view(out, strbuf_view(&cand)); strbuf_destroy(&rel); strbuf_destroy(&dir); strbuf_destroy(&cand); return true; }
     }
     strbuf_destroy(&rel); strbuf_destroy(&dir); strbuf_destroy(&cand);
+    {
+        const EmbeddedStdMod *emb = embedded_std_find(mod.data, mod.len);
+        if (emb) { strbuf_clear(out); strbuf_push_cstr(out, emb->virt_path); return true; }
+    }
     return false;
 }
 typedef struct LpDeclVec { Decl **items; size_t count, cap; } LpDeclVec;
@@ -1673,7 +1689,15 @@ static void lp_dv_push(LpDeclVec *dv, Decl *d) {
 }
 static bool lp_load_rec(const char *path, LpProg *p, DiagList *diags, LpDeclVec *dv, bool is_root) {
     if (lp_has_file(p, path)) return true;
-    size_t len = 0; char *raw = lp_read_file(path, &len);
+    size_t len = 0;
+    char *raw = NULL;
+    const EmbeddedStdMod *emb = embedded_std_find(path, strlen(path));
+    if (emb) {
+        raw = (char *)malloc(emb->len + 1u);
+        if (raw) { memcpy(raw, emb->data, emb->len); raw[emb->len] = '\0'; len = emb->len; }
+    } else {
+        raw = lp_read_file(path, &len);
+    }
     if (!raw) {
         SourceSpan sp = { str_from_cstr(path), 1, 1, 0, 1 };
         diag_error(diags, 70, sp, str_view("", 0), "file tidak ditemukan: %s", path);

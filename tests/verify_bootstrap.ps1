@@ -217,6 +217,28 @@ fn main() -> i32 {
         "window Dup(title: `"x`") {`n  label(id: same, text: `"a`")`n  button(id: same, text: `"b`")`n}`n" | Set-Content -Path $cziDup -Encoding utf8NoBOM
         $oDup = (& $s3Exe $cziDup $cziAsm | Out-String).Trim()
         Assert-True ($LASTEXITCODE -eq 5 -and $oDup -match 'CZ041') "stage3 rejects duplicate id .czi with CZ041 out='$oDup'"
+
+        # Verify v2.6.0 zero-tool direct PE64 self-hosting (no ml64 / link!)
+        $s2Pe = Join-Path $bootDir 'stage2_direct.exe'
+        $s3Pe = Join-Path $bootDir 'stage3_direct.exe'
+        $op2 = (& $s1Exe 'compiler/cz_bootstrap.cz' 'build/bootstrap/stage2_direct.exe' | Out-String).Trim()
+        Assert-True ($LASTEXITCODE -eq 0 -and $op2 -match '^BOOT_PE_OK:' -and (Test-Path $s2Pe)) "stage1 -> stage2_direct.exe (zero-tool PE64) out='$op2'"
+        if (Test-Path $s2Pe) {
+            $op3 = (& $s2Pe 'compiler/cz_bootstrap.cz' 'build/bootstrap/stage3_direct.exe' | Out-String).Trim()
+            Assert-True ($LASTEXITCODE -eq 0 -and $op3 -match '^BOOT_PE_OK:' -and (Test-Path $s3Pe)) "stage2_direct -> stage3_direct.exe (zero-tool PE64) out='$op3'"
+            if (Test-Path $s3Pe) {
+                $hp2 = (Get-FileHash -Algorithm SHA256 $s2Pe).Hash
+                $hp3 = (Get-FileHash -Algorithm SHA256 $s3Pe).Hash
+                Assert-True ($hp2 -eq $hp3) "zero-tool PE64 bit-for-bit match: SHA256(stage2_direct) == SHA256(stage3_direct) [$($hp2.Substring(0,16))...]"
+                $pePay = Join-Path $bootDir 'pay_direct.exe'
+                $opp = (& $s3Pe $peIn 'build/bootstrap/pay_direct.exe' | Out-String).Trim()
+                Assert-True ($LASTEXITCODE -eq 0 -and $opp -match '^BOOT_PE_OK:' -and (Test-Path $pePay)) "stage3_direct builds pay_direct.exe out='$opp'"
+                if (Test-Path $pePay) {
+                    & $pePay
+                    Assert-True ($LASTEXITCODE -eq 0) "stage3_direct-built pay_direct.exe exit=$LASTEXITCODE (expected 0)"
+                }
+            }
+        }
     }
 } finally {
     Pop-Location

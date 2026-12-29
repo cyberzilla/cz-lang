@@ -1,5 +1,16 @@
 # Changelog — Cz-lang
 
+## [2.6.0] - 2026-12-29
+
+Rilis **Cz-lang v2.6.0 — True Single-Binary Self-Contained Toolchain**: menjadikan satu file `cz.exe` benar-benar mandiri secara default di seluruh jalur utama — tanpa flag `--direct`, tanpa folder `std/` eksternal, tanpa NASM/MSVC/`zig`/`ld`, dilengkapi `regalloc --opt=1` di emitter langsung, input keyboard X11 `--direct`, mini-assembler ARM64 yang diperluas, serta emitter PE64 langsung di `compiler/cz_bootstrap.cz`.
+
+### Fitur Utama
+- **Default `--direct` (`src/main.c`)**: `cz build` dan `cz run` kini default memakai `ASM_TOOL_DIRECT` untuk `win-x64`, `linux-x64`, dan `linux-arm64` (opsi `--asm=nasm|ml64` tetap tersedia untuk inspeksi assembly eksternal).
+- **Embedded `std/` (`scripts/gen_embedded_std.ps1`, `src/driver/embedded_std.h`, `src/driver/build.c`, `src/driver/preview.c`)**: kelima modul `std/*.cz` (`device`, `fs`, `mem`, `sys`, `ui`) di-embed langsung ke binary compiler sebagai fallback otomatis bila folder `std/` tidak ada di disk — cukup 1 file `cz.exe` untuk kompilasi maupun `cz preview`.
+- **Linear-Scan Regalloc di `direct_emit` (`src/backend/direct_emit.c`)**: integrasi `regalloc_linear_scan_n` pada `--opt=1` (x64 `rbx, r12–r15`; ARM64 `x19–x28`, aman terhadap fungsi berisi `IR_ASM`), termasuk perbaikan `em_load_rcx_keep_rax` untuk instruksi `IR_INDEX_PTR`/`IR_STORE`.
+- **X11 `KeyPress` Input Editing & Extended ARM64 Mini-Asm (`src/backend/direct_emit.c`)**: paritas fokus + ketik/hapus ASCII (`ShiftMask` + `Backspace`) pada kontrol `input` di GUI X11 `--direct` (x86-64 & AArch64), serta dukungan `mov`/`add`/`sub`/`db`/`.byte`/`.inst`/`.word` pada mini-assembler AArch64.
+- **Zero-Tool Direct PE64 di `compiler/cz_bootstrap.cz` (`tests/verify_bootstrap.ps1`)**: `cz_bootstrap` kini menghasilkan `.exe` PE64 langsung bila output berakhiran `.exe` tanpa `ml64.exe` maupun `link.exe`, dan terbukti reproducible bit-for-bit (`stage2_direct.exe == stage3_direct.exe`).
+
 ## [2.5.0] - 2026-12-29
 
 Rilis **Cz-lang v2.5.0 — Complete Cross-Target & Self-Hosting Parity**: menutup seluruh tiga catatan cakupan tersisa dari v2.4.0 — contoh `examples/hello.cz` lintas OS (`use std.sys`), emitter langsung ELF64 AArch64 (`--direct --target=linux-arm64`) termasuk GUI X11 `*.czi` zero-`libX11`, serta payload `enum` (tagged union + destructuring `match`) dan validator deklaratif `*.czi` (`CZ013`/`CZ041`) di `compiler/cz_bootstrap.cz`.

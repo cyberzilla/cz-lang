@@ -1,4 +1,4 @@
-# Cz-lang v2.5.0
+# Cz-lang v2.6.0
 
 **Cz-lang** adalah bahasa pemrograman sistem native *zero-CRT* dengan disiplin dua ekstensi file:
 - `*.cz` — logika, modul, struct/packed struct, enum/match, akses hardware/FFI, event handler, serta fondasi `trait`/`impl`/`async`/`await`/generic `<T>`.
@@ -37,12 +37,12 @@ cd my_app
 # Visual Form Designer dua arah (drag reorder, inspector, Undo, Ctrl+S -> *.czi)
 .\build\cz.exe design examples/ui_form/main.czi
 
-# Emit executable langsung dari IR tanpa ml64/link/zig (--direct: CLI, float SSE2/FP, fmt, asm, Win32 & Linux x64/ARM64 X11 GUI *.czi!)
-.\build\cz.exe build examples/hello.cz --direct --out=build/hello_direct.exe
-.\build\cz.exe build examples/hello.cz --target=linux-arm64 --direct --out=build/hello_arm64_direct.elf
-.\build\cz.exe build examples/ui_counter/main.cz --direct --out=build/counter_direct.exe
-.\build\cz.exe build examples/ui_counter/main.cz --target=linux-x64 --direct --out=build/counter_x11_direct.elf
-.\build\cz.exe build examples/ui_counter/main.cz --target=linux-arm64 --direct --out=build/counter_arm64_direct.elf
+# 1 file cz.exe mandiri (default --direct + std/ embedded — tanpa NASM/MSVC/zig!)
+.\build\cz.exe build examples/hello.cz --out=build/hello_direct.exe
+.\build\cz.exe build examples/hello.cz --target=linux-arm64 --out=build/hello_arm64_direct.elf
+.\build\cz.exe build examples/ui_counter/main.cz --out=build/counter_direct.exe
+.\build\cz.exe build examples/ui_counter/main.cz --target=linux-x64 --out=build/counter_x11_direct.elf
+.\build\cz.exe build examples/ui_counter/main.cz --target=linux-arm64 --out=build/counter_arm64_direct.elf
 
 # Layout UI deklaratif murni (*.czi berdiri sendiri) & terikat event handler (*.cz + *.czi)
 .\build\cz.exe build examples/ui_counter/main.czi --out=build/counter.exe
@@ -58,7 +58,7 @@ cd my_app
 .\build\cz.exe pkg lock
 .\build\cz.exe pkg verify
 
-# Paket rilis portabel (dist/cz-lang-v2.5.0-win-x64.zip + SHA256SUMS.txt + smoke test)
+# Paket rilis portabel (dist/cz-lang-v2.6.0-win-x64.zip + SHA256SUMS.txt + smoke test)
 .\scripts\package_release.ps1
 
 # Golden test suite

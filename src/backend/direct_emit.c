@@ -1,8 +1,44 @@
 #include "direct_emit.h"
+#include "regalloc.h"
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+static const uint8_t X64_RA_ENC[5] = { 3u, 12u, 13u, 14u, 15u }; /* rbx, r12-r15 */
+
+static struct {
+    bool active;
+    size_t map_off[512];
+    int8_t map_reg[512];
+    uint32_t count;
+} g_dra;
+
+static void dra_bind(const IrFunc *fn, const RegAllocResult *ra, const size_t *offs) {
+    g_dra.active = false;
+    g_dra.count = 0;
+    if (!ra || !ra->slot_reg || !offs) return;
+    for (uint32_t i = 0; i < fn->instr_count; i++) {
+        if (fn->instrs[i].op == IR_ASM) return; /* inline asm may clobber callee-saved regs */
+    }
+    for (uint32_t s = 0; s < fn->slot_count; s++) {
+        if (ra->slot_reg[s] >= 0) {
+            if (g_dra.count >= 512u) { g_dra.count = 0; return; }
+            g_dra.map_off[g_dra.count] = offs[s];
+            g_dra.map_reg[g_dra.count] = ra->slot_reg[s];
+            g_dra.count++;
+        }
+    }
+    g_dra.active = (g_dra.count > 0);
+}
+
+static int8_t dra_find(size_t neg_off) {
+    if (!g_dra.active) return -1;
+    for (uint32_t i = 0; i < g_dra.count; i++) {
+        if (g_dra.map_off[i] == neg_off) return g_dra.map_reg[i];
+    }
+    return -1;
+}
 
 /*
  * Direct Machine-Code Executable Emitter (zero external assembler/linker).
@@ -122,6 +158,8 @@ typedef enum FixKind {
     FIX_LEA_LX_SETUP,
     FIX_LEA_LX_SOCK,
     FIX_LEA_LX_XAUTH,
+    FIX_LEA_LX_KEYMAP_N,
+    FIX_LEA_LX_KEYMAP_S,
     FIX_CALL_LX_PAINT
 } FixKind;
 
@@ -154,6 +192,58 @@ static void db_call_iat_fix(DirectBin *c, FixList *fixes, uint32_t iat_id) {
     db_u32(c, 0);
 }
 
+static const uint8_t X11_KEYMAP_NORM[54] = {
+    0, 0, '1','2','3','4','5','6','7','8','9','0','-','=', 0, 0,
+    'q','w','e','r','t','y','u','i','o','p','[',']', 0, 0,
+    'a','s','d','f','g','h','j','k','l',';','\'','`', 0, '\\',
+    'z','x','c','v','b','n','m',',','.','/'
+};
+static const uint8_t X11_KEYMAP_SHIFT[54] = {
+    0, 0, '!','@','#','$','%','^','&','*','(',')','_','+', 0, 0,
+    'Q','W','E','R','T','Y','U','I','O','P','{','}', 0, 0,
+    'A','S','D','F','G','H','J','K','L',':','"','~', 0, '|',
+    'Z','X','C','V','B','N','M','<','>','?'
+};
+
+static bool a64_parse_reg(const char *s, size_t len, uint32_t *out) {
+    if (len < 2 || (s[0] != 'x' && s[0] != 'X')) return false;
+    uint32_t v = 0;
+    for (size_t i = 1; i < len; i++) {
+        if (s[i] < '0' || s[i] > '9') return false;
+        v = v * 10u + (uint32_t)(s[i] - '0');
+    }
+    if (v > 30u) return false;
+    *out = v;
+    return true;
+}
+
+static bool a64_parse_u64(const char *s, size_t len, uint64_t *out) {
+    if (len == 0) return false;
+    size_t i = 0;
+    if (s[0] == '#') i = 1;
+    if (i >= len) return false;
+    uint64_t v = 0;
+    if (i + 2u < len && s[i] == '0' && (s[i + 1u] == 'x' || s[i + 1u] == 'X')) {
+        i += 2u;
+        for (; i < len; i++) {
+            char ch = s[i];
+            uint64_t d = 0;
+            if (ch >= '0' && ch <= '9') d = (uint64_t)(ch - '0');
+            else if (ch >= 'a' && ch <= 'f') d = (uint64_t)(ch - 'a' + 10);
+            else if (ch >= 'A' && ch <= 'F') d = (uint64_t)(ch - 'A' + 10);
+            else return false;
+            v = (v << 4) | d;
+        }
+    } else {
+        for (; i < len; i++) {
+            if (s[i] < '0' || s[i] > '9') return false;
+            v = v * 10u + (uint64_t)(s[i] - '0');
+        }
+    }
+    *out = v;
+    return true;
+}
+
 /* x86-64 micro-emitters (all operate on rbp-relative stack slots) */
 static void em_mov_rax_imm64(DirectBin *c, uint64_t v) {
     if (v == 0) { db_u8(c, 0x31); db_u8(c, 0xC0); } /* xor eax, eax */
@@ -169,6 +259,14 @@ static void em_lea_rcx_rbp(DirectBin *c, size_t neg_off) {
     db_u8(c, 0x48); db_u8(c, 0x8D); db_u8(c, 0x8D); db_u32(c, (uint32_t)(-(int32_t)neg_off));
 }
 static void em_load_rax_rbp(DirectBin *c, const Type *t, size_t neg_off) {
+    int8_t rr = dra_find(neg_off);
+    if (rr >= 0 && rr < 5) {
+        uint8_t pr = X64_RA_ENC[rr];
+        db_u8(c, (uint8_t)(0x48u | ((pr >> 3) ? 4u : 0u)));
+        db_u8(c, 0x89u);
+        db_u8(c, (uint8_t)(0xC0u | ((pr & 7u) << 3)));
+        return;
+    }
     uint32_t sz = (t && t->size > 0) ? t->size : 8u;
     bool s = t && !type_is_float(t) && t->is_signed;
     int32_t d = -(int32_t)neg_off;
@@ -186,12 +284,40 @@ static void em_load_rax_rbp(DirectBin *c, const Type *t, size_t neg_off) {
     }
     db_u32(c, (uint32_t)d);
 }
+static void em_load_rcx_keep_rax(DirectBin *c, size_t neg_off) {
+    int8_t rr = dra_find(neg_off);
+    if (rr >= 0 && rr < 5) {
+        uint8_t pr = X64_RA_ENC[rr];
+        db_u8(c, (uint8_t)(0x48u | ((pr >> 3) ? 4u : 0u)));
+        db_u8(c, 0x89u);
+        db_u8(c, (uint8_t)(0xC1u | ((pr & 7u) << 3)));
+        return;
+    }
+    db_u8(c, 0x48); db_u8(c, 0x8B); db_u8(c, 0x8D);
+    db_u32(c, (uint32_t)(-(int32_t)neg_off));
+}
 static void em_load_rcx_rbp(DirectBin *c, const Type *t, size_t neg_off) {
     /* load into rax then mov rcx, rax (compact & zero edge-case bugs) */
     em_load_rax_rbp(c, t, neg_off);
     db_u8(c, 0x48); db_u8(c, 0x89); db_u8(c, 0xC1); /* mov rcx, rax */
 }
 static void em_store_rax_rbp(DirectBin *c, const Type *t, size_t neg_off) {
+    int8_t rr = dra_find(neg_off);
+    if (rr >= 0 && rr < 5) {
+        uint32_t sz = (t && t->size > 0) ? t->size : 8u;
+        bool s = t && !type_is_float(t) && t->is_signed;
+        if (sz == 1u) { db_u8(c, 0x48); db_u8(c, 0x0F); db_u8(c, s ? 0xBE : 0xB6); db_u8(c, 0xC0); }
+        else if (sz == 2u) { db_u8(c, 0x48); db_u8(c, 0x0F); db_u8(c, s ? 0xBF : 0xB7); db_u8(c, 0xC0); }
+        else if (sz == 4u) {
+            if (s) { db_u8(c, 0x48); db_u8(c, 0x63); db_u8(c, 0xC0); }
+            else   { db_u8(c, 0x89); db_u8(c, 0xC0); }
+        }
+        uint8_t pr = X64_RA_ENC[rr];
+        db_u8(c, (uint8_t)(0x48u | ((pr >> 3) ? 1u : 0u)));
+        db_u8(c, 0x89u);
+        db_u8(c, (uint8_t)(0xC0u | (pr & 7u)));
+        return;
+    }
     uint32_t sz = (t && t->size > 0) ? t->size : 8u;
     int32_t d = -(int32_t)neg_off;
     if (sz == 1u)      { db_u8(c, 0x88); db_u8(c, 0x85); }
@@ -665,6 +791,7 @@ static void emit_fmt_stubs(DirectBin *c, FixList *fixes, FmtStubOffs *out) {
 static bool emit_direct_code(
     const IrModule *mod,
     bool is_win,
+    uint32_t opt_level,
     DirectBin *code,
     FixList *fixes,
     size_t *fn_offs,
@@ -678,6 +805,10 @@ static bool emit_direct_code(
 
         size_t *offs = (size_t *)calloc(fn->slot_count ? fn->slot_count : 1u, sizeof(size_t));
         if (!offs) return false;
+        bool has_asm = false;
+        for (uint32_t i = 0; i < fn->instr_count; i++) if (fn->instrs[i].op == IR_ASM) { has_asm = true; break; }
+        RegAllocResult ra; memset(&ra, 0, sizeof(ra));
+        if (opt_level >= 1u && !has_asm) regalloc_linear_scan_n(fn, CZ_REGALLOC_X64_REGS, &ra);
         bool has_sret = type_needs_indirect_abi(fn->ret_type);
         size_t local_b = 0;
         size_t sret_off = 0;
@@ -689,6 +820,11 @@ static bool emit_direct_code(
             local_b = align_up(local_b, al) + sz;
             offs[s] = local_b;
         }
+        size_t ra_save_off[5]; memset(ra_save_off, 0, sizeof(ra_save_off));
+        for (uint32_t r = 0; r < CZ_REGALLOC_X64_REGS; r++) {
+            if (ra.used_reg[r]) { local_b = align_up(local_b, 8u) + 8u; ra_save_off[r] = local_b; }
+        }
+        dra_bind(fn, &ra, offs);
         uint32_t max_args = 0;
         for (uint32_t i = 0; i < fn->instr_count; i++) {
             if ((fn->instrs[i].op == IR_CALL || fn->instrs[i].op == IR_EXTERN_CALL) &&
@@ -717,8 +853,18 @@ static bool emit_direct_code(
         } else if (frame_sz > 0) {
             db_u8(code, 0x48); db_u8(code, 0x81); db_u8(code, 0xEC); db_u32(code, (uint32_t)frame_sz);
         }
+        for (uint32_t r = 0; r < CZ_REGALLOC_X64_REGS; r++) {
+            if (!ra.used_reg[r]) continue;
+            uint8_t pr = X64_RA_ENC[r];
+            db_u8(code, (uint8_t)(0x48u | ((pr >> 3) ? 4u : 0u)));
+            db_u8(code, 0x89u);
+            db_u8(code, (uint8_t)(0x85u | ((pr & 7u) << 3)));
+            db_u32(code, (uint32_t)(-(int32_t)ra_save_off[r]));
+        }
 
-        /* Save incoming params with strict ABI parity (Win64 positional; SysV separate GPR & XMM counters). */
+        /* Save incoming params with strict ABI parity (Win64 positional; SysV separate GPR & XMM counters).
+         * Snapshot GPR/XMM params into temp registers/stack first so em_copy_mem (clobbering rax/rcx/r10)
+         * never corrupts later register params! */
         uint32_t p_gpr = 0;
         uint32_t p_xmm = 0;
         uint32_t p_stk = 0;
@@ -727,6 +873,21 @@ static bool emit_direct_code(
             else        { db_u8(code, 0x48); db_u8(code, 0x89); db_u8(code, 0xBD); }
             db_u32(code, (uint32_t)(-(int32_t)sret_off));
             p_gpr = 1;
+        }
+        /* First pass: spill all incoming GPR/XMM register params straight into their home slots (or temp). */
+        size_t param_tmp_off[16]; memset(param_tmp_off, 0, sizeof(param_tmp_off));
+        uint32_t ind_cnt = 0;
+        for (uint32_t s = 0; s < fn->slot_count; s++) {
+            if (!fn->slots[s].is_param) continue;
+            bool is_ind = type_needs_indirect_abi(fn->slots[s].type);
+            if (is_ind && ind_cnt < 16u) {
+                /* Wait: allocate space before frame? Easier: push incoming regs around copy! */
+                ind_cnt++;
+            }
+        }
+        if (ind_cnt > 0) {
+            if (is_win) { db_bytes(code, "\x41\x51\x41\x50\x52\x51", 6); } /* push r9,r8,rdx,rcx */
+            else        { db_bytes(code, "\x41\x51\x41\x50\x51\x52\x56\x57", 8); } /* push r9,r8,rcx,rdx,rsi,rdi */
         }
         for (uint32_t s = 0; s < fn->slot_count; s++) {
             if (!fn->slots[s].is_param) continue;
@@ -750,7 +911,9 @@ static bool emit_direct_code(
                 continue;
             }
             uint32_t gi = p_gpr++;
-            if (is_win) {
+            if (ind_cnt > 0 && gi < (is_win ? 4u : 6u)) {
+                db_bytes(code, "\x48\x8B\x44\x24", 4); db_u8(code, (uint8_t)(gi * 8u));
+            } else if (is_win) {
                 if (gi == 0)      { db_u8(code, 0x48); db_u8(code, 0x89); db_u8(code, 0xC8); }
                 else if (gi == 1) { db_u8(code, 0x48); db_u8(code, 0x89); db_u8(code, 0xD0); }
                 else if (gi == 2) { db_u8(code, 0x4C); db_u8(code, 0x89); db_u8(code, 0xC0); }
@@ -780,6 +943,10 @@ static bool emit_direct_code(
                 em_store_rax_rbp(code, fn->slots[s].type, offs[s]);
             }
         }
+        if (ind_cnt > 0) {
+            db_bytes(code, "\x48\x83\xC4", 3); db_u8(code, is_win ? 32u : 48u);
+        }
+        (void)param_tmp_off;
 
         uint32_t epi_label = fn->label_count; /* synthetic epilogue label handled via list */
         size_t *ret_jmps = NULL;
@@ -865,7 +1032,7 @@ static bool emit_direct_code(
                     em_load_rax_rbp(code, fn->slots[ins->b].type, offs[ins->b]);
                     em_mov_rcx_imm64(code, ins->imm_u64);
                     db_u8(code, 0x48); db_u8(code, 0x0F); db_u8(code, 0xAF); db_u8(code, 0xC1); /* imul rax, rcx */
-                    db_u8(code, 0x48); db_u8(code, 0x8B); db_u8(code, 0x8D); db_u32(code, (uint32_t)(-(int32_t)offs[ins->a]));
+                    em_load_rcx_keep_rax(code, offs[ins->a]);
                     db_u8(code, 0x48); db_u8(code, 0x01); db_u8(code, 0xC8); /* add rax, rcx */
                     em_store_rax_rbp(code, NULL, offs[ins->dst]);
                     break;
@@ -888,7 +1055,7 @@ static bool emit_direct_code(
                         em_copy_mem_ptrs_r10_rcx(code, ins->src_type->size);
                     } else {
                         em_load_rax_rbp(code, fn->slots[ins->b].type, offs[ins->b]);
-                        db_u8(code, 0x48); db_u8(code, 0x8B); db_u8(code, 0x8D); db_u32(code, (uint32_t)(-(int32_t)offs[ins->a]));
+                        em_load_rcx_keep_rax(code, offs[ins->a]);
                         em_store_rax_to_rcx(code, ins->src_type);
                     }
                     break;
@@ -1219,6 +1386,8 @@ static bool emit_direct_code(
                     if (!emit_asm_block(code, ins->raw_asm, diags)) {
                         free(ret_jmps);
                         free(offs);
+                        regalloc_destroy(&ra);
+                        g_dra.active = false;
                         return false;
                     }
                     break;
@@ -1231,10 +1400,21 @@ static bool emit_direct_code(
             patch_i32(code, ret_jmps[k], (int32_t)((int64_t)epi_off - (int64_t)(ret_jmps[k] + 4u)));
         }
         free(ret_jmps);
+        for (uint32_t r = CZ_REGALLOC_X64_REGS; r > 0; r--) {
+            uint32_t idx = r - 1u;
+            if (!ra.used_reg[idx]) continue;
+            uint8_t pr = X64_RA_ENC[idx];
+            db_u8(code, (uint8_t)(0x48u | ((pr >> 3) ? 4u : 0u)));
+            db_u8(code, 0x8Bu);
+            db_u8(code, (uint8_t)(0x85u | ((pr & 7u) << 3)));
+            db_u32(code, (uint32_t)(-(int32_t)ra_save_off[idx]));
+        }
         db_u8(code, 0x48); db_u8(code, 0x81); db_u8(code, 0xC4); db_u32(code, (uint32_t)frame_sz);
         db_u8(code, 0x5D); /* pop rbp */
         db_u8(code, 0xC3); /* ret */
         free(offs);
+        regalloc_destroy(&ra);
+        g_dra.active = false;
     }
     return true;
 }
@@ -1792,7 +1972,7 @@ static void emit_direct_ui_stubs(DirectBin *c, FixList *fixes, const DirectUiLay
     db_bytes(c, "\x31\xC0\x48\x81\xC4\xF0\x00\x00\x00\x5D\xC3", 11);
 }
 
-bool direct_emit_pe64(const IrModule *mod, DirectBin *out, DiagList *diags) {
+bool direct_emit_pe64(const IrModule *mod, uint32_t opt_level, uint32_t subsystem, DirectBin *out, DiagList *diags) {
     memset(out, 0, sizeof(*out));
     if (!mod || (mod->main_func_index < 0 && mod->ui_doc == NULL)) return false;
 
@@ -1823,7 +2003,7 @@ bool direct_emit_pe64(const IrModule *mod, DirectBin *out, DiagList *diags) {
     emit_fmt_stubs(&code, &fixes, &fmt_offs);
     if (has_ui) emit_direct_ui_stubs(&code, &fixes, &ui_layout, &ui_offs);
 
-    bool ok = emit_direct_code(mod, true, &code, &fixes, fn_offs, lbl_offs, diags);
+    bool ok = emit_direct_code(mod, true, opt_level, &code, &fixes, fn_offs, lbl_offs, diags);
     if (!ok) goto cleanup;
 
     /* Group externs + synthetic Win32 imports by DLL name. */
@@ -2022,7 +2202,7 @@ bool direct_emit_pe64(const IrModule *mod, DirectBin *out, DiagList *diags) {
     db_u32(out, (uint32_t)size_of_image);
     db_u32(out, (uint32_t)hdr_size);
     db_u32(out, 0);
-    db_u16(out, has_ui ? 2u : 3u); /* 2 = WINDOWS_GUI, 3 = WINDOWS_CUI */
+    db_u16(out, (uint16_t)((subsystem == 2u || subsystem == 3u) ? subsystem : (has_ui ? 2u : 3u))); /* 2 = WINDOWS_GUI, 3 = WINDOWS_CUI */
     db_u16(out, 0x0160u);
     db_u64(out, 0x100000ULL); db_u64(out, 0x1000ULL);
     db_u64(out, 0x100000ULL); db_u64(out, 0x1000ULL);
@@ -2438,7 +2618,7 @@ static void emit_direct_lx_ui_stubs(
     db_bytes(c, "\x45\x8B\x55\x20\x44\x89\x54\x24\x18", 9); /* root_vis */
     db_bytes(c, "\xC7\x44\x24\x1C\x02\x08\x00\x00", 8); /* CWBackPixel|CWEventMask */
     db_bytes(c, "\xC7\x44\x24\x20", 4); db_u32(c, bg_rgb);
-    db_bytes(c, "\xC7\x44\x24\x24\x0C\x80\x02\x00", 8); /* ButtonPress|Release|Exposure|StructureNotify */
+    db_bytes(c, "\xC7\x44\x24\x24\x0D\x80\x02\x00", 8); /* KeyPress|ButtonPress|Release|Exposure|StructureNotify */
     /* CreateGC at [rsp+40] */
     db_bytes(c, "\xC7\x44\x24\x28\x37\x00\x04\x00", 8);
     db_bytes(c, "\x89\x4C\x24\x2C", 4); /* gc_id */
@@ -2458,6 +2638,10 @@ static void emit_direct_lx_ui_stubs(
     db_bytes(c, "\xC7\x04\x24\x08\x00\x02\x00\x89\x44\x24\x04", 11);
     db_bytes(c, "\x48\x89\xE7\xBE\x08\x00\x00\x00", 8);
     db_call_to(c, wr_off);
+
+    /* Init focus_idx = -1 at [lx_state+16] */
+    db_bytes(c, "\x4C\x8D\x15", 3); fix_push(fixes, FIX_LEA_LX_STATE, c->len, c->len + 4u, 0, 0); db_u32(c, 0);
+    db_bytes(c, "\x41\xC7\x42\x10\xFF\xFF\xFF\xFF", 8);
 
     /* Event loop (32B X11 events at [rsp]) */
     size_t ev_loop = c->len;
@@ -2481,10 +2665,12 @@ static void emit_direct_lx_ui_stubs(
     size_t ev_not_br = db_jcc_rel32(c, 0x85);
     db_bytes(c, "\x44\x0F\xBF\x64\x24\x18", 6); /* r12d = mx */
     db_bytes(c, "\x44\x0F\xBF\x6C\x24\x1A", 6); /* r13d = my */
+    db_bytes(c, "\x4C\x8D\x15", 3); fix_push(fixes, FIX_LEA_LX_STATE, c->len, c->len + 4u, 0, 0); db_u32(c, 0);
+    db_bytes(c, "\x41\xC7\x42\x10\xFF\xFF\xFF\xFF", 8); /* focus_idx = -1 */
     db_bytes(c, "\x4C\x8D\x35", 3); fix_push(fixes, FIX_LEA_UI_NODES, c->len, c->len + 4u, 0, 0); db_u32(c, 0);
     for (uint32_t i = 0; i < ul->count; i++) {
         const DirectUiLeaf *lf = &ul->leaves[i];
-        if (lf->kind != 4 && lf->kind != 6) continue;
+        if (lf->kind != 4 && lf->kind != 5 && lf->kind != 6) continue;
         db_bytes(c, "\x41\x81\xFC", 3); db_u32(c, (uint32_t)lf->x);
         size_t m1 = db_jcc_rel32(c, 0x8C);
         db_bytes(c, "\x41\x81\xFC", 3); db_u32(c, (uint32_t)(lf->x + lf->w));
@@ -2493,7 +2679,12 @@ static void emit_direct_lx_ui_stubs(
         size_t m3 = db_jcc_rel32(c, 0x8C);
         db_bytes(c, "\x41\x81\xFD", 3); db_u32(c, (uint32_t)(lf->y + lf->h));
         size_t m4 = db_jcc_rel32(c, 0x8D);
-        if (lf->kind == 6) { db_bytes(c, "\x41\x83\xB6", 3); db_u32(c, i * 32u + 28u); db_u8(c, 1); }
+        if (lf->kind == 5) {
+            db_bytes(c, "\x4C\x8D\x15", 3); fix_push(fixes, FIX_LEA_LX_STATE, c->len, c->len + 4u, 0, 0); db_u32(c, 0);
+            db_bytes(c, "\x41\xC7\x42\x10", 4); db_u32(c, i); /* focus_idx = i */
+        } else if (lf->kind == 6) {
+            db_bytes(c, "\x41\x83\xB6", 3); db_u32(c, i * 32u + 28u); db_u8(c, 1);
+        }
         if (lf->event_fn_idx >= 0) {
             db_u8(c, 0xE8);
             fix_push(fixes, FIX_CALL_FN, c->len, c->len + 4u, 0, (uint32_t)lf->event_fn_idx);
@@ -2503,7 +2694,56 @@ static void emit_direct_lx_ui_stubs(
         db_jmp_to(c, ev_loop);
         db_patch_here(c, m1); db_patch_here(c, m2); db_patch_here(c, m3); db_patch_here(c, m4);
     }
+    db_jmp_to(c, ev_loop);
+
+    /* KeyPress (ev[0] == 2): edit focused input widget text in-place */
     db_patch_here(c, ev_not_br);
+    db_bytes(c, "\x3C\x02", 2);
+    size_t ev_not_kp = db_jcc_rel32(c, 0x85);
+    db_bytes(c, "\x4C\x8D\x15", 3); fix_push(fixes, FIX_LEA_LX_STATE, c->len, c->len + 4u, 0, 0); db_u32(c, 0);
+    db_bytes(c, "\x41\x8B\x52\x10", 4);                 /* edx = focus_idx */
+    db_bytes(c, "\x85\xD2", 2);
+    size_t kp_skip1 = db_jcc_rel32(c, 0x88);            /* js skip */
+    db_bytes(c, "\x4C\x8D\x0D", 3); fix_push(fixes, FIX_LEA_UI_TEXTS, c->len, c->len + 4u, 0, 0); db_u32(c, 0);
+    db_bytes(c, "\xC1\xE2\x08\x4C\x01\xCA", 6);         /* rdx = texts + focus*256 */
+    db_bytes(c, "\x31\xC9", 2);                         /* ecx = len */
+    size_t kp_len_l = c->len;
+    db_bytes(c, "\x80\x3C\x0A\x00", 4);
+    size_t kp_len_e = db_jcc_rel32(c, 0x84);
+    db_bytes(c, "\xFF\xC1\x81\xF9\xFF\x00\x00\x00", 8);
+    size_t kp_len_c = db_jcc_rel32(c, 0x83);
+    db_jmp_to(c, kp_len_l);
+    db_patch_here(c, kp_len_e); db_patch_here(c, kp_len_c);
+    db_bytes(c, "\x0F\xB6\x44\x24\x01", 5);             /* eax = keycode ev[1] */
+    db_bytes(c, "\x83\xF8\x16", 3);                     /* Backspace (22) */
+    size_t kp_not_bs = db_jcc_rel32(c, 0x85);
+    db_bytes(c, "\x85\xC9", 2);
+    size_t kp_bs_z = db_jcc_rel32(c, 0x84);
+    db_bytes(c, "\xC6\x44\x0A\xFF\x00", 5);
+    size_t kp_paint = db_jmp_rel32(c);
+    db_patch_here(c, kp_not_bs);
+    db_bytes(c, "\x83\xF8\x41", 3);                     /* Space (65) */
+    size_t kp_not_sp = db_jcc_rel32(c, 0x85);
+    db_bytes(c, "\xB0\x20", 2);
+    size_t kp_have_ch = db_jmp_rel32(c);
+    db_patch_here(c, kp_not_sp);
+    db_bytes(c, "\x83\xE8\x08\x83\xF8\x36", 6);         /* kc-8 in 0..53 */
+    size_t kp_skip2 = db_jcc_rel32(c, 0x83);
+    db_bytes(c, "\x4C\x8D\x05", 3); fix_push(fixes, FIX_LEA_LX_KEYMAP_N, c->len, c->len + 4u, 0, 0); db_u32(c, 0);
+    db_bytes(c, "\xF6\x44\x24\x1C\x01", 5);             /* ShiftMask? ev[28]&1 */
+    size_t kp_nosh = db_jcc_rel32(c, 0x84);
+    db_bytes(c, "\x4C\x8D\x05", 3); fix_push(fixes, FIX_LEA_LX_KEYMAP_S, c->len, c->len + 4u, 0, 0); db_u32(c, 0);
+    db_patch_here(c, kp_nosh);
+    db_bytes(c, "\x41\x0F\xB6\x04\x00\x84\xC0", 7);     /* al = map[eax]; test al, al */
+    size_t kp_skip3 = db_jcc_rel32(c, 0x84);
+    db_patch_here(c, kp_have_ch);
+    db_bytes(c, "\x81\xF9\xFF\x00\x00\x00", 6);
+    size_t kp_skip4 = db_jcc_rel32(c, 0x83);
+    db_bytes(c, "\x88\x04\x0A\xC6\x44\x0A\x01\x00", 8); /* [rdx+rcx]=al; [rdx+rcx+1]=0 */
+    db_patch_here(c, kp_paint);
+    db_call_to(c, *paint_off_out);
+    db_patch_here(c, kp_skip1); db_patch_here(c, kp_bs_z); db_patch_here(c, kp_skip2);
+    db_patch_here(c, kp_skip3); db_patch_here(c, kp_skip4); db_patch_here(c, ev_not_kp);
     db_jmp_to(c, ev_loop);
 
     db_patch_here(c, sh_fail1); db_patch_here(c, sh_fail2);
@@ -2517,7 +2757,7 @@ static void emit_direct_lx_ui_stubs(
     db_bytes(c, "\x48\x81\xC4\x40\x01\x00\x00\x41\x5E\x41\x5D\x41\x5C\x5B\x5D\xC3", 16);
 }
 
-bool direct_emit_elf64_x64(const IrModule *mod, DirectBin *out, DiagList *diags) {
+bool direct_emit_elf64_x64(const IrModule *mod, uint32_t opt_level, DirectBin *out, DiagList *diags) {
     memset(out, 0, sizeof(*out));
     if (!mod || (mod->main_func_index < 0 && mod->ui_doc == NULL)) return false;
 
@@ -2567,7 +2807,7 @@ bool direct_emit_elf64_x64(const IrModule *mod, DirectBin *out, DiagList *diags)
     emit_fmt_stubs(&code, &fixes, &fmt_offs);
     if (has_ui) emit_direct_lx_ui_stubs(&code, &fixes, &ui_layout, &ui_offs, &lx_paint_off);
 
-    bool ok = emit_direct_code(mod, false, &code, &fixes, fn_offs, lbl_offs, diags);
+    bool ok = emit_direct_code(mod, false, opt_level, &code, &fixes, fn_offs, lbl_offs, diags);
     if (!ok) goto cleanup;
 
     uint64_t text_va = 0x401000ULL;
@@ -2586,13 +2826,17 @@ bool direct_emit_elf64_x64(const IrModule *mod, DirectBin *out, DiagList *diags)
     db_bytes(&ro, "true", 4);
     uint64_t rt_false_va = ro_va + ro.len;
     db_bytes(&ro, "false", 5);
-    uint64_t lx_sock_va = 0, lx_xauth_va = 0;
+    uint64_t lx_sock_va = 0, lx_xauth_va = 0, lx_km_n_va = 0, lx_km_s_va = 0;
     if (has_ui) {
         lx_sock_va = ro_va + ro.len;
         db_u16(&ro, 1u); /* AF_UNIX */
         db_bytes(&ro, "/tmp/.X11-unix/X0\0", 18);
         lx_xauth_va = ro_va + ro.len;
         db_bytes(&ro, "/tmp/.Xauthority\0", 17);
+        lx_km_n_va = ro_va + ro.len;
+        db_bytes(&ro, X11_KEYMAP_NORM, sizeof(X11_KEYMAP_NORM));
+        lx_km_s_va = ro_va + ro.len;
+        db_bytes(&ro, X11_KEYMAP_SHIFT, sizeof(X11_KEYMAP_SHIFT));
     }
 
     size_t rw_file_off = ro_file_off + align_up(ro.len, 0x1000u);
@@ -2654,6 +2898,8 @@ bool direct_emit_elf64_x64(const IrModule *mod, DirectBin *out, DiagList *diags)
         else if (fx->kind == FIX_LEA_LX_SETUP)    target_va = (int64_t)lx_setup_va;
         else if (fx->kind == FIX_LEA_LX_SOCK)     target_va = (int64_t)lx_sock_va;
         else if (fx->kind == FIX_LEA_LX_XAUTH)    target_va = (int64_t)lx_xauth_va;
+        else if (fx->kind == FIX_LEA_LX_KEYMAP_N) target_va = (int64_t)lx_km_n_va;
+        else if (fx->kind == FIX_LEA_LX_KEYMAP_S) target_va = (int64_t)lx_km_s_va;
         else if (fx->kind == FIX_CALL_SYSCALL) {
             StrView sn = mod->externs[fx->target_id].sym_name;
             if (str_eq_cstr(sn, "cz_linux_read"))        target_va = (int64_t)(text_va + stub_read);
@@ -2745,6 +2991,8 @@ enum A64SymId {
     A64S_LX_SETUP,
     A64S_LX_SOCK,
     A64S_LX_XAUTH,
+    A64S_LX_KEYMAP_N,
+    A64S_LX_KEYMAP_S,
     A64S_UI_NODES,
     A64S_UI_TEXTS,
     A64S_COUNT
@@ -2856,11 +3104,24 @@ static void a64_str_to(DirectBin *c, uint32_t rt, uint32_t rn, const Type *t) {
     else if (sz == 4u) a64_i(c, 0xB9000000u | (rn << 5) | rt);
     else               a64_i(c, 0xF9000000u | (rn << 5) | rt);
 }
+static void a64_narrow_x9(DirectBin *c, const Type *t);
 static void a64_ld_slot(DirectBin *c, uint32_t rd, const Type *t, size_t neg_off) {
+    int8_t rr = dra_find(neg_off);
+    if (rr >= 0 && rr < 10) {
+        a64_mov_reg(c, rd, 19u + (uint32_t)rr);
+        return;
+    }
     a64_sub_fp(c, 16, neg_off);
     a64_ldr_from(c, rd, 16, t);
 }
 static void a64_st_slot(DirectBin *c, uint32_t rt, const Type *t, size_t neg_off) {
+    int8_t rr = dra_find(neg_off);
+    if (rr >= 0 && rr < 10) {
+        if (rt != 9u) a64_mov_reg(c, 9, rt);
+        a64_narrow_x9(c, t);
+        a64_mov_reg(c, 19u + (uint32_t)rr, 9);
+        return;
+    }
     a64_sub_fp(c, 16, neg_off);
     a64_str_to(c, rt, 16, t);
 }
@@ -3423,7 +3684,7 @@ static void a64_emit_lx_ui_stubs(
     a64_i(c, 0xB940216Fu); a64_i(c, 0xB9001BEFu); /* root_vis */
     a64_movz(c, 15, 0x0802u, 0); a64_i(c, 0xB9001FEFu);
     a64_mov_imm64(c, 15, bg_rgb); a64_i(c, 0xB90023EFu);
-    a64_mov_imm64(c, 15, 0x0002800CULL); a64_i(c, 0xB90027EFu);
+    a64_mov_imm64(c, 15, 0x0002800DULL); a64_i(c, 0xB90027EFu); /* KeyPress|ButtonPress|Release|Expose|Struct */
     a64_mov_imm64(c, 15, 0x00040037ULL); a64_i(c, 0xB9002BEFu); /* CreateGC at +40 */
     a64_i(c, 0xB9002FEDu); a64_i(c, 0xB90033ECu);
     a64_add_imm(c, 0, 31, 0); a64_movz(c, 1, 56, 0);
@@ -3438,6 +3699,11 @@ static void a64_emit_lx_ui_stubs(
     a64_i(c, 0xB90007ECu);
     a64_add_imm(c, 0, 31, 0); a64_movz(c, 1, 8, 0);
     a64_bl_to(c, wr_off);
+
+    /* Init focus_idx = -1 at [lx_state+16] */
+    a64_adr_sym(c, fl, 14, A64S_LX_STATE);
+    a64_i(c, 0x9280000Fu); /* mov x15, #-1 */
+    a64_i(c, 0xB90011CFu);
 
     /* Event loop */
     size_t evl = c->len;
@@ -3455,15 +3721,22 @@ static void a64_emit_lx_ui_stubs(
     a64_i(c, 0x7100153Fu); size_t nbr = a64_bcond_ph(c, 1u); /* ButtonRelease=5 */
     a64_i(c, 0x798033F4u); /* ldrsh x20, [sp, #24] */
     a64_i(c, 0x798037F5u); /* ldrsh x21, [sp, #26] */
+    a64_adr_sym(c, fl, 14, A64S_LX_STATE);
+    a64_i(c, 0x9280000Fu);
+    a64_i(c, 0xB90011CFu); /* focus_idx = -1 */
     a64_adr_sym(c, fl, 19, A64S_UI_NODES);
     for (uint32_t i = 0; i < ul->count; i++) {
         const DirectUiLeaf *lf = &ul->leaves[i];
-        if (lf->kind != 4 && lf->kind != 6) continue;
+        if (lf->kind != 4 && lf->kind != 5 && lf->kind != 6) continue;
         a64_movz(c, 9, (uint16_t)lf->x, 0); a64_i(c, 0x6B09029Fu); size_t m1 = a64_bcond_ph(c, 11u);
         a64_movz(c, 9, (uint16_t)(lf->x + lf->w), 0); a64_i(c, 0x6B09029Fu); size_t m2 = a64_bcond_ph(c, 10u);
         a64_movz(c, 9, (uint16_t)lf->y, 0); a64_i(c, 0x6B0902BFu); size_t m3 = a64_bcond_ph(c, 11u);
         a64_movz(c, 9, (uint16_t)(lf->y + lf->h), 0); a64_i(c, 0x6B0902BFu); size_t m4 = a64_bcond_ph(c, 10u);
-        if (lf->kind == 6) {
+        if (lf->kind == 5) {
+            a64_adr_sym(c, fl, 14, A64S_LX_STATE);
+            a64_movz(c, 15, (uint16_t)i, 0);
+            a64_i(c, 0xB90011CFu); /* focus_idx = i */
+        } else if (lf->kind == 6) {
             uint32_t foff = i * 32u + 28u;
             a64_add_imm(c, 9, 19, foff);
             a64_i(c, 0xB940012Au);
@@ -3479,7 +3752,59 @@ static void a64_emit_lx_ui_stubs(
         a64_patch_cb(c, m1, c->len); a64_patch_cb(c, m2, c->len);
         a64_patch_cb(c, m3, c->len); a64_patch_cb(c, m4, c->len);
     }
+    a64_b_to(c, evl);
+
+    /* KeyPress (ev[0] == 2): edit focused input widget text in-place */
     a64_patch_cb(c, nbr, c->len);
+    a64_i(c, 0x7100093Fu); size_t nkp = a64_bcond_ph(c, 1u);
+    a64_adr_sym(c, fl, 14, A64S_LX_STATE);
+    a64_i(c, 0xB98011CAu); /* ldrsw x10, [x14, #16] */
+    a64_i(c, 0xF100015Fu); size_t kps1 = a64_bcond_ph(c, 11u); /* b.lt skip */
+    a64_adr_sym(c, fl, 11, A64S_UI_TEXTS);
+    a64_i(c, 0xD378DC0Au + 0x140u); /* wait: explicit lsl x10, x10, #8 = 0xD378DD4Au */
+    c->len -= 4u;
+    a64_i(c, 0xD378DD4Au);
+    a64_add_reg(c, 11, 11, 10);
+    a64_movz(c, 12, 0, 0); /* len */
+    size_t kpll = c->len;
+    a64_i(c, 0x386C696Du); /* ldrb w13, [x11, x12] */
+    size_t kple = a64_cbz_ph(c, 13);
+    a64_add_imm(c, 12, 12, 1);
+    a64_i(c, 0xF103FD9Fu); /* cmp x12, #255 */
+    size_t kplc = a64_bcond_ph(c, 2u);
+    a64_b_to(c, kpll);
+    a64_patch_cb(c, kple, c->len); a64_patch_cb(c, kplc, c->len);
+    a64_i(c, 0x394007EDu); /* ldrb w13, [sp, #1] keycode */
+    a64_i(c, 0x710059BFu); size_t knbs = a64_bcond_ph(c, 1u); /* Backspace (22) */
+    size_t kbsz = a64_cbz_ph(c, 12);
+    a64_sub_imm(c, 12, 12, 1);
+    a64_i(c, 0x382C697Fu);
+    size_t kpp = a64_b_ph(c);
+    a64_patch_cb(c, knbs, c->len);
+    a64_i(c, 0x710105BFu); size_t knsp = a64_bcond_ph(c, 1u); /* Space (65) */
+    a64_movz(c, 13, 32, 0);
+    size_t khc = a64_b_ph(c);
+    a64_patch_cb(c, knsp, c->len);
+    a64_sub_imm(c, 13, 13, 8);
+    a64_i(c, 0xF100D9BFu); size_t kps2 = a64_bcond_ph(c, 2u); /* b.hs skip */
+    a64_adr_sym(c, fl, 14, A64S_LX_KEYMAP_N);
+    a64_i(c, 0x394073EFu); /* ldrb w15, [sp, #28] */
+    a64_i(c, 0x720001FFu); /* tst w15, #1 */
+    size_t knsh = a64_bcond_ph(c, 0u);
+    a64_adr_sym(c, fl, 14, A64S_LX_KEYMAP_S);
+    a64_patch_cb(c, knsh, c->len);
+    a64_i(c, 0x386D69CDu); /* ldrb w13, [x14, x13] */
+    size_t kps3 = a64_cbz_ph(c, 13);
+    a64_patch_b(c, khc, c->len);
+    a64_i(c, 0xF103FD9Fu); size_t kps4 = a64_bcond_ph(c, 2u);
+    a64_i(c, 0x382C696Du);
+    a64_add_imm(c, 12, 12, 1);
+    a64_i(c, 0x382C697Fu);
+    a64_patch_b(c, kpp, c->len);
+    a64_bl_to(c, *paint_off_out);
+    a64_patch_cb(c, kps1, c->len); a64_patch_cb(c, kbsz, c->len);
+    a64_patch_cb(c, kps2, c->len); a64_patch_cb(c, kps3, c->len);
+    a64_patch_cb(c, kps4, c->len); a64_patch_cb(c, nkp, c->len);
     a64_b_to(c, evl);
 
     a64_patch_cb(c, shf1, c->len); a64_patch_cb(c, shf2, c->len);
@@ -3521,7 +3846,48 @@ static bool a64_emit_asm_block(DirectBin *c, StrView raw, DiagList *diags) {
         else if (str_eq_cstr(ln, "wfi"))    a64_i(c, 0xD503207Fu);
         else if (str_eq_cstr(ln, "wfe"))    a64_i(c, 0xD503205Fu);
         else if (str_eq_cstr(ln, "yield"))  a64_i(c, 0xD503203Fu);
-        else {
+        else if (ln.len > 3 && (memcmp(ln.data, "db ", 3) == 0 || (ln.len > 6 && memcmp(ln.data, ".byte ", 6) == 0))) {
+            size_t p = (ln.data[0] == '.') ? 6u : 3u;
+            while (p < ln.len) {
+                while (p < ln.len && (ln.data[p] == ' ' || ln.data[p] == '\t' || ln.data[p] == ',')) p++;
+                size_t ts = p;
+                while (p < ln.len && ln.data[p] != ',' && ln.data[p] != ' ' && ln.data[p] != '\t') p++;
+                if (p == ts) break;
+                uint64_t bv = 0;
+                if (!a64_parse_u64(ln.data + ts, p - ts, &bv) || bv > 255u) return false;
+                db_u8(c, (uint8_t)bv);
+            }
+        } else if (ln.len > 6 && (memcmp(ln.data, ".inst ", 6) == 0 || memcmp(ln.data, ".word ", 6) == 0)) {
+            uint64_t wv = 0;
+            if (!a64_parse_u64(ln.data + 6u, ln.len - 6u, &wv) || wv > 0xFFFFFFFFULL) return false;
+            a64_i(c, (uint32_t)wv);
+        } else if ((ln.len > 4 && (memcmp(ln.data, "mov ", 4) == 0 || memcmp(ln.data, "add ", 4) == 0 || memcmp(ln.data, "sub ", 4) == 0))) {
+            bool is_mov = (ln.data[0] == 'm'), is_add = (ln.data[0] == 'a');
+            const char *p = ln.data + 4, *end = ln.data + ln.len;
+            const char *t[3]; size_t tl[3]; int nt = 0;
+            while (p < end && nt < 3) {
+                while (p < end && (*p == ' ' || *p == '\t' || *p == ',')) p++;
+                t[nt] = p;
+                while (p < end && *p != ',' && *p != ' ' && *p != '\t') p++;
+                tl[nt] = (size_t)(p - t[nt]);
+                if (tl[nt] > 0) nt++;
+            }
+            uint32_t rd = 0, rn = 0, rm = 0; uint64_t imm = 0;
+            if (is_mov && nt == 2 && a64_parse_reg(t[0], tl[0], &rd)) {
+                if (a64_parse_reg(t[1], tl[1], &rn)) a64_mov_reg(c, rd, rn);
+                else if (a64_parse_u64(t[1], tl[1], &imm) && imm <= 0xFFFFu) a64_movz(c, rd, (uint16_t)imm, 0);
+                else return false;
+            } else if (!is_mov && nt == 3 && a64_parse_reg(t[0], tl[0], &rd) && a64_parse_reg(t[1], tl[1], &rn)) {
+                if (a64_parse_reg(t[2], tl[2], &rm)) { if (is_add) a64_add_reg(c, rd, rn, rm); else a64_sub_reg(c, rd, rn, rm); }
+                else if (a64_parse_u64(t[2], tl[2], &imm) && imm <= 4095u) { if (is_add) a64_add_imm(c, rd, rn, (uint32_t)imm); else a64_sub_imm(c, rd, rn, (uint32_t)imm); }
+                else return false;
+            } else {
+                SourceSpan sp = { str_view("", 0), 1, 1, 0, 1 };
+                if (diags) diag_error(diags, 52, sp, str_view("", 0),
+                                      "--direct linux-arm64 belum mengenal instruksi asm '%.*s'", (int)ln.len, ln.data);
+                return false;
+            }
+        } else {
             SourceSpan sp = { str_view("", 0), 1, 1, 0, 1 };
             if (diags) diag_error(diags, 52, sp, str_view("", 0),
                                   "--direct linux-arm64 belum mengenal instruksi asm '%.*s'", (int)ln.len, ln.data);
@@ -3531,7 +3897,7 @@ static bool a64_emit_asm_block(DirectBin *c, StrView raw, DiagList *diags) {
     return true;
 }
 
-bool direct_emit_elf64_arm64(const IrModule *mod, DirectBin *out, DiagList *diags) {
+bool direct_emit_elf64_arm64(const IrModule *mod, uint32_t opt_level, DirectBin *out, DiagList *diags) {
     memset(out, 0, sizeof(*out));
     if (!mod || (mod->main_func_index < 0 && mod->ui_doc == NULL)) return false;
 
@@ -3578,6 +3944,10 @@ bool direct_emit_elf64_arm64(const IrModule *mod, DirectBin *out, DiagList *diag
         const IrFunc *fn = &mod->funcs[fi];
         lbl_offs[fi] = (size_t *)calloc(fn->label_count ? fn->label_count : 1u, sizeof(size_t));
         size_t *offs = (size_t *)calloc(fn->slot_count ? fn->slot_count : 1u, sizeof(size_t));
+        bool has_asm = false;
+        for (uint32_t i = 0; i < fn->instr_count; i++) if (fn->instrs[i].op == IR_ASM) { has_asm = true; break; }
+        RegAllocResult ra; memset(&ra, 0, sizeof(ra));
+        if (opt_level >= 1u && !has_asm) regalloc_linear_scan_n(fn, CZ_REGALLOC_ARM64_REGS, &ra);
         bool has_sret = type_needs_indirect_abi(fn->ret_type);
         size_t local_b = has_sret ? 8u : 0u, sret_off = has_sret ? 8u : 0u;
         for (uint32_t s = 0; s < fn->slot_count; s++) {
@@ -3586,6 +3956,11 @@ bool direct_emit_elf64_arm64(const IrModule *mod, DirectBin *out, DiagList *diag
             local_b = align_up(local_b, al) + sz;
             offs[s] = local_b;
         }
+        size_t ra_save_off[10]; memset(ra_save_off, 0, sizeof(ra_save_off));
+        for (uint32_t r = 0; r < CZ_REGALLOC_ARM64_REGS; r++) {
+            if (ra.used_reg[r]) { local_b = align_up(local_b, 8u) + 8u; ra_save_off[r] = local_b; }
+        }
+        dra_bind(fn, &ra, offs);
         uint32_t max_args = 0;
         for (uint32_t i = 0; i < fn->instr_count; i++) {
             if ((fn->instrs[i].op == IR_CALL || fn->instrs[i].op == IR_EXTERN_CALL) && fn->instrs[i].arg_count > max_args) {
@@ -3601,6 +3976,11 @@ bool direct_emit_elf64_arm64(const IrModule *mod, DirectBin *out, DiagList *diag
         if (frame_sz > 0) {
             if (frame_sz <= 4095u) a64_sub_imm(&code, 31, 31, (uint32_t)frame_sz);
             else { a64_mov_imm64(&code, 17, (uint64_t)frame_sz); a64_sub_reg(&code, 16, 29, 17); a64_add_imm(&code, 31, 16, 0); }
+        }
+        for (uint32_t r = 0; r < CZ_REGALLOC_ARM64_REGS; r++) {
+            if (!ra.used_reg[r]) continue;
+            a64_sub_fp(&code, 16, ra_save_off[r]);
+            a64_i(&code, 0xF9000200u | (19u + r));
         }
         if (has_sret) a64_st_slot(&code, 8, NULL, sret_off);
 
@@ -3887,10 +4267,18 @@ bool direct_emit_elf64_arm64(const IrModule *mod, DirectBin *out, DiagList *diag
         size_t epi = code.len;
         for (size_t k = 0; k < rj_cnt; k++) a64_patch_b(&code, ret_jmps[k], epi);
         free(ret_jmps);
+        for (uint32_t r = CZ_REGALLOC_ARM64_REGS; r > 0; r--) {
+            uint32_t idx = r - 1u;
+            if (!ra.used_reg[idx]) continue;
+            a64_sub_fp(&code, 16, ra_save_off[idx]);
+            a64_i(&code, 0xF9400200u | (19u + idx));
+        }
         a64_add_imm(&code, 31, 29, 0);
         a64_i(&code, 0xA8C17BFDu);
         a64_i(&code, 0xD65F03C0u);
         free(offs);
+        regalloc_destroy(&ra);
+        g_dra.active = false;
     }
 
     if (!ok) goto a64_cleanup;
@@ -3915,6 +4303,10 @@ bool direct_emit_elf64_arm64(const IrModule *mod, DirectBin *out, DiagList *diag
         db_u16(&ro, 1u); db_bytes(&ro, "/tmp/.X11-unix/X0\0", 18);
         sym_vas[A64S_LX_XAUTH] = ro_va + ro.len;
         db_bytes(&ro, "/tmp/.Xauthority\0", 17);
+        sym_vas[A64S_LX_KEYMAP_N] = ro_va + ro.len;
+        db_bytes(&ro, X11_KEYMAP_NORM, sizeof(X11_KEYMAP_NORM));
+        sym_vas[A64S_LX_KEYMAP_S] = ro_va + ro.len;
+        db_bytes(&ro, X11_KEYMAP_SHIFT, sizeof(X11_KEYMAP_SHIFT));
     }
 
     size_t rw_file_off = ro_file_off + align_up(ro.len, 0x1000u);

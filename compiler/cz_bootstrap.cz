@@ -3223,6 +3223,632 @@ fn bt_is_czi_path(buf: *u8, start: usize, len: usize) -> bool {
     return c0 == 46 && (c1 == 99 || c1 == 67) && (c2 == 122 || c2 == 90) && (c3 == 105 || c3 == 73)
 }
 
+// ============================= 6C. DIRECT PE64 EMITTER =============================
+
+const PEF_LABEL: i32 = 1
+const PEF_FN: i32 = 2
+const PEF_EXT: i32 = 3
+const PEF_STR: i32 = 4
+
+struct PeFix {
+    kind: i32,
+    off: i32,
+    target: i32
+}
+
+struct PeCtx {
+    mod: *IrMod,
+    code: *OutBuf,
+    data: *OutBuf,
+    fixes: ptr,
+    fix_count: i32,
+    fix_cap: i32,
+    lbl_offs: ptr,
+    fn_offs: ptr,
+    slot_offs: ptr,
+    cur_slot_start: i32,
+    cur_ret_ty: i32,
+    failed: bool
+}
+
+fn pe_u16(b: *OutBuf, v: i32) -> void {
+    em_b(b, (v & 0xFF) as u8)
+    em_b(b, ((v >> 8) & 0xFF) as u8)
+}
+
+fn pe_u32(b: *OutBuf, v: i32) -> void {
+    pe_u16(b, v & 0xFFFF)
+    pe_u16(b, (v >> 16) & 0xFFFF)
+}
+
+fn pe_u64(b: *OutBuf, v: i64) -> void {
+    pe_u32(b, (v & 0xFFFFFFFF) as i32)
+    pe_u32(b, ((v >> 32) & 0xFFFFFFFF) as i32)
+}
+
+fn pe_zeros(b: *OutBuf, n: i32) -> void {
+    var i: i32 = 0
+    while i < n { em_b(b, 0); i += 1 }
+}
+
+fn pe_pad(b: *OutBuf, align: i32) -> void {
+    let rem = (b.len as i32) % align
+    if rem != 0 { pe_zeros(b, align - rem) }
+}
+
+fn pe_p32(b: *OutBuf, off: i32, v: i32) -> void {
+    let p = b.data as *u8
+    bt_set_byte(p, off as usize, (v & 0xFF) as u8)
+    bt_set_byte(p, (off + 1) as usize, ((v >> 8) & 0xFF) as u8)
+    bt_set_byte(p, (off + 2) as usize, ((v >> 16) & 0xFF) as u8)
+    bt_set_byte(p, (off + 3) as usize, ((v >> 24) & 0xFF) as u8)
+}
+
+fn pe_fix(ctx: *PeCtx, kind: i32, off: i32, target: i32) -> void {
+    if ctx.fix_count >= ctx.fix_cap { ctx.failed = true; return }
+    let f = ((ctx.fixes as usize) + ((ctx.fix_count as usize) * sizeof(PeFix))) as *PeFix
+    f.kind = kind; f.off = off; f.target = target
+    ctx.fix_count += 1
+}
+
+fn pe_off(ctx: *PeCtx, slot: i32) -> i32 { return *ir_i32_at(ctx.slot_offs, slot) }
+fn pe_moff(ctx: *PeCtx, pos_off: i32) -> i32 { return 0 - pos_off }
+
+fn pe_find_main(m: *IrMod) -> i32 {
+    var i: i32 = 0
+    while i < m.func_count {
+        let fr = ir_fn_at(m, i)
+        if bt_span_eq(m.src, fr.name_start, fr.name_len, "main") { return i }
+        i += 1
+    }
+    return -1
+}
+
+fn pe_find_fn(m: *IrMod, start: usize, len: usize) -> i32 {
+    var i: i32 = 0
+    while i < m.func_count {
+        let fr = ir_fn_at(m, i)
+        if bt_span_eq2(m.src, fr.name_start, fr.name_len, start, len) { return i }
+        i += 1
+    }
+    return -1
+}
+
+fn pe_find_ext(m: *IrMod, start: usize, len: usize) -> i32 {
+    if bt_span_eq(m.src, start, len, "ExitProcess") { return 0 }
+    var slot: i32 = 1
+    var i: i32 = 0
+    while i < m.extern_count {
+        let ex = ir_ext_at(m, i)
+        if !bt_span_eq(m.src, ex.name_start, ex.name_len, "ExitProcess") {
+            if bt_span_eq2(m.src, ex.name_start, ex.name_len, start, len) { return slot }
+            slot += 1
+        }
+        i += 1
+    }
+    return -1
+}
+
+fn pe_ld(ctx: *PeCtx, slot: i32) -> void {
+    let b = ctx.code
+    let tid = ir_slot_at(ctx.mod, ctx.cur_slot_start + slot).ty_id
+    let d = pe_moff(ctx, pe_off(ctx, slot))
+    if tid == TY_I32 { em_b(b, 0x48); em_b(b, 0x63); em_b(b, 0x85) }
+    else if tid == TY_U32 { em_b(b, 0x8B); em_b(b, 0x85) }
+    else if tid == TY_I16 { em_b(b, 0x48); em_b(b, 0x0F); em_b(b, 0xBF); em_b(b, 0x85) }
+    else if tid == TY_U16 { em_b(b, 0x48); em_b(b, 0x0F); em_b(b, 0xB7); em_b(b, 0x85) }
+    else if tid == TY_I8 { em_b(b, 0x48); em_b(b, 0x0F); em_b(b, 0xBE); em_b(b, 0x85) }
+    else if tid == TY_U8 || tid == TY_BOOL { em_b(b, 0x48); em_b(b, 0x0F); em_b(b, 0xB6); em_b(b, 0x85) }
+    else { em_b(b, 0x48); em_b(b, 0x8B); em_b(b, 0x85) }
+    pe_u32(b, d)
+}
+
+fn pe_ld_rcx(ctx: *PeCtx, slot: i32) -> void {
+    let b = ctx.code
+    let tid = ir_slot_at(ctx.mod, ctx.cur_slot_start + slot).ty_id
+    let d = pe_moff(ctx, pe_off(ctx, slot))
+    if tid == TY_I32 { em_b(b, 0x48); em_b(b, 0x63); em_b(b, 0x8D) }
+    else if tid == TY_U32 { em_b(b, 0x8B); em_b(b, 0x8D) }
+    else if tid == TY_I16 { em_b(b, 0x48); em_b(b, 0x0F); em_b(b, 0xBF); em_b(b, 0x8D) }
+    else if tid == TY_U16 { em_b(b, 0x48); em_b(b, 0x0F); em_b(b, 0xB7); em_b(b, 0x8D) }
+    else if tid == TY_I8 { em_b(b, 0x48); em_b(b, 0x0F); em_b(b, 0xBE); em_b(b, 0x8D) }
+    else if tid == TY_U8 || tid == TY_BOOL { em_b(b, 0x48); em_b(b, 0x0F); em_b(b, 0xB6); em_b(b, 0x8D) }
+    else { em_b(b, 0x48); em_b(b, 0x8B); em_b(b, 0x8D) }
+    pe_u32(b, d)
+}
+
+fn pe_st(ctx: *PeCtx, slot: i32) -> void {
+    let b = ctx.code
+    em_b(b, 0x48); em_b(b, 0x89); em_b(b, 0x85)
+    pe_u32(b, pe_moff(ctx, pe_off(ctx, slot)))
+}
+
+fn pe_norm_rax(ctx: *PeCtx, tid: i32) -> void {
+    let b = ctx.code
+    if tid == TY_BOOL {
+        em_b(b, 0x48); em_b(b, 0x85); em_b(b, 0xC0)
+        em_b(b, 0x0F); em_b(b, 0x95); em_b(b, 0xC0)
+        em_b(b, 0x48); em_b(b, 0x0F); em_b(b, 0xB6); em_b(b, 0xC0)
+    } else if tid == TY_U8 { em_b(b, 0x48); em_b(b, 0x0F); em_b(b, 0xB6); em_b(b, 0xC0) }
+    else if tid == TY_I8 { em_b(b, 0x48); em_b(b, 0x0F); em_b(b, 0xBE); em_b(b, 0xC0) }
+    else if tid == TY_U16 { em_b(b, 0x48); em_b(b, 0x0F); em_b(b, 0xB7); em_b(b, 0xC0) }
+    else if tid == TY_I16 { em_b(b, 0x48); em_b(b, 0x0F); em_b(b, 0xBF); em_b(b, 0xC0) }
+    else if tid == TY_U32 { em_b(b, 0x89); em_b(b, 0xC0) }
+    else if tid == TY_I32 { em_b(b, 0x48); em_b(b, 0x63); em_b(b, 0xC0) }
+}
+
+fn pe_cpy_mem(ctx: *PeCtx, dst_is_rcx: bool, bytes: i32) -> void {
+    let b = ctx.code
+    var o: i32 = 0
+    while o < bytes {
+        if dst_is_rcx {
+            em_b(b, 0x4C); em_b(b, 0x8B); em_b(b, 0x90); pe_u32(b, o)
+            em_b(b, 0x4C); em_b(b, 0x89); em_b(b, 0x91); pe_u32(b, o)
+        } else {
+            em_b(b, 0x4C); em_b(b, 0x8B); em_b(b, 0x91); pe_u32(b, o)
+            em_b(b, 0x4C); em_b(b, 0x89); em_b(b, 0x90); pe_u32(b, o)
+        }
+        o += 8
+    }
+}
+
+fn pe_setcc(b: *OutBuf, cc: u8) -> void {
+    em_b(b, 0x0F); em_b(b, cc); em_b(b, 0xC0)
+    em_b(b, 0x48); em_b(b, 0x0F); em_b(b, 0xB6); em_b(b, 0xC0)
+}
+
+fn pe_instr(ctx: *PeCtx, ins: *IrInstr) -> void {
+    let m = ctx.mod
+    let b = ctx.code
+    let op = ins.op
+    if op == IR_LABEL { *ir_i32_at(ctx.lbl_offs, ins.imm_val as i32) = b.len as i32; return }
+    if op == IR_JMP { em_b(b, 0xE9); pe_fix(ctx, PEF_LABEL, b.len as i32, ins.imm_val as i32); pe_u32(b, 0); return }
+    if op == IR_JZ || op == IR_JNZ {
+        pe_ld(ctx, ins.a)
+        em_b(b, 0x48); em_b(b, 0x85); em_b(b, 0xC0)
+        em_b(b, 0x0F)
+        if op == IR_JZ { em_b(b, 0x84) } else { em_b(b, 0x85) }
+        pe_fix(ctx, PEF_LABEL, b.len as i32, ins.imm_val as i32)
+        pe_u32(b, 0); return
+    }
+    if op == IR_RET {
+        if ins.a >= 0 {
+            pe_ld(ctx, ins.a)
+            if ctx.cur_ret_ty == TY_F64 { em_b(b, 0x66); em_b(b, 0x48); em_b(b, 0x0F); em_b(b, 0x6E); em_b(b, 0xC0) }
+        } else { em_b(b, 0x31); em_b(b, 0xC0) }
+        em_b(b, 0xE9); pe_fix(ctx, PEF_LABEL, b.len as i32, ins.imm_val as i32); pe_u32(b, 0); return
+    }
+    if op == IR_CONST_INT {
+        em_b(b, 0x48); em_b(b, 0xB8); pe_u64(b, ins.imm_val)
+        pe_st(ctx, ins.dst); return
+    }
+    if op == IR_CONST_STR {
+        let sl = ir_str_at(m, ins.imm_val as i32)
+        let dl = em_str_dlen(m.src, sl.src_start, sl.src_len)
+        let off = pe_off(ctx, ins.dst)
+        em_b(b, 0x48); em_b(b, 0x8D); em_b(b, 0x05)
+        pe_fix(ctx, PEF_STR, b.len as i32, ins.imm_val as i32); pe_u32(b, 0)
+        em_b(b, 0x48); em_b(b, 0x89); em_b(b, 0x85); pe_u32(b, pe_moff(ctx, off))
+        em_b(b, 0x48); em_b(b, 0xC7); em_b(b, 0x85); pe_u32(b, pe_moff(ctx, off - 8)); pe_u32(b, dl as i32)
+        return
+    }
+    if op == IR_ZERO_SLOT {
+        let sz = em_align(em_tsz(m, ins.ty_id), 8)
+        let off = pe_off(ctx, ins.dst)
+        var o: i32 = 0
+        em_b(b, 0x31); em_b(b, 0xC0)
+        while o < sz { em_b(b, 0x48); em_b(b, 0x89); em_b(b, 0x85); pe_u32(b, pe_moff(ctx, off - o)); o += 8 }
+        return
+    }
+    if op == IR_COPY {
+        let sz = em_tsz(m, ins.ty_id)
+        if sz > 8 {
+            let dof = pe_off(ctx, ins.dst)
+            let sof = pe_off(ctx, ins.a)
+            let al = em_align(sz, 8)
+            var o: i32 = 0
+            while o < al {
+                em_b(b, 0x48); em_b(b, 0x8B); em_b(b, 0x85); pe_u32(b, pe_moff(ctx, sof - o))
+                em_b(b, 0x48); em_b(b, 0x89); em_b(b, 0x85); pe_u32(b, pe_moff(ctx, dof - o))
+                o += 8
+            }
+        } else { pe_ld(ctx, ins.a); pe_st(ctx, ins.dst) }
+        return
+    }
+    if op == IR_CAST { pe_ld(ctx, ins.a); pe_norm_rax(ctx, ins.ty_id); pe_st(ctx, ins.dst); return }
+    if op == IR_ADDR_LOCAL {
+        em_b(b, 0x48); em_b(b, 0x8D); em_b(b, 0x85); pe_u32(b, pe_moff(ctx, pe_off(ctx, ins.a)))
+        pe_st(ctx, ins.dst); return
+    }
+    if op == IR_FIELD_ADDR {
+        pe_ld(ctx, ins.a)
+        if ins.imm_val != 0 { em_b(b, 0x48); em_b(b, 0x05); pe_u32(b, ins.imm_val as i32) }
+        pe_st(ctx, ins.dst); return
+    }
+    if op == IR_LOAD_PTR {
+        pe_ld_rcx(ctx, ins.a)
+        let sz = em_tsz(m, ins.ty_id)
+        if sz > 8 {
+            em_b(b, 0x48); em_b(b, 0x8D); em_b(b, 0x85); pe_u32(b, pe_moff(ctx, pe_off(ctx, ins.dst)))
+            pe_cpy_mem(ctx, false, em_align(sz, 8))
+        } else {
+            if sz == 1 {
+                em_b(b, 0x48); em_b(b, 0x0F)
+                if sm_is_unsigned_ty(ins.ty_id) { em_b(b, 0xB6) } else { em_b(b, 0xBE) }
+                em_b(b, 0x01)
+            } else if sz == 2 {
+                em_b(b, 0x48); em_b(b, 0x0F)
+                if sm_is_unsigned_ty(ins.ty_id) { em_b(b, 0xB7) } else { em_b(b, 0xBF) }
+                em_b(b, 0x01)
+            } else if sz == 4 {
+                if sm_is_unsigned_ty(ins.ty_id) { em_b(b, 0x8B); em_b(b, 0x01) }
+                else { em_b(b, 0x48); em_b(b, 0x63); em_b(b, 0x01) }
+            } else { em_b(b, 0x48); em_b(b, 0x8B); em_b(b, 0x01) }
+            pe_st(ctx, ins.dst)
+        }
+        return
+    }
+    if op == IR_STORE_PTR {
+        pe_ld_rcx(ctx, ins.a)
+        let sz = em_tsz(m, ins.ty_id)
+        if sz > 8 {
+            em_b(b, 0x48); em_b(b, 0x8D); em_b(b, 0x85); pe_u32(b, pe_moff(ctx, pe_off(ctx, ins.b)))
+            pe_cpy_mem(ctx, true, em_align(sz, 8))
+        } else {
+            pe_ld(ctx, ins.b)
+            if sz == 1 { em_b(b, 0x88); em_b(b, 0x01) }
+            else if sz == 2 { em_b(b, 0x66); em_b(b, 0x89); em_b(b, 0x01) }
+            else if sz == 4 { em_b(b, 0x89); em_b(b, 0x01) }
+            else { em_b(b, 0x48); em_b(b, 0x89); em_b(b, 0x01) }
+        }
+        return
+    }
+    if op == IR_NEG { pe_ld(ctx, ins.a); em_b(b, 0x48); em_b(b, 0xF7); em_b(b, 0xD8); pe_st(ctx, ins.dst); return }
+    if op == IR_FNEG {
+        pe_ld(ctx, ins.a)
+        em_b(b, 0x48); em_b(b, 0xB9); pe_u64(b, -9223372036854775807 - 1)
+        em_b(b, 0x48); em_b(b, 0x31); em_b(b, 0xC8); pe_st(ctx, ins.dst); return
+    }
+    if op == IR_ITOF {
+        pe_ld(ctx, ins.a)
+        em_b(b, 0xF2); em_b(b, 0x48); em_b(b, 0x0F); em_b(b, 0x2A); em_b(b, 0xC0)
+        em_b(b, 0x66); em_b(b, 0x48); em_b(b, 0x0F); em_b(b, 0x7E); em_b(b, 0xC0)
+        pe_st(ctx, ins.dst); return
+    }
+    if op == IR_FTOI {
+        pe_ld(ctx, ins.a)
+        em_b(b, 0x66); em_b(b, 0x48); em_b(b, 0x0F); em_b(b, 0x6E); em_b(b, 0xC0)
+        em_b(b, 0xF2); em_b(b, 0x48); em_b(b, 0x0F); em_b(b, 0x2C); em_b(b, 0xC0)
+        pe_norm_rax(ctx, ins.ty_id); pe_st(ctx, ins.dst); return
+    }
+    if op >= IR_FADD && op <= IR_FGE {
+        pe_ld(ctx, ins.a); pe_ld_rcx(ctx, ins.b)
+        em_b(b, 0x66); em_b(b, 0x48); em_b(b, 0x0F); em_b(b, 0x6E); em_b(b, 0xC0)
+        em_b(b, 0x66); em_b(b, 0x48); em_b(b, 0x0F); em_b(b, 0x6E); em_b(b, 0xC9)
+        if op == IR_FADD || op == IR_FSUB || op == IR_FMUL || op == IR_FDIV {
+            em_b(b, 0xF2); em_b(b, 0x0F)
+            if op == IR_FADD { em_b(b, 0x58) }
+            else if op == IR_FSUB { em_b(b, 0x5C) }
+            else if op == IR_FMUL { em_b(b, 0x59) }
+            else { em_b(b, 0x5E) }
+            em_b(b, 0xC1)
+            em_b(b, 0x66); em_b(b, 0x48); em_b(b, 0x0F); em_b(b, 0x7E); em_b(b, 0xC0)
+        } else {
+            em_b(b, 0x66); em_b(b, 0x0F); em_b(b, 0x2E)
+            if op == IR_FLT || op == IR_FLE { em_b(b, 0xC8) } else { em_b(b, 0xC1) }
+            if op == IR_FEQ { pe_setcc(b, 0x94) }
+            else if op == IR_FNE { pe_setcc(b, 0x95) }
+            else if op == IR_FLT || op == IR_FGT { pe_setcc(b, 0x97) }
+            else { pe_setcc(b, 0x93) }
+        }
+        pe_st(ctx, ins.dst); return
+    }
+    if op == IR_BNOT { pe_ld(ctx, ins.a); em_b(b, 0x48); em_b(b, 0xF7); em_b(b, 0xD0); pe_norm_rax(ctx, ins.ty_id); pe_st(ctx, ins.dst); return }
+    if op == IR_NOT { pe_ld(ctx, ins.a); em_b(b, 0x48); em_b(b, 0x85); em_b(b, 0xC0); pe_setcc(b, 0x94); pe_st(ctx, ins.dst); return }
+    if (op >= IR_ADD && op <= IR_GE) || (op >= IR_BAND && op <= IR_SHR) {
+        pe_ld(ctx, ins.a); pe_ld_rcx(ctx, ins.b)
+        if op == IR_ADD { em_b(b, 0x48); em_b(b, 0x01); em_b(b, 0xC8) }
+        else if op == IR_SUB { em_b(b, 0x48); em_b(b, 0x29); em_b(b, 0xC8) }
+        else if op == IR_MUL { em_b(b, 0x48); em_b(b, 0x0F); em_b(b, 0xAF); em_b(b, 0xC1) }
+        else if op == IR_BAND { em_b(b, 0x48); em_b(b, 0x21); em_b(b, 0xC8) }
+        else if op == IR_BOR { em_b(b, 0x48); em_b(b, 0x09); em_b(b, 0xC8) }
+        else if op == IR_BXOR { em_b(b, 0x48); em_b(b, 0x31); em_b(b, 0xC8) }
+        else if op == IR_SHL { em_b(b, 0x48); em_b(b, 0xD3); em_b(b, 0xE0) }
+        else if op == IR_SHR {
+            em_b(b, 0x48); em_b(b, 0xD3)
+            if ins.is_unsigned != 0 { em_b(b, 0xE8) } else { em_b(b, 0xF8) }
+        } else if op == IR_DIV || op == IR_MOD {
+            if ins.is_unsigned != 0 { em_b(b, 0x48); em_b(b, 0x31); em_b(b, 0xD2); em_b(b, 0x48); em_b(b, 0xF7); em_b(b, 0xF1) }
+            else { em_b(b, 0x48); em_b(b, 0x99); em_b(b, 0x48); em_b(b, 0xF7); em_b(b, 0xF9) }
+            if op == IR_MOD { em_b(b, 0x48); em_b(b, 0x89); em_b(b, 0xD0) }
+        } else {
+            em_b(b, 0x48); em_b(b, 0x39); em_b(b, 0xC8)
+            if op == IR_EQ { pe_setcc(b, 0x94) }
+            else if op == IR_NE { pe_setcc(b, 0x95) }
+            else if op == IR_LT { if ins.is_unsigned != 0 { pe_setcc(b, 0x92) } else { pe_setcc(b, 0x9C) } }
+            else if op == IR_LE { if ins.is_unsigned != 0 { pe_setcc(b, 0x96) } else { pe_setcc(b, 0x9E) } }
+            else if op == IR_GT { if ins.is_unsigned != 0 { pe_setcc(b, 0x97) } else { pe_setcc(b, 0x9F) } }
+            else { if ins.is_unsigned != 0 { pe_setcc(b, 0x93) } else { pe_setcc(b, 0x9D) } }
+        }
+        pe_st(ctx, ins.dst); return
+    }
+    if op == IR_CALL || op == IR_EXTERN_CALL {
+        var sa: i32 = 0
+        if ins.arg_count > 4 { sa = ins.arg_count - 4 }
+        let out_b = em_align(32 + sa * 8, 16)
+        em_b(b, 0x53)
+        em_b(b, 0x48); em_b(b, 0x89); em_b(b, 0xE3)
+        em_b(b, 0x48); em_b(b, 0x83); em_b(b, 0xE4); em_b(b, 0xF0)
+        em_b(b, 0x48); em_b(b, 0x81); em_b(b, 0xEC); pe_u32(b, out_b)
+        var ai: i32 = 0
+        while ai < ins.arg_count {
+            let aslot = *ir_arg_at(m, ins.arg_start + ai)
+            let asl = ir_slot_at(m, ctx.cur_slot_start + aslot)
+            if asl.size > 8 {
+                em_b(b, 0x48); em_b(b, 0x8D); em_b(b, 0x85); pe_u32(b, pe_moff(ctx, pe_off(ctx, aslot)))
+            } else { pe_ld(ctx, aslot) }
+            if asl.ty_id == TY_F64 && ai < 4 {
+                em_b(b, 0x66); em_b(b, 0x48); em_b(b, 0x0F); em_b(b, 0x6E); em_b(b, (0xC0 + (ai * 8)) as u8)
+            }
+            if ai == 0 { em_b(b, 0x48); em_b(b, 0x89); em_b(b, 0xC1) }
+            else if ai == 1 { em_b(b, 0x48); em_b(b, 0x89); em_b(b, 0xC2) }
+            else if ai == 2 { em_b(b, 0x49); em_b(b, 0x89); em_b(b, 0xC0) }
+            else if ai == 3 { em_b(b, 0x49); em_b(b, 0x89); em_b(b, 0xC1) }
+            else { em_b(b, 0x48); em_b(b, 0x89); em_b(b, 0x84); em_b(b, 0x24); pe_u32(b, 32 + (ai - 4) * 8) }
+            ai += 1
+        }
+        if op == IR_EXTERN_CALL {
+            let eid = pe_find_ext(m, ins.sym_start, ins.sym_len)
+            if eid < 0 { ctx.failed = true; return }
+            em_b(b, 0xFF); em_b(b, 0x15); pe_fix(ctx, PEF_EXT, b.len as i32, eid); pe_u32(b, 0)
+        } else {
+            let fid = pe_find_fn(m, ins.sym_start, ins.sym_len)
+            if fid < 0 { ctx.failed = true; return }
+            em_b(b, 0xE8); pe_fix(ctx, PEF_FN, b.len as i32, fid); pe_u32(b, 0)
+        }
+        em_b(b, 0x48); em_b(b, 0x89); em_b(b, 0xDC)
+        em_b(b, 0x5B)
+        if ins.dst >= 0 {
+            if ins.ty_id == TY_F64 { em_b(b, 0x66); em_b(b, 0x48); em_b(b, 0x0F); em_b(b, 0x7E); em_b(b, 0xC0) }
+            else if op == IR_EXTERN_CALL { pe_norm_rax(ctx, ins.ty_id) }
+            pe_st(ctx, ins.dst)
+        }
+        return
+    }
+    ctx.failed = true
+}
+
+fn pe_func(ctx: *PeCtx, fi: i32) -> void {
+    let m = ctx.mod
+    let b = ctx.code
+    let fr = ir_fn_at(m, fi)
+    ctx.cur_slot_start = fr.slot_start
+    ctx.cur_ret_ty = fr.ret_ty
+    var cur_off: i32 = 0
+    var si: i32 = 0
+    while si < fr.slot_count {
+        let sz = em_align(ir_slot_at(m, fr.slot_start + si).size, 8)
+        cur_off += sz
+        *ir_i32_at(ctx.slot_offs, si) = cur_off
+        si += 1
+    }
+    let fsz = em_align(cur_off, 16) + 8
+    *ir_i32_at(ctx.fn_offs, fi) = b.len as i32
+    em_b(b, 0x55)
+    em_b(b, 0x48); em_b(b, 0x89); em_b(b, 0xE5)
+    if fsz >= 4096 {
+        em_b(b, 0x49); em_b(b, 0xBB); pe_u64(b, fsz as i64)
+        let lp = b.len as i32
+        em_b(b, 0x48); em_b(b, 0x81); em_b(b, 0xEC); pe_u32(b, 4096)
+        em_b(b, 0x48); em_b(b, 0x85); em_b(b, 0x04); em_b(b, 0x24)
+        em_b(b, 0x49); em_b(b, 0x81); em_b(b, 0xEB); pe_u32(b, 4096)
+        em_b(b, 0x49); em_b(b, 0x81); em_b(b, 0xFB); pe_u32(b, 4096)
+        em_b(b, 0x0F); em_b(b, 0x8D); pe_u32(b, lp - ((b.len as i32) + 4))
+        em_b(b, 0x4C); em_b(b, 0x29); em_b(b, 0xDC)
+    } else {
+        em_b(b, 0x48); em_b(b, 0x81); em_b(b, 0xEC); pe_u32(b, fsz)
+    }
+    var sp_i: i32 = 0
+    while sp_i < fr.param_count {
+        let psl = ir_slot_at(m, fr.slot_start + sp_i)
+        if sp_i < 4 {
+            if psl.ty_id == TY_F64 {
+                em_b(b, 0x66); em_b(b, 0x49); em_b(b, 0x0F); em_b(b, 0x7E); em_b(b, (0xC3 + (sp_i * 8)) as u8)
+            } else if sp_i == 0 { em_b(b, 0x49); em_b(b, 0x89); em_b(b, 0xCB) }
+            else if sp_i == 1 { em_b(b, 0x49); em_b(b, 0x89); em_b(b, 0xD3) }
+            else if sp_i == 2 { em_b(b, 0x4D); em_b(b, 0x89); em_b(b, 0xC3) }
+            else { em_b(b, 0x4D); em_b(b, 0x89); em_b(b, 0xCB) }
+            em_b(b, 0x41); em_b(b, 0x53)
+        }
+        sp_i += 1
+    }
+    var reg_saved = fr.param_count
+    if reg_saved > 4 { reg_saved = 4 }
+    var pi: i32 = 0
+    while pi < fr.param_count {
+        let ps = ir_slot_at(m, fr.slot_start + pi)
+        if pi < 4 {
+            em_b(b, 0x48); em_b(b, 0x8B); em_b(b, 0x8D); pe_u32(b, pe_moff(ctx, fsz + (pi + 1) * 8))
+        } else {
+            em_b(b, 0x48); em_b(b, 0x8B); em_b(b, 0x8D); pe_u32(b, 48 + (pi - 4) * 8)
+        }
+        if ps.size > 8 {
+            em_b(b, 0x48); em_b(b, 0x8D); em_b(b, 0x85); pe_u32(b, pe_moff(ctx, pe_off(ctx, pi)))
+            pe_cpy_mem(ctx, false, em_align(ps.size, 8))
+        } else {
+            em_b(b, 0x48); em_b(b, 0x89); em_b(b, 0xC8)
+            pe_st(ctx, pi)
+        }
+        pi += 1
+    }
+    if reg_saved > 0 { em_b(b, 0x48); em_b(b, 0x81); em_b(b, 0xC4); pe_u32(b, reg_saved * 8) }
+    var ii: i32 = 0
+    while ii < fr.inst_count && !ctx.failed {
+        pe_instr(ctx, ir_inst_at(m, fr.inst_start + ii))
+        ii += 1
+    }
+    em_b(b, 0x48); em_b(b, 0x89); em_b(b, 0xEC)
+    em_b(b, 0x5D); em_b(b, 0xC3)
+}
+
+fn pe_emit_str_data(b: *OutBuf, src: *u8, start: usize, len: usize) -> void {
+    var i: usize = 0
+    while i < len {
+        var ch = bt_byte(src, start + i)
+        if ch == 92 && (i + 1) < len {
+            let nx = bt_byte(src, start + i + 1)
+            if nx == 110 { ch = 10; i += 2 }
+            else if nx == 114 { ch = 13; i += 2 }
+            else if nx == 116 { ch = 9; i += 2 }
+            else if nx == 34 { ch = 34; i += 2 }
+            else if nx == 92 { ch = 92; i += 2 }
+            else { i += 1 }
+        } else { i += 1 }
+        em_b(b, ch)
+    }
+    em_b(b, 0)
+}
+
+fn pe_write_header(out: *OutBuf, code_len: i32, text_raw: i32, data_len: i32, data_raw: i32, idata_rva: i32, iat_rva: i32, iat_sz: i32) -> void {
+    let data_rva = 0x1000 + em_align(code_len, 0x1000)
+    let img_sz = data_rva + em_align(data_len, 0x1000)
+    em_b(out, 0x4D); em_b(out, 0x5A)
+    pe_zeros(out, 58)
+    pe_u32(out, 64)
+    em_b(out, 0x50); em_b(out, 0x45); em_b(out, 0); em_b(out, 0)
+    pe_u16(out, 0x8664)
+    pe_u16(out, 2)
+    pe_u32(out, 0)
+    pe_u32(out, 0); pe_u32(out, 0)
+    pe_u16(out, 240)
+    pe_u16(out, 0x0022)
+    pe_u16(out, 0x020B)
+    em_b(out, 14); em_b(out, 0)
+    pe_u32(out, text_raw); pe_u32(out, data_raw); pe_u32(out, 0)
+    pe_u32(out, 0x1000); pe_u32(out, 0x1000)
+    pe_u64(out, 0x140000000)
+    pe_u32(out, 0x1000); pe_u32(out, 0x200)
+    pe_u16(out, 6); pe_u16(out, 0); pe_u16(out, 0); pe_u16(out, 0); pe_u16(out, 6); pe_u16(out, 0)
+    pe_u32(out, 0); pe_u32(out, img_sz); pe_u32(out, 0x200); pe_u32(out, 0)
+    pe_u16(out, 3); pe_u16(out, 0x0160)
+    pe_u64(out, 0x100000); pe_u64(out, 0x1000)
+    pe_u64(out, 0x100000); pe_u64(out, 0x1000)
+    pe_u32(out, 0); pe_u32(out, 16)
+    pe_zeros(out, 8)
+    pe_u32(out, idata_rva); pe_u32(out, 40)
+    pe_zeros(out, 80)
+    pe_u32(out, iat_rva); pe_u32(out, iat_sz)
+    pe_zeros(out, 24)
+    em_s(out, ".text"); pe_zeros(out, 3)
+    pe_u32(out, code_len); pe_u32(out, 0x1000); pe_u32(out, text_raw); pe_u32(out, 0x200)
+    pe_zeros(out, 12); pe_u32(out, 0x60000020)
+    em_s(out, ".data"); pe_zeros(out, 3)
+    pe_u32(out, data_len); pe_u32(out, data_rva); pe_u32(out, data_raw); pe_u32(out, 0x200 + text_raw)
+    pe_zeros(out, 12); pe_u32(out, -1073741760) // 0xC0000040
+    pe_pad(out, 0x200)
+}
+
+fn pe_emit_module(m: *IrMod, out: *OutBuf, slot_offs: ptr, code_mem: ptr, data_mem: ptr, fix_mem: ptr) -> bool {
+    let lbl_mem = VirtualAlloc(null, ((m.label_seq + 16) as usize) * sizeof(i32), MEM_COMMIT_RESERVE, PAGE_READWRITE)
+    let fn_mem = VirtualAlloc(null, ((m.func_count + 4) as usize) * sizeof(i32), MEM_COMMIT_RESERVE, PAGE_READWRITE)
+    let str_mem = VirtualAlloc(null, ((m.str_count + 4) as usize) * sizeof(i32), MEM_COMMIT_RESERVE, PAGE_READWRITE)
+    let hn_mem = VirtualAlloc(null, ((m.extern_count + 4) as usize) * sizeof(i32), MEM_COMMIT_RESERVE, PAGE_READWRITE)
+    var code = OutBuf{ data: code_mem, len: 0, cap: 1048576, overflow: false }
+    var data = OutBuf{ data: data_mem, len: 0, cap: 262144, overflow: false }
+    var ctx = PeCtx{
+        mod: m, code: &code, data: &data, fixes: fix_mem, fix_count: 0, fix_cap: 65536,
+        lbl_offs: lbl_mem, fn_offs: fn_mem, slot_offs: slot_offs, cur_slot_start: 0, cur_ret_ty: TY_VOID, failed: false
+    }
+    let main_fi = pe_find_main(m)
+    if main_fi < 0 { return false }
+    em_b(&code, 0x48); em_b(&code, 0x83); em_b(&code, 0xEC); em_b(&code, 0x28)
+    em_b(&code, 0xE8); pe_fix(&ctx, PEF_FN, code.len as i32, main_fi); pe_u32(&code, 0)
+    em_b(&code, 0x89); em_b(&code, 0xC1)
+    em_b(&code, 0xFF); em_b(&code, 0x15); pe_fix(&ctx, PEF_EXT, code.len as i32, 0); pe_u32(&code, 0)
+    em_b(&code, 0x0F); em_b(&code, 0x0B)
+    var fi: i32 = 0
+    while fi < m.func_count && !ctx.failed { pe_func(&ctx, fi); fi += 1 }
+    if ctx.failed || code.overflow { return false }
+
+    var sti: i32 = 0
+    while sti < m.str_count {
+        *ir_i32_at(str_mem, sti) = data.len as i32
+        let sl = ir_str_at(m, sti)
+        pe_emit_str_data(&data, m.src, sl.src_start, sl.src_len)
+        sti += 1
+    }
+    pe_pad(&data, 8)
+    var n_imp: i32 = 1
+    var ei: i32 = 0
+    while ei < m.extern_count {
+        let ex = ir_ext_at(m, ei)
+        if !bt_span_eq(m.src, ex.name_start, ex.name_len, "ExitProcess") { n_imp += 1 }
+        ei += 1
+    }
+    let data_rva = 0x1000 + em_align(code.len as i32, 0x1000)
+    let idata_off = data.len as i32
+    let ilt_off = idata_off + 40
+    let iat_sz = (n_imp + 1) * 8
+    let iat_off = ilt_off + iat_sz
+    let dll_off = iat_off + iat_sz
+    pe_zeros(&data, 40 + iat_sz + iat_sz)
+    em_s(&data, "kernel32.dll"); em_b(&data, 0)
+    pe_pad(&data, 2)
+    *ir_i32_at(hn_mem, 0) = data.len as i32
+    pe_u16(&data, 0); em_s(&data, "ExitProcess"); em_b(&data, 0); pe_pad(&data, 2)
+    var idx: i32 = 1
+    ei = 0
+    while ei < m.extern_count {
+        let ex = ir_ext_at(m, ei)
+        if !bt_span_eq(m.src, ex.name_start, ex.name_len, "ExitProcess") {
+            *ir_i32_at(hn_mem, idx) = data.len as i32
+            pe_u16(&data, 0); em_sp(&data, m.src, ex.name_start, ex.name_len); em_b(&data, 0); pe_pad(&data, 2)
+            idx += 1
+        }
+        ei += 1
+    }
+    pe_p32(&data, idata_off, data_rva + ilt_off)
+    pe_p32(&data, idata_off + 12, data_rva + dll_off)
+    pe_p32(&data, idata_off + 16, data_rva + iat_off)
+    var k: i32 = 0
+    while k < n_imp {
+        let rva = data_rva + *ir_i32_at(hn_mem, k)
+        pe_p32(&data, ilt_off + k * 8, rva)
+        pe_p32(&data, iat_off + k * 8, rva)
+        k += 1
+    }
+    if data.overflow { return false }
+
+    var fx_i: i32 = 0
+    while fx_i < ctx.fix_count {
+        let fx = ((fix_mem as usize) + ((fx_i as usize) * sizeof(PeFix))) as *PeFix
+        if fx.kind == PEF_LABEL { pe_p32(&code, fx.off, *ir_i32_at(lbl_mem, fx.target) - (fx.off + 4)) }
+        else if fx.kind == PEF_FN { pe_p32(&code, fx.off, *ir_i32_at(fn_mem, fx.target) - (fx.off + 4)) }
+        else if fx.kind == PEF_EXT { pe_p32(&code, fx.off, (data_rva + iat_off + fx.target * 8) - (0x1000 + fx.off + 4)) }
+        else if fx.kind == PEF_STR { pe_p32(&code, fx.off, (data_rva + *ir_i32_at(str_mem, fx.target)) - (0x1000 + fx.off + 4)) }
+        fx_i += 1
+    }
+    let text_raw = em_align(code.len as i32, 0x200)
+    let data_raw = em_align(data.len as i32, 0x200)
+    pe_write_header(out, code.len as i32, text_raw, data.len as i32, data_raw, data_rva + idata_off, data_rva + iat_off, iat_sz)
+    var ci: usize = 0
+    while ci < code.len { em_b(out, bt_byte(code.data as *u8, ci)); ci += 1 }
+    pe_pad(out, 0x200)
+    var di: usize = 0
+    while di < data.len { em_b(out, bt_byte(data.data as *u8, di)); di += 1 }
+    pe_pad(out, 0x200)
+    return !out.overflow
+}
+
+fn bt_is_exe_path(buf: *u8, start: usize, len: usize) -> bool {
+    if len < 4 { return false }
+    let c0 = bt_byte(buf, start + len - 4)
+    let c1 = bt_byte(buf, start + len - 3)
+    let c2 = bt_byte(buf, start + len - 2)
+    let c3 = bt_byte(buf, start + len - 1)
+    return c0 == 46 && (c1 == 101 || c1 == 69) && (c2 == 120 || c2 == 88) && (c3 == 101 || c3 == 69)
+}
+
 // ============================= 7. ENTRY POINT CLI =============================
 
 fn main() -> i32 {
@@ -3365,9 +3991,20 @@ fn main() -> i32 {
     }
 
     var out_buf = OutBuf{ data: out_mem, len: 0, cap: OUT_CAP, overflow: false }
-    if !em_module(&ir, &out_buf, offs_mem, scratch) {
-        bt_print("cz_bootstrap error: emit x64 gagal\n")
-        return 7
+    let is_exe = bt_is_exe_path(cmd_utf8 as *u8, out_arg.start, out_arg.len)
+    if is_exe {
+        let pe_code = VirtualAlloc(null, 1048576, MEM_COMMIT_RESERVE, PAGE_READWRITE)
+        let pe_data = VirtualAlloc(null, 262144, MEM_COMMIT_RESERVE, PAGE_READWRITE)
+        let pe_fixm = VirtualAlloc(null, 65536 * sizeof(PeFix), MEM_COMMIT_RESERVE, PAGE_READWRITE)
+        if !pe_emit_module(&ir, &out_buf, offs_mem, pe_code, pe_data, pe_fixm) {
+            bt_print("cz_bootstrap error: emit PE64 gagal\n")
+            return 7
+        }
+    } else {
+        if !em_module(&ir, &out_buf, offs_mem, scratch) {
+            bt_print("cz_bootstrap error: emit x64 gagal\n")
+            return 7
+        }
     }
 
     let out_ptr = ((cmd_utf8 as usize) + out_arg.start) as ptr
@@ -3376,13 +4013,13 @@ fn main() -> i32 {
         return 8
     }
 
-    bt_print("BOOT_OK:fn=")
+    if is_exe { bt_print("BOOT_PE_OK:fn=") } else { bt_print("BOOT_OK:fn=") }
     bt_print_i64(ir.func_count as i64, scratch as *u8)
     bt_print(",ir=")
     bt_print_i64(ir.inst_count as i64, scratch as *u8)
     bt_print(",fold=")
     bt_print_i64(ir.fold_count as i64, scratch as *u8)
-    bt_print(",asm=")
+    if is_exe { bt_print(",exe=") } else { bt_print(",asm=") }
     bt_print_i64(out_buf.len as i64, scratch as *u8)
     bt_print("\n")
     return 0

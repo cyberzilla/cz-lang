@@ -591,6 +591,54 @@ fn main() -> i32 {
         $ut = (& $wsl.Source -e bash -c "cp '$wau' /tmp/cz_v25_ui_a64.elf && chmod +x /tmp/cz_v25_ui_a64.elf && timeout 0.7 qemu-aarch64 -strace /tmp/cz_v25_ui_a64.elf 2>&1 | grep -c 'write(3,' || true" 2>&1 | Out-String).Trim()
         Assert-True ([int]$ut -ge 10) "v2.5 direct ELF64 AArch64 X11 paints live on WSLg write_calls=$ut"
     }
+
+    # 22. v2.6.0: True single-binary cz.exe (default --direct + embedded std/ + regalloc + ARM64 mini-asm)
+    $loneDir = Join-Path $tmpDir 'lone_single_bin'
+    if (Test-Path $loneDir) { Remove-Item -Recurse -Force $loneDir }
+    New-Item -ItemType Directory -Force -Path $loneDir | Out-Null
+    Copy-Item $cz (Join-Path $loneDir 'cz.exe') -Force
+    Copy-Item $helloSrc (Join-Path $loneDir 'hello.cz') -Force
+    Push-Location $loneDir
+    try {
+        & .\cz.exe build hello.cz --out=lone.exe
+        $lo = if (Test-Path '.\lone.exe') { (& .\lone.exe | Out-String).Trim() } else { '' }
+        Assert-True ($LASTEXITCODE -eq 0 -and $lo -eq 'Halo dari Cz-lang!') "v2.6 lone cz.exe (no flags, no std/ dir) builds & runs out='$lo'"
+        $lpo = (& .\cz.exe preview hello.cz --headless-test | Out-String).Trim()
+        Assert-True ($LASTEXITCODE -eq 0 -and $lpo -eq 'Halo dari Cz-lang!') "v2.6 lone cz.exe preview (embedded std/) out='$lpo'"
+    } finally {
+        Pop-Location
+    }
+
+    $a64AsmSrc = Join-Path $tmpDir 'a64_asm_v26.cz'
+    @'
+use std.sys
+fn main() -> i32 {
+    asm {
+        nop
+        mov x9, 7
+        add x9, x9, 3
+        sub x9, x9, 1
+        db 0x1F, 0x20, 0x03, 0xD5
+    }
+    sys.println("a64_asm_ok")
+    return 0
+}
+'@ | Set-Content -Path $a64AsmSrc -Encoding utf8NoBOM
+    $a64AsmElf = Join-Path $tmpDir 'a64_asm_v26.elf'
+    & $cz build $a64AsmSrc --target=linux-arm64 "--out=$a64AsmElf"
+    Assert-True ($LASTEXITCODE -eq 0 -and (Test-Path $a64AsmElf)) 'v2.6 ARM64 default direct + extended mini-asm builds'
+    if (Test-Path $a64AsmElf) {
+        $waa = Convert-ToWslPath $a64AsmElf
+        $aao = (& $wsl.Source -e bash -c "cp '$waa' /tmp/cz_v26_asm.elf && chmod +x /tmp/cz_v26_asm.elf && qemu-aarch64 /tmp/cz_v26_asm.elf" 2>&1 | Out-String).Trim()
+        Assert-True ($LASTEXITCODE -eq 0 -and $aao -eq 'a64_asm_ok') "v2.6 ARM64 mini-asm runs in qemu out='$aao'"
+    }
+
+    # Verify direct X11 form UI (with KeyPress input editing) builds for both x64 & arm64
+    $fx64 = Join-Path $tmpDir 'form_x64_v26.elf'
+    $fa64 = Join-Path $tmpDir 'form_a64_v26.elf'
+    & $cz build (Join-Path $root 'examples/ui_form/main.cz') --target=linux-x64 "--out=$fx64"
+    & $cz build (Join-Path $root 'examples/ui_form/main.cz') --target=linux-arm64 "--out=$fa64"
+    Assert-True ((Test-Path $fx64) -and (Test-Path $fa64)) 'v2.6 direct X11 ui_form (KeyPress+ButtonRelease) builds x64 & arm64'
 }
 
 Write-Host "release_e2e tests: $pass passed, $fail failed"
