@@ -22,12 +22,30 @@ fn tls_to_wstr(s: str, out: *u16, cap: i32) -> bool {
     return true
 }
 
+// WinHttpConnect requires bracketed IPv6 literals ("[::1]"), rejecting bare "::1" with 12005.
+fn tls_win_format_host(host: str, buf: *u8, cap: usize) -> str {
+    let clean = net_strip_ipv6_brackets(host)
+    var v6: [16]u8 = [0; 16]
+    if net_parse_ipv6(clean, &v6[0]) && clean.len + 2 < cap {
+        buf[0] = 91 // '['
+        let cp = clean.ptr as *u8
+        var i: usize = 0
+        while i < clean.len { buf[1 + i] = cp[i]; i += 1 }
+        buf[1 + clean.len] = 93 // ']'
+        buf[2 + clean.len] = 0
+        return str{ ptr: buf as ptr, len: clean.len + 2 }
+    }
+    return host
+}
+
 fn tls_get_body_ex(host: str, port: u16, path: str, out: *u8, out_cap: usize, verify_cert: bool) -> isize {
     var whost: [256]u16 = [0; 256]
     var wpath: [512]u16 = [0; 512]
     var wagent: [16]u16 = [67, 122, 45, 72, 84, 84, 80, 0, 0, 0, 0, 0, 0, 0, 0, 0]
     var wverb: [8]u16 = [71, 69, 84, 0, 0, 0, 0, 0]
-    if !tls_to_wstr(host, &whost[0], 256) { return -1 }
+    var hbuf: [128]u8 = [0; 128]
+    let wh = tls_win_format_host(host, &hbuf[0], 128)
+    if !tls_to_wstr(wh, &whost[0], 256) { return -1 }
     if !tls_to_wstr(path, &wpath[0], 512) { return -2 }
     let sess = WinHttpOpen(&wagent[0] as ptr, 0, null, null, 0)
     if sess == null { return -3 }
@@ -96,7 +114,9 @@ fn tls_post_json_ex(host: str, port: u16, path: str, body: str, out: *u8, out_ca
         97,112,112,108,105,99,97,116,105,111,110,47,106,115,111,110,13,10,0,
         0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
     ]
-    if !tls_to_wstr(host, &whost[0], 256) { return -1 }
+    var hbuf: [128]u8 = [0; 128]
+    let wh = tls_win_format_host(host, &hbuf[0], 128)
+    if !tls_to_wstr(wh, &whost[0], 256) { return -1 }
     if !tls_to_wstr(path, &wpath[0], 512) { return -2 }
     let sess = WinHttpOpen(&wagent[0] as ptr, 0, null, null, 0)
     if sess == null { return -3 }
@@ -143,6 +163,24 @@ fn tls_post_json_ipv4_ex(a: u8, b: u8, c: u8, d: u8, port: u16, host: str, path:
     let target = str{ ptr: &ip_mem[0] as ptr, len: sb.len }
     return tls_post_json_ex(target, port, path, body, out, out_cap, verify_cert)
 }
+
+fn tls_get_body_ipv6_ex(addr16: *u8, port: u16, host: str, path: str, out: *u8, out_cap: usize, verify_cert: bool) -> isize {
+    var ip_mem: [64]u8 = [0; 64]
+    let n = net_format_ipv6(addr16, &ip_mem[0], 64)
+    if n <= 0 { return -1 }
+    let _h = host
+    let target = str{ ptr: &ip_mem[0] as ptr, len: n as usize }
+    return tls_get_body_ex(target, port, path, out, out_cap, verify_cert)
+}
+
+fn tls_post_json_ipv6_ex(addr16: *u8, port: u16, host: str, path: str, body: str, out: *u8, out_cap: usize, verify_cert: bool) -> isize {
+    var ip_mem: [64]u8 = [0; 64]
+    let n = net_format_ipv6(addr16, &ip_mem[0], 64)
+    if n <= 0 { return -1 }
+    let _h = host
+    let target = str{ ptr: &ip_mem[0] as ptr, len: n as usize }
+    return tls_post_json_ex(target, port, path, body, out, out_cap, verify_cert)
+}
 #elif target.os == "linux"
 extern "libssl.so.3" fn TLS_client_method() -> ptr
 extern "libssl.so.3" fn SSL_CTX_new(method: ptr) -> ptr
@@ -158,7 +196,7 @@ extern "libssl.so.3" fn SSL_read(ssl: ptr, buf: ptr, num: i32) -> i32
 extern "libssl.so.3" fn SSL_shutdown(ssl: ptr) -> i32
 extern "libssl.so.3" fn SSL_free(ssl: ptr) -> void
 
-fn tls_get_raw_ipv4_ex(a: u8, b: u8, c: u8, d: u8, port: u16, host: str, path: str, out: *u8, out_cap: usize, verify_cert: bool) -> isize {
+fn tls_ssl_open_fd(s: isize, host: str, verify_cert: bool, out_ctx: *ptr, out_ssl: *ptr) -> i32 {
     let meth = TLS_client_method()
     if meth == null { return -1 }
     let ctx = SSL_CTX_new(meth)
@@ -169,126 +207,85 @@ fn tls_get_raw_ipv4_ex(a: u8, b: u8, c: u8, d: u8, port: u16, host: str, path: s
     } else {
         SSL_CTX_set_verify(ctx, 0, null)
     }
-    let s = net_tcp_open()
-    if s < 0 { SSL_CTX_free(ctx); return -3 }
-    let _to = net_set_timeout_ms(s, 10000)
-    if !net_tcp_connect(s, a, b, c, d, port) { net_tcp_close(s); SSL_CTX_free(ctx); return -4 }
     let ssl = SSL_new(ctx)
-    if ssl == null { net_tcp_close(s); SSL_CTX_free(ctx); return -5 }
+    if ssl == null { SSL_CTX_free(ctx); return -5 }
     let _fd = SSL_set_fd(ssl, s as i32)
+    let clean = net_strip_ipv6_brackets(host)
     var chost: [256]u8 = [0; 256]
-    if host.len < 255 {
-        let hp = host.ptr as *u8
+    if clean.len > 0 && clean.len < 255 {
+        let hp = clean.ptr as *u8
         var hi: usize = 0
-        while hi < host.len { chost[hi] = hp[hi]; hi += 1 }
-        chost[host.len] = 0
+        while hi < clean.len { chost[hi] = hp[hi]; hi += 1 }
+        chost[clean.len] = 0
         let _sni = SSL_ctrl(ssl, 55, 0, &chost[0] as ptr)
     }
     if SSL_connect(ssl) != 1 {
-        SSL_free(ssl); net_tcp_close(s); SSL_CTX_free(ctx); return -6
+        SSL_free(ssl); SSL_CTX_free(ctx); return -6
     }
-    var req_buf: [512]u8 = [0; 512]
-    var sb = strbuf_init(&req_buf[0], 512)
-    let _w1 = strbuf_push_str(&sb, "GET ")
-    let _w2 = strbuf_push_str(&sb, path)
-    let _w3 = strbuf_push_str(&sb, " HTTP/1.1\r\nHost: ")
-    let _w4 = strbuf_push_str(&sb, host)
-    let _w5 = strbuf_push_str(&sb, "\r\nConnection: close\r\n\r\n")
-    if SSL_write(ssl, &req_buf[0] as ptr, sb.len as i32) <= 0 {
-        SSL_free(ssl); net_tcp_close(s); SSL_CTX_free(ctx); return -7
-    }
-    var total: usize = 0
-    while total < out_cap {
-        let p = ((out as usize) + total) as ptr
-        let n = SSL_read(ssl, p, (out_cap - total) as i32)
-        if n <= 0 { break }
-        total += n as usize
-    }
-    let _sd = SSL_shutdown(ssl)
-    SSL_free(ssl); net_tcp_close(s); SSL_CTX_free(ctx)
-    return total as isize
+    *out_ctx = ctx
+    *out_ssl = ssl
+    return 0
 }
 
-fn tls_get_body_ipv4_ex(a: u8, b: u8, c: u8, d: u8, port: u16, host: str, path: str, out: *u8, out_cap: usize, verify_cert: bool) -> isize {
-    var raw: [4096]u8 = [0; 4096]
-    let n = tls_get_raw_ipv4_ex(a, b, c, d, port, host, path, &raw[0], 4096, verify_cert)
-    if n <= 0 { return n }
-    let rlen = n as usize
-    if http_is_chunked(&raw[0], rlen) {
-        return http_decode_chunked(&raw[0], rlen, out, out_cap)
-    }
-    let boff = http_body_offset(&raw[0], rlen)
-    if boff < 0 { return -8 }
-    var blen = rlen - (boff as usize)
-    if blen > out_cap { blen = out_cap }
-    var i: usize = 0
-    while i < blen {
-        out[i] = raw[(boff as usize) + i]
-        i += 1
-    }
-    return blen as isize
+fn tls_ssl_write(ssl: ptr, buf: ptr, len: usize) -> isize {
+    return SSL_write(ssl, buf, len as i32) as isize
 }
 
-fn tls_get_ipv4_ex(a: u8, b: u8, c: u8, d: u8, port: u16, host: str, path: str, out: *u8, out_cap: usize, verify_cert: bool) -> isize {
-    return tls_get_body_ipv4_ex(a, b, c, d, port, host, path, out, out_cap, verify_cert)
+fn tls_ssl_read(ssl: ptr, buf: ptr, len: usize) -> isize {
+    return SSL_read(ssl, buf, len as i32) as isize
 }
 
-fn tls_get_ipv4(a: u8, b: u8, c: u8, d: u8, port: u16, host: str, path: str, out: *u8, out_cap: usize) -> isize {
-    return tls_get_body_ipv4_ex(a, b, c, d, port, host, path, out, out_cap, true)
+fn tls_ssl_close(s: isize, ctx: ptr, ssl: ptr) -> void {
+    if ssl != null { let _sd = SSL_shutdown(ssl); SSL_free(ssl) }
+    if s >= 0 { let _c = net_tcp_close(s) }
+    if ctx != null { SSL_CTX_free(ctx) }
 }
 
-fn tls_post_json_ipv4_ex(a: u8, b: u8, c: u8, d: u8, port: u16, host: str, path: str, body: str, out: *u8, out_cap: usize, verify_cert: bool) -> isize {
-    let meth = TLS_client_method()
-    if meth == null { return -1 }
-    let ctx = SSL_CTX_new(meth)
-    if ctx == null { return -2 }
-    if verify_cert {
-        let _vp = SSL_CTX_set_default_verify_paths(ctx)
-        SSL_CTX_set_verify(ctx, 1, null)
-    } else {
-        SSL_CTX_set_verify(ctx, 0, null)
-    }
+fn tls_ssl_open_ipv4(a: u8, b: u8, c: u8, d: u8, port: u16, host: str, verify_cert: bool, out_ctx: *ptr, out_ssl: *ptr) -> isize {
     let s = net_tcp_open()
-    if s < 0 { SSL_CTX_free(ctx); return -3 }
+    if s < 0 { return -3 }
     let _to = net_set_timeout_ms(s, 10000)
-    if !net_tcp_connect(s, a, b, c, d, port) { net_tcp_close(s); SSL_CTX_free(ctx); return -4 }
-    let ssl = SSL_new(ctx)
-    if ssl == null { net_tcp_close(s); SSL_CTX_free(ctx); return -5 }
-    let _fd = SSL_set_fd(ssl, s as i32)
-    var chost: [256]u8 = [0; 256]
-    if host.len < 255 {
-        let hp = host.ptr as *u8
-        var hi: usize = 0
-        while hi < host.len { chost[hi] = hp[hi]; hi += 1 }
-        chost[host.len] = 0
-        let _sni = SSL_ctrl(ssl, 55, 0, &chost[0] as ptr)
-    }
-    if SSL_connect(ssl) != 1 {
-        SSL_free(ssl); net_tcp_close(s); SSL_CTX_free(ctx); return -6
-    }
-    var req_buf: [2048]u8 = [0; 2048]
-    var sb = strbuf_init(&req_buf[0], 2048)
-    let _w1 = strbuf_push_str(&sb, "POST ")
-    let _w2 = strbuf_push_str(&sb, path)
-    let _w3 = strbuf_push_str(&sb, " HTTP/1.1\r\nHost: ")
-    let _w4 = strbuf_push_str(&sb, host)
-    let _w5 = strbuf_push_str(&sb, "\r\nContent-Type: application/json\r\nContent-Length: ")
-    let _w6 = strbuf_push_u64(&sb, body.len as u64)
-    let _w7 = strbuf_push_str(&sb, "\r\nConnection: close\r\n\r\n")
-    let _w8 = strbuf_push_str(&sb, body)
-    if SSL_write(ssl, &req_buf[0] as ptr, sb.len as i32) <= 0 {
-        SSL_free(ssl); net_tcp_close(s); SSL_CTX_free(ctx); return -7
+    if !net_tcp_connect(s, a, b, c, d, port) { net_tcp_close(s); return -4 }
+    let rc = tls_ssl_open_fd(s, host, verify_cert, out_ctx, out_ssl)
+    if rc != 0 { net_tcp_close(s); return rc as isize }
+    return s
+}
+
+fn tls_ssl_open_ipv6(addr16: *u8, port: u16, host: str, verify_cert: bool, out_ctx: *ptr, out_ssl: *ptr) -> isize {
+    let s = net_tcp6_open()
+    if s < 0 { return -3 }
+    let _to = net_set_timeout_ms(s, 10000)
+    if !net_tcp6_connect(s, addr16, port, 0) { net_tcp_close(s); return -4 }
+    let rc = tls_ssl_open_fd(s, host, verify_cert, out_ctx, out_ssl)
+    if rc != 0 { net_tcp_close(s); return rc as isize }
+    return s
+}
+
+fn tls_ssl_open_host_ip(host_ip: str, port: u16, sni_host: str, verify_cert: bool, out_ctx: *ptr, out_ssl: *ptr) -> isize {
+    let s = net_tcp_connect_host_ip(host_ip, port)
+    if s < 0 { return s }
+    let rc = tls_ssl_open_fd(s, sni_host, verify_cert, out_ctx, out_ssl)
+    if rc != 0 { net_tcp_close(s); return rc as isize }
+    return s
+}
+
+fn tls_http_ssl_exchange(s: isize, ctx: ptr, ssl: ptr, req: *u8, req_len: usize, out: *u8, out_cap: usize, decode_body: bool) -> isize {
+    if SSL_write(ssl, req as ptr, req_len as i32) <= 0 {
+        tls_ssl_close(s, ctx, ssl); return -7
     }
     var raw: [4096]u8 = [0; 4096]
+    var dst = out
+    var dcap = out_cap
+    if decode_body { dst = &raw[0]; dcap = 4096 }
     var total: usize = 0
-    while total < 4096 {
-        let p = ((&raw[0] as usize) + total) as ptr
-        let n = SSL_read(ssl, p, (4096 - total) as i32)
+    while total < dcap {
+        let p = ((dst as usize) + total) as ptr
+        let n = SSL_read(ssl, p, (dcap - total) as i32)
         if n <= 0 { break }
         total += n as usize
     }
-    let _sd = SSL_shutdown(ssl)
-    SSL_free(ssl); net_tcp_close(s); SSL_CTX_free(ctx)
+    tls_ssl_close(s, ctx, ssl)
+    if !decode_body { return total as isize }
     if total == 0 { return -8 }
     if http_is_chunked(&raw[0], total) {
         return http_decode_chunked(&raw[0], total, out, out_cap)
@@ -300,5 +297,63 @@ fn tls_post_json_ipv4_ex(a: u8, b: u8, c: u8, d: u8, port: u16, host: str, path:
     var i: usize = 0
     while i < blen { out[i] = raw[(boff as usize) + i]; i += 1 }
     return blen as isize
+}
+
+fn tls_get_raw_ipv4_ex(a: u8, b: u8, c: u8, d: u8, port: u16, host: str, path: str, out: *u8, out_cap: usize, verify_cert: bool) -> isize {
+    var ctx: ptr = null; var ssl: ptr = null
+    let s = tls_ssl_open_ipv4(a, b, c, d, port, host, verify_cert, &ctx, &ssl)
+    if s < 0 { return s }
+    var req_buf: [512]u8 = [0; 512]
+    var sb = strbuf_init(&req_buf[0], 512)
+    let rlen = http_build_get(&sb, host, path)
+    return tls_http_ssl_exchange(s, ctx, ssl, &req_buf[0], rlen, out, out_cap, false)
+}
+
+fn tls_get_body_ipv4_ex(a: u8, b: u8, c: u8, d: u8, port: u16, host: str, path: str, out: *u8, out_cap: usize, verify_cert: bool) -> isize {
+    var ctx: ptr = null; var ssl: ptr = null
+    let s = tls_ssl_open_ipv4(a, b, c, d, port, host, verify_cert, &ctx, &ssl)
+    if s < 0 { return s }
+    var req_buf: [512]u8 = [0; 512]
+    var sb = strbuf_init(&req_buf[0], 512)
+    let rlen = http_build_get(&sb, host, path)
+    return tls_http_ssl_exchange(s, ctx, ssl, &req_buf[0], rlen, out, out_cap, true)
+}
+
+fn tls_get_body_ipv6_ex(addr16: *u8, port: u16, host: str, path: str, out: *u8, out_cap: usize, verify_cert: bool) -> isize {
+    var ctx: ptr = null; var ssl: ptr = null
+    let s = tls_ssl_open_ipv6(addr16, port, host, verify_cert, &ctx, &ssl)
+    if s < 0 { return s }
+    var req_buf: [512]u8 = [0; 512]
+    var sb = strbuf_init(&req_buf[0], 512)
+    let rlen = http_build_get(&sb, host, path)
+    return tls_http_ssl_exchange(s, ctx, ssl, &req_buf[0], rlen, out, out_cap, true)
+}
+
+fn tls_get_ipv4_ex(a: u8, b: u8, c: u8, d: u8, port: u16, host: str, path: str, out: *u8, out_cap: usize, verify_cert: bool) -> isize {
+    return tls_get_body_ipv4_ex(a, b, c, d, port, host, path, out, out_cap, verify_cert)
+}
+
+fn tls_get_ipv4(a: u8, b: u8, c: u8, d: u8, port: u16, host: str, path: str, out: *u8, out_cap: usize) -> isize {
+    return tls_get_body_ipv4_ex(a, b, c, d, port, host, path, out, out_cap, true)
+}
+
+fn tls_post_json_ipv4_ex(a: u8, b: u8, c: u8, d: u8, port: u16, host: str, path: str, body: str, out: *u8, out_cap: usize, verify_cert: bool) -> isize {
+    var ctx: ptr = null; var ssl: ptr = null
+    let s = tls_ssl_open_ipv4(a, b, c, d, port, host, verify_cert, &ctx, &ssl)
+    if s < 0 { return s }
+    var req_buf: [2048]u8 = [0; 2048]
+    var sb = strbuf_init(&req_buf[0], 2048)
+    let rlen = http_build_post_json(&sb, host, path, body)
+    return tls_http_ssl_exchange(s, ctx, ssl, &req_buf[0], rlen, out, out_cap, true)
+}
+
+fn tls_post_json_ipv6_ex(addr16: *u8, port: u16, host: str, path: str, body: str, out: *u8, out_cap: usize, verify_cert: bool) -> isize {
+    var ctx: ptr = null; var ssl: ptr = null
+    let s = tls_ssl_open_ipv6(addr16, port, host, verify_cert, &ctx, &ssl)
+    if s < 0 { return s }
+    var req_buf: [2048]u8 = [0; 2048]
+    var sb = strbuf_init(&req_buf[0], 2048)
+    let rlen = http_build_post_json(&sb, host, path, body)
+    return tls_http_ssl_exchange(s, ctx, ssl, &req_buf[0], rlen, out, out_cap, true)
 }
 #endif

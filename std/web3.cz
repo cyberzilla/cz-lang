@@ -8,6 +8,7 @@ use std.wallet
 use std.strbuf
 use std.http
 use std.tls
+use std.ws
 use std.json
 
 // ======================= RLP ENCODER (Yellow Paper Appendix B) =======================
@@ -219,6 +220,43 @@ fn rpc_call_https_ipv4(a: u8, b: u8, c: u8, d: u8, port: u16, host: str, path: s
     let rlen = rpc_build_request(&sb, method, params_json, id)
     let body = str{ ptr: &req[0] as ptr, len: rlen }
     return tls_post_json_ipv4_ex(a, b, c, d, port, host, path, body, out_body, out_cap, verify_cert)
+}
+
+fn rpc_call_http_ipv6(addr16: *u8, port: u16, host: str, path: str,
+                      method: str, params_json: str, id: u64,
+                      out_body: *u8, out_cap: usize) -> isize {
+    var req: [1024]u8 = [0; 1024]
+    var sb = strbuf_init(&req[0], 1024)
+    let rlen = rpc_build_request(&sb, method, params_json, id)
+    let body = str{ ptr: &req[0] as ptr, len: rlen }
+    var raw: [4096]u8 = [0; 4096]
+    let n = http_post_json_ipv6(addr16, port, host, path, body, &raw[0], 4096)
+    if n <= 0 { return n }
+    let boff = http_body_offset(&raw[0], n as usize)
+    if boff < 0 { return -7 }
+    var blen = (n as usize) - (boff as usize)
+    if blen > out_cap { blen = out_cap }
+    var i: usize = 0
+    while i < blen { out_body[i] = raw[(boff as usize) + i]; i += 1 }
+    if blen < out_cap { out_body[blen] = 0 }
+    return blen as isize
+}
+
+fn rpc_call_https_ipv6(addr16: *u8, port: u16, host: str, path: str,
+                       method: str, params_json: str, id: u64,
+                       out_body: *u8, out_cap: usize, verify_cert: bool) -> isize {
+    var req: [1024]u8 = [0; 1024]
+    var sb = strbuf_init(&req[0], 1024)
+    let rlen = rpc_build_request(&sb, method, params_json, id)
+    let body = str{ ptr: &req[0] as ptr, len: rlen }
+    return tls_post_json_ipv6_ex(addr16, port, host, path, body, out_body, out_cap, verify_cert)
+}
+
+fn ws_rpc_subscribe(c: *WsConn, method: str, params_json: str, id: u64) -> bool {
+    var req: [1024]u8 = [0; 1024]
+    var sb = strbuf_init(&req[0], 1024)
+    let rlen = rpc_build_request(&sb, method, params_json, id)
+    return ws_conn_send_text(c, str{ ptr: &req[0] as ptr, len: rlen })
 }
 
 fn eth_rpc_block_number_http(a: u8, b: u8, c: u8, d: u8, port: u16, host: str, path: str,

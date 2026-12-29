@@ -30,15 +30,7 @@ fn http_build_post_json(sb: *StrBuf, host: str, path: str, body: str) -> usize {
     return sb.len
 }
 
-fn http_send_raw_timeout(a: u8, b: u8, c: u8, d: u8, port: u16, req: *u8, req_len: usize, resp: *u8, resp_cap: usize, timeout_ms: u32) -> isize {
-    if !net_init() { return -1 }
-    let s = net_tcp_open()
-    if s < 0 { return -2 }
-    if timeout_ms > 0 { let _to = net_set_timeout_ms(s, timeout_ms) }
-    if !net_tcp_connect(s, a, b, c, d, port) {
-        net_tcp_close(s)
-        return -3
-    }
+fn http_exchange_on_sock(s: isize, req: *u8, req_len: usize, resp: *u8, resp_cap: usize) -> isize {
     var sent_total: usize = 0
     while sent_total < req_len {
         let p = ((req as usize) + sent_total) as ptr
@@ -65,6 +57,30 @@ fn http_send_raw_timeout(a: u8, b: u8, c: u8, d: u8, port: u16, req: *u8, req_le
     return got_total as isize
 }
 
+fn http_send_raw_timeout(a: u8, b: u8, c: u8, d: u8, port: u16, req: *u8, req_len: usize, resp: *u8, resp_cap: usize, timeout_ms: u32) -> isize {
+    if !net_init() { return -1 }
+    let s = net_tcp_open()
+    if s < 0 { return -2 }
+    if timeout_ms > 0 { let _to = net_set_timeout_ms(s, timeout_ms) }
+    if !net_tcp_connect(s, a, b, c, d, port) {
+        net_tcp_close(s)
+        return -3
+    }
+    return http_exchange_on_sock(s, req, req_len, resp, resp_cap)
+}
+
+fn http_send_raw_ipv6_timeout(addr16: *u8, port: u16, req: *u8, req_len: usize, resp: *u8, resp_cap: usize, timeout_ms: u32) -> isize {
+    if !net_init() { return -1 }
+    let s = net_tcp6_open()
+    if s < 0 { return -2 }
+    if timeout_ms > 0 { let _to = net_set_timeout_ms(s, timeout_ms) }
+    if !net_tcp6_connect(s, addr16, port, 0) {
+        net_tcp_close(s)
+        return -3
+    }
+    return http_exchange_on_sock(s, req, req_len, resp, resp_cap)
+}
+
 fn http_send_raw(a: u8, b: u8, c: u8, d: u8, port: u16, req: *u8, req_len: usize, resp: *u8, resp_cap: usize) -> isize {
     return http_send_raw_timeout(a, b, c, d, port, req, req_len, resp, resp_cap, 10000)
 }
@@ -81,12 +97,32 @@ fn http_get_ipv4(a: u8, b: u8, c: u8, d: u8, port: u16, host: str, path: str, re
     return http_get_ipv4_timeout(a, b, c, d, port, host, path, resp, resp_cap, 10000)
 }
 
+fn http_get_ipv6_timeout(addr16: *u8, port: u16, host: str, path: str, resp: *u8, resp_cap: usize, timeout_ms: u32) -> isize {
+    var req_buf: [512]u8 = [0; 512]
+    var sb = strbuf_init(&req_buf[0], 512)
+    let rlen = http_build_get(&sb, host, path)
+    if rlen == 0 || rlen >= 512 { return -6 }
+    return http_send_raw_ipv6_timeout(addr16, port, &req_buf[0], rlen, resp, resp_cap, timeout_ms)
+}
+
+fn http_get_ipv6(addr16: *u8, port: u16, host: str, path: str, resp: *u8, resp_cap: usize) -> isize {
+    return http_get_ipv6_timeout(addr16, port, host, path, resp, resp_cap, 10000)
+}
+
 fn http_post_json_ipv4(a: u8, b: u8, c: u8, d: u8, port: u16, host: str, path: str, body: str, resp: *u8, resp_cap: usize) -> isize {
     var req_buf: [1024]u8 = [0; 1024]
     var sb = strbuf_init(&req_buf[0], 1024)
     let rlen = http_build_post_json(&sb, host, path, body)
     if rlen == 0 || rlen >= 1024 { return -6 }
     return http_send_raw(a, b, c, d, port, &req_buf[0], rlen, resp, resp_cap)
+}
+
+fn http_post_json_ipv6(addr16: *u8, port: u16, host: str, path: str, body: str, resp: *u8, resp_cap: usize) -> isize {
+    var req_buf: [1024]u8 = [0; 1024]
+    var sb = strbuf_init(&req_buf[0], 1024)
+    let rlen = http_build_post_json(&sb, host, path, body)
+    if rlen == 0 || rlen >= 1024 { return -6 }
+    return http_send_raw_ipv6_timeout(addr16, port, &req_buf[0], rlen, resp, resp_cap, 10000)
 }
 
 fn http_status_code(resp: *u8, resp_len: usize) -> i32 {

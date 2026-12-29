@@ -1,16 +1,32 @@
-// std/net.cz — Socket TCP/IPv4 lintas OS (Windows ws2_32.dll & Linux raw syscalls, zero-libc)
+// std/net.cz — Socket TCP/UDP IPv4 & IPv6 + DNS A/AAAA lintas OS (Windows ws2_32.dll & Linux raw syscalls, zero-libc)
 
 const AF_INET: i32 = 2
 const SOCK_STREAM: i32 = 1
 const SOCK_DGRAM: i32 = 2
 const IPPROTO_TCP: i32 = 6
 const IPPROTO_UDP: i32 = 17
+const IPPROTO_IPV6: i32 = 41
+#if target.os == "windows"
+const AF_INET6: i32 = 23
+const IPV6_V6ONLY: i32 = 27
+#elif target.os == "linux"
+const AF_INET6: i32 = 10
+const IPV6_V6ONLY: i32 = 26
+#endif
 
 struct SockAddrIn {
     sin_family: u16,
     sin_port: u16,
     sin_addr: u32,
     sin_zero: u64
+}
+
+struct SockAddrIn6 {
+    sin6_family: u16,
+    sin6_port: u16,
+    sin6_flowinfo: u32,
+    sin6_addr: [16]u8,
+    sin6_scope_id: u32
 }
 
 fn net_htons(p: u16) -> u16 {
@@ -46,6 +62,180 @@ fn net_parse_ipv4(s: str, out: *u8) -> bool {
         }
     }
     return i == s.len
+}
+
+fn net_hex_nibble(c: u8) -> i32 {
+    if c >= 48 && c <= 57 { return (c - 48) as i32 }
+    if c >= 97 && c <= 102 { return (c - 87) as i32 }
+    if c >= 65 && c <= 70 { return (c - 55) as i32 }
+    return -1
+}
+
+fn net_strip_ipv6_brackets(s: str) -> str {
+    if s.len >= 2 {
+        let first = *(s.ptr as *u8)
+        let last = *(((s.ptr as usize) + s.len - 1) as *u8)
+        if first == 91 && last == 93 {
+            return str{ ptr: ((s.ptr as usize) + 1) as ptr, len: s.len - 2 }
+        }
+    }
+    return s
+}
+
+// RFC 4291 IPv6 literal parser (supports "::" compression and embedded IPv4 tail like "::ffff:127.0.0.1")
+fn net_parse_ipv6(s: str, out16: *u8) -> bool {
+    if s.len < 2 || s.len > 45 { return false }
+    var head: [8]u16 = [0; 8]
+    var tail: [8]u16 = [0; 8]
+    var head_n: usize = 0
+    var tail_n: usize = 0
+    var seen_dc = false
+    var i: usize = 0
+
+    let b0 = *(s.ptr as *u8)
+    let b1 = *(((s.ptr as usize) + 1) as *u8)
+    if b0 == 58 {
+        if b1 != 58 { return false }
+        seen_dc = true
+        i = 2
+    }
+
+    while i < s.len {
+        let grp_start = i
+        var val: u32 = 0
+        var digits: usize = 0
+        var has_dot = false
+        while i < s.len {
+            let c = *(((s.ptr as usize) + i) as *u8)
+            if c == 58 { break }
+            if c == 46 { has_dot = true; break }
+            let hv = net_hex_nibble(c)
+            if hv < 0 || digits >= 4 { return false }
+            val = (val << 4) | (hv as u32)
+            digits += 1
+            i += 1
+        }
+        if has_dot {
+            var v4: [4]u8 = [0; 4]
+            let sub = str{ ptr: ((s.ptr as usize) + grp_start) as ptr, len: s.len - grp_start }
+            if !net_parse_ipv4(sub, &v4[0]) { return false }
+            let w0 = (((v4[0] as u32) << 8) | (v4[1] as u32)) as u16
+            let w1 = (((v4[2] as u32) << 8) | (v4[3] as u32)) as u16
+            if seen_dc {
+                if tail_n + 2 > 8 { return false }
+                tail[tail_n] = w0; tail[tail_n + 1] = w1; tail_n += 2
+            } else {
+                if head_n + 2 > 8 { return false }
+                head[head_n] = w0; head[head_n + 1] = w1; head_n += 2
+            }
+            i = s.len
+            break
+        }
+        if digits == 0 { return false }
+        if seen_dc {
+            if tail_n >= 8 { return false }
+            tail[tail_n] = val as u16; tail_n += 1
+        } else {
+            if head_n >= 8 { return false }
+            head[head_n] = val as u16; head_n += 1
+        }
+        if i >= s.len { break }
+        if *(((s.ptr as usize) + i) as *u8) != 58 { return false }
+        i += 1
+        if i >= s.len { return false } // trailing single ':' invalid
+        if *(((s.ptr as usize) + i) as *u8) == 58 {
+            if seen_dc { return false }
+            seen_dc = true
+            i += 1
+        }
+    }
+
+    if seen_dc {
+        if head_n + tail_n >= 8 { return false }
+    } else {
+        if head_n != 8 { return false }
+    }
+    var k: usize = 0
+    while k < 16 { out16[k] = 0; k += 1 }
+    k = 0
+    while k < head_n {
+        out16[k * 2]     = ((head[k] >> 8) & 0xFF) as u8
+        out16[k * 2 + 1] = (head[k] & 0xFF) as u8
+        k += 1
+    }
+    let tbase = 8 - tail_n
+    k = 0
+    while k < tail_n {
+        out16[(tbase + k) * 2]     = ((tail[k] >> 8) & 0xFF) as u8
+        out16[(tbase + k) * 2 + 1] = (tail[k] & 0xFF) as u8
+        k += 1
+    }
+    return true
+}
+
+// RFC 5952 canonical lowercase compressed IPv6 formatter
+fn net_format_ipv6(addr16: *u8, out: *u8, out_cap: usize) -> isize {
+    if out_cap < 3 { return -1 }
+    var w: [8]u16 = [0; 8]
+    var k: usize = 0
+    while k < 8 {
+        w[k] = (((addr16[k * 2] as u32) << 8) | (addr16[k * 2 + 1] as u32)) as u16
+        k += 1
+    }
+    var best_s: usize = 8
+    var best_l: usize = 0
+    k = 0
+    while k < 8 {
+        if w[k] == 0 {
+            var j = k
+            while j < 8 && w[j] == 0 { j += 1 }
+            let run = j - k
+            if run >= 2 && run > best_l { best_s = k; best_l = run }
+            k = j
+        } else {
+            k += 1
+        }
+    }
+    let hx = "0123456789abcdef"
+    let hp = hx.ptr as *u8
+    var pos: usize = 0
+    k = 0
+    while k < 8 {
+        if k == best_s {
+            if pos + 2 > out_cap { return -2 }
+            out[pos] = 58; out[pos + 1] = 58; pos += 2
+            k += best_l
+            continue
+        }
+        if k > 0 && !(best_l > 0 && k == best_s + best_l) {
+            if pos + 1 > out_cap { return -2 }
+            out[pos] = 58; pos += 1
+        }
+        let v = w[k] as u32
+        var started = false
+        var sh: i32 = 12
+        while sh >= 0 {
+            let nib = ((v >> (sh as u32)) & 0xF) as usize
+            if nib != 0 || started || sh == 0 {
+                if pos + 1 > out_cap { return -2 }
+                out[pos] = hp[nib]; pos += 1
+                started = true
+            }
+            sh -= 4
+        }
+        k += 1
+    }
+    if pos < out_cap { out[pos] = 0 }
+    return pos as isize
+}
+
+fn net_fill_sa6(sa: *SockAddrIn6, addr16: *u8, port: u16, scope_id: u32) -> void {
+    sa.sin6_family = AF_INET6 as u16
+    sa.sin6_port = net_htons(port)
+    sa.sin6_flowinfo = 0
+    var i: usize = 0
+    while i < 16 { sa.sin6_addr[i] = addr16[i]; i += 1 }
+    sa.sin6_scope_id = scope_id
 }
 
 #if target.os == "windows"
@@ -144,6 +334,58 @@ fn net_udp_recvfrom(s: isize, buf: ptr, len: usize) -> isize {
     var alen: i32 = 16
     return recvfrom(s, buf, len as i32, 0, &sa as ptr, &alen as ptr) as isize
 }
+
+fn net_tcp6_open() -> isize {
+    return socket(AF_INET6, SOCK_STREAM, IPPROTO_TCP)
+}
+
+fn net_tcp6_connect(s: isize, addr16: *u8, port: u16, scope_id: u32) -> bool {
+    var sa = SockAddrIn6{}
+    net_fill_sa6(&sa, addr16, port, scope_id)
+    return connect(s, &sa as ptr, 28) == 0
+}
+
+fn net_tcp6_listen_addr(addr16: *u8, port: u16, backlog: i32, dual_stack: bool) -> isize {
+    let s = net_tcp6_open()
+    if s < 0 { return -1 }
+    var one: i32 = 1
+    let _re = setsockopt(s, 0xFFFF, 4, &one as ptr, 4)
+    var v6only: i32 = 1
+    if dual_stack { v6only = 0 }
+    let _v6 = setsockopt(s, IPPROTO_IPV6, IPV6_V6ONLY, &v6only as ptr, 4)
+    var sa = SockAddrIn6{}
+    net_fill_sa6(&sa, addr16, port, 0)
+    if bind(s, &sa as ptr, 28) != 0 { closesocket(s); return -1 }
+    if listen(s, backlog) != 0 { closesocket(s); return -1 }
+    return s
+}
+
+fn net_tcp6_listen(port: u16, backlog: i32, dual_stack: bool) -> isize {
+    var any: [16]u8 = [0; 16]
+    return net_tcp6_listen_addr(&any[0], port, backlog, dual_stack)
+}
+
+fn net_tcp6_listen_loopback(port: u16, backlog: i32) -> isize {
+    var lo: [16]u8 = [0; 16]
+    lo[15] = 1
+    return net_tcp6_listen_addr(&lo[0], port, backlog, false)
+}
+
+fn net_udp6_open() -> isize {
+    return socket(AF_INET6, SOCK_DGRAM, IPPROTO_UDP)
+}
+
+fn net_udp6_sendto(s: isize, buf: ptr, len: usize, addr16: *u8, port: u16, scope_id: u32) -> isize {
+    var sa = SockAddrIn6{}
+    net_fill_sa6(&sa, addr16, port, scope_id)
+    return sendto(s, buf, len as i32, 0, &sa as ptr, 28) as isize
+}
+
+fn net_udp6_recvfrom(s: isize, buf: ptr, len: usize) -> isize {
+    var sa = SockAddrIn6{}
+    var alen: i32 = 28
+    return recvfrom(s, buf, len as i32, 0, &sa as ptr, &alen as ptr) as isize
+}
 #elif target.os == "linux"
 extern "linux" fn cz_linux_socket(af: i32, kind: i32, proto: i32) -> i32
 extern "linux" fn cz_linux_connect(fd: i32, addr: ptr, addrlen: i32) -> i32
@@ -194,7 +436,7 @@ fn net_tcp_accept(srv: isize) -> isize {
 }
 
 fn net_tcp_send(s: isize, buf: ptr, len: usize) -> isize {
-    return cz_linux_write(s as i32, buf, len)
+    return cz_linux_sendto(s as i32, buf, len, 0x4000, null, 0) // MSG_NOSIGNAL
 }
 
 fn net_tcp_recv(s: isize, buf: ptr, len: usize) -> isize {
@@ -239,10 +481,85 @@ fn net_udp_recvfrom(s: isize, buf: ptr, len: usize) -> isize {
     var alen: i32 = 16
     return cz_linux_recvfrom(s as i32, buf, len, 0, &sa as ptr, &alen as ptr)
 }
+
+fn net_tcp6_open() -> isize {
+    return cz_linux_socket(AF_INET6, SOCK_STREAM, IPPROTO_TCP) as isize
+}
+
+fn net_tcp6_connect(s: isize, addr16: *u8, port: u16, scope_id: u32) -> bool {
+    var sa = SockAddrIn6{}
+    net_fill_sa6(&sa, addr16, port, scope_id)
+    return cz_linux_connect(s as i32, &sa as ptr, 28) == 0
+}
+
+fn net_tcp6_listen_addr(addr16: *u8, port: u16, backlog: i32, dual_stack: bool) -> isize {
+    let s = net_tcp6_open()
+    if s < 0 { return -1 }
+    var one: i32 = 1
+    let _re = cz_linux_setsockopt(s as i32, 1, 2, &one as ptr, 4)
+    var v6only: i32 = 1
+    if dual_stack { v6only = 0 }
+    let _v6 = cz_linux_setsockopt(s as i32, IPPROTO_IPV6, IPV6_V6ONLY, &v6only as ptr, 4)
+    var sa = SockAddrIn6{}
+    net_fill_sa6(&sa, addr16, port, 0)
+    if cz_linux_bind(s as i32, &sa as ptr, 28) != 0 { cz_linux_close(s as i32); return -1 }
+    if cz_linux_listen(s as i32, backlog) != 0 { cz_linux_close(s as i32); return -1 }
+    return s
+}
+
+fn net_tcp6_listen(port: u16, backlog: i32, dual_stack: bool) -> isize {
+    var any: [16]u8 = [0; 16]
+    return net_tcp6_listen_addr(&any[0], port, backlog, dual_stack)
+}
+
+fn net_tcp6_listen_loopback(port: u16, backlog: i32) -> isize {
+    var lo: [16]u8 = [0; 16]
+    lo[15] = 1
+    return net_tcp6_listen_addr(&lo[0], port, backlog, false)
+}
+
+fn net_udp6_open() -> isize {
+    return cz_linux_socket(AF_INET6, SOCK_DGRAM, IPPROTO_UDP) as isize
+}
+
+fn net_udp6_sendto(s: isize, buf: ptr, len: usize, addr16: *u8, port: u16, scope_id: u32) -> isize {
+    var sa = SockAddrIn6{}
+    net_fill_sa6(&sa, addr16, port, scope_id)
+    return cz_linux_sendto(s as i32, buf, len, 0, &sa as ptr, 28)
+}
+
+fn net_udp6_recvfrom(s: isize, buf: ptr, len: usize) -> isize {
+    var sa = SockAddrIn6{}
+    var alen: i32 = 28
+    return cz_linux_recvfrom(s as i32, buf, len, 0, &sa as ptr, &alen as ptr)
+}
 #endif
 
-// DNS RFC 1035 IPv4 A-record resolver (zero-libc, zero-malloc)
-fn net_dns_build_query(host: str, tx_id: u16, out: *u8, cap: usize) -> isize {
+// Connect to either an IPv4 literal or an IPv6 literal (optional brackets "[::1]").
+fn net_tcp_connect_host_ip(host_ip: str, port: u16) -> isize {
+    if !net_init() { return -1 }
+    var v4: [4]u8 = [0; 4]
+    if net_parse_ipv4(host_ip, &v4[0]) {
+        let s = net_tcp_open()
+        if s < 0 { return -2 }
+        let _to = net_set_timeout_ms(s, 10000)
+        if !net_tcp_connect(s, v4[0], v4[1], v4[2], v4[3], port) { net_tcp_close(s); return -3 }
+        return s
+    }
+    let inner = net_strip_ipv6_brackets(host_ip)
+    var v6: [16]u8 = [0; 16]
+    if net_parse_ipv6(inner, &v6[0]) {
+        let s = net_tcp6_open()
+        if s < 0 { return -2 }
+        let _to = net_set_timeout_ms(s, 10000)
+        if !net_tcp6_connect(s, &v6[0], port, 0) { net_tcp_close(s); return -3 }
+        return s
+    }
+    return -11
+}
+
+// DNS RFC 1035 / RFC 3596 A & AAAA resolver (zero-libc, zero-malloc)
+fn net_dns_build_query_type(host: str, qtype: u16, tx_id: u16, out: *u8, cap: usize) -> isize {
     if cap < 18 || host.len == 0 || host.len > 250 { return -1 }
     out[0] = ((tx_id >> 8) & 0xFF) as u8
     out[1] = (tx_id & 0xFF) as u8
@@ -270,12 +587,16 @@ fn net_dns_build_query(host: str, tx_id: u16, out: *u8, cap: usize) -> isize {
     }
     if pos + 5 > cap { return -5 }
     out[pos] = 0
-    out[pos + 1] = 0; out[pos + 2] = 1 // QTYPE = A (1)
+    out[pos + 1] = ((qtype >> 8) & 0xFF) as u8; out[pos + 2] = (qtype & 0xFF) as u8
     out[pos + 3] = 0; out[pos + 4] = 1 // QCLASS = IN (1)
     return (pos + 5) as isize
 }
 
-fn net_dns_parse_a_checked(pkt: *u8, len: usize, expect_tx_id: u16, check_tx: bool, out_ip: *u8) -> bool {
+fn net_dns_build_query(host: str, tx_id: u16, out: *u8, cap: usize) -> isize {
+    return net_dns_build_query_type(host, 1, tx_id, out, cap)
+}
+
+fn net_dns_parse_rr_checked(pkt: *u8, len: usize, expect_tx_id: u16, check_tx: bool, want_rtype: u32, want_rdlen: usize, out_ip: *u8) -> bool {
     if len < 12 { return false }
     let tx = (((pkt[0] as u32) << 8) | (pkt[1] as u32)) as u16
     if check_tx && tx != expect_tx_id { return false }
@@ -310,15 +631,23 @@ fn net_dns_parse_a_checked(pkt: *u8, len: usize, expect_tx_id: u16, check_tx: bo
         let rdlen = (((pkt[p + 8] as u32) << 8) | (pkt[p + 9] as u32)) as usize
         p += 10
         if p + rdlen > len { return false }
-        if rtype == 1 && rclass == 1 && rdlen == 4 {
-            out_ip[0] = pkt[p]; out_ip[1] = pkt[p + 1]
-            out_ip[2] = pkt[p + 2]; out_ip[3] = pkt[p + 3]
+        if rtype == want_rtype && rclass == 1 && rdlen == want_rdlen {
+            var k: usize = 0
+            while k < want_rdlen { out_ip[k] = pkt[p + k]; k += 1 }
             return true
         }
         p += rdlen
         a_i += 1
     }
     return false
+}
+
+fn net_dns_parse_a_checked(pkt: *u8, len: usize, expect_tx_id: u16, check_tx: bool, out_ip: *u8) -> bool {
+    return net_dns_parse_rr_checked(pkt, len, expect_tx_id, check_tx, 1, 4, out_ip)
+}
+
+fn net_dns_parse_aaaa_checked(pkt: *u8, len: usize, expect_tx_id: u16, check_tx: bool, out16: *u8) -> bool {
+    return net_dns_parse_rr_checked(pkt, len, expect_tx_id, check_tx, 28, 16, out16)
 }
 
 fn net_dns_parse_a(pkt: *u8, len: usize, out_ip: *u8) -> bool {
@@ -332,7 +661,7 @@ fn net_dns_resolve_tx(host: str, dns_a: u8, dns_b: u8, dns_c: u8, dns_d: u8, dns
     if s < 0 { return false }
     let _to = net_set_timeout_ms(s, 5000)
     var qbuf: [320]u8 = [0; 320]
-    let qlen = net_dns_build_query(host, tx_id, &qbuf[0], 320)
+    let qlen = net_dns_build_query_type(host, 1, tx_id, &qbuf[0], 320)
     if qlen <= 0 { net_tcp_close(s); return false }
     let sent = net_udp_sendto(s, &qbuf[0] as ptr, qlen as usize, dns_a, dns_b, dns_c, dns_d, dns_port)
     if sent != qlen { net_tcp_close(s); return false }
@@ -345,4 +674,40 @@ fn net_dns_resolve_tx(host: str, dns_a: u8, dns_b: u8, dns_c: u8, dns_d: u8, dns
 
 fn net_dns_resolve_via(host: str, dns_a: u8, dns_b: u8, dns_c: u8, dns_d: u8, dns_port: u16, out_ip: *u8) -> bool {
     return net_dns_resolve_tx(host, dns_a, dns_b, dns_c, dns_d, dns_port, 0x435A, out_ip)
+}
+
+fn net_dns_resolve_aaaa_via(host: str, dns_a: u8, dns_b: u8, dns_c: u8, dns_d: u8, dns_port: u16, out16: *u8) -> bool {
+    if net_parse_ipv6(net_strip_ipv6_brackets(host), out16) { return true }
+    if !net_init() { return false }
+    let s = net_udp_open()
+    if s < 0 { return false }
+    let _to = net_set_timeout_ms(s, 5000)
+    var qbuf: [320]u8 = [0; 320]
+    let qlen = net_dns_build_query_type(host, 28, 0x435B, &qbuf[0], 320)
+    if qlen <= 0 { net_tcp_close(s); return false }
+    let sent = net_udp_sendto(s, &qbuf[0] as ptr, qlen as usize, dns_a, dns_b, dns_c, dns_d, dns_port)
+    if sent != qlen { net_tcp_close(s); return false }
+    var rbuf: [512]u8 = [0; 512]
+    let got = net_udp_recvfrom(s, &rbuf[0] as ptr, 512)
+    net_tcp_close(s)
+    if got <= 0 { return false }
+    return net_dns_parse_aaaa_checked(&rbuf[0], got as usize, 0x435B, true, out16)
+}
+
+fn net_dns_resolve_aaaa_v6(host: str, dns16: *u8, dns_port: u16, out16: *u8) -> bool {
+    if net_parse_ipv6(net_strip_ipv6_brackets(host), out16) { return true }
+    if !net_init() { return false }
+    let s = net_udp6_open()
+    if s < 0 { return false }
+    let _to = net_set_timeout_ms(s, 5000)
+    var qbuf: [320]u8 = [0; 320]
+    let qlen = net_dns_build_query_type(host, 28, 0x435C, &qbuf[0], 320)
+    if qlen <= 0 { net_tcp_close(s); return false }
+    let sent = net_udp6_sendto(s, &qbuf[0] as ptr, qlen as usize, dns16, dns_port, 0)
+    if sent != qlen { net_tcp_close(s); return false }
+    var rbuf: [512]u8 = [0; 512]
+    let got = net_udp6_recvfrom(s, &rbuf[0] as ptr, 512)
+    net_tcp_close(s)
+    if got <= 0 { return false }
+    return net_dns_parse_aaaa_checked(&rbuf[0], got as usize, 0x435C, true, out16)
 }

@@ -1993,6 +1993,163 @@ with tempfile.TemporaryDirectory() as td:
     $wasmJs = "const fs=require('fs');const m=new WebAssembly.Module(fs.readFileSync(process.argv[1]));const e=new WebAssembly.Instance(m).exports;console.log(e.main()+','+e.fib(12)+','+e.add_fee(100000n,30n));"
     $wasmRes = (& node -e $wasmJs $wasmOut 2>&1 | Out-String).Trim()
     Assert-True ($LASTEXITCODE -eq 0 -and $wasmRes -eq '55,144,100300') "v4.3 direct wasm32 contract execution in Node.js ($wasmRes)"
+
+    # v4.4: Full IPv6 (TCP/UDP, RFC 4291/5952, DNS AAAA), HTTP/HTTPS IPv6, ws:// & wss:// (IPv4 & IPv6)
+    $v44Src = Join-Path $tmpDir 'ipv6_wss_v44.cz'
+    $v44Py  = Join-Path $tmpDir 'ipv6_wss_v44.py'
+    @'
+use std.sys
+use std.net
+use std.http
+use std.ws
+use std.web3
+fn chk6(s: str, e: str) -> bool {
+    var ip: [16]u8 = [0; 16]
+    if !net_parse_ipv6(s, &ip[0]) { return false }
+    var out: [64]u8 = [0; 64]
+    let n = net_format_ipv6(&ip[0], &out[0], 64)
+    if n != (e.len as isize) { return false }
+    var i: usize = 0
+    while i < e.len { if out[i] != *(((e.ptr as usize) + i) as *u8) { return false }; i += 1 }
+    return true
+}
+fn main() -> i32 {
+    if !chk6("::", "::") || !chk6("::1", "::1") || !chk6("2001:0db8:0000:0000:0000:0000:0000:0001", "2001:db8::1") { return 1 }
+    var mapped: [16]u8 = [0; 16]
+    if !net_parse_ipv6("::ffff:127.0.0.1", &mapped[0]) || mapped[10] != 0xFF || mapped[15] != 1 { return 2 }
+    var bad: [16]u8 = [0; 16]
+    if net_parse_ipv6(":::", &bad[0]) || net_parse_ipv6("::1::2", &bad[0]) || net_parse_ipv6("1:", &bad[0]) { return 3 }
+    var lo6: [16]u8 = [0; 16]
+    if !net_parse_ipv6("::1", &lo6[0]) { return 4 }
+    var aaaa1: [16]u8 = [0; 16]; var aaaa2: [16]u8 = [0; 16]
+    if !net_dns_resolve_aaaa_via("v6.test", 127, 0, 0, 1, 18681, &aaaa1[0]) || aaaa1[15] != 0x42 { return 5 }
+    if !net_dns_resolve_aaaa_v6("v6.test", &lo6[0], 18682, &aaaa2[0]) || aaaa2[15] != 0x42 { return 6 }
+    var hraw: [1024]u8 = [0; 1024]
+    let gn = http_get_ipv6(&lo6[0], 18675, "[::1]:18675", "/ping", &hraw[0], 1023)
+    if gn <= 0 || http_status_code(&hraw[0], gn as usize) != 200 { return 7 }
+    var rb: [256]u8 = [0; 256]
+    if rpc_call_http_ipv6(&lo6[0], 18675, "[::1]:18675", "/", "eth_chainId", "[]", 5, &rb[0], 255) <= 0 { return 8 }
+    if rpc_call_https_ipv6(&lo6[0], 18676, "[::1]:18676", "/", "eth_chainId", "[]", 9, &rb[0], 255, false) <= 0 { return 9 }
+    var wb: [256]u8 = [0; 256]; var op: u8 = 0
+    var c1 = ws_conn_init()
+    if ws_open_url("ws://127.0.0.1:18677/ws", false, &c1) != 0 { return 10 }
+    if !ws_rpc_subscribe(&c1, "eth_subscribe", "[\"newHeads\"]", 1) { ws_conn_close(&c1); return 11 }
+    if ws_conn_recv(&c1, &wb[0], 255, &op) <= 0 || op != 1 { ws_conn_close(&c1); return 12 }
+    ws_conn_close(&c1)
+    var c2 = ws_conn_init()
+    if ws_open_url("ws://[::1]:18678/ws", false, &c2) != 0 { return 13 }
+    if !ws_conn_send_text(&c2, "v6") { ws_conn_close(&c2); return 14 }
+    if ws_conn_recv(&c2, &wb[0], 255, &op) <= 0 || op != 1 { ws_conn_close(&c2); return 15 }
+    ws_conn_close(&c2)
+    var c3 = ws_conn_init()
+    if ws_open_url("wss://127.0.0.1:18679/ws", false, &c3) != 0 { return 16 }
+    if !ws_conn_send_text(&c3, "s4") { ws_conn_close(&c3); return 17 }
+    if ws_conn_recv(&c3, &wb[0], 255, &op) <= 0 || op != 1 { ws_conn_close(&c3); return 18 }
+    ws_conn_close(&c3)
+    var c4 = ws_conn_init()
+    if ws_open_url("wss://[::1]:18680/ws", false, &c4) != 0 { return 19 }
+    if !ws_conn_send_text(&c4, "s6") { ws_conn_close(&c4); return 20 }
+    if ws_conn_recv(&c4, &wb[0], 255, &op) <= 0 || op != 1 { ws_conn_close(&c4); return 21 }
+    ws_conn_close(&c4)
+    sys.println("IPV6_WSS_OK")
+    return 0
+}
+'@ | Set-Content -Path $v44Src -Encoding utf8NoBOM
+    @'
+import base64, hashlib, http.server, json, os, socket, ssl, subprocess, sys, tempfile, threading, time
+stop_ev = threading.Event()
+class HTTPServerV6(http.server.HTTPServer): address_family = socket.AF_INET6
+def run_http6(port, r, pair=None):
+    class H(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *a): pass
+        def do_GET(self):
+            b = b"pong6"; self.send_response(200); self.send_header("Content-Length", str(len(b)))
+            self.send_header("Connection", "close"); self.end_headers(); self.wfile.write(b)
+        def do_POST(self):
+            req = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))).decode())
+            b = json.dumps({"jsonrpc": "2.0", "id": req.get("id", 1), "result": "0x1"}).encode()
+            self.send_response(200); self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(b))); self.send_header("Connection", "close")
+            self.end_headers(); self.wfile.write(b)
+    s = HTTPServerV6(("::1", port), H)
+    if pair:
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER); ctx.load_cert_chain(*pair)
+        s.socket = ctx.wrap_socket(s.socket, server_side=True)
+    s.timeout = 0.5; r.set(); t_end = time.time() + 20
+    while time.time() < t_end and not stop_ev.is_set():
+        try: s.handle_request()
+        except Exception: pass
+    s.server_close()
+def run_ws(af, host, port, r, pair=None):
+    s = socket.socket(af, socket.SOCK_STREAM); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    s.bind((host, port)); s.listen(2); s.settimeout(0.5)
+    ctx = None
+    if pair:
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER); ctx.load_cert_chain(*pair)
+    r.set(); t_end = time.time() + 20
+    while time.time() < t_end and not stop_ev.is_set():
+        try: raw_c, _ = s.accept()
+        except socket.timeout: continue
+        conn = None
+        try:
+            conn = ctx.wrap_socket(raw_c, server_side=True) if ctx else raw_c
+            conn.settimeout(5.0)
+            hdr = conn.recv(4096).decode(errors="ignore")
+            key = [l.split(":", 1)[1].strip() for l in hdr.split("\r\n") if l.lower().startswith("sec-websocket-key:")][0]
+            acc = base64.b64encode(hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()).decode()
+            conn.sendall(f"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {acc}\r\n\r\n".encode())
+            f = conn.recv(2); plen = f[1] & 0x7F; m = conn.recv(4) if (f[1] & 0x80) else b"\x00"*4
+            data = bytes(b ^ m[i & 3] for i, b in enumerate(conn.recv(plen)))
+            rep = b"ok:" + data; conn.sendall(bytes([0x81, len(rep)]) + rep)
+            try: conn.settimeout(2.0); conn.recv(128)
+            except Exception: pass
+        except Exception: pass
+        finally:
+            try: (conn or raw_c).close()
+            except Exception: pass
+    s.close()
+def run_aaaa(af, host, port, r):
+    s = socket.socket(af, socket.SOCK_DGRAM); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    s.bind((host, port)); s.settimeout(0.5); r.set()
+    aaaa = bytes.fromhex("20010db8000000000000000000000042")
+    t_end = time.time() + 20
+    while time.time() < t_end and not stop_ev.is_set():
+        try: pkt, addr = s.recvfrom(512)
+        except socket.timeout: continue
+        if len(pkt) >= 17:
+            s.sendto(pkt[:2] + b"\x81\x80\x00\x01\x00\x01\x00\x00\x00\x00" + pkt[12:] + b"\xc0\x0c\x00\x1c\x00\x01\x00\x00\x00\x3c\x00\x10" + aaaa, addr)
+    s.close()
+with tempfile.TemporaryDirectory() as td:
+    c, k = os.path.join(td, "c.pem"), os.path.join(td, "k.pem")
+    subprocess.check_call(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", k, "-out", c, "-days", "1", "-subj", "/CN=localhost"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    ev = [threading.Event() for _ in range(8)]
+    ts = [
+        threading.Thread(target=run_http6, args=(18675, ev[0], None), daemon=True),
+        threading.Thread(target=run_http6, args=(18676, ev[1], (c, k)), daemon=True),
+        threading.Thread(target=run_ws, args=(socket.AF_INET, "127.0.0.1", 18677, ev[2], None), daemon=True),
+        threading.Thread(target=run_ws, args=(socket.AF_INET6, "::1", 18678, ev[3], None), daemon=True),
+        threading.Thread(target=run_ws, args=(socket.AF_INET, "127.0.0.1", 18679, ev[4], (c, k)), daemon=True),
+        threading.Thread(target=run_ws, args=(socket.AF_INET6, "::1", 18680, ev[5], (c, k)), daemon=True),
+        threading.Thread(target=run_aaaa, args=(socket.AF_INET, "127.0.0.1", 18681, ev[6]), daemon=True),
+        threading.Thread(target=run_aaaa, args=(socket.AF_INET6, "::1", 18682, ev[7]), daemon=True),
+    ]
+    for t in ts: t.start()
+    for e in ev: e.wait()
+    try: print(subprocess.check_output([sys.argv[1]], stderr=subprocess.STDOUT, timeout=20).decode(), end="")
+    finally:
+        stop_ev.set()
+        for t in ts: t.join(timeout=1)
+'@ | Set-Content -Path $v44Py -Encoding utf8NoBOM
+    $v44Exe = Join-Path $tmpDir 'ipv6_wss_v44.exe'
+    $v44Elf = Join-Path $tmpDir 'ipv6_wss_v44_x64'
+    & $cz build $v44Src "--out=$v44Exe"
+    & $cz build $v44Src --target=linux-x64 "--out=$v44Elf"
+    $v44WinOut = (& python $v44Py $v44Exe 2>&1 | Out-String).Trim()
+    Assert-True ($LASTEXITCODE -eq 0 -and $v44WinOut.Contains('IPV6_WSS_OK')) "v4.4 IPv6 + DNS AAAA + HTTP6/HTTPS6 + ws/wss loopback (win-x64)"
+    $wV44Py = Convert-ToWslPath $v44Py
+    $wV44Elf = Convert-ToWslPath $v44Elf
+    $v44LinOut = (& $wsl.Source -e bash -c "chmod +x '$wV44Elf' && python3 '$wV44Py' '$wV44Elf'" 2>&1 | Out-String).Trim()
+    Assert-True ($LASTEXITCODE -eq 0 -and $v44LinOut.Contains('IPV6_WSS_OK')) "v4.4 IPv6 + DNS AAAA + HTTP6/HTTPS6 + ws/wss loopback (linux-x64)"
 }
 
 Write-Host "release_e2e tests: $pass passed, $fail failed"

@@ -1,5 +1,29 @@
 # Changelog — Cz-lang
 
+## [4.4.0] - 2026-12-29
+
+Rilis **Cz-lang v4.4.0 — Full IPv6 (`AF_INET6`), DNS `AAAA`, `ws://`/`wss://` URL Client & Dual-Stack Parity**: melengkapi stack jaringan & Web3 zero-CRT dengan dukungan IPv6 penuh, WebSocket terenkripsi (`wss://`) lintas Windows & Linux, serta perbaikan `MSG_NOSIGNAL` untuk Linux TCP `send`.
+
+### Perubahan Utama
+- **`std/net.cz`**:
+  - Menambah `SockAddrIn6` (28B), konstanta OS-specific `AF_INET6`/`IPV6_V6ONLY`, `net_strip_ipv6_brackets`, parser **RFC 4291** `net_parse_ipv6` (termasuk kompresi `::` & IPv4-mapped `::ffff:127.0.0.1`), dan formatter kanonis **RFC 5952** `net_format_ipv6`.
+  - Menambah socket TCP/UDP IPv6 (`net_tcp6_open`/`connect`/`listen`/`listen_loopback`, `net_udp6_open`/`sendto`/`recvfrom`, `net_tcp_connect_host_ip`).
+  - Menambah resolver **DNS `AAAA` (RFC 3596)** lewat IPv4 & IPv6 (`net_dns_build_query_type`, `net_dns_parse_rr_checked`, `net_dns_parse_aaaa_checked`, `net_dns_resolve_aaaa_via`, `net_dns_resolve_aaaa_v6`).
+  - Memperbaiki `net_tcp_send` Linux agar memakai `cz_linux_sendto(..., MSG_NOSIGNAL=0x4000, ...)` sehingga peer yang menutup koneksi tidak mengirim `SIGPIPE` fatal.
+- **`std/http.cz`**: mengekstrak `http_exchange_on_sock` serta menambah `http_send_raw_ipv6_timeout`, `http_get_ipv6_timeout`, `http_get_ipv6`, dan `http_post_json_ipv6`.
+- **`std/tls.cz`**:
+  - Windows: menambah `tls_win_format_host` (otomatis membungkus literal IPv6 dengan `[...]` agar `WinHttpConnect` tidak menolak dengan error `12005`), serta `tls_get_body_ipv6_ex` dan `tls_post_json_ipv6_ex`.
+  - Linux: mengekstrak `tls_ssl_open_fd`/`write`/`read`/`close`/`open_ipv4`/`open_ipv6`/`open_host_ip` dan `tls_http_ssl_exchange`, serta menambah `tls_get_body_ipv6_ex` dan `tls_post_json_ipv6_ex`.
+- **`std/ws.cz`**:
+  - Menambah `WsConn` terpadu dengan dukungan **`ws://` dan `wss://`**, IPv4 & IPv6, serta parser URL `ws_open_url("ws://[host]:port/path" | "wss://[host]:port/path", verify_cert, &conn)` (`wss_open_host`, `wss_open_ipv4`, `wss_open_ipv6`, `ws_open_ipv4`, `ws_open_ipv6`, `ws_conn_send_text`/`binary`/`ping`/`recv`/`close`).
+  - Windows `wss://` memakai **`winhttp.dll`** WebSocket (`WinHttpWebSocketCompleteUpgrade`, `Send`, `Receive`, `Close`; Win8–11); `ws://` memakai raw RFC 6455 (Win7–11). Linux `wss://` memakai **`libssl.so.3`** OpenSSL. Wrapper lama `ws_connect_ipv4`/`ws_send_text`/`ws_recv_frame`/`ws_close` tetap kompatibel penuh (plus `ws_connect_ipv6`).
+- **`std/web3.cz`**: menambah `rpc_call_http_ipv6`, `rpc_call_https_ipv6`, dan `ws_rpc_subscribe`.
+
+### Catatan Jujur / Batasan
+- Di Windows 7, `WinHttpWebSocket*` belum tersedia (butuh Windows 8+ untuk `wss://`); `ws://` tetap berjalan di Windows 7–11.
+- Di Linux, `ws_open_url("wss://hostname/...")` saat ini menerima literal IPv4/IPv6 (belum auto-resolve DNS bawaan di dalam `ws_open_url`; resolve dulu via `net_dns_resolve_via` / `net_dns_resolve_aaaa_via`).
+- `ws_conn_send_ping` pada mode WinHTTP `wss://` mengembalikan `false` karena WinHTTP mengelola ping/pong secara otomatis.
+
 ## [4.3.0] - 2026-12-29
 
 Rilis **Cz-lang v4.3.0 — Web3 Standard Library & Direct WebAssembly (`wasm32`) Backend**: menambahkan **7 modul Web3 murni zero-CRT** (`34` modul embedded total, `1,259,625 B`), perluasan `std/crypto.cz`, `std/strbuf.cz`, & `std/tls.cz` (`POST JSON`), emitter binary **`--target=wasm32`** langsung dari IR tanpa toolchain eksternal, serta perbaikan bug format angka `0` di backend `linux-arm64`.
