@@ -7,7 +7,7 @@
 #include <string.h>
 
 static void print_usage(void) {
-    puts("Cz-lang compiler v6.1.0");
+    puts("Cz-lang compiler v6.2.0");
     puts("Pemakaian:");
     puts("  cz init [dir]");
     puts("  cz preview [file.czi|file.cz|cz.toml] [--headless-test]");
@@ -45,7 +45,7 @@ int main(int argc, char **argv) {
         return 0;
     }
     if (strcmp(cmd, "--version") == 0 || strcmp(cmd, "-v") == 0) {
-        puts("cz 6.1.0");
+        puts("cz 6.2.0");
         return 0;
     }
     if (strcmp(cmd, "lsp") == 0) {

@@ -1,8 +1,8 @@
 {
   "name": "cz-lang",
   "displayName": "Cz-lang",
-  "description": "Language support, syntax highlighting, and LSP client for Cz-lang (*.cz & *.czi)",
-  "version": "3.5.0",
+  "description": "Language support, syntax highlighting, formatter, and zero-dependency stdio LSP client for Cz-lang (*.cz & *.czi)",
+  "version": "6.2.0",
   "publisher": "cz-lang",
   "engines": { "vscode": "^1.80.0" },
   "categories": ["Programming Languages"],
@@ -17,10 +17,23 @@
       { "language": "cz", "scopeName": "source.cz", "path": "./syntaxes/cz.tmLanguage.json" },
       { "language": "czi", "scopeName": "source.czi", "path": "./syntaxes/cz.tmLanguage.json" }
     ],
+    "configuration": {
+      "title": "Cz-lang",
+      "properties": {
+        "cz.compilerPath": {
+          "type": "string",
+          "default": "cz",
+          "description": "Path to the cz compiler binary (used for LSP, run, build, preview, design, and fmt)."
+        }
+      }
+    },
     "commands": [
       { "command": "cz.runFile", "title": "Cz-lang: Run Current File" },
+      { "command": "cz.buildFile", "title": "Cz-lang: Build Current File" },
+      { "command": "cz.fmtFile", "title": "Cz-lang: Format Current File" },
       { "command": "cz.previewFile", "title": "Cz-lang: Live Preview" },
-      { "command": "cz.designFile", "title": "Cz-lang: Open Form Designer" }
+      { "command": "cz.designFile", "title": "Cz-lang: Open Form Designer" },
+      { "command": "cz.restartLsp", "title": "Cz-lang: Restart Language Server" }
     ]
   }
 }

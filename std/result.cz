@@ -1,0 +1,77 @@
+// std/result.cz — Tipe & helper error handling eksplisit (zero-allocation, zero-CRT)
+// Mengikuti konvensi Cz-lang: nilai error berupa kode i32 (0 = tidak ada error).
+
+struct Result<T, E> {
+    ok: bool,
+    value: T,
+    err: E
+}
+
+struct Option<T> {
+    some: bool,
+    value: T
+}
+
+struct ResultI64 {
+    ok: bool,
+    value: i64,
+    err: i32
+}
+
+struct OptionI64 {
+    some: bool,
+    value: i64
+}
+
+struct ResultPtr {
+    ok: bool,
+    value: ptr,
+    err: i32
+}
+
+fn res_ok_i64(v: i64) -> ResultI64 {
+    return ResultI64 { ok: true, value: v, err: 0 }
+}
+
+fn res_err_i64(code: i32) -> ResultI64 {
+    return ResultI64 { ok: false, value: 0, err: code }
+}
+
+fn res_is_ok_i64(r: ResultI64) -> bool {
+    return r.ok
+}
+
+fn res_is_err_i64(r: ResultI64) -> bool {
+    return !r.ok
+}
+
+fn res_unwrap_or_i64(r: ResultI64, fallback: i64) -> i64 {
+    if r.ok { return r.value }
+    return fallback
+}
+
+fn opt_some_i64(v: i64) -> OptionI64 {
+    return OptionI64 { some: true, value: v }
+}
+
+fn opt_none_i64() -> OptionI64 {
+    return OptionI64 { some: false, value: 0 }
+}
+
+fn opt_unwrap_or_i64(o: OptionI64, fallback: i64) -> i64 {
+    if o.some { return o.value }
+    return fallback
+}
+
+fn res_ok_ptr(p: ptr) -> ResultPtr {
+    return ResultPtr { ok: true, value: p, err: 0 }
+}
+
+fn res_err_ptr(code: i32) -> ResultPtr {
+    return ResultPtr { ok: false, value: null, err: code }
+}
+
+fn res_unwrap_or_ptr(r: ResultPtr, fallback: ptr) -> ptr {
+    if r.ok { return r.value }
+    return fallback
+}

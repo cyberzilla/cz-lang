@@ -1,10 +1,12 @@
-# Cz-lang v6.1.0
+# Cz-lang v6.2.0
 
 **Cz-lang** adalah bahasa pemrograman sistem native *zero-CRT* dengan disiplin dua ekstensi file:
-- `*.cz` — logika, modul, struct/packed struct, enum/match, akses hardware/FFI, event handler, serta fondasi `trait`/`impl`/`async`/`await`/generic `<T>`.
+- `*.cz` — logika, modul, struct/packed struct, enum/match, `defer`, akses hardware/FFI, event handler, serta `trait`/`impl`/`async`/`await`/generic `<T>`.
 - `*.czi` (*Cz Interface*) — tata letak UI deklaratif murni (*design-first*, bebas logika imperatif, mendukung native anti-aliased **GDI+** di Windows 7–11 dan **Cairo/X11** di Linux).
 
-Seluruh compiler bootstrap (`build/cz.exe`) ditulis dalam **C11 murni tanpa dependensi eksternal**. File `compiler/cz_bootstrap.cz` dipertahankan sebagai *reproducible Win64 MASM bootstrap subset* (`SHA256(stage2) == SHA256(stage3)`), sementara compiler C11 menjadi jalur produksi penuh lintas **6 target native** (`win-x64`, `win-x86`, `win-arm64`, `linux-x64`, `linux-x86`, `linux-arm64`) plus `wasm32` (termasuk UI native GDI+ di `win-x64`/`win-x86`, serta protokol wire X11 murni zero-dep default `--ui=wire` + Cairo anti-alias opt-in `--ui=cairo|auto` di ketiga target Linux: `linux-x64`, `linux-x86`, `linux-arm64`).
+Panduan pemakaian lengkap tersedia di [docs/GUIDE.md](docs/GUIDE.md). Ekstensi VS Code dengan klien LSP stdio *zero-`npm`-dependency* tersedia di [editors/vscode/](editors/vscode/).
+
+Seluruh compiler bootstrap (`build/cz.exe`) ditulis dalam **C11 murni tanpa dependensi eksternal**. File `compiler/cz_bootstrap.cz` dipertahankan sebagai *reproducible Win64 MASM bootstrap subset* (`SHA256(stage2) == SHA256(stage3)`), sementara compiler C11 menjadi jalur produksi penuh lintas **6 target native** (`win-x64`, `win-x86`, `win-arm64`, `linux-x64`, `linux-x86`, `linux-arm64`) plus `wasm32` (termasuk 43 modul `std/*.cz` ter-embed, UI native GDI+ di `win-x64`/`win-x86`, serta protokol wire X11 murni zero-dep default `--ui=wire` + Cairo anti-alias opt-in `--ui=cairo|auto` di ketiga target Linux: `linux-x64`, `linux-x86`, `linux-arm64`).
 
 ## Persyaratan Toolchain
 - **Compiler host C11** (salah satu): [Zig](https://ziglang.org/) atau MSVC BuildTools (`cl.exe` / `ml64.exe` / `link.exe` + Windows SDK).

@@ -2838,6 +2838,153 @@ $v60Exe = Join-Path $tmpDir 'v60_xmain.exe'
 $v60Out = (& $v60Exe | Out-String).Trim()
 Assert-True ($v60Out -eq 'V60_XMOD:42,42,42') "v6.0 cross-module generic struct/fn + qualified + trait + async ('$v60Out')"
 
+# v6.2 std.result + std.vec + std.map + defer (LIFO, early return, loop break) across 5 native arches
+$v62Src = Join-Path $tmpDir 'v62_stdlib_defer.cz'
+@'
+use std.sys
+use std.result
+use std.vec
+use std.map
+
+fn test_defer_order(out: *VecI64) -> i64 {
+    defer vec_i64_push(out, 30)
+    defer vec_i64_push(out, 20)
+    var i: i64 = 0
+    while i < 5 {
+        defer vec_i64_push(out, 100 + i)
+        if i == 1 { break }
+        i += 1
+    }
+    vec_i64_push(out, 10)
+    return 7
+}
+
+fn main() -> i32 {
+    var dbuf: [8]i64 = [0; 8]
+    var dv = vec_i64_init(&dbuf[0], 8)
+    let rv = test_defer_order(&dv)
+    // iter 0 exits scope after `i += 1` (i==1 -> 101); iter 1 hits `break` (i==1 -> 101);
+    // then 10, followed by function-scope defers in LIFO order: 20, 30.
+    let defer_ok = (rv == 7) && (dv.len == 5) &&
+        (vec_i64_get_or(&dv, 0, -1) == 101) &&
+        (vec_i64_get_or(&dv, 1, -1) == 101) &&
+        (vec_i64_get_or(&dv, 2, -1) == 10) &&
+        (vec_i64_get_or(&dv, 3, -1) == 20) &&
+        (vec_i64_get_or(&dv, 4, -1) == 30)
+
+    var vbuf: [3]i64 = [0; 3]
+    var v = vec_i64_init(&vbuf[0], 3)
+    let p1 = vec_i64_push(&v, 11)
+    let p2 = vec_i64_push(&v, 22)
+    let p3 = vec_i64_push(&v, 33)
+    let p4 = vec_i64_push(&v, 44)
+    var rem: i64 = 0
+    let sr = vec_i64_swap_remove(&v, 0, &rem)
+    var popped: i64 = 0
+    let po = vec_i64_pop(&v, &popped)
+    let vec_ok = p1 && p2 && p3 && !p4 && sr && (rem == 11) && po && (popped == 22) &&
+        (vec_i64_get_or(&v, 0, -1) == 33) && vec_i64_contains(&v, 33) && !vec_i64_contains(&v, 99)
+
+    var bbuf: [4]u8 = [0; 4]
+    var bv = vec_u8_init(&bbuf[0], 4)
+    let bw = vec_u8_push_bytes(&bv, "CZ62".ptr as *u8, 4)
+    var b0: u8 = 0
+    let bg = vec_u8_get(&bv, 3, &b0)
+    let vu8_ok = (bw == 4) && bg && (b0 == 50)
+
+    var uslots: [8]MapU64Entry = [MapU64Entry { key: 0, val: 0, tag: 0 }; 8]
+    var um = map_u64_init(&uslots[0], 8)
+    map_u64_set(&um, 10, 100)
+    map_u64_set(&um, 18, 200)
+    map_u64_set(&um, 26, 300)
+    map_u64_set(&um, 18, 250)
+    let ud = map_u64_del(&um, 18)
+    map_u64_set(&um, 34, 400)
+    let umap_ok = ud && (um.len == 3) && !map_u64_has(&um, 18) &&
+        (map_u64_get_or(&um, 10, -1) == 100) &&
+        (map_u64_get_or(&um, 26, -1) == 300) &&
+        (map_u64_get_or(&um, 34, -1) == 400)
+
+    var sslots: [8]MapStrEntry = [MapStrEntry { hash: 0, key: "", val: 0, tag: 0 }; 8]
+    var sm = map_str_init(&sslots[0], 8)
+    map_str_set(&sm, "alpha", 1)
+    map_str_set(&sm, "beta", 2)
+    map_str_set(&sm, "alpha", 42)
+    let sd = map_str_del(&sm, "beta")
+    let smap_ok = sd && (sm.len == 1) && (map_str_get_or(&sm, "alpha", -1) == 42) && (map_str_get_or(&sm, "beta", -1) == -1)
+
+    let rg: Result<i64, i32> = Result<i64, i32> { ok: true, value: 99, err: 0 }
+    let og: Option<i64> = Option<i64> { some: true, value: 55 }
+    let r1 = res_ok_i64(42)
+    let r2 = res_err_i64(7)
+    let o1 = opt_some_i64(12)
+    let o2 = opt_none_i64()
+    let res_ok = rg.ok && (rg.value == 99) && og.some && (og.value == 55) &&
+        res_is_ok_i64(r1) && res_is_err_i64(r2) &&
+        (res_unwrap_or_i64(r1, 0) == 42) && (res_unwrap_or_i64(r2, 9) == 9) &&
+        (opt_unwrap_or_i64(o1, 0) == 12) && (opt_unwrap_or_i64(o2, 5) == 5)
+
+    if defer_ok && vec_ok && vu8_ok && umap_ok && smap_ok && res_ok {
+        sys.println("V62_OK")
+        return 0
+    }
+    sys.println("V62_FAIL:{defer_ok},{vec_ok},{vu8_ok},{umap_ok},{smap_ok},{res_ok}")
+    return 1
+}
+'@ | Set-Content -Path $v62Src -Encoding utf8NoBOM
+foreach ($t62 in @('win-x64','win-x86')) {
+    $o62 = Join-Path $tmpDir "v62_$t62.exe"
+    & $cz build $v62Src "--target=$t62" "--out=$o62"
+    $out62 = if (Test-Path $o62) { (& $o62 | Out-String).Trim() } else { '' }
+    Assert-True ($LASTEXITCODE -eq 0 -and $out62 -eq 'V62_OK') "v6.2 std.result/vec/map + defer on $t62 ('$out62')"
+}
+if ($wsl) {
+    foreach ($pair62 in @(@('linux-x64',''), @('linux-x86','qemu-i386'), @('linux-arm64','qemu-aarch64'))) {
+        $t62 = $pair62[0]; $rn62 = $pair62[1]
+        $o62 = Join-Path $tmpDir "v62_$t62.elf"
+        & $cz build $v62Src "--target=$t62" "--out=$o62"
+        $w62 = Convert-ToWslPath $o62
+        $cmd62 = if ($rn62) { "chmod +x '$w62' && $rn62 '$w62'" } else { "chmod +x '$w62' && '$w62'" }
+        $out62 = (& $wsl.Source -e bash -c $cmd62 2>&1 | Out-String).Trim()
+        Assert-True ($LASTEXITCODE -eq 0 -and $out62 -eq 'V62_OK') "v6.2 std.result/vec/map + defer on $t62 ('$out62')"
+    }
+}
+
+# v6.2 live stdio Content-Length JSON-RPC check against `cz lsp` + VS Code extension syntax check
+$lspOut = (& python -c "
+import json, subprocess, sys
+p = subprocess.Popen([sys.argv[1], 'lsp'], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+def send(obj):
+    b = json.dumps(obj).encode('utf-8')
+    p.stdin.write(f'Content-Length: {len(b)}\r\n\r\n'.encode('ascii') + b)
+    p.stdin.flush()
+def recv():
+    cl = 0
+    while True:
+        ln = p.stdout.readline().decode('ascii')
+        if not ln or ln in ('\r\n', '\n'): break
+        if ln.lower().startswith('content-length:'): cl = int(ln.split(':',1)[1].strip())
+    return json.loads(p.stdout.read(cl).decode('utf-8'))
+send({'jsonrpc':'2.0','id':1,'method':'initialize','params':{}})
+r1 = recv()
+send({'jsonrpc':'2.0','method':'textDocument/didOpen','params':{'textDocument':{'uri':'file:///a.cz','text':'fn calc() -> i32 { return 7 }\n'}}})
+r2 = recv()
+send({'jsonrpc':'2.0','id':2,'method':'textDocument/hover','params':{'textDocument':{'uri':'file:///a.cz'},'position':{'line':0,'character':4}}})
+r3 = recv()
+send({'jsonrpc':'2.0','id':3,'method':'shutdown'})
+r4 = recv()
+p.wait(timeout=5)
+ok = (r1['result']['serverInfo']['version'] == '6.2.0' and r2['method'] == 'textDocument/publishDiagnostics' and 'calc' in json.dumps(r3) and r4['result'] is None)
+print('LSP_WIRE_OK' if ok else f'LSP_WIRE_FAIL:{r1},{r2},{r3},{r4}')
+" $cz | Out-String).Trim()
+Assert-True ($lspOut -eq 'LSP_WIRE_OK') "v6.2 live stdio JSON-RPC cz lsp round-trip ('$lspOut')"
+$nodeCmd = Get-Command node -ErrorAction SilentlyContinue
+if ($nodeCmd) {
+    $extJs = Join-Path $root 'editors/vscode/extension.js'
+    & $nodeCmd.Source --check $extJs 2>&1 | Out-Null
+    Assert-True ($LASTEXITCODE -eq 0) 'v6.2 editors/vscode/extension.js passes node --check'
+}
+
 Write-Host "release_e2e tests: $pass passed, $fail failed"
 if ($fail -ne 0) { exit 1 }
 exit 0

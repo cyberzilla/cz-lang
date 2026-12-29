@@ -1,0 +1,118 @@
+// std/vec.cz — Koleksi array dinamis terbatas berbasis buffer caller/arena (zero-malloc, zero-CRT)
+// Seluruh operasi melakukan bounds-check eksplisit untuk mencegah overflow/out-of-bounds.
+
+struct VecI64 {
+    data: *i64,
+    cap: usize,
+    len: usize
+}
+
+struct VecU8 {
+    data: *u8,
+    cap: usize,
+    len: usize
+}
+
+fn vec_i64_init(data: *i64, cap: usize) -> VecI64 {
+    return VecI64 { data: data, cap: cap, len: 0 }
+}
+
+fn vec_i64_clear(v: *VecI64) -> void {
+    v.len = 0
+}
+
+fn vec_i64_is_empty(v: *VecI64) -> bool {
+    return v.len == 0
+}
+
+fn vec_i64_is_full(v: *VecI64) -> bool {
+    return v.len >= v.cap
+}
+
+fn vec_i64_push(v: *VecI64, val: i64) -> bool {
+    if v.len >= v.cap { return false }
+    v.data[v.len] = val
+    v.len += 1
+    return true
+}
+
+fn vec_i64_pop(v: *VecI64, out: *i64) -> bool {
+    if v.len == 0 { return false }
+    v.len -= 1
+    *out = v.data[v.len]
+    return true
+}
+
+fn vec_i64_get(v: *VecI64, idx: usize, out: *i64) -> bool {
+    if idx >= v.len { return false }
+    *out = v.data[idx]
+    return true
+}
+
+fn vec_i64_get_or(v: *VecI64, idx: usize, fallback: i64) -> i64 {
+    if idx >= v.len { return fallback }
+    return v.data[idx]
+}
+
+fn vec_i64_set(v: *VecI64, idx: usize, val: i64) -> bool {
+    if idx >= v.len { return false }
+    v.data[idx] = val
+    return true
+}
+
+fn vec_i64_swap_remove(v: *VecI64, idx: usize, out: *i64) -> bool {
+    if idx >= v.len { return false }
+    *out = v.data[idx]
+    v.len -= 1
+    if idx < v.len {
+        v.data[idx] = v.data[v.len]
+    }
+    return true
+}
+
+fn vec_i64_contains(v: *VecI64, target: i64) -> bool {
+    var i: usize = 0
+    while i < v.len {
+        if v.data[i] == target { return true }
+        i += 1
+    }
+    return false
+}
+
+fn vec_u8_init(data: *u8, cap: usize) -> VecU8 {
+    return VecU8 { data: data, cap: cap, len: 0 }
+}
+
+fn vec_u8_clear(v: *VecU8) -> void {
+    v.len = 0
+}
+
+fn vec_u8_push(v: *VecU8, b: u8) -> bool {
+    if v.len >= v.cap { return false }
+    v.data[v.len] = b
+    v.len += 1
+    return true
+}
+
+fn vec_u8_pop(v: *VecU8, out: *u8) -> bool {
+    if v.len == 0 { return false }
+    v.len -= 1
+    *out = v.data[v.len]
+    return true
+}
+
+fn vec_u8_get(v: *VecU8, idx: usize, out: *u8) -> bool {
+    if idx >= v.len { return false }
+    *out = v.data[idx]
+    return true
+}
+
+fn vec_u8_push_bytes(v: *VecU8, src: *u8, n: usize) -> usize {
+    var wrote: usize = 0
+    while wrote < n && v.len < v.cap {
+        v.data[v.len] = src[wrote]
+        v.len += 1
+        wrote += 1
+    }
+    return wrote
+}

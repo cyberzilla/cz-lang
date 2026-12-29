@@ -1,5 +1,27 @@
 # Changelog — Cz-lang
 
+## [6.2.0] - 2026-12-30
+
+Rilis **Cz-lang v6.2.0 — Core Collections (`std/result`, `std/vec`, `std/map`), Real VS Code LSP Client & Developer Guide**: memperkuat ergonomi harian agar Cz-lang lebih siap digunakan untuk pengembangan aplikasi nyata.
+
+### Standard Library Inti (`std/*.cz` — 40 → 43 Modul, Embedded)
+- **[`std/result.cz`](std/result.cz)**: `Result<T, E>`, `Option<T>`, serta tipe/helper konkret zero-allocation (`ResultI64`, `OptionI64`, `ResultPtr`, `res_ok_*`, `res_err_*`, `res_unwrap_or_*`, `opt_some_i64`, `opt_none_i64`, `opt_unwrap_or_i64`).
+- **[`std/vec.cz`](std/vec.cz)**: `VecI64` & `VecU8` berbasis buffer caller/arena dengan bounds-check eksplisit (`init`, `clear`, `is_empty`, `is_full`, `push`, `pop`, `get`, `get_or`, `set`, `swap_remove`, `contains`, `push_bytes`).
+- **[`std/map.cz`](std/map.cz)**: `MapU64` & `MapStr` hash map open-addressing FNV-1a + linear probing + tombstone (`init`, `clear`, `set`, `get`, `get_or`, `has`, `del`).
+- Meregenerasi `src/driver/embedded_std.h` sehingga ketiga modul langsung tersedia di dalam biner tunggal `cz.exe` (dan tetap di-*tree-shake* saat tidak dipakai).
+
+### Ekstensi VS Code LSP *Zero-`npm`-Dependency* (`editors/vscode/`)
+- Meningkatkan [`editors/vscode/extension.js`](editors/vscode/extension.js) dari stub menjadi klien JSON-RPC stdio lengkap untuk `cz lsp` (diagnostics real-time, completion, hover, definition, rename, documentSymbol, dan auto-lifecycle `initialize`/`didOpen`/`didChange`/`didSave`/`shutdown`).
+- Memperbarui [`editors/vscode/package.json`](editors/vscode/package.json) ke `6.2.0` dengan setting `cz.compilerPath` serta command `cz.buildFile`, `cz.fmtFile`, dan `cz.restartLsp`.
+- Menyelaraskan `serverInfo.version` di `src/driver/lsp.c` ke `6.2.0`.
+
+### Dokumentasi
+- Menambahkan panduan praktis lengkap di [`docs/GUIDE.md`](docs/GUIDE.md) (quickstart, intisari bahasa, contoh `defer` + `std.result`/`vec`/`map`, UI `*.czi` wire/cairo/auto, peta 43 modul `std/`, tabel target kompilasi, dan tooling/editor).
+
+### Verifikasi & Batasan
+- Menambahkan uji E2E di `tests/verify_release.ps1` untuk `std.result`/`std.vec`/`std.map` + `defer` (LIFO, early return, `break`/`continue`) lintas `win-x64`, `win-x86`, `linux-x64`, `linux-x86`, dan `linux-arm64`, serta uji `Content-Length` stdio JSON-RPC terhadap `cz lsp` dan `node --check editors/vscode/extension.js`.
+- DWARF/CodeView debugger penuh, widget UI lanjutan (scroll/clipboard/file dialog/table/HiDPI), macOS, registry paket online, dan validasi hardware fisik tetap berada pada tahap berikutnya.
+
 ## [6.1.0] - 2026-12-30
 
 Rilis **Cz-lang v6.1.0 — Full Linux Cairo Anti-Alias UI Parity (`linux-x64` / `linux-x86` / `linux-arm64`)**: melengkapi dukungan `--ui=cairo` dan `--ui=auto` pada seluruh target Linux native dengan verifikasi pixel live di WSLg `X0`, sambil menjaga default `--ui=wire` tetap zero-dependency (`phnum=3`).
