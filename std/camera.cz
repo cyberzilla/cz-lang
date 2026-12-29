@@ -1,0 +1,80 @@
+// std/camera.cz — Capture kamera lintas OS (V4L2 Linux /dev/video* & Media Foundation Windows)
+
+fn cam_put_u32_le(buf: *u8, off: usize, v: u32) -> void {
+    buf[off]     = (v & 0xFF) as u8
+    buf[off + 1] = ((v >> 8) & 0xFF) as u8
+    buf[off + 2] = ((v >> 16) & 0xFF) as u8
+    buf[off + 3] = ((v >> 24) & 0xFF) as u8
+}
+
+#if target.os == "linux"
+const CAM_O_RDWR: i32 = 2
+const VIDIOC_QUERYCAP: u64 = 0x80685600
+const VIDIOC_S_FMT: u64 = 0xC0D05605
+const VIDIOC_REQBUFS: u64 = 0xC0145608
+const VIDIOC_STREAMON: u64 = 0x40045612
+const VIDIOC_STREAMOFF: u64 = 0x40045613
+const V4L2_BUF_TYPE_CAPTURE: u32 = 1
+const V4L2_PIX_FMT_MJPEG: u32 = 0x47504A4D
+const V4L2_PIX_FMT_YUYV: u32 = 0x56595559
+
+extern "linux" fn cz_linux_open(path: ptr, flags: i32, mode: i32) -> i32
+extern "linux" fn cz_linux_ioctl(fd: i32, req: u64, arg: ptr) -> i64
+extern "linux" fn cz_linux_close(fd: i32) -> i32
+
+fn cam_open_v4l2(dev_path: str) -> isize {
+    if dev_path.len == 0 || dev_path.len >= 127 { return -1 }
+    var cp: [128]u8 = [0; 128]
+    let src = dev_path.ptr as *u8
+    var i: usize = 0
+    while i < dev_path.len { cp[i] = src[i]; i += 1 }
+    cp[dev_path.len] = 0
+    return cz_linux_open(&cp[0] as ptr, CAM_O_RDWR, 0) as isize
+}
+
+fn cam_query_cap(fd: isize, cap104_out: *u8) -> bool {
+    if fd < 0 { return false }
+    return cz_linux_ioctl(fd as i32, VIDIOC_QUERYCAP, cap104_out as ptr) >= 0
+}
+
+fn cam_set_format(fd: isize, width: u32, height: u32, pix_fourcc: u32) -> bool {
+    if fd < 0 { return false }
+    var fmt: [208]u8 = [0; 208]
+    cam_put_u32_le(&fmt[0], 0, V4L2_BUF_TYPE_CAPTURE)
+    cam_put_u32_le(&fmt[0], 8, width)
+    cam_put_u32_le(&fmt[0], 12, height)
+    cam_put_u32_le(&fmt[0], 16, pix_fourcc)
+    return cz_linux_ioctl(fd as i32, VIDIOC_S_FMT, &fmt[0] as ptr) >= 0
+}
+
+fn cam_stream_on(fd: isize) -> bool {
+    if fd < 0 { return false }
+    var t: u32 = V4L2_BUF_TYPE_CAPTURE
+    return cz_linux_ioctl(fd as i32, VIDIOC_STREAMON, &t as ptr) >= 0
+}
+
+fn cam_stream_off(fd: isize) -> bool {
+    if fd < 0 { return false }
+    var t: u32 = V4L2_BUF_TYPE_CAPTURE
+    return cz_linux_ioctl(fd as i32, VIDIOC_STREAMOFF, &t as ptr) >= 0
+}
+
+fn cam_close(fd: isize) -> void {
+    if fd >= 0 { let _c = cz_linux_close(fd as i32) }
+}
+#elif target.os == "windows"
+const MF_VERSION: u32 = 0x00020070
+
+extern "mfplat.dll" fn MFStartup(version: u32, flags: u32) -> i32
+extern "mfplat.dll" fn MFShutdown() -> i32
+extern "mf.dll" fn MFEnumDeviceSources(attrs: ptr, sources_out: *ptr, count_out: *u32) -> i32
+extern "mfreadwrite.dll" fn MFCreateSourceReaderFromMediaSource(src: ptr, attrs: ptr, reader_out: *ptr) -> i32
+
+fn cam_mf_init() -> bool {
+    return MFStartup(MF_VERSION, 0) >= 0
+}
+
+fn cam_mf_shutdown() -> void {
+    let _r = MFShutdown()
+}
+#endif

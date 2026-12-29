@@ -1,0 +1,173 @@
+// std/printer.cz — Printer ESC/POS (thermal/barcode/QR), TCP 9100, Win32 winspool.drv & Linux CUPS/dev
+use std.net
+use std.strbuf
+
+fn escpos_init(sb: *StrBuf) -> bool {
+    let _a = strbuf_push_byte(sb, 0x1B)
+    return strbuf_push_byte(sb, 0x40)
+}
+
+fn escpos_align(sb: *StrBuf, mode: u8) -> bool {
+    // 0 = kiri, 1 = tengah, 2 = kanan
+    let _a = strbuf_push_byte(sb, 0x1B)
+    let _b = strbuf_push_byte(sb, 0x61)
+    return strbuf_push_byte(sb, mode)
+}
+
+fn escpos_bold(sb: *StrBuf, enabled: bool) -> bool {
+    let _a = strbuf_push_byte(sb, 0x1B)
+    let _b = strbuf_push_byte(sb, 0x45)
+    if enabled { return strbuf_push_byte(sb, 1) }
+    return strbuf_push_byte(sb, 0)
+}
+
+fn escpos_text(sb: *StrBuf, text: str) -> bool {
+    return strbuf_push_str(sb, text) == text.len
+}
+
+fn escpos_feed(sb: *StrBuf, lines: u8) -> bool {
+    let _a = strbuf_push_byte(sb, 0x1B)
+    let _b = strbuf_push_byte(sb, 0x64)
+    return strbuf_push_byte(sb, lines)
+}
+
+fn escpos_cut(sb: *StrBuf) -> bool {
+    let _a = strbuf_push_byte(sb, 0x1D)
+    let _b = strbuf_push_byte(sb, 0x56)
+    let _c = strbuf_push_byte(sb, 0x42)
+    return strbuf_push_byte(sb, 0)
+}
+
+fn escpos_barcode_code128(sb: *StrBuf, data: str) -> bool {
+    if data.len == 0 || data.len > 250 { return false }
+    let _a = strbuf_push_byte(sb, 0x1D)
+    let _b = strbuf_push_byte(sb, 0x6B)
+    let _c = strbuf_push_byte(sb, 73) // CODE128
+    let _d = strbuf_push_byte(sb, (data.len + 2) as u8)
+    let _e = strbuf_push_byte(sb, 123) // '{'
+    let _f = strbuf_push_byte(sb, 66)  // 'B' subset
+    return strbuf_push_str(sb, data) == data.len
+}
+
+fn escpos_qr(sb: *StrBuf, data: str, module_sz: u8) -> bool {
+    if data.len == 0 || data.len > 700 { return false }
+    // GS ( k: set size
+    let _s1 = strbuf_push_byte(sb, 0x1D); let _s2 = strbuf_push_byte(sb, 0x28); let _s3 = strbuf_push_byte(sb, 0x6B)
+    let _s4 = strbuf_push_byte(sb, 3); let _s5 = strbuf_push_byte(sb, 0); let _s6 = strbuf_push_byte(sb, 49)
+    let _s7 = strbuf_push_byte(sb, 67); let _s8 = strbuf_push_byte(sb, module_sz)
+    // GS ( k: store data
+    let plen = data.len + 3
+    let _d1 = strbuf_push_byte(sb, 0x1D); let _d2 = strbuf_push_byte(sb, 0x28); let _d3 = strbuf_push_byte(sb, 0x6B)
+    let _d4 = strbuf_push_byte(sb, (plen & 0xFF) as u8)
+    let _d5 = strbuf_push_byte(sb, ((plen >> 8) & 0xFF) as u8)
+    let _d6 = strbuf_push_byte(sb, 49); let _d7 = strbuf_push_byte(sb, 80); let _d8 = strbuf_push_byte(sb, 48)
+    let _d9 = strbuf_push_str(sb, data)
+    // GS ( k: print
+    let _p1 = strbuf_push_byte(sb, 0x1D); let _p2 = strbuf_push_byte(sb, 0x28); let _p3 = strbuf_push_byte(sb, 0x6B)
+    let _p4 = strbuf_push_byte(sb, 3); let _p5 = strbuf_push_byte(sb, 0); let _p6 = strbuf_push_byte(sb, 49)
+    let _p7 = strbuf_push_byte(sb, 81); return strbuf_push_byte(sb, 48)
+}
+
+// Kirim byte raw ke printer LAN/WiFi (JetDirect / thermal TCP port 9100)
+fn printer_send_tcp_ipv4(a: u8, b: u8, c: u8, d: u8, port: u16, data: *u8, len: usize) -> bool {
+    if !net_init() { return false }
+    let s = net_tcp_open()
+    if s < 0 { return false }
+    let _to = net_set_timeout_ms(s, 5000)
+    if !net_tcp_connect(s, a, b, c, d, port) { net_tcp_close(s); return false }
+    var sent: usize = 0
+    while sent < len {
+        let n = net_tcp_send(s, ((data as usize) + sent) as ptr, len - sent)
+        if n <= 0 { net_tcp_close(s); return false }
+        sent += n as usize
+    }
+    let _cl = net_tcp_close(s)
+    return true
+}
+
+#if target.os == "windows"
+extern "kernel32.dll" fn MultiByteToWideChar(cp: u32, flags: u32, src: ptr, slen: i32, dst: ptr, dcap: i32) -> i32
+extern "winspool.drv" fn OpenPrinterW(name: ptr, ph: *ptr, def: ptr) -> bool
+extern "winspool.drv" fn StartDocPrinterW(h: ptr, level: u32, doc_info: ptr) -> u32
+extern "winspool.drv" fn StartPagePrinter(h: ptr) -> bool
+extern "winspool.drv" fn WritePrinter(h: ptr, buf: ptr, len: u32, written: *u32) -> bool
+extern "winspool.drv" fn EndPagePrinter(h: ptr) -> bool
+extern "winspool.drv" fn EndDocPrinter(h: ptr) -> bool
+extern "winspool.drv" fn ClosePrinter(h: ptr) -> bool
+
+fn prn_put_u64_le(buf: *u8, off: usize, v: u64) -> void {
+    var i: usize = 0
+    while i < 8 {
+        buf[off + i] = ((v >> ((i * 8) as u64)) & 0xFF) as u8
+        i += 1
+    }
+}
+
+fn printer_send_raw(printer_name: str, data: *u8, len: usize) -> bool {
+    var wname: [256]u16 = [0; 256]
+    let wn = MultiByteToWideChar(65001, 0, printer_name.ptr as ptr, printer_name.len as i32, &wname[0] as ptr, 255)
+    if wn <= 0 { return false }
+    wname[wn as usize] = 0
+    var h: ptr = null
+    if !OpenPrinterW(&wname[0] as ptr, &h, null) || h == null { return false }
+    var wdoc: [16]u16 = [67, 122, 45, 82, 65, 87, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] // "Cz-RAW"
+    var wtype: [8]u16 = [82, 65, 87, 0, 0, 0, 0, 0]                              // "RAW"
+    var di: [24]u8 = [0; 24] // DOC_INFO_1W
+    prn_put_u64_le(&di[0], 0, (&wdoc[0] as ptr) as u64)
+    prn_put_u64_le(&di[0], 16, (&wtype[0] as ptr) as u64)
+    let job = StartDocPrinterW(h, 1, &di[0] as ptr)
+    if job == 0 { ClosePrinter(h); return false }
+    if !StartPagePrinter(h) { EndDocPrinter(h); ClosePrinter(h); return false }
+    var written: u32 = 0
+    let ok = WritePrinter(h, data as ptr, len as u32, &written) && (written == (len as u32))
+    let _ep = EndPagePrinter(h)
+    let _ed = EndDocPrinter(h)
+    let _cl = ClosePrinter(h)
+    return ok
+}
+#elif target.os == "linux"
+const PRN_O_WRONLY: i32 = 1
+
+extern "linux" fn cz_linux_open(path: ptr, flags: i32, mode: i32) -> i32
+extern "linux" fn cz_linux_write(fd: i32, buf: ptr, len: usize) -> isize
+extern "linux" fn cz_linux_close(fd: i32) -> i32
+extern "libcups.so.2" fn cupsGetDefault() -> ptr
+extern "libcups.so.2" fn cupsPrintFile(name: ptr, filename: ptr, title: ptr, num_opts: i32, opts: ptr) -> i32
+
+// Kirim raw ke /dev/usb/lp0 atau path perangkat printer Linux
+fn printer_send_raw(dev_path: str, data: *u8, len: usize) -> bool {
+    if dev_path.len == 0 || dev_path.len >= 255 { return false }
+    var cp: [256]u8 = [0; 256]
+    let src = dev_path.ptr as *u8
+    var i: usize = 0
+    while i < dev_path.len { cp[i] = src[i]; i += 1 }
+    cp[dev_path.len] = 0
+    let fd = cz_linux_open(&cp[0] as ptr, PRN_O_WRONLY, 0)
+    if fd < 0 { return false }
+    defer cz_linux_close(fd)
+    var sent: usize = 0
+    while sent < len {
+        let n = cz_linux_write(fd, ((data as usize) + sent) as ptr, len - sent)
+        if n <= 0 { return false }
+        sent += n as usize
+    }
+    return true
+}
+
+fn printer_cups_print_file(printer_name: str, file_path: str, title: str) -> i32 {
+    var pn: [128]u8 = [0; 128]
+    var fp: [256]u8 = [0; 256]
+    var tt: [128]u8 = [0; 128]
+    if printer_name.len >= 127 || file_path.len >= 255 || title.len >= 127 { return -1 }
+    var i: usize = 0
+    let psrc = printer_name.ptr as *u8
+    while i < printer_name.len { pn[i] = psrc[i]; i += 1 }
+    i = 0
+    let fsrc = file_path.ptr as *u8
+    while i < file_path.len { fp[i] = fsrc[i]; i += 1 }
+    i = 0
+    let tsrc = title.ptr as *u8
+    while i < title.len { tt[i] = tsrc[i]; i += 1 }
+    return cupsPrintFile(&pn[0] as ptr, &fp[0] as ptr, &tt[0] as ptr, 0, null)
+}
+#endif

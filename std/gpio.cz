@@ -1,0 +1,133 @@
+// std/gpio.cz — Driver IoT GPIO (Linux chardev ioctl v1), PWM & ADC sysfs (SBC/RPi/ARM64)
+use std.fs
+use std.strbuf
+
+const GPIO_DIR_INPUT: u32 = 1
+const GPIO_DIR_OUTPUT: u32 = 2
+
+fn gpio_put_u32_le(buf: *u8, off: usize, v: u32) -> void {
+    buf[off]     = (v & 0xFF) as u8
+    buf[off + 1] = ((v >> 8) & 0xFF) as u8
+    buf[off + 2] = ((v >> 16) & 0xFF) as u8
+    buf[off + 3] = ((v >> 24) & 0xFF) as u8
+}
+
+fn gpio_get_u32_le(buf: *u8, off: usize) -> u32 {
+    return (buf[off] as u32) |
+           ((buf[off + 1] as u32) << 8) |
+           ((buf[off + 2] as u32) << 16) |
+           ((buf[off + 3] as u32) << 24)
+}
+
+#if target.os == "linux"
+const GPIO_O_RDONLY: i32 = 0
+const GPIO_GET_CHIPINFO_IOCTL: u64 = 0x8044B401
+const GPIO_GET_LINEHANDLE_IOCTL: u64 = 0xC16CB403
+const GPIOHANDLE_GET_LINE_VALUES_IOCTL: u64 = 0xC040B408
+const GPIOHANDLE_SET_LINE_VALUES_IOCTL: u64 = 0xC040B409
+
+extern "linux" fn cz_linux_open(path: ptr, flags: i32, mode: i32) -> i32
+extern "linux" fn cz_linux_ioctl(fd: i32, req: u64, arg: ptr) -> i64
+extern "linux" fn cz_linux_close(fd: i32) -> i32
+
+fn gpio_chip_open(chip_path: str) -> isize {
+    if chip_path.len == 0 || chip_path.len >= 127 { return -1 }
+    var cp: [128]u8 = [0; 128]
+    let src = chip_path.ptr as *u8
+    var i: usize = 0
+    while i < chip_path.len { cp[i] = src[i]; i += 1 }
+    cp[chip_path.len] = 0
+    return cz_linux_open(&cp[0] as ptr, GPIO_O_RDONLY, 0) as isize
+}
+
+fn gpio_chip_close(chip_fd: isize) -> void {
+    if chip_fd >= 0 { let _c = cz_linux_close(chip_fd as i32) }
+}
+
+fn gpio_request_line(chip_fd: isize, line_offset: u32, dir_flags: u32, init_val: u8) -> isize {
+    if chip_fd < 0 { return -1 }
+    var req: [364]u8 = [0; 364]
+    gpio_put_u32_le(&req[0], 0, line_offset) // lineoffsets[0]
+    gpio_put_u32_le(&req[0], 256, dir_flags) // flags
+    req[260] = init_val                      // default_values[0]
+    req[264] = 99; req[265] = 122            // consumer_label = "cz"
+    gpio_put_u32_le(&req[0], 356, 1)         // lines = 1
+    if cz_linux_ioctl(chip_fd as i32, GPIO_GET_LINEHANDLE_IOCTL, &req[0] as ptr) < 0 {
+        return -2
+    }
+    return gpio_get_u32_le(&req[0], 360) as isize
+}
+
+fn gpio_write(line_fd: isize, val: u8) -> bool {
+    if line_fd < 0 { return false }
+    var data: [64]u8 = [0; 64]
+    data[0] = val
+    return cz_linux_ioctl(line_fd as i32, GPIOHANDLE_SET_LINE_VALUES_IOCTL, &data[0] as ptr) >= 0
+}
+
+fn gpio_read(line_fd: isize) -> i32 {
+    if line_fd < 0 { return -1 }
+    var data: [64]u8 = [0; 64]
+    if cz_linux_ioctl(line_fd as i32, GPIOHANDLE_GET_LINE_VALUES_IOCTL, &data[0] as ptr) < 0 {
+        return -1
+    }
+    return data[0] as i32
+}
+
+fn gpio_chip_lines(chip_fd: isize) -> i32 {
+    if chip_fd < 0 { return -1 }
+    var info: [68]u8 = [0; 68]
+    if cz_linux_ioctl(chip_fd as i32, GPIO_GET_CHIPINFO_IOCTL, &info[0] as ptr) < 0 {
+        return -1
+    }
+    return gpio_get_u32_le(&info[0], 64) as i32
+}
+
+// Helper sysfs PWM (periode & duty dalam nanodetik)
+fn pwm_write_u64(path: str, val: u64) -> bool {
+    var nb: [32]u8 = [0; 32]
+    var sb = strbuf_init(&nb[0], 32)
+    let _w = strbuf_push_u64(&sb, val)
+    match fs_write_all(path, &nb[0] as ptr, sb.len as u32) {
+        Ok(_n) => { return true }
+        Err(_e) => { return false }
+    }
+}
+
+// Helper IIO ADC (misal "/sys/bus/iio/devices/iio:device0/in_voltage0_raw")
+fn adc_read_raw(sysfs_path: str) -> i64 {
+    var buf: [32]u8 = [0; 32]
+    var n: u32 = 0
+    match fs_read_into(sysfs_path, &buf[0] as ptr, 31) {
+        Ok(got) => { n = got }
+        Err(_e) => { return -1 }
+    }
+    var acc: i64 = 0
+    var seen = false
+    var i: u32 = 0
+    while i < n {
+        let c = buf[i as usize]
+        if c >= 48 && c <= 57 {
+            acc = acc * 10 + ((c - 48) as i64)
+            seen = true
+        } else if seen {
+            break
+        }
+        i += 1
+    }
+    if seen { return acc }
+    return -1
+}
+#elif target.os == "windows"
+fn gpio_chip_open(chip_path: str) -> isize { let _p = chip_path; return -1 }
+fn gpio_chip_close(chip_fd: isize) -> void { let _f = chip_fd }
+fn gpio_request_line(chip_fd: isize, line_offset: u32, dir_flags: u32, init_val: u8) -> isize {
+    let _a = chip_fd; let _b = line_offset; let _c = dir_flags; let _d = init_val
+    return -1
+}
+fn gpio_write(line_fd: isize, val: u8) -> bool { let _f = line_fd; let _v = val; return false }
+fn gpio_read(line_fd: isize) -> i32 { let _f = line_fd; return -1 }
+fn gpio_chip_lines(chip_fd: isize) -> i32 { let _f = chip_fd; return -1 }
+fn pwm_write_u64(path: str, val: u64) -> bool { let _p = path; let _v = val; return false }
+fn adc_read_raw(sysfs_path: str) -> i64 { let _p = sysfs_path; return -1 }
+#endif

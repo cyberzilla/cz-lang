@@ -130,6 +130,34 @@ cz_linux_poll:
     syscall
     ret
 
+.globl cz_linux_unlink
+cz_linux_unlink:
+    # (rdi = path) -> rax = 0 on success
+    mov eax, 87         # SYS_unlink (87)
+    syscall
+    ret
+
+.globl cz_linux_mkdir
+cz_linux_mkdir:
+    # (rdi = path, rsi = mode) -> rax = 0 on success
+    mov eax, 83         # SYS_mkdir (83)
+    syscall
+    ret
+
+.globl cz_linux_lseek
+cz_linux_lseek:
+    # (rdi = fd, rsi = off, rdx = whence) -> rax = offset
+    mov eax, 8          # SYS_lseek (8)
+    syscall
+    ret
+
+.globl cz_linux_ioctl
+cz_linux_ioctl:
+    # (rdi = fd, rsi = request, rdx = arg) -> rax = result
+    mov eax, 16         # SYS_ioctl (16)
+    syscall
+    ret
+
 .globl cz_linux_exit
 cz_linux_exit:
     # (rdi = code) -> noreturn

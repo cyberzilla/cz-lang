@@ -1,0 +1,75 @@
+// std/bt.cz — Bluetooth Classic / BLE HCI & RFCOMM + parser BLE AD-structure (beacon/sensor IoT)
+
+// Ekstrak field AD BLE (tipe 0x09 Complete Local Name, 0xFF Manufacturer Data, dll.)
+fn bt_parse_ad_field(adv: *u8, adv_len: usize, want_type: u8, out: *u8, out_cap: usize) -> isize {
+    var pos: usize = 0
+    while pos < adv_len {
+        let flen = adv[pos] as usize
+        if flen == 0 { break }
+        if pos + 1 + flen > adv_len { return -1 }
+        let ftype = adv[pos + 1]
+        if ftype == want_type {
+            let dlen = flen - 1
+            if dlen > out_cap { return -2 }
+            var i: usize = 0
+            while i < dlen {
+                out[i] = adv[pos + 2 + i]
+                i += 1
+            }
+            return dlen as isize
+        }
+        pos += 1 + flen
+    }
+    return -1
+}
+
+#if target.os == "windows"
+const AF_BTH: i32 = 32
+const BTHPROTO_RFCOMM: i32 = 3
+
+extern "bthprops.cpl" fn BluetoothFindFirstRadio(params: ptr, radio_out: *ptr) -> ptr
+extern "bthprops.cpl" fn BluetoothFindNextRadio(find_h: ptr, radio_out: *ptr) -> bool
+extern "bthprops.cpl" fn BluetoothFindRadioClose(find_h: ptr) -> bool
+extern "bthprops.cpl" fn BluetoothFindFirstDevice(params: ptr, dev_info_out: ptr) -> ptr
+extern "bthprops.cpl" fn BluetoothFindDeviceClose(find_h: ptr) -> bool
+extern "kernel32.dll" fn CloseHandle(h: ptr) -> bool
+
+fn bt_put_u32_le(buf: *u8, off: usize, v: u32) -> void {
+    buf[off]     = (v & 0xFF) as u8
+    buf[off + 1] = ((v >> 8) & 0xFF) as u8
+    buf[off + 2] = ((v >> 16) & 0xFF) as u8
+    buf[off + 3] = ((v >> 24) & 0xFF) as u8
+}
+
+fn bt_radio_present() -> bool {
+    var params: [4]u8 = [0; 4]
+    bt_put_u32_le(&params[0], 0, 4) // dwSize = sizeof(BLUETOOTH_FIND_RADIO_PARAMS)
+    var hrad: ptr = null
+    let hf = BluetoothFindFirstRadio(&params[0] as ptr, &hrad)
+    if hf == null { return false }
+    if hrad != null { let _c = CloseHandle(hrad) }
+    let _cf = BluetoothFindRadioClose(hf)
+    return true
+}
+#elif target.os == "linux"
+const AF_BLUETOOTH: i32 = 31
+const BTPROTO_HCI: i32 = 1
+const BTPROTO_RFCOMM: i32 = 3
+const BT_SOCK_RAW: i32 = 3
+const BT_SOCK_STREAM: i32 = 1
+
+extern "linux" fn cz_linux_socket(af: i32, kind: i32, proto: i32) -> i32
+extern "linux" fn cz_linux_close(fd: i32) -> i32
+
+fn bt_open_hci_raw() -> isize {
+    return cz_linux_socket(AF_BLUETOOTH, BT_SOCK_RAW, BTPROTO_HCI) as isize
+}
+
+fn bt_open_rfcomm() -> isize {
+    return cz_linux_socket(AF_BLUETOOTH, BT_SOCK_STREAM, BTPROTO_RFCOMM) as isize
+}
+
+fn bt_close(fd: isize) -> void {
+    if fd >= 0 { let _c = cz_linux_close(fd as i32) }
+}
+#endif

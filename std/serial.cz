@@ -1,0 +1,184 @@
+// std/serial.cz — Driver UART / RS-232 / USB-CDC serial lintas OS (Win32 DCB & Linux termios)
+
+fn serial_put_u32_le(buf: *u8, off: usize, v: u32) -> void {
+    buf[off]     = (v & 0xFF) as u8
+    buf[off + 1] = ((v >> 8) & 0xFF) as u8
+    buf[off + 2] = ((v >> 16) & 0xFF) as u8
+    buf[off + 3] = ((v >> 24) & 0xFF) as u8
+}
+
+fn serial_put_u16_le(buf: *u8, off: usize, v: u16) -> void {
+    buf[off]     = (v & 0xFF) as u8
+    buf[off + 1] = ((v >> 8) & 0xFF) as u8
+}
+
+#if target.os == "windows"
+const SER_GENERIC_RW: u32 = 0xC0000000
+const SER_OPEN_EXISTING: u32 = 3
+const SER_INVALID: isize = -1
+const SER_CP_UTF8: u32 = 65001
+
+extern "kernel32.dll" fn MultiByteToWideChar(cp: u32, flags: u32, src: ptr, slen: i32, dst: ptr, dcap: i32) -> i32
+extern "kernel32.dll" fn CreateFileW(path: ptr, access: u32, share: u32, sec: ptr, disp: u32, attrs: u32, tmpl: ptr) -> ptr
+extern "kernel32.dll" fn GetCommState(h: ptr, dcb: ptr) -> bool
+extern "kernel32.dll" fn SetCommState(h: ptr, dcb: ptr) -> bool
+extern "kernel32.dll" fn SetCommTimeouts(h: ptr, to: ptr) -> bool
+extern "kernel32.dll" fn PurgeComm(h: ptr, flags: u32) -> bool
+extern "kernel32.dll" fn ReadFile(h: ptr, buf: ptr, n: u32, read: *u32, ov: ptr) -> bool
+extern "kernel32.dll" fn WriteFile(h: ptr, buf: ptr, n: u32, written: *u32, ov: ptr) -> bool
+extern "kernel32.dll" fn CloseHandle(h: ptr) -> bool
+
+fn serial_open(port_name: str, baud: u32, timeout_ms: u32) -> isize {
+    var wpath: [128]u16 = [0; 128]
+    var full: [128]u8 = [0; 128]
+    var pos: usize = 0
+    let src = port_name.ptr as *u8
+    // Prefix \\.\COMx otomatis jika belum ada agar COM10+ bekerja di Windows
+    if port_name.len >= 3 && src[0] != 92 {
+        let pfx = "\\\\.\\"
+        var pi: usize = 0
+        while pi < pfx.len {
+            full[pos] = *(((pfx.ptr as usize) + pi) as *u8)
+            pos += 1
+            pi += 1
+        }
+    }
+    var i: usize = 0
+    while i < port_name.len && pos < 126 {
+        full[pos] = src[i]
+        pos += 1
+        i += 1
+    }
+    let wn = MultiByteToWideChar(SER_CP_UTF8, 0, &full[0] as ptr, pos as i32, &wpath[0] as ptr, 127)
+    if wn <= 0 { return -1 }
+    wpath[wn as usize] = 0
+
+    let h = CreateFileW(&wpath[0] as ptr, SER_GENERIC_RW, 0, null, SER_OPEN_EXISTING, 0, null)
+    if h == (SER_INVALID as ptr) { return -2 }
+
+    var dcb: [28]u8 = [0; 28]
+    serial_put_u32_le(&dcb[0], 0, 28)
+    if !GetCommState(h, &dcb[0] as ptr) { CloseHandle(h); return -3 }
+    serial_put_u32_le(&dcb[0], 4, baud)
+    dcb[8] = 1   // fBinary = 1
+    dcb[18] = 8  // ByteSize = 8
+    dcb[19] = 0  // NOPARITY
+    dcb[20] = 0  // ONESTOPBIT
+    if !SetCommState(h, &dcb[0] as ptr) { CloseHandle(h); return -4 }
+
+    var to: [20]u8 = [0; 20]
+    serial_put_u32_le(&to[0], 0, 50)         // ReadIntervalTimeout
+    serial_put_u32_le(&to[0], 8, timeout_ms) // ReadTotalTimeoutConstant
+    serial_put_u32_le(&to[0], 16, timeout_ms) // WriteTotalTimeoutConstant
+    let _t = SetCommTimeouts(h, &to[0] as ptr)
+    let _p = PurgeComm(h, 0x000F)
+    return h as isize
+}
+
+fn serial_read(h: isize, dst: *u8, max_bytes: usize) -> isize {
+    if h <= 0 { return -1 }
+    var got: u32 = 0
+    if !ReadFile(h as ptr, dst as ptr, max_bytes as u32, &got, null) { return -1 }
+    return got as isize
+}
+
+fn serial_write(h: isize, src: *u8, len: usize) -> isize {
+    if h <= 0 { return -1 }
+    var sent: u32 = 0
+    if !WriteFile(h as ptr, src as ptr, len as u32, &sent, null) { return -1 }
+    return sent as isize
+}
+
+fn serial_close(h: isize) -> void {
+    if h > 0 { let _c = CloseHandle(h as ptr) }
+}
+#elif target.os == "linux"
+const SER_O_RDWR_NOCTTY: i32 = 258   // O_RDWR | O_NOCTTY
+const SER_TCGETS: u64 = 0x5401
+const SER_TCSETS: u64 = 0x5402
+
+extern "linux" fn cz_linux_open(path: ptr, flags: i32, mode: i32) -> i32
+extern "linux" fn cz_linux_read(fd: i32, buf: ptr, len: usize) -> isize
+extern "linux" fn cz_linux_write(fd: i32, buf: ptr, len: usize) -> isize
+extern "linux" fn cz_linux_ioctl(fd: i32, req: u64, arg: ptr) -> i64
+extern "linux" fn cz_linux_close(fd: i32) -> i32
+
+fn serial_baud_code(baud: u32) -> u32 {
+    if baud == 9600   { return 0x000D }
+    if baud == 19200  { return 0x000E }
+    if baud == 38400  { return 0x000F }
+    if baud == 57600  { return 0x1001 }
+    if baud == 115200 { return 0x1002 }
+    if baud == 230400 { return 0x1003 }
+    if baud == 460800 { return 0x1004 }
+    if baud == 921600 { return 0x1007 }
+    return 0x1002
+}
+
+fn serial_open(port_name: str, baud: u32, timeout_ms: u32) -> isize {
+    if port_name.len == 0 || port_name.len >= 255 { return -1 }
+    var cpath: [256]u8 = [0; 256]
+    let src = port_name.ptr as *u8
+    var i: usize = 0
+    while i < port_name.len { cpath[i] = src[i]; i += 1 }
+    cpath[port_name.len] = 0
+
+    let fd = cz_linux_open(&cpath[0] as ptr, SER_O_RDWR_NOCTTY, 0)
+    if fd < 0 { return -2 }
+
+    var tio: [60]u8 = [0; 60]
+    if cz_linux_ioctl(fd, SER_TCGETS, &tio[0] as ptr) < 0 {
+        cz_linux_close(fd)
+        return -3
+    }
+    let bcode = serial_baud_code(baud)
+    let cflag: u32 = bcode | 0x0030 | 0x0080 | 0x0800 // CS8 | CREAD | CLOCAL
+    serial_put_u32_le(&tio[0], 0, 0)     // raw c_iflag
+    serial_put_u32_le(&tio[0], 4, 0)     // raw c_oflag
+    serial_put_u32_le(&tio[0], 8, cflag) // 8N1
+    serial_put_u32_le(&tio[0], 12, 0)    // raw c_lflag
+    var dec: u32 = timeout_ms / 100
+    if dec == 0 && timeout_ms > 0 { dec = 1 }
+    if dec > 255 { dec = 255 }
+    tio[22] = dec as u8 // VTIME (tenths of a second)
+    tio[23] = 0         // VMIN
+    serial_put_u32_le(&tio[0], 52, bcode)
+    serial_put_u32_le(&tio[0], 56, bcode)
+    if cz_linux_ioctl(fd, SER_TCSETS, &tio[0] as ptr) < 0 {
+        cz_linux_close(fd)
+        return -4
+    }
+    return fd as isize
+}
+
+fn serial_read(h: isize, dst: *u8, max_bytes: usize) -> isize {
+    if h < 0 { return -1 }
+    return cz_linux_read(h as i32, dst as ptr, max_bytes)
+}
+
+fn serial_write(h: isize, src: *u8, len: usize) -> isize {
+    if h < 0 { return -1 }
+    return cz_linux_write(h as i32, src as ptr, len)
+}
+
+fn serial_close(h: isize) -> void {
+    if h >= 0 { let _c = cz_linux_close(h as i32) }
+}
+#endif
+
+// Helper lintas OS: baca satu baris hingga '\n' (cocok untuk GPS NMEA / barcode CDC / AT command)
+fn serial_read_line(h: isize, out: *u8, cap: usize) -> isize {
+    if cap == 0 { return -1 }
+    var pos: usize = 0
+    while pos + 1 < cap {
+        var ch: u8 = 0
+        let n = serial_read(h, &ch, 1)
+        if n <= 0 { break }
+        if ch == 10 { break }
+        if ch == 13 { continue }
+        out[pos] = ch
+        pos += 1
+    }
+    out[pos] = 0
+    return pos as isize
+}

@@ -166,6 +166,7 @@ bool emit_direct_code(
 bool build_direct_ui_layout(const IrModule *mod, DirectUiLayout *ul);
 
 bool is_cz_linux_syscall(StrView sn);
+bool *elf_compute_reachable(const IrModule *mod);
 void elf_dyn_destroy(ElfDynTable *t);
 bool elf_dyn_init(ElfDynTable *t, uint32_t ext_count);
 bool elf_dyn_push(ElfDynTable *t, uint32_t ext_id, StrView lib_name, size_t stub_off, size_t jmp_off);

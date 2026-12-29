@@ -1,0 +1,63 @@
+// std/wifi.cz — Inspeksi & kontrol WiFi / antarmuka jaringan (wlanapi/iphlpapi Windows, /proc/net Linux)
+
+#if target.os == "windows"
+extern "wlanapi.dll" fn WlanOpenHandle(client_ver: u32, reserved: ptr, neg_ver_out: *u32, handle_out: *ptr) -> u32
+extern "wlanapi.dll" fn WlanCloseHandle(handle: ptr, reserved: ptr) -> u32
+extern "wlanapi.dll" fn WlanEnumInterfaces(handle: ptr, reserved: ptr, list_out: *ptr) -> u32
+extern "wlanapi.dll" fn WlanScan(handle: ptr, iface_guid: ptr, ssid: ptr, ie: ptr, reserved: ptr) -> u32
+extern "wlanapi.dll" fn WlanFreeMemory(mem: ptr) -> void
+extern "iphlpapi.dll" fn GetBestInterface(dest_addr: u32, idx_out: *u32) -> u32
+extern "iphlpapi.dll" fn GetAdaptersAddresses(family: u32, flags: u32, reserved: ptr, buf: ptr, size_io: *u32) -> u32
+
+fn wifi_service_ready() -> bool {
+    var neg: u32 = 0
+    var h: ptr = null
+    let rc = WlanOpenHandle(2, null, &neg, &h)
+    if rc != 0 || h == null { return false }
+    let _c = WlanCloseHandle(h, null)
+    return true
+}
+
+fn wifi_iface_count() -> i32 {
+    var neg: u32 = 0
+    var h: ptr = null
+    if WlanOpenHandle(2, null, &neg, &h) != 0 || h == null { return -1 }
+    var list: ptr = null
+    let rc = WlanEnumInterfaces(h, null, &list)
+    if rc != 0 || list == null {
+        let _c = WlanCloseHandle(h, null)
+        return -2
+    }
+    let count = *(list as *u32)
+    WlanFreeMemory(list)
+    let _c = WlanCloseHandle(h, null)
+    return count as i32
+}
+
+fn net_best_iface_index(a: u8, b: u8, c: u8, d: u8) -> i32 {
+    let ip: u32 = (a as u32) | ((b as u32) << 8) | ((c as u32) << 16) | ((d as u32) << 24)
+    var idx: u32 = 0
+    if GetBestInterface(ip, &idx) != 0 { return -1 }
+    return idx as i32
+}
+#elif target.os == "linux"
+use std.fs
+
+fn wifi_read_proc_wireless(dst: *u8, cap: u32) -> isize {
+    match fs_read_into("/proc/net/wireless", dst as ptr, cap) {
+        Ok(n) => { return n as isize }
+        Err(_e) => { return -1 }
+    }
+}
+
+fn net_read_proc_dev(dst: *u8, cap: u32) -> isize {
+    match fs_read_into("/proc/net/dev", dst as ptr, cap) {
+        Ok(n) => { return n as isize }
+        Err(_e) => { return -1 }
+    }
+}
+
+fn wifi_service_ready() -> bool {
+    return fs_exists("/proc/net/wireless")
+}
+#endif

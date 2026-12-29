@@ -1,0 +1,69 @@
+// std/spi.cz — Driver bus SPI full-duplex Linux (/dev/spidev*.*) untuk LCD, LoRa, RFID RC522, ADC
+
+fn spi_put_u32_le(buf: *u8, off: usize, v: u32) -> void {
+    buf[off]     = (v & 0xFF) as u8
+    buf[off + 1] = ((v >> 8) & 0xFF) as u8
+    buf[off + 2] = ((v >> 16) & 0xFF) as u8
+    buf[off + 3] = ((v >> 24) & 0xFF) as u8
+}
+
+fn spi_put_u64_le(buf: *u8, off: usize, v: u64) -> void {
+    spi_put_u32_le(buf, off, (v & 0xFFFFFFFF) as u32)
+    spi_put_u32_le(buf, off + 4, ((v >> 32) & 0xFFFFFFFF) as u32)
+}
+
+#if target.os == "linux"
+const SPI_O_RDWR: i32 = 2
+const SPI_IOC_WR_MODE: u64 = 0x40016B01
+const SPI_IOC_WR_BITS_PER_WORD: u64 = 0x40016B03
+const SPI_IOC_WR_MAX_SPEED_HZ: u64 = 0x40046B04
+const SPI_IOC_MESSAGE1: u64 = 0x40206B00
+
+extern "linux" fn cz_linux_open(path: ptr, flags: i32, mode: i32) -> i32
+extern "linux" fn cz_linux_ioctl(fd: i32, req: u64, arg: ptr) -> i64
+extern "linux" fn cz_linux_close(fd: i32) -> i32
+
+fn spi_open(dev_path: str, mode: u8, bits: u8, speed_hz: u32) -> isize {
+    if dev_path.len == 0 || dev_path.len >= 127 { return -1 }
+    var cp: [128]u8 = [0; 128]
+    let src = dev_path.ptr as *u8
+    var i: usize = 0
+    while i < dev_path.len { cp[i] = src[i]; i += 1 }
+    cp[dev_path.len] = 0
+    let fd = cz_linux_open(&cp[0] as ptr, SPI_O_RDWR, 0)
+    if fd < 0 { return -2 }
+    var m: u8 = mode
+    var b: u8 = bits
+    var s: u32 = speed_hz
+    if cz_linux_ioctl(fd, SPI_IOC_WR_MODE, &m as ptr) < 0 { cz_linux_close(fd); return -3 }
+    if cz_linux_ioctl(fd, SPI_IOC_WR_BITS_PER_WORD, &b as ptr) < 0 { cz_linux_close(fd); return -4 }
+    if cz_linux_ioctl(fd, SPI_IOC_WR_MAX_SPEED_HZ, &s as ptr) < 0 { cz_linux_close(fd); return -5 }
+    return fd as isize
+}
+
+fn spi_transfer(fd: isize, tx: *u8, rx: *u8, len: u32, speed_hz: u32, bits: u8) -> bool {
+    if fd < 0 { return false }
+    // struct spi_ioc_transfer (32 byte exact ABI x86-64 & AArch64)
+    var tr: [32]u8 = [0; 32]
+    spi_put_u64_le(&tr[0], 0, tx as u64)
+    spi_put_u64_le(&tr[0], 8, rx as u64)
+    spi_put_u32_le(&tr[0], 16, len)
+    spi_put_u32_le(&tr[0], 20, speed_hz)
+    tr[26] = bits
+    return cz_linux_ioctl(fd as i32, SPI_IOC_MESSAGE1, &tr[0] as ptr) >= 0
+}
+
+fn spi_close(fd: isize) -> void {
+    if fd >= 0 { let _c = cz_linux_close(fd as i32) }
+}
+#elif target.os == "windows"
+fn spi_open(dev_path: str, mode: u8, bits: u8, speed_hz: u32) -> isize {
+    let _p = dev_path; let _m = mode; let _b = bits; let _s = speed_hz
+    return -1
+}
+fn spi_transfer(fd: isize, tx: *u8, rx: *u8, len: u32, speed_hz: u32, bits: u8) -> bool {
+    let _f = fd; let _t = tx; let _r = rx; let _l = len; let _s = speed_hz; let _b = bits
+    return false
+}
+fn spi_close(fd: isize) -> void { let _f = fd }
+#endif

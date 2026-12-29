@@ -1,0 +1,52 @@
+// examples/iot_gateway.cz — Referensi gateway IoT lintas OS (MQTT + Serial + BLE AD + HID + ESC/POS)
+use std.sys
+use std.mqtt
+use std.printer
+use std.strbuf
+use std.usb
+use std.bt
+use std.serial
+use std.gpio
+use std.i2c
+use std.spi
+
+fn main() -> i32 {
+    // 1. Decode HID barcode usage IDs ("A1\n")
+    let c0 = hid_decode_keycode(4, true)
+    let c1 = hid_decode_keycode(30, false)
+    let c2 = hid_decode_keycode(40, false)
+    if c0 != 65 || c1 != 49 || c2 != 10 { return 1 }
+
+    // 2. Parse BLE Advertisement Complete Local Name (type 0x09)
+    var adv: [12]u8 = [2, 0x01, 0x06, 5, 0x09, 67, 90, 45, 49, 0, 0, 0]
+    var bname: [16]u8 = [0; 16]
+    let bn = bt_parse_ad_field(&adv[0], 9, 0x09, &bname[0], 16)
+    if bn != 4 || bname[0] != 67 || bname[3] != 49 { return 2 }
+
+    // 3. Build ESC/POS receipt + CODE128 + QR payload
+    var pbuf: [256]u8 = [0; 256]
+    var sb = strbuf_init(&pbuf[0], 256)
+    let _e1 = escpos_init(&sb)
+    let _e2 = escpos_align(&sb, 1)
+    let _e3 = escpos_bold(&sb, true)
+    let _e4 = escpos_text(&sb, "CZ-IOT OK\n")
+    let _e5 = escpos_barcode_code128(&sb, "CZ410")
+    let _e6 = escpos_qr(&sb, "https://cz-lang.local/410", 4)
+    let _e7 = escpos_feed(&sb, 2)
+    let _e8 = escpos_cut(&sb)
+    if sb.len < 40 { return 3 }
+
+    // 4. Build MQTT 3.1.1 CONNECT packet
+    var mbuf: [128]u8 = [0; 128]
+    let mn = mqtt_build_connect("cz-gw-01", 60, &mbuf[0], 128)
+    if mn <= 0 || mbuf[0] != MQTT_CONNECT { return 4 }
+
+    // 5. Verify sensor stubs compile cleanly cross-OS without crashing
+    serial_close(-1)
+    gpio_chip_close(-1)
+    i2c_close(-1)
+    spi_close(-1)
+
+    sys.println("IOT_GW_OK:{bn}:{sb.len}:{mn}")
+    return 0
+}

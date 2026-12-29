@@ -1211,6 +1211,9 @@ bool direct_emit_elf64_arm64(const IrModule *mod, uint32_t opt_level, DirectBin 
     /* lseek(fd, off, whence) */
     size_t s_lseek = code.len;
     a64_movz(&code, 8, 62, 0); a64_i(&code, 0xD4000001u); a64_i(&code, 0xD65F03C0u);
+    /* ioctl(fd, req, arg) */
+    size_t s_ioctl = code.len;
+    a64_movz(&code, 8, 29, 0); a64_i(&code, 0xD4000001u); a64_i(&code, 0xD65F03C0u);
     size_t s_exit = code.len;  a64_movz(&code, 8, 93, 0);  a64_i(&code, 0xD4000001u); a64_i(&code, 0xD4200000u);
 
     a64_emit_fmt_stubs(&code, &fl, &fmt_offs);
@@ -1581,15 +1584,18 @@ bool direct_emit_elf64_arm64(const IrModule *mod, uint32_t opt_level, DirectBin 
     /* Detect referenced external dynamic .so symbols for AArch64 (heap-grown table). */
     ElfDynTable dt;
     memset(&dt, 0, sizeof(dt));
+    bool *reach = elf_compute_reachable(mod);
     bool *ext_used = (bool *)calloc(mod->extern_count ? mod->extern_count : 1u, sizeof(bool));
-    if (!ext_used || !elf_dyn_init(&dt, mod->extern_count)) {
+    if (!reach || !ext_used || !elf_dyn_init(&dt, mod->extern_count)) {
+        free(reach);
         free(ext_used);
         elf_dyn_destroy(&dt);
         ok = false;
         goto a64_cleanup;
     }
     for (size_t i = 0; i < fl.count; i++) {
-        if (fl.items[i].kind == A64F_BL_SYS && fl.items[i].target < mod->extern_count) {
+        if (fl.items[i].kind == A64F_BL_SYS && fl.items[i].target < mod->extern_count &&
+            fl.items[i].fn_idx < mod->func_count && reach[fl.items[i].fn_idx]) {
             ext_used[fl.items[i].target] = true;
         }
     }
@@ -1603,6 +1609,7 @@ bool direct_emit_elf64_arm64(const IrModule *mod, uint32_t opt_level, DirectBin 
         a64_i(&code, 0xF9400210u);
         a64_i(&code, 0xD61F0200u);
         if (!elf_dyn_push(&dt, i, mod->externs[i].lib_name, stub_off, 0u)) {
+            free(reach);
             free(ext_used);
             elf_dyn_destroy(&dt);
             ok = false;
@@ -1761,8 +1768,10 @@ bool direct_emit_elf64_arm64(const IrModule *mod, uint32_t opt_level, DirectBin 
             else if (str_eq_cstr(sn, "cz_linux_unlink"))    t_off = s_unlink;
             else if (str_eq_cstr(sn, "cz_linux_mkdir"))     t_off = s_mkdir;
             else if (str_eq_cstr(sn, "cz_linux_lseek"))     t_off = s_lseek;
+            else if (str_eq_cstr(sn, "cz_linux_ioctl"))     t_off = s_ioctl;
             else if (str_eq_cstr(sn, "cz_linux_exit")) t_off = s_exit;
             else if (fx->target < dt.ext_count && dt.ext_to_dyn[fx->target] >= 0) t_off = dt.dyn_stub_offs[dt.ext_to_dyn[fx->target]];
+            else if (fx->fn_idx < mod->func_count && !reach[fx->fn_idx]) t_off = s_exit;
             else {
                 SourceSpan sp = { str_view("", 0), 1, 1, 0, 1 };
                 if (diags) diag_error(diags, 52, sp, str_view("", 0),
@@ -1825,6 +1834,7 @@ bool direct_emit_elf64_arm64(const IrModule *mod, uint32_t opt_level, DirectBin 
     }
 
     elf_dyn_destroy(&dt);
+    free(reach);
     free(str_vas); free(glob_vas);
     direct_bin_destroy(&rw); direct_bin_destroy(&ro);
 a64_cleanup:

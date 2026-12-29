@@ -1605,6 +1605,172 @@ srv.handle_request()
     if (-not $rp.HasExited) { $rp.WaitForExit(3000) | Out-Null }
     if (-not $rp.HasExited) { $rp.Kill() }
     Assert-True ($hrWo -eq 'HR_OK:REDIR_OK') "v4.0 std.http 302 redirect follow + timeout out='$hrWo'"
+
+    # 34. v4.1.0 Hardware & IoT stdlib + reachability DCE (pure static ARM64 ELF64, live Win/Linux APIs, MQTT 3.1.1, ESC/POS TCP 9100)
+    $gwW = Join-Path $tmpDir 'iot_gw_v41.exe'
+    $gwX = Join-Path $tmpDir 'iot_gw_v41_x64.elf'
+    $gwA = Join-Path $tmpDir 'iot_gw_v41_a64.elf'
+    & $cz build (Join-Path $root 'examples/iot_gateway.cz') "--out=$gwW"
+    & $cz build (Join-Path $root 'examples/iot_gateway.cz') --target=linux-x64 "--out=$gwX"
+    & $cz build (Join-Path $root 'examples/iot_gateway.cz') --target=linux-arm64 "--out=$gwA"
+    $gwWo = if (Test-Path $gwW) { (& $gwW | Out-String).Trim() } else { '' }
+    $wGwX = Convert-ToWslPath $gwX
+    $wGwA = Convert-ToWslPath $gwA
+    $gwLnx = (& $wsl.Source -e bash -c "cp '$wGwX' /tmp/cz_gw41_x && chmod +x /tmp/cz_gw41_x && cp '$wGwA' /tmp/cz_gw41_a && chmod +x /tmp/cz_gw41_a && echo LX:`$(/tmp/cz_gw41_x) && echo A64:`$(qemu-aarch64 /tmp/cz_gw41_a) && echo PH:`$(readelf -h /tmp/cz_gw41_a | awk '/Number of program headers:/{print `$NF}')" 2>&1 | Out-String).Trim()
+    Assert-True ($gwWo -eq 'IOT_GW_OK:4:85:22' -and $gwLnx -match 'LX:IOT_GW_OK:4:85:22' -and $gwLnx -match 'A64:IOT_GW_OK:4:85:22' -and $gwLnx -match 'PH:3') "v4.1 IoT gateway + reachability DCE static phnum=3 Win+x64+ARM64 ($gwLnx)"
+
+    $winHwSrc = Join-Path $tmpDir 'win_hw_v41.cz'
+    @'
+use std.sys
+use std.wifi
+use std.usb
+use std.camera
+use std.bt
+use std.biometric
+fn main() -> i32 {
+    let w = wifi_service_ready()
+    let h = usb_hid_available()
+    let m = cam_mf_init()
+    if m { cam_mf_shutdown() }
+    let b = bt_radio_present()
+    let f = bio_fingerprint_unit_count()
+    let c = scanner_com_init()
+    sys.println("WIN_HW:{h}:{m}:{w}:{b}:{f}:{c}")
+    return 0
+}
+'@ | Set-Content -Path $winHwSrc -Encoding utf8NoBOM
+    $winHwExe = Join-Path $tmpDir 'win_hw_v41.exe'
+    & $cz build $winHwSrc "--out=$winHwExe"
+    $winHwOut = if (Test-Path $winHwExe) { (& $winHwExe | Out-String).Trim() } else { '' }
+    Assert-True ($LASTEXITCODE -eq 0 -and $winHwOut -match '^WIN_HW:true:true:(true|false):(true|false):-?[0-9]+:true$') "v4.1 Win32 hardware DLLs live (hid+mf+wifi+bt+winbio+ole32) out='$winHwOut'"
+
+    $lnxHwSrc = Join-Path $tmpDir 'lnx_hw_v41.cz'
+    @'
+use std.sys
+use std.usb
+use std.wifi
+use std.gpio
+use std.i2c
+use std.spi
+use std.camera
+fn main() -> i32 {
+    let u = usb_device_count()
+    var nb: [512]u8 = [0; 512]
+    let nd = net_read_proc_dev(&nb[0], 511)
+    let g = gpio_chip_open("/dev/null")
+    if g >= 0 { gpio_chip_close(g) }
+    sys.println("LNX_HW:{u}:{nd}")
+    return 0
+}
+'@ | Set-Content -Path $lnxHwSrc -Encoding utf8NoBOM
+    $lnxHwElf = Join-Path $tmpDir 'lnx_hw_v41.elf'
+    & $cz build $lnxHwSrc --target=linux-x64 "--out=$lnxHwElf"
+    $wLnxHw = Convert-ToWslPath $lnxHwElf
+    $lnxHwOut = (& $wsl.Source -e bash -c "cp '$wLnxHw' /tmp/cz_lhw41 && chmod +x /tmp/cz_lhw41 && /tmp/cz_lhw41" 2>&1 | Out-String).Trim()
+    Assert-True ($lnxHwOut -match '^LNX_HW:[0-9]+:[1-9][0-9]*$') "v4.1 Linux libusb-1.0 + /proc/net/dev + ioctl live out='$lnxHwOut'"
+
+    $mqSrc = Join-Path $tmpDir 'mqtt_v41.cz'
+    @'
+use std.sys
+use std.mqtt
+fn main() -> i32 {
+    let s = mqtt_connect(127, 0, 0, 1, 4610, "cz-iot-1", 30)
+    if s < 0 { sys.println("MQTT_ERR:{s}"); return 1 }
+    if !mqtt_subscribe(s, 1, "sensor/temp") { mqtt_disconnect(s); return 2 }
+    if !mqtt_publish(s, "sensor/temp", "27.5") { mqtt_disconnect(s); return 3 }
+    if !mqtt_ping(s) { mqtt_disconnect(s); return 4 }
+    mqtt_disconnect(s)
+    sys.println("MQTT_LIVE_OK")
+    return 0
+}
+'@ | Set-Content -Path $mqSrc -Encoding utf8NoBOM
+    $mqW = Join-Path $tmpDir 'mqtt_v41.exe'
+    $mqX = Join-Path $tmpDir 'mqtt_v41_x64.elf'
+    & $cz build $mqSrc "--out=$mqW"
+    & $cz build $mqSrc --target=linux-x64 "--out=$mqX"
+    $pyMq = Join-Path $tmpDir 'mq_srv_v41.py'
+    @'
+import socket, sys
+port, ready = int(sys.argv[1]), sys.argv[2]
+srv = socket.socket()
+srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+srv.bind(('127.0.0.1', port))
+srv.listen(1)
+srv.settimeout(6.0)
+open(ready, 'w').write('1')
+conn, _ = srv.accept()
+conn.settimeout(4.0)
+c = conn.recv(256)
+assert c[0] == 0x10 and b'MQTT' in c and b'cz-iot-1' in c
+conn.sendall(bytes([0x20, 0x02, 0x00, 0x00]))
+sb = conn.recv(256)
+assert sb[0] == 0x82 and b'sensor/temp' in sb
+conn.sendall(bytes([0x90, 0x03, sb[2], sb[3], 0x00]))
+pb = conn.recv(256)
+assert pb[0] == 0x30 and b'sensor/temp' in pb and b'27.5' in pb
+pg = conn.recv(16)
+assert pg[:2] == bytes([0xC0, 0x00])
+conn.sendall(bytes([0xD0, 0x00]))
+dc = conn.recv(16)
+assert dc[:2] == bytes([0xE0, 0x00])
+conn.close(); srv.close()
+'@ | Set-Content -Path $pyMq -Encoding utf8NoBOM
+    $mqRdy = Join-Path $tmpDir 'mq_v41.ready'
+    if (Test-Path $mqRdy) { Remove-Item -Force $mqRdy }
+    $mp = Start-Process -FilePath python -ArgumentList $pyMq, '4610', $mqRdy -PassThru -NoNewWindow
+    for ($mi = 0; $mi -lt 60; $mi++) { if (Test-Path $mqRdy) { break }; Start-Sleep -Milliseconds 50 }
+    $mqWo = if (Test-Path $mqW) { (& $mqW | Out-String).Trim() } else { '' }
+    if (-not $mp.HasExited) { $mp.WaitForExit(3000) | Out-Null }
+    if (-not $mp.HasExited) { $mp.Kill() }
+    $wMqX = Convert-ToWslPath $mqX
+    $wPyMq = Convert-ToWslPath $pyMq
+    $mqLo = (& $wsl.Source -e bash -c "rm -f /tmp/mq41.rdy && cp '$wMqX' /tmp/cz_mq41_x && chmod +x /tmp/cz_mq41_x && python3 '$wPyMq' 4610 /tmp/mq41.rdy & MP=`$!; for i in `$(seq 1 40); do [ -f /tmp/mq41.rdy ] && break; sleep 0.05; done; /tmp/cz_mq41_x; wait `$MP 2>/dev/null || true" 2>&1 | Out-String).Trim()
+    Assert-True ($mqWo -eq 'MQTT_LIVE_OK' -and $mqLo -eq 'MQTT_LIVE_OK') "v4.1 std.mqtt 3.1.1 live broker Win+Linux-x64"
+
+    $prSrc = Join-Path $tmpDir 'prn_v41.cz'
+    @'
+use std.sys
+use std.strbuf
+use std.printer
+fn main() -> i32 {
+    var buf: [256]u8 = [0; 256]
+    var sb = strbuf_init(&buf[0], 256)
+    let _1 = escpos_init(&sb)
+    let _2 = escpos_text(&sb, "RECEIPT_OK")
+    let _3 = escpos_barcode_code128(&sb, "123456")
+    let _4 = escpos_qr(&sb, "CZ41", 4)
+    let _5 = escpos_cut(&sb)
+    if !printer_send_tcp_ipv4(127, 0, 0, 1, 4612, &buf[0], sb.len) { return 1 }
+    sys.println("PRN_TCP_OK")
+    return 0
+}
+'@ | Set-Content -Path $prSrc -Encoding utf8NoBOM
+    $prW = Join-Path $tmpDir 'prn_v41.exe'
+    & $cz build $prSrc "--out=$prW"
+    $pyPr = Join-Path $tmpDir 'prn_srv_v41.py'
+    @'
+import socket, sys
+ready = sys.argv[1]
+srv = socket.socket()
+srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+srv.bind(('127.0.0.1', 4612))
+srv.listen(1)
+srv.settimeout(6.0)
+open(ready, 'w').write('1')
+conn, _ = srv.accept()
+data = conn.recv(512)
+conn.close(); srv.close()
+assert data[:2] == b'\x1b@' and b'RECEIPT_OK' in data and b'\x1dkI' in data and b'\x1dVB\x00' in data
+'@ | Set-Content -Path $pyPr -Encoding utf8NoBOM
+    $prRdy = Join-Path $tmpDir 'prn_v41.ready'
+    if (Test-Path $prRdy) { Remove-Item -Force $prRdy }
+    $pp = Start-Process -FilePath python -ArgumentList $pyPr, $prRdy -PassThru -NoNewWindow
+    for ($pi = 0; $pi -lt 60; $pi++) { if (Test-Path $prRdy) { break }; Start-Sleep -Milliseconds 50 }
+    $prWo = if (Test-Path $prW) { (& $prW | Out-String).Trim() } else { '' }
+    if (-not $pp.HasExited) { $pp.WaitForExit(3000) | Out-Null }
+    $prOk = ($prWo -eq 'PRN_TCP_OK' -and $pp.ExitCode -eq 0)
+    if (-not $pp.HasExited) { $pp.Kill() }
+    Assert-True $prOk "v4.1 std.printer ESC/POS + CODE128 + QR live TCP 9100"
 }
 
 Write-Host "release_e2e tests: $pass passed, $fail failed"

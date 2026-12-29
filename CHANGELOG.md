@@ -1,5 +1,26 @@
 # Changelog — Cz-lang
 
+## [4.1.0] - 2026-12-29
+
+Rilis **Cz-lang v4.1.0 — Hardware, Peripherals & IoT Standard Library**: menambahkan inline syscall `cz_linux_ioctl` lintas `direct_elf_{x64,arm64}` & `pal/linux/*.S`, *reachability DCE* untuk dependensi dinamis ELF64 (menghapus `DT_NEEDED` dari modul `std/` yang tidak dipanggil), serta **11 modul baru** (`27` modul embedded total, `716 KB`) untuk perangkat IoT dan periferal eksternal.
+
+### Modul Baru (`std/`, 27 modul embedded)
+- **`std/serial.cz`**: driver UART/RS-232/USB-CDC lintas OS (`DCB`/`COMMTIMEOUTS` Win32 & `termios` `TCGETS`/`TCSETS` Linux), plus `serial_read_line`.
+- **`std/gpio.cz`**: Linux GPIO chardev ioctl v1 (`gpiochip*`), helper sysfs PWM & IIO ADC (stub aman lintas kompilasi di Windows).
+- **`std/i2c.cz`** & **`std/spi.cz`**: bus I2C (`/dev/i2c-*`, `I2C_SLAVE=0x0703`) dan SPI full-duplex (`/dev/spidev*.*`, `SPI_IOC_MESSAGE(1)`, struct `spi_ioc_transfer` 32B eksak).
+- **`std/mqtt.cz`**: klien **MQTT 3.1.1** zero-allocation lintas OS (`CONNECT`/`CONNACK`, `SUBSCRIBE`/`SUBACK`, `PUBLISH` QoS 0, `PINGREQ`/`PINGRESP`, `DISCONNECT`, parser payload `PUBLISH`).
+- **`std/printer.cz`**: builder ESC/POS (text, align, bold, CODE128, QR `GS ( k`, cut), raw TCP port `9100` (JetDirect/LAN/WiFi), Win32 `winspool.drv` (`DOC_INFO_1W`), Linux `/dev/usb/lp0` & `libcups.so.2`.
+- **`std/usb.cz`**: decoder HID barcode usage ID -> ASCII, Win32 `hid.dll`/`setupapi.dll`/`winusb.dll`, dan Linux `libusb-1.0.so.0`.
+- **`std/wifi.cz`**: Win32 `wlanapi.dll` + `iphlpapi.dll` (`wifi_service_ready`, `wifi_iface_count`, `net_best_iface_index`) dan reader Linux `/proc/net/wireless` & `/proc/net/dev`.
+- **`std/bt.cz`**: parser BLE Advertisement AD-structure (`bt_parse_ad_field`), Win32 `bthprops.cpl`, serta socket raw `AF_BLUETOOTH=31` (`BTPROTO_HCI`/`BTPROTO_RFCOMM`) Linux.
+- **`std/camera.cz`**: driver Linux V4L2 (`/dev/video*`, `VIDIOC_QUERYCAP`/`S_FMT`/`STREAMON`/`STREAMOFF`) dan Windows Media Foundation (`mfplat.dll`, `mf.dll::MFEnumDeviceSources`, `mfreadwrite.dll`).
+- **`std/biometric.cz`**: fingerprint reader (Win32 `winbio.dll` / Linux `libfprint-2.so.2`) dan document scanner (Linux `libsane.so.1` / Win32 `ole32.dll` COM untuk WIA).
+
+### Compiler & Runtime
+- **`cz_linux_ioctl`** (`x86-64=16`, `AArch64=29`) di `direct_elf_dyn.c`, `direct_elf_x64.c`, `direct_elf_arm64.c`, dan `pal/linux/cz_sys_{linux,arm64}.S` (plus `unlink`/`mkdir`/`lseek` di `pal/linux/*.S` untuk paritas penuh).
+- **Reachability DCE (`elf_compute_reachable`)** di `direct_elf_dyn.c`: hanya simbol `.so` dari fungsi yang benar-benar terjangkau dari `main`/event UI yang dimasukkan ke `DT_NEEDED`, sehingga `examples/iot_gateway.cz` menjadi ELF64 ARM64 statis murni (`phnum=3`) yang berjalan langsung di `qemu-aarch64` tanpa `libcups`/`libusb`.
+- **Perbaikan ABI:** memperbaiki export DLL `MFEnumDeviceSources` dari `mfplat.dll` ke **`mf.dll`** (tertangkap uji live `STATUS_ENTRYPOINT_NOT_FOUND`).
+
 ## [4.0.0] - 2026-12-29
 
 Rilis **Cz-lang v4.0.0 GA — Security Hardening, Cross-OS Parity, Monolith Decomposition & Production Readiness**: menuntaskan seluruh 5 wave audit stabilisasi (`v3.6.0`–`v4.0.0`) tanpa P0/P1 tersisa.

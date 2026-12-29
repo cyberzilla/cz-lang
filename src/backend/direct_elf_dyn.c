@@ -11,10 +11,41 @@ bool is_cz_linux_syscall(StrView sn) {
            str_eq_cstr(sn, "cz_linux_clock_gettime") ||
            str_eq_cstr(sn, "cz_linux_nanosleep") || str_eq_cstr(sn, "cz_linux_poll") ||
            str_eq_cstr(sn, "cz_linux_unlink") || str_eq_cstr(sn, "cz_linux_mkdir") ||
-           str_eq_cstr(sn, "cz_linux_lseek") ||
+           str_eq_cstr(sn, "cz_linux_lseek") || str_eq_cstr(sn, "cz_linux_ioctl") ||
            str_eq_cstr(sn, "cz_linux_exit");
 }
 
+
+bool *elf_compute_reachable(const IrModule *mod) {
+    uint32_t n = mod->func_count;
+    bool *reach = (bool *)calloc(n ? n : 1u, sizeof(bool));
+    uint32_t *q = (uint32_t *)malloc((n ? n : 1u) * sizeof(uint32_t));
+    if (!reach || !q) { free(reach); free(q); return NULL; }
+    uint32_t head = 0, tail = 0;
+    if (mod->main_func_index >= 0 && (uint32_t)mod->main_func_index < n) {
+        reach[mod->main_func_index] = true;
+        q[tail++] = (uint32_t)mod->main_func_index;
+    }
+    for (uint32_t i = 0; i < n; i++) {
+        if (mod->funcs[i].is_event && !reach[i]) {
+            reach[i] = true;
+            q[tail++] = i;
+        }
+    }
+    while (head < tail) {
+        uint32_t fi = q[head++];
+        const IrFunc *fn = &mod->funcs[fi];
+        for (uint32_t k = 0; k < fn->instr_count; k++) {
+            const IrInstr *ins = &fn->instrs[k];
+            if (ins->op == IR_CALL && ins->sym_index < n && !reach[ins->sym_index]) {
+                reach[ins->sym_index] = true;
+                q[tail++] = ins->sym_index;
+            }
+        }
+    }
+    free(q);
+    return reach;
+}
 
 void elf_dyn_destroy(ElfDynTable *t) {
     free(t->ext_to_dyn);

@@ -1,0 +1,68 @@
+// std/usb.cz — Akses USB raw & HID (barcode scanner, RFID HID, WinUSB/HID Windows & libusb-1.0 Linux)
+
+// Decoder USB HID Keyboard Usage ID -> ASCII (berguna untuk scanner barcode raw HID)
+fn hid_decode_keycode(usage: u8, shift: bool) -> u8 {
+    if usage >= 4 && usage <= 29 {
+        if shift { return (65 + (usage - 4)) as u8 }
+        return (97 + (usage - 4)) as u8
+    }
+    if usage >= 30 && usage <= 38 {
+        if shift {
+            let syms = "!@#$%^&*("
+            return *(((syms.ptr as usize) + ((usage - 30) as usize)) as *u8)
+        }
+        return (49 + (usage - 30)) as u8
+    }
+    if usage == 39 { if shift { return 41 } return 48 } // ')' or '0'
+    if usage == 40 { return 10 } // Enter
+    if usage == 44 { return 32 } // Space
+    if usage == 45 { if shift { return 95 } return 45 } // '_' or '-'
+    if usage == 55 { if shift { return 62 } return 46 } // '>' or '.'
+    if usage == 56 { if shift { return 63 } return 47 } // '?' or '/'
+    return 0
+}
+
+#if target.os == "windows"
+extern "hid.dll" fn HidD_GetHidGuid(guid_out: ptr) -> void
+extern "hid.dll" fn HidD_GetAttributes(dev: ptr, attrs_out: ptr) -> bool
+extern "hid.dll" fn HidD_GetProductString(dev: ptr, buf: ptr, len: u32) -> bool
+extern "hid.dll" fn HidD_GetFeature(dev: ptr, buf: ptr, len: u32) -> bool
+extern "hid.dll" fn HidD_SetFeature(dev: ptr, buf: ptr, len: u32) -> bool
+extern "setupapi.dll" fn SetupDiGetClassDevsW(guid: ptr, enumerator: ptr, hwnd: ptr, flags: u32) -> ptr
+extern "setupapi.dll" fn SetupDiEnumDeviceInterfaces(info: ptr, dev: ptr, guid: ptr, idx: u32, data: ptr) -> bool
+extern "setupapi.dll" fn SetupDiDestroyDeviceInfoList(info: ptr) -> bool
+extern "winusb.dll" fn WinUsb_Initialize(dev: ptr, iface_out: *ptr) -> bool
+extern "winusb.dll" fn WinUsb_Free(iface: ptr) -> bool
+extern "winusb.dll" fn WinUsb_ReadPipe(iface: ptr, pipe_id: u8, buf: ptr, len: u32, got: *u32, ov: ptr) -> bool
+extern "winusb.dll" fn WinUsb_WritePipe(iface: ptr, pipe_id: u8, buf: ptr, len: u32, sent: *u32, ov: ptr) -> bool
+
+fn usb_hid_available() -> bool {
+    var guid: [16]u8 = [0; 16]
+    HidD_GetHidGuid(&guid[0] as ptr)
+    return guid[0] != 0 || guid[1] != 0 || guid[2] != 0 || guid[3] != 0
+}
+#elif target.os == "linux"
+extern "libusb-1.0.so.0" fn libusb_init(ctx_out: *ptr) -> i32
+extern "libusb-1.0.so.0" fn libusb_exit(ctx: ptr) -> void
+extern "libusb-1.0.so.0" fn libusb_get_device_list(ctx: ptr, list_out: *ptr) -> isize
+extern "libusb-1.0.so.0" fn libusb_free_device_list(list: ptr, unref_devices: i32) -> void
+extern "libusb-1.0.so.0" fn libusb_get_device_descriptor(dev: ptr, desc_out: ptr) -> i32
+extern "libusb-1.0.so.0" fn libusb_open_device_with_vid_pid(ctx: ptr, vid: u16, pid: u16) -> ptr
+extern "libusb-1.0.so.0" fn libusb_claim_interface(handle: ptr, iface_num: i32) -> i32
+extern "libusb-1.0.so.0" fn libusb_release_interface(handle: ptr, iface_num: i32) -> i32
+extern "libusb-1.0.so.0" fn libusb_bulk_transfer(handle: ptr, ep: u8, data: ptr, len: i32, actual: *i32, timeout_ms: u32) -> i32
+extern "libusb-1.0.so.0" fn libusb_interrupt_transfer(handle: ptr, ep: u8, data: ptr, len: i32, actual: *i32, timeout_ms: u32) -> i32
+extern "libusb-1.0.so.0" fn libusb_close(handle: ptr) -> void
+
+fn usb_device_count() -> isize {
+    var ctx: ptr = null
+    if libusb_init(&ctx) != 0 || ctx == null { return -1 }
+    var list: ptr = null
+    let cnt = libusb_get_device_list(ctx, &list)
+    if cnt >= 0 && list != null {
+        libusb_free_device_list(list, 1)
+    }
+    libusb_exit(ctx)
+    return cnt
+}
+#endif

@@ -1,4 +1,4 @@
-# Cz-lang v4.0.0 GA
+# Cz-lang v4.1.0
 
 **Cz-lang** adalah bahasa pemrograman sistem native *zero-CRT* dengan disiplin dua ekstensi file:
 - `*.cz` — logika, modul, struct/packed struct, enum/match, akses hardware/FFI, event handler, serta fondasi `trait`/`impl`/`async`/`await`/generic `<T>`.
@@ -76,7 +76,7 @@ Opsi utama: `--target=win-x64|linux-x64|linux-arm64`, `--asm=auto|nasm|ml64`, `-
   - Backend terisolasi penuh di `src/backend/`: `regalloc.c`, `emit_x64_win.c`, `emit_x64_linux.c`, `emit_arm64.c`, `direct_internal.h`, `direct_buf.c`, `direct_elf_dyn.c`, `direct_pe64.c`, `direct_elf_x64.c`, `direct_elf_arm64.c`.
 - `compiler/` — implementasi compiler self-hosted dalam Cz-lang (`cz_tokens.cz`, `cz_ast.cz`, `cz_parser.cz`, `cz_czi_parser.cz`, `cz_sema.cz`, `cz_ir.cz`, `cz_emit_x64.cz`, `czc_v1.cz`, `cz_bootstrap.cz`).
 - `pal/` — Platform Abstraction Layer (`pal/win/cz_ui_win.c`, `pal/linux/cz_sys_linux.S`, `pal/linux/cz_sys_arm64.S`).
-- `std/` — 16 modul standard library embedded dalam Cz-lang (`mem`, `sys`, `fs`, `device`, `ui`, `arena`, `strbuf`, `json`, `net`, `http`, `crypto`, `sqlite`, `tls`, dll.).
+- `std/` — 27 modul standard library embedded dalam Cz-lang: core (`mem`, `sys`, `fs`, `device`, `ui`, `arena`, `strbuf`, `json`, `math`, `fmt`, `time`), jaringan (`net`, `http`, `tls`, `sqlite`, `crypto`), serta hardware & IoT (`serial`, `gpio`, `i2c`, `spi`, `mqtt`, `printer`, `usb`, `wifi`, `bt`, `camera`, `biometric`).
 - `scripts/` — otomasi packaging rilis (`package_release.ps1`).
 - `examples/` — contoh referensi (`hello.cz`, `serial_reader.cz`, `ui_counter/`).
 - `tests/` — unit test C, skrip E2E per fase, bootstrap 3-stage, ARM64, rilis, dan `tests/golden/`.

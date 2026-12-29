@@ -1,0 +1,180 @@
+// std/mqtt.cz — Client MQTT 3.1.1 zero-allocation lintas OS di atas std.net (IoT pub/sub)
+use std.net
+
+const MQTT_CONNECT: u8 = 0x10
+const MQTT_CONNACK: u8 = 0x20
+const MQTT_PUBLISH: u8 = 0x30
+const MQTT_SUBSCRIBE: u8 = 0x82
+const MQTT_SUBACK: u8 = 0x90
+const MQTT_PINGREQ: u8 = 0xC0
+const MQTT_PINGRESP: u8 = 0xD0
+const MQTT_DISCONNECT: u8 = 0xE0
+
+fn mqtt_encode_rem_len(len: usize, out: *u8) -> usize {
+    var x = len
+    var pos: usize = 0
+    while true {
+        var byte = (x % 128) as u8
+        x = x / 128
+        if x > 0 { byte = (byte | 0x80) as u8 }
+        out[pos] = byte
+        pos += 1
+        if x == 0 || pos >= 4 { break }
+    }
+    return pos
+}
+
+fn mqtt_decode_rem_len(buf: *u8, len: usize, consumed_out: *usize) -> isize {
+    var mult: usize = 1
+    var val: usize = 0
+    var pos: usize = 0
+    while pos < len && pos < 4 {
+        let b = buf[pos]
+        val += ((b & 0x7F) as usize) * mult
+        pos += 1
+        if (b & 0x80) == 0 {
+            *consumed_out = pos
+            return val as isize
+        }
+        mult = mult * 128
+    }
+    return -1
+}
+
+fn mqtt_push_utf8(dst: *u8, pos: usize, cap: usize, s: str) -> isize {
+    if pos + 2 + s.len > cap { return -1 }
+    dst[pos]     = ((s.len >> 8) & 0xFF) as u8
+    dst[pos + 1] = (s.len & 0xFF) as u8
+    let src = s.ptr as *u8
+    var i: usize = 0
+    while i < s.len {
+        dst[pos + 2 + i] = src[i]
+        i += 1
+    }
+    return (pos + 2 + s.len) as isize
+}
+
+fn mqtt_send_all(s: isize, data: *u8, len: usize) -> bool {
+    var sent: usize = 0
+    while sent < len {
+        let n = net_tcp_send(s, ((data as usize) + sent) as ptr, len - sent)
+        if n <= 0 { return false }
+        sent += n as usize
+    }
+    return true
+}
+
+fn mqtt_build_connect(client_id: str, keepalive_sec: u16, out: *u8, cap: usize) -> isize {
+    let rem: usize = 12 + client_id.len
+    var rl: [4]u8 = [0; 4]
+    let rln = mqtt_encode_rem_len(rem, &rl[0])
+    if 1 + rln + rem > cap { return -1 }
+    out[0] = MQTT_CONNECT
+    var p: usize = 1
+    var ri: usize = 0
+    while ri < rln { out[p] = rl[ri]; p += 1; ri += 1 }
+    // Protocol Name "MQTT" + Level 4 (3.1.1) + Flags CleanSession(0x02) + KeepAlive
+    let np = mqtt_push_utf8(out, p, cap, "MQTT")
+    if np < 0 { return -2 }
+    p = np as usize
+    out[p] = 4; out[p + 1] = 0x02
+    out[p + 2] = ((keepalive_sec >> 8) & 0xFF) as u8
+    out[p + 3] = (keepalive_sec & 0xFF) as u8
+    p += 4
+    return mqtt_push_utf8(out, p, cap, client_id)
+}
+
+fn mqtt_connect(a: u8, b: u8, c: u8, d: u8, port: u16, client_id: str, keepalive_sec: u16) -> isize {
+    if !net_init() { return -1 }
+    let s = net_tcp_open()
+    if s < 0 { return -2 }
+    let _to = net_set_timeout_ms(s, 8000)
+    if !net_tcp_connect(s, a, b, c, d, port) { net_tcp_close(s); return -3 }
+    var tx: [512]u8 = [0; 512]
+    let n = mqtt_build_connect(client_id, keepalive_sec, &tx[0], 512)
+    if n <= 0 || !mqtt_send_all(s, &tx[0], n as usize) { net_tcp_close(s); return -4 }
+    var ack: [4]u8 = [0; 4]
+    let got = net_tcp_recv(s, &ack[0] as ptr, 4)
+    if got < 4 || ack[0] != MQTT_CONNACK || ack[1] != 2 || ack[3] != 0 {
+        net_tcp_close(s)
+        return -5
+    }
+    return s
+}
+
+fn mqtt_publish(s: isize, topic: str, payload: str) -> bool {
+    var tx: [1024]u8 = [0; 1024]
+    let rem: usize = 2 + topic.len + payload.len
+    var rl: [4]u8 = [0; 4]
+    let rln = mqtt_encode_rem_len(rem, &rl[0])
+    if 1 + rln + rem > 1024 { return false }
+    tx[0] = MQTT_PUBLISH
+    var p: usize = 1
+    var ri: usize = 0
+    while ri < rln { tx[p] = rl[ri]; p += 1; ri += 1 }
+    let tp = mqtt_push_utf8(&tx[0], p, 1024, topic)
+    if tp < 0 { return false }
+    p = tp as usize
+    let psrc = payload.ptr as *u8
+    var i: usize = 0
+    while i < payload.len { tx[p + i] = psrc[i]; i += 1 }
+    return mqtt_send_all(s, &tx[0], p + payload.len)
+}
+
+fn mqtt_subscribe(s: isize, packet_id: u16, topic: str) -> bool {
+    var tx: [512]u8 = [0; 512]
+    let rem: usize = 5 + topic.len
+    var rl: [4]u8 = [0; 4]
+    let rln = mqtt_encode_rem_len(rem, &rl[0])
+    if 1 + rln + rem > 512 { return false }
+    tx[0] = MQTT_SUBSCRIBE
+    var p: usize = 1
+    var ri: usize = 0
+    while ri < rln { tx[p] = rl[ri]; p += 1; ri += 1 }
+    tx[p] = ((packet_id >> 8) & 0xFF) as u8
+    tx[p + 1] = (packet_id & 0xFF) as u8
+    p += 2
+    let tp = mqtt_push_utf8(&tx[0], p, 512, topic)
+    if tp < 0 { return false }
+    p = tp as usize
+    tx[p] = 0 // QoS 0
+    if !mqtt_send_all(s, &tx[0], p + 1) { return false }
+    var ack: [5]u8 = [0; 5]
+    let got = net_tcp_recv(s, &ack[0] as ptr, 5)
+    return got >= 5 && ack[0] == MQTT_SUBACK && ack[4] != 0x80
+}
+
+fn mqtt_ping(s: isize) -> bool {
+    var req: [2]u8 = [MQTT_PINGREQ, 0]
+    if !mqtt_send_all(s, &req[0], 2) { return false }
+    var resp: [2]u8 = [0; 2]
+    return net_tcp_recv(s, &resp[0] as ptr, 2) == 2 && resp[0] == MQTT_PINGRESP
+}
+
+fn mqtt_disconnect(s: isize) -> void {
+    var req: [2]u8 = [MQTT_DISCONNECT, 0]
+    let _ok = mqtt_send_all(s, &req[0], 2)
+    let _c = net_tcp_close(s)
+}
+
+fn mqtt_parse_publish(pkt: *u8, len: usize, topic_out: *u8, topic_cap: usize, payload_out: *u8, payload_cap: usize, tlen_out: *usize, plen_out: *usize) -> bool {
+    if len < 4 || (pkt[0] & 0xF0) != MQTT_PUBLISH { return false }
+    var cons: usize = 0
+    let rem = mqtt_decode_rem_len(((pkt as usize) + 1) as *u8, len - 1, &cons)
+    if rem < 2 { return false }
+    let body_start = 1 + cons
+    if body_start + (rem as usize) > len { return false }
+    let tlen = (((pkt[body_start] as u32) << 8) | (pkt[body_start + 1] as u32)) as usize
+    let tstart = body_start + 2
+    if tstart + tlen > body_start + (rem as usize) || tlen > topic_cap { return false }
+    var i: usize = 0
+    while i < tlen { topic_out[i] = pkt[tstart + i]; i += 1 }
+    let pstart = tstart + tlen
+    let plen = (body_start + (rem as usize)) - pstart
+    if plen > payload_cap { return false }
+    i = 0
+    while i < plen { payload_out[i] = pkt[pstart + i]; i += 1 }
+    *tlen_out = tlen
+    *plen_out = plen
+    return true
+}

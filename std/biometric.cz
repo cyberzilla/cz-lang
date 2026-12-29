@@ -1,0 +1,53 @@
+// std/biometric.cz — Fingerprint reader & Document scanner (WinBio/WIA Windows, libfprint/SANE Linux)
+
+#if target.os == "windows"
+const WINBIO_TYPE_FINGERPRINT: u32 = 0x00000008
+const WINBIO_POOL_SYSTEM: u32 = 1
+
+extern "winbio.dll" fn WinBioOpenSession(factor: u32, pool: u32, flags: u32, units: ptr, unit_cnt: usize, db_id: ptr, sess_out: *u32) -> i32
+extern "winbio.dll" fn WinBioCloseSession(sess: u32) -> i32
+extern "winbio.dll" fn WinBioEnumBiometricUnits(factor: u32, unit_schema_out: *ptr, unit_cnt_out: *usize) -> i32
+extern "winbio.dll" fn WinBioIdentify(sess: u32, unit_id: *u32, identity: ptr, subfactor: *u8, reject_detail: *u32) -> i32
+extern "winbio.dll" fn WinBioFree(addr: ptr) -> i32
+extern "ole32.dll" fn CoInitializeEx(reserved: ptr, coinit: u32) -> i32
+extern "ole32.dll" fn CoUninitialize() -> void
+extern "ole32.dll" fn CoCreateInstance(clsid: ptr, outer: ptr, ctx: u32, iid: ptr, out_obj: *ptr) -> i32
+
+fn bio_fingerprint_unit_count() -> isize {
+    var units: ptr = null
+    var cnt: usize = 0
+    if WinBioEnumBiometricUnits(WINBIO_TYPE_FINGERPRINT, &units, &cnt) < 0 {
+        return -1
+    }
+    if units != null { let _f = WinBioFree(units) }
+    return cnt as isize
+}
+
+fn scanner_com_init() -> bool {
+    return CoInitializeEx(null, 0) >= 0
+}
+#elif target.os == "linux"
+// Fingerprint reader (libfprint-2.so.2)
+extern "libfprint-2.so.2" fn fp_context_new() -> ptr
+extern "libfprint-2.so.2" fn fp_context_enumerate(ctx: ptr) -> void
+extern "libfprint-2.so.2" fn fp_context_get_devices(ctx: ptr) -> ptr
+extern "libfprint-2.so.2" fn fp_device_open_sync(dev: ptr, cancel: ptr, err_out: *ptr) -> i32
+extern "libfprint-2.so.2" fn fp_device_verify_sync(dev: ptr, enrolled: ptr, cancel: ptr, match_cb: ptr, cb_data: ptr, match_out: *i32, print_out: *ptr, err_out: *ptr) -> i32
+extern "libfprint-2.so.2" fn fp_device_close_sync(dev: ptr, cancel: ptr, err_out: *ptr) -> i32
+
+// Document scanner (libsane.so.1)
+extern "libsane.so.1" fn sane_init(version_out: *i32, auth_cb: ptr) -> i32
+extern "libsane.so.1" fn sane_exit() -> void
+extern "libsane.so.1" fn sane_get_devices(list_out: *ptr, local_only: i32) -> i32
+extern "libsane.so.1" fn sane_open(name: ptr, handle_out: *ptr) -> i32
+extern "libsane.so.1" fn sane_start(handle: ptr) -> i32
+extern "libsane.so.1" fn sane_read(handle: ptr, buf: ptr, max_len: i32, len_out: *i32) -> i32
+extern "libsane.so.1" fn sane_cancel(handle: ptr) -> void
+extern "libsane.so.1" fn sane_close(handle: ptr) -> void
+
+fn scanner_sane_init() -> i32 {
+    var ver: i32 = 0
+    if sane_init(&ver, null) != 0 { return -1 }
+    return ver
+}
+#endif

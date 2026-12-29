@@ -131,6 +131,36 @@ cz_linux_poll:
     add sp, sp, #16
     ret
 
+.globl cz_linux_unlink
+cz_linux_unlink:
+    mov x1, x0
+    mov x2, xzr
+    mov x0, #-100       // AT_FDCWD
+    mov x8, #35         // SYS_unlinkat
+    svc #0
+    ret
+
+.globl cz_linux_mkdir
+cz_linux_mkdir:
+    mov x2, x1
+    mov x1, x0
+    mov x0, #-100       // AT_FDCWD
+    mov x8, #34         // SYS_mkdirat
+    svc #0
+    ret
+
+.globl cz_linux_lseek
+cz_linux_lseek:
+    mov x8, #62         // SYS_lseek
+    svc #0
+    ret
+
+.globl cz_linux_ioctl
+cz_linux_ioctl:
+    mov x8, #29         // SYS_ioctl
+    svc #0
+    ret
+
 .globl cz_linux_exit
 cz_linux_exit:
     // (x0 = code) -> noreturn
