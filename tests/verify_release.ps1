@@ -494,6 +494,25 @@ if ($wsl) {
     $wRoot = Convert-ToWslPath $root
     $lnxOut = (& $wsl.Source -e bash -c "cd '$wRoot' && gcc -std=c11 -Wall -Wextra -Wpedantic -Werror -O2 -Isrc src/common/*.c src/frontend/*.c src/ir/*.c src/backend/*.c src/driver/*.c src/main.c -lm -o /tmp/cz_linux && /tmp/cz_linux test tests/golden" 2>&1 | Out-String).Trim()
     Assert-True ($LASTEXITCODE -eq 0 -and $lnxOut -match 'golden tests: 4 passed, 0 failed') "v2.3 full native Linux cz builds (-Werror) & passes golden tests out='$lnxOut'"
+
+    # 18. v2.4.0: Linux `cz preview` CLI VM + UI --headless-test
+    $pvCli = (& $wsl.Source -e bash -c "cd '$wRoot' && /tmp/cz_linux preview tests/golden/01_hello.cz" 2>&1 | Out-String).Trim()
+    Assert-True ($LASTEXITCODE -eq 0 -and $pvCli -eq 'Halo Golden!') "v2.4 Linux cz preview CLI VM out='$pvCli'"
+    $pvUi = (& $wsl.Source -e bash -c "cd '$wRoot' && /tmp/cz_linux preview examples/ui_counter/main.cz --headless-test" 2>&1 | Out-String).Trim()
+    Assert-True ($LASTEXITCODE -eq 0 -and $pvUi -match 'PREVIEW_OK:platform=linux,nodes=8,handlers=3') "v2.4 Linux cz preview UI headless-test out='$pvUi'"
+
+    # 19. v2.4.0: Direct ELF64 Linux X11 GUI (*.czi + *.cz, zero external tools / zero libX11)
+    $dlxElf = Join-Path $tmpDir 'direct_counter_x11.elf'
+    & $cz build (Join-Path $root 'examples/ui_counter/main.cz') --target=linux-x64 --direct "--out=$dlxElf"
+    Assert-True ($LASTEXITCODE -eq 0 -and (Test-Path $dlxElf)) 'v2.4 direct ELF64 Linux X11 GUI builds'
+    if (Test-Path $dlxElf) {
+        $eb = [System.IO.File]::ReadAllBytes($dlxElf)
+        Assert-True ($eb[0] -eq 0x7F -and $eb[1] -eq 0x45 -and $eb[2] -eq 0x4C -and $eb[3] -eq 0x46 -and $eb.Length -lt 20480) "v2.4 direct ELF64 X11 header valid size=$($eb.Length)"
+        $wdlx = Convert-ToWslPath $dlxElf
+        $null = & $wsl.Source -e bash -c "cp '$wdlx' /tmp/cz_dlx_x11.elf && chmod +x /tmp/cz_dlx_x11.elf && timeout 0.8 /tmp/cz_dlx_x11.elf"
+        $liveRc = $LASTEXITCODE
+        Assert-True ($liveRc -eq 124) "v2.4 direct ELF64 Linux X11 opens live window in WSLg rc=$liveRc"
+    }
 }
 
 Write-Host "release_e2e tests: $pass passed, $fail failed"

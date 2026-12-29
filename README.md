@@ -1,4 +1,4 @@
-# Cz-lang v2.3.0
+# Cz-lang v2.4.0
 
 **Cz-lang** adalah bahasa pemrograman sistem native *zero-CRT* dengan disiplin dua ekstensi file:
 - `*.cz` — logika, modul, struct/packed struct, enum/match, akses hardware/FFI, event handler, serta fondasi `trait`/`impl`/`async`/`await`/generic `<T>`.
@@ -37,10 +37,10 @@ cd my_app
 # Visual Form Designer dua arah (drag reorder, inspector, Undo, Ctrl+S -> *.czi)
 .\build\cz.exe design examples/ui_form/main.czi
 
-# Emit executable langsung dari IR tanpa ml64/link/zig (--direct: CLI, float SSE2, fmt, asm, & Win32 GUI *.czi!)
+# Emit executable langsung dari IR tanpa ml64/link/zig (--direct: CLI, float SSE2, fmt, asm, Win32 GUI & Linux X11 GUI *.czi!)
 .\build\cz.exe build examples/hello.cz --direct --out=build/hello_direct.exe
 .\build\cz.exe build examples/ui_counter/main.cz --direct --out=build/counter_direct.exe
-.\build\cz.exe build tests/golden/02_const_fold.cz --target=linux-x64 --direct --out=build/cf_direct.elf
+.\build\cz.exe build examples/ui_counter/main.cz --target=linux-x64 --direct --out=build/counter_x11_direct.elf
 
 # Layout UI deklaratif murni (*.czi berdiri sendiri) & terikat event handler (*.cz + *.czi)
 .\build\cz.exe build examples/ui_counter/main.czi --out=build/counter.exe

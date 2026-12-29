@@ -1,5 +1,21 @@
 # Changelog — Cz-lang
 
+## [2.4.0] - 2026-12-29
+
+Rilis **Cz-lang v2.4.0 — Full Cross-Platform Reach**: menutup seluruh 3 area yang tersisa dari v2.3.0 — `cz preview` native di Linux (IR VM + raw syscall + X11 core protocol zero-`libX11`), emitter langsung `--direct --target=linux-x64` untuk GUI X11 `*.czi` (ELF64 ~14 KB tanpa `zig`/`nasm`/`ld`/`cz_ui_x11.c`), serta dukungan `f64` SSE2 end-to-end dengan konverter IEEE-754 integer murni di `compiler/cz_bootstrap.cz`.
+
+### Fitur Utama
+- **Native Linux `cz preview` (`src/driver/preview.c`)**:
+  - IR VM lengkap di Linux dengan shim syscall mentah (`read`, `write`, `open`, `close`, `mmap`, `munmap`, `exit`) sehingga program CLI `std.sys`/`std.fs` berjalan langsung tanpa kompilasi ke `.elf`.
+  - Mode `--headless-test` (`PREVIEW_OK:platform=linux,nodes=8,handlers=3`) untuk pengujian UI otomatis.
+  - Live UI previewer X11 core protocol v11 zero-`libX11` (`AF_UNIX /tmp/.X11-unix/X0` + `MIT-MAGIC-COOKIE-1` Xauthority), input fokus/ketik, checkbox, tombol klik, dan `WM_DELETE_WINDOW`.
+- **Direct ELF64 Linux X11 GUI (`src/backend/direct_emit.c`)**:
+  - `--direct --target=linux-x64` kini mengemit static ELF64 X11 mandiri untuk `*.czi` dan `*.cz` + `*.czi` (`ui_counter`: `14,024 B`, `ui_form`: `14,032 B`, `main.czi`: `14,016 B`) — zero `zig`, `nasm`, `ld`, `cz_ui_x11.c`, `libX11`, dan `libc`.
+  - Mendukung `MIT-MAGIC-COOKIE-1` `/tmp/.Xauthority`, drain setup buffer >4 KB (WSLg `:0`), `Expose`, `ButtonRelease` hit-test, checkbox toggle, `on_load`, `IR_UI_SET_TEXT`, dan `IR_UI_MARK_DIRTY`.
+- **Self-Hosting `f64` SSE2 Support (`compiler/cz_bootstrap.cz`, `tests/verify_bootstrap.ps1`)**:
+  - Menambah token `TK_FLOAT`, `ND_FLOAT`, `TY_F64 = 15`, konverter IEEE-754 binary64 integer murni (`bt_parse_f64_bits`, bebas libm & deterministik lintas stage), IR `IR_FADD`..`IR_FGE`/`IR_ITOF`/`IR_FTOI`/`IR_FNEG`, serta emitter SSE2 (`addsd`/`subsd`/`mulsd`/`divsd`/`ucomisd`/`cvtsi2sd`/`cvttsd2si`) dan MS x64 `XMM0–XMM3` ABI penuh.
+  - Reproducible 3-stage bootstrap tetap identik bit-for-bit (`stage2 == stage3`).
+
 ## [2.3.0] - 2026-12-29
 
 Rilis **Cz-lang v2.3.0 — Comprehensive Correctness & Cross-Platform Parity**: menyelesaikan audit menyeluruh seluruh 20 file C11 compiler (Windows Zig, MSVC, dan Linux GCC `-Werror`), memperbaiki bug ABI campuran GPR/XMM SysV di `--direct`, menambah guard-page stack probe Windows (>= 4096 B) di kedua backend x64, mengaktifkan named arguments, memperluas mini-assembler `IR_ASM` ke seluruh 16 GPR x86-64, menambah edit `input` (`WM_CHAR` + focus) pada GUI `--direct`, serta mengaktifkan `cz test` native di Linux.

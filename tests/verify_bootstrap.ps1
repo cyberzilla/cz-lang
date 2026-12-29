@@ -118,6 +118,10 @@ fn check_defer(out: *i32) -> i32 {
     return 7
 }
 
+fn fp_calc(x: f64, y: f64) -> f64 {
+    return (x * y) + 2.5
+}
+
 fn main() -> i32 {
     let a: u32 = (3 << 4) | 0x05
     let b: u32 = (a ^ 0xFF) & 0xFF
@@ -138,15 +142,18 @@ fn main() -> i32 {
     }
     var order: i32 = 0
     let rv = check_defer(&order)
-    // Expect: *out=3 -> defer#2 => 31 -> defer#1 => 312, rv=7, mval=2
-    return ((b - 202 + d - 28) as i32) + (total - 22) + (mval - 2) + (order - 312) + (rv - 7)
+    let fr: f64 = fp_calc(3.5, 4.0)
+    var fok: i32 = 0
+    if fr > 16.4 && fr < 16.6 && (fr as i32) == 16 && (-0.5 < 0.0) { fok = 1 }
+    // Expect: *out=3 -> defer#2 => 31 -> defer#1 => 312, rv=7, mval=2, fok=1
+    return ((b - 202 + d - 28) as i32) + (total - 22) + (mval - 2) + (order - 312) + (rv - 7) + (fok - 1)
 }
 '@ | Set-Content -Path $bwIn -Encoding utf8NoBOM
         $bwAsm = 'build/bootstrap/bw_test.asm'
         $bwObj = Join-Path $bootDir 'bw_test.obj'
         $bwExe = Join-Path $bootDir 'bw_test.exe'
         $ob = (& $s3Exe $bwIn $bwAsm | Out-String).Trim()
-        Assert-True ($LASTEXITCODE -eq 0 -and $ob -match '^BOOT_OK:') "stage3 compiles bitwise+for+enum+match+defer test -> out='$ob'"
+        Assert-True ($LASTEXITCODE -eq 0 -and $ob -match '^BOOT_OK:') "stage3 compiles bitwise+for+enum+match+defer+f64 test -> out='$ob'"
         if (Assemble-And-Link (Join-Path $root $bwAsm) $bwObj $bwExe) {
             & $bwExe
             $brc = $LASTEXITCODE

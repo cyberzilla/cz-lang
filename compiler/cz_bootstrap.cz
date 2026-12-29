@@ -197,6 +197,7 @@ const TK_EOF: i32 = 0
 const TK_IDENT: i32 = 1
 const TK_INT: i32 = 2
 const TK_STR: i32 = 3
+const TK_FLOAT: i32 = 4
 const TK_PLUS: i32 = 10
 const TK_MINUS: i32 = 11
 const TK_STAR: i32 = 12
@@ -317,6 +318,82 @@ fn tk_kw(src: *u8, start: usize, len: usize) -> i32 {
     return TK_IDENT
 }
 
+fn bt_parse_f64_bits(src: *u8, start: usize, len: usize) -> i64 {
+    var ip: u64 = 0
+    var fv: u64 = 0
+    var fs: u64 = 1
+    var in_frac = false
+    var fdigs: i32 = 0
+    var i: usize = 0
+    while i < len {
+        let ch = bt_byte(src, start + i)
+        if ch == 95 { i += 1; continue }
+        if ch == 46 { in_frac = true; i += 1; continue }
+        if bt_is_digit(ch) {
+            let d = (ch - 48) as u64
+            if !in_frac {
+                ip = ip * 10 + d
+            } else if fdigs < 9 {
+                fv = fv * 10 + d
+                fs = fs * 10
+                fdigs += 1
+            }
+        }
+        i += 1
+    }
+    if ip == 0 && fv == 0 { return 0 }
+    var exp: u64 = 0
+    var mant: u64 = 0
+    if ip > 0 {
+        var hb: i32 = 0
+        var tmp = ip
+        while tmp > 1 { tmp = tmp >> 1; hb += 1 }
+        exp = (hb + 1023) as u64
+        if hb >= 52 {
+            let sh = (hb - 52) as u64
+            mant = (ip >> sh) & 4503599627370495
+        } else {
+            let rem = 52 - hb
+            mant = (ip - ((1 as u64) << (hb as u64))) << (rem as u64)
+            var bp = rem - 1
+            while bp >= 0 {
+                fv = fv * 2
+                if fv >= fs {
+                    fv = fv - fs
+                    mant = mant | ((1 as u64) << (bp as u64))
+                }
+                bp -= 1
+            }
+        }
+    } else {
+        var e: i32 = -1
+        while fv < fs {
+            fv = fv * 2
+            if fv >= fs { break }
+            e -= 1
+        }
+        fv = fv - fs
+        exp = (1023 + e) as u64
+        var bp: i32 = 51
+        while bp >= 0 {
+            fv = fv * 2
+            if fv >= fs {
+                fv = fv - fs
+                mant = mant | ((1 as u64) << (bp as u64))
+            }
+            bp -= 1
+        }
+    }
+    if (fv * 2) >= fs {
+        mant = mant + 1
+        if mant >= 4503599627370496 {
+            mant = 0
+            exp = exp + 1
+        }
+    }
+    return ((exp << 52) | mant) as i64
+}
+
 fn tokenize(src: *u8, len: usize, out: *TokList) -> bool {
     var i: usize = 0
     var line: i32 = 1
@@ -373,6 +450,18 @@ fn tokenize(src: *u8, len: usize, out: *TokList) -> bool {
                     if !bt_is_digit(dc) { break }
                     val = val * 10 + ((dc - 48) as i64)
                     i += 1; col += 1
+                }
+                if (i + 1) < len && bt_byte(src, i) == 46 && bt_is_digit(bt_byte(src, i + 1)) {
+                    i += 1; col += 1
+                    while i < len {
+                        let fc = bt_byte(src, i)
+                        if fc == 95 { i += 1; col += 1; continue }
+                        if !bt_is_digit(fc) { break }
+                        i += 1; col += 1
+                    }
+                    let fbits = bt_parse_f64_bits(src, start, i - start)
+                    if !tk_push(out, TK_FLOAT, start, i - start, sline, scol, fbits) { return false }
+                    continue
                 }
             }
             if !tk_push(out, TK_INT, start, i - start, sline, scol, val) { return false }
@@ -463,6 +552,7 @@ const ND_MATCH: i32 = 34
 const ND_MATCH_ARM: i32 = 35
 const ND_ENUM: i32 = 36
 const ND_ENUM_VAR: i32 = 37
+const ND_FLOAT: i32 = 38
 
 struct AstNode {
     kind: i32,
@@ -618,6 +708,14 @@ fn par_primary(p: *ParCtx) -> i32 {
         let n = ast_new(p.pool, ND_INT, t.line, t.col)
         if n < 0 { return par_fail(p, t.line) }
         ast_at(p.pool, n).int_val = t.int_val
+        return n
+    }
+    if t.kind == TK_FLOAT {
+        p.pos += 1
+        let n = ast_new(p.pool, ND_FLOAT, t.line, t.col)
+        if n < 0 { return par_fail(p, t.line) }
+        let nf = ast_at(p.pool, n)
+        nf.str_start = t.start; nf.str_len = t.len; nf.int_val = t.int_val
         return n
     }
     if t.kind == TK_STR {
@@ -1060,6 +1158,7 @@ const TY_ISIZE: i32 = 11
 const TY_USIZE: i32 = 12
 const TY_PTR: i32 = 13
 const TY_STR: i32 = 14
+const TY_F64: i32 = 15
 
 const TYK_PRIM: i32 = 0
 const TYK_PTR: i32 = 1
@@ -1178,7 +1277,7 @@ fn sm_add_prim(s: *SemaState, sz: i32, al: i32) -> void {
 }
 
 fn sm_make_ptr(s: *SemaState, elem_ty: i32) -> i32 {
-    var i: usize = 15
+    var i: usize = 16
     while i < s.type_count {
         let t = sm_ty_at(s, i as i32)
         if t.kind == TYK_PTR && t.elem_ty == elem_ty { return i as i32 }
@@ -1209,7 +1308,8 @@ fn sm_find_type(s: *SemaState, start: usize, len: usize) -> i32 {
     if bt_span_eq(s.src, start, len, "usize") { return TY_USIZE }
     if bt_span_eq(s.src, start, len, "ptr") { return TY_PTR }
     if bt_span_eq(s.src, start, len, "str") { return TY_STR }
-    var i: usize = 15
+    if bt_span_eq(s.src, start, len, "f64") { return TY_F64 }
+    var i: usize = 16
     while i < s.type_count {
         let t = sm_ty_at(s, i as i32)
         if (t.kind == TYK_STRUCT || t.kind == TYK_ENUM) && bt_span_eq2(s.src, t.name_start, t.name_len, start, len) { return i as i32 }
@@ -1308,6 +1408,7 @@ fn sm_check_expr(s: *SemaState, idx: i32) -> i32 {
     let ann = sm_ann_at(s, idx)
     var ty = TY_ERROR
     if n.kind == ND_INT { ty = TY_I64 }
+    else if n.kind == ND_FLOAT { ty = TY_F64 }
     else if n.kind == ND_BOOL { ty = TY_BOOL }
     else if n.kind == ND_STR { ty = TY_STR }
     else if n.kind == ND_NULL { ty = TY_PTR }
@@ -1524,7 +1625,7 @@ fn sm_analyze(s: *SemaState, prog_idx: i32) -> bool {
     sm_add_prim(s, 8, 8); sm_add_prim(s, 0, 1); sm_add_prim(s, 1, 1); sm_add_prim(s, 1, 1)
     sm_add_prim(s, 1, 1); sm_add_prim(s, 2, 2); sm_add_prim(s, 2, 2); sm_add_prim(s, 4, 4)
     sm_add_prim(s, 4, 4); sm_add_prim(s, 8, 8); sm_add_prim(s, 8, 8); sm_add_prim(s, 8, 8)
-    sm_add_prim(s, 8, 8); sm_add_prim(s, 8, 8); sm_add_prim(s, 16, 8)
+    sm_add_prim(s, 8, 8); sm_add_prim(s, 8, 8); sm_add_prim(s, 16, 8); sm_add_prim(s, 8, 8)
     var ai: usize = 0
     while ai < s.pool.count {
         let a = sm_ann_at(s, ai as i32)
@@ -1690,6 +1791,19 @@ const IR_BXOR: i32 = 32
 const IR_SHL: i32 = 33
 const IR_SHR: i32 = 34
 const IR_BNOT: i32 = 35
+const IR_FADD: i32 = 36
+const IR_FSUB: i32 = 37
+const IR_FMUL: i32 = 38
+const IR_FDIV: i32 = 39
+const IR_FNEG: i32 = 40
+const IR_FEQ: i32 = 41
+const IR_FNE: i32 = 42
+const IR_FLT: i32 = 43
+const IR_FLE: i32 = 44
+const IR_FGT: i32 = 45
+const IR_FGE: i32 = 46
+const IR_ITOF: i32 = 47
+const IR_FTOI: i32 = 48
 
 struct IrInstr {
     op: i32,
@@ -1853,7 +1967,7 @@ fn ir_lower_addr(m: *IrMod, idx: i32) -> i32 {
 fn ir_lower_expr(m: *IrMod, idx: i32) -> i32 {
     let n = ast_at(m.pool, idx)
     let ann = sm_ann_at(m.sema, idx)
-    if n.kind == ND_INT || n.kind == ND_BOOL || n.kind == ND_NULL || n.kind == ND_SIZEOF {
+    if n.kind == ND_INT || n.kind == ND_FLOAT || n.kind == ND_BOOL || n.kind == ND_NULL || n.kind == ND_SIZEOF {
         let dst = ir_new_slot(m, ann.ty_id)
         let ins = ir_emit(m, IR_CONST_INT)
         ins.dst = dst; ins.ty_id = ann.ty_id
@@ -1883,10 +1997,15 @@ fn ir_lower_expr(m: *IrMod, idx: i32) -> i32 {
         return *ir_sym_slot(m, ann.sym_id)
     }
     if n.kind == ND_CAST {
+        let src_ty = sm_ann_at(m.sema, n.first).ty_id
         let src_s = ir_lower_expr(m, n.first)
         let dst = ir_new_slot(m, ann.ty_id)
-        let ins = ir_emit(m, IR_CAST)
+        var cop = IR_CAST
+        if ann.ty_id == TY_F64 && src_ty != TY_F64 { cop = IR_ITOF }
+        else if ann.ty_id != TY_F64 && src_ty == TY_F64 { cop = IR_FTOI }
+        let ins = ir_emit(m, cop)
         ins.dst = dst; ins.a = src_s; ins.ty_id = ann.ty_id
+        if sm_is_unsigned_ty(src_ty) { ins.is_unsigned = 1 }
         return dst
     }
     if n.kind == ND_UNOP {
@@ -1901,7 +2020,8 @@ fn ir_lower_expr(m: *IrMod, idx: i32) -> i32 {
         let v = ir_lower_expr(m, n.first)
         let dst = ir_new_slot(m, ann.ty_id)
         var op = IR_NEG
-        if n.op == TK_BANG { op = IR_NOT }
+        if n.op == TK_MINUS && ann.ty_id == TY_F64 { op = IR_FNEG }
+        else if n.op == TK_BANG { op = IR_NOT }
         else if n.op == TK_TILDE { op = IR_BNOT }
         let ins = ir_emit(m, op)
         ins.dst = dst; ins.a = v; ins.ty_id = ann.ty_id
@@ -1984,7 +2104,20 @@ fn ir_lower_expr(m: *IrMod, idx: i32) -> i32 {
         let a = ir_lower_expr(m, n.first)
         let b = ir_lower_expr(m, n.second)
         let dst = ir_new_slot(m, ann.ty_id)
-        let ins = ir_emit(m, ir_bin_op(n.op))
+        var bop = ir_bin_op(n.op)
+        if lty == TY_F64 || rty == TY_F64 {
+            if bop == IR_ADD { bop = IR_FADD }
+            else if bop == IR_SUB { bop = IR_FSUB }
+            else if bop == IR_MUL { bop = IR_FMUL }
+            else if bop == IR_DIV { bop = IR_FDIV }
+            else if bop == IR_EQ { bop = IR_FEQ }
+            else if bop == IR_NE { bop = IR_FNE }
+            else if bop == IR_LT { bop = IR_FLT }
+            else if bop == IR_LE { bop = IR_FLE }
+            else if bop == IR_GT { bop = IR_FGT }
+            else if bop == IR_GE { bop = IR_FGE }
+        }
+        let ins = ir_emit(m, bop)
         ins.dst = dst; ins.a = a; ins.b = b; ins.ty_id = ann.ty_id
         if sm_is_unsigned_ty(lty) || sm_is_unsigned_ty(rty) { ins.is_unsigned = 1 }
         return dst
@@ -2284,6 +2417,7 @@ struct EmCtx {
     slot_offs: ptr,
     digits: ptr,
     cur_slot_start: i32,
+    cur_ret_ty: i32,
     failed: bool
 }
 
@@ -2432,7 +2566,10 @@ fn em_instr(ctx: *EmCtx, ins: *IrInstr) -> void {
     if op == IR_JZ { em_ld(ctx, ins.a); em_s(b, "    test rax, rax\n    jz L"); em_i(b, ins.imm_val, d); em_b(b, 10); return }
     if op == IR_JNZ { em_ld(ctx, ins.a); em_s(b, "    test rax, rax\n    jnz L"); em_i(b, ins.imm_val, d); em_b(b, 10); return }
     if op == IR_RET {
-        if ins.a >= 0 { em_ld(ctx, ins.a) } else { em_s(b, "    xor rax, rax\n") }
+        if ins.a >= 0 {
+            em_ld(ctx, ins.a)
+            if ctx.cur_ret_ty == TY_F64 { em_s(b, "    movq xmm0, rax\n") }
+        } else { em_s(b, "    xor rax, rax\n") }
         em_s(b, "    jmp L"); em_i(b, ins.imm_val, d); em_b(b, 10); return
     }
     if op == IR_CONST_INT {
@@ -2518,6 +2655,37 @@ fn em_instr(ctx: *EmCtx, ins: *IrInstr) -> void {
         return
     }
     if op == IR_NEG { em_ld(ctx, ins.a); em_s(b, "    neg rax\n"); em_st(ctx, ins.dst); return }
+    if op == IR_FNEG {
+        em_ld(ctx, ins.a)
+        em_s(b, "    mov rcx, -9223372036854775808\n    xor rax, rcx\n")
+        em_st(ctx, ins.dst); return
+    }
+    if op == IR_ITOF {
+        em_ld(ctx, ins.a)
+        em_s(b, "    cvtsi2sd xmm0, rax\n    movq rax, xmm0\n")
+        em_st(ctx, ins.dst); return
+    }
+    if op == IR_FTOI {
+        em_ld(ctx, ins.a)
+        em_s(b, "    movq xmm0, rax\n    cvttsd2si rax, xmm0\n")
+        em_norm_rax(ctx, ins.ty_id); em_st(ctx, ins.dst); return
+    }
+    if op >= IR_FADD && op <= IR_FGE {
+        em_ld(ctx, ins.a)
+        em_ld_rcx(ctx, ins.b)
+        em_s(b, "    movq xmm0, rax\n    movq xmm1, rcx\n")
+        if op == IR_FADD { em_s(b, "    addsd xmm0, xmm1\n    movq rax, xmm0\n") }
+        else if op == IR_FSUB { em_s(b, "    subsd xmm0, xmm1\n    movq rax, xmm0\n") }
+        else if op == IR_FMUL { em_s(b, "    mulsd xmm0, xmm1\n    movq rax, xmm0\n") }
+        else if op == IR_FDIV { em_s(b, "    divsd xmm0, xmm1\n    movq rax, xmm0\n") }
+        else if op == IR_FEQ { em_s(b, "    ucomisd xmm0, xmm1\n    sete al\n    movzx rax, al\n") }
+        else if op == IR_FNE { em_s(b, "    ucomisd xmm0, xmm1\n    setne al\n    movzx rax, al\n") }
+        else if op == IR_FLT { em_s(b, "    ucomisd xmm1, xmm0\n    seta al\n    movzx rax, al\n") }
+        else if op == IR_FLE { em_s(b, "    ucomisd xmm1, xmm0\n    setae al\n    movzx rax, al\n") }
+        else if op == IR_FGT { em_s(b, "    ucomisd xmm0, xmm1\n    seta al\n    movzx rax, al\n") }
+        else if op == IR_FGE { em_s(b, "    ucomisd xmm0, xmm1\n    setae al\n    movzx rax, al\n") }
+        em_st(ctx, ins.dst); return
+    }
     if op == IR_BNOT { em_ld(ctx, ins.a); em_s(b, "    not rax\n"); em_norm_rax(ctx, ins.ty_id); em_st(ctx, ins.dst); return }
     if op == IR_NOT { em_ld(ctx, ins.a); em_s(b, "    test rax, rax\n    sete al\n    movzx rax, al\n"); em_st(ctx, ins.dst); return }
     if (op >= IR_ADD && op <= IR_GE) || (op >= IR_BAND && op <= IR_SHR) {
@@ -2566,11 +2734,18 @@ fn em_instr(ctx: *EmCtx, ins: *IrInstr) -> void {
         var ai: i32 = 0
         while ai < ins.arg_count {
             let aslot = *ir_arg_at(m, ins.arg_start + ai)
-            let asz = ir_slot_at(m, ctx.cur_slot_start + aslot).size
+            let asl = ir_slot_at(m, ctx.cur_slot_start + aslot)
+            let asz = asl.size
             if asz > 8 {
                 em_s(b, "    lea rax, [rbp - "); em_i(b, em_off(ctx, aslot) as i64, d); em_s(b, "]\n")
             } else {
                 em_ld(ctx, aslot)
+            }
+            if asl.ty_id == TY_F64 && ai < 4 {
+                if ai == 0 { em_s(b, "    movq xmm0, rax\n") }
+                else if ai == 1 { em_s(b, "    movq xmm1, rax\n") }
+                else if ai == 2 { em_s(b, "    movq xmm2, rax\n") }
+                else { em_s(b, "    movq xmm3, rax\n") }
             }
             if ai == 0 { em_s(b, "    mov rcx, rax\n") }
             else if ai == 1 { em_s(b, "    mov rdx, rax\n") }
@@ -2583,7 +2758,8 @@ fn em_instr(ctx: *EmCtx, ins: *IrInstr) -> void {
         em_sp(b, m.src, ins.sym_start, ins.sym_len)
         em_s(b, "\n    mov rsp, rbx\n    pop rbx\n")
         if ins.dst >= 0 {
-            if op == IR_EXTERN_CALL { em_norm_rax(ctx, ins.ty_id) }
+            if ins.ty_id == TY_F64 { em_s(b, "    movq rax, xmm0\n") }
+            else if op == IR_EXTERN_CALL { em_norm_rax(ctx, ins.ty_id) }
             em_st(ctx, ins.dst)
         }
         return
@@ -2597,6 +2773,7 @@ fn em_func(ctx: *EmCtx, fi: i32) -> void {
     let d = ctx.digits as *u8
     let fr = ir_fn_at(m, fi)
     ctx.cur_slot_start = fr.slot_start
+    ctx.cur_ret_ty = fr.ret_ty
     var cur_off: i32 = 0
     var si: i32 = 0
     while si < fr.slot_count {
@@ -2624,7 +2801,14 @@ fn em_func(ctx: *EmCtx, fi: i32) -> void {
     // Simpan dulu seluruh argumen register (rcx/rdx/r8/r9) ke stack sebelum salinan agregat menimpa rcx!
     var sp_i: i32 = 0
     while sp_i < fr.param_count {
-        if sp_i == 0 { em_s(b, "    mov r11, rcx\n    push r11\n") }
+        let psl = ir_slot_at(m, fr.slot_start + sp_i)
+        if psl.ty_id == TY_F64 && sp_i < 4 {
+            if sp_i == 0 { em_s(b, "    movq r11, xmm0\n    push r11\n") }
+            else if sp_i == 1 { em_s(b, "    movq r11, xmm1\n    push r11\n") }
+            else if sp_i == 2 { em_s(b, "    movq r11, xmm2\n    push r11\n") }
+            else { em_s(b, "    movq r11, xmm3\n    push r11\n") }
+        }
+        else if sp_i == 0 { em_s(b, "    mov r11, rcx\n    push r11\n") }
         else if sp_i == 1 { em_s(b, "    mov r11, rdx\n    push r11\n") }
         else if sp_i == 2 { em_s(b, "    mov r11, r8\n    push r11\n") }
         else if sp_i == 3 { em_s(b, "    mov r11, r9\n    push r11\n") }
@@ -2667,7 +2851,7 @@ fn em_func(ctx: *EmCtx, fi: i32) -> void {
 }
 
 fn em_module(m: *IrMod, out: *OutBuf, slot_offs: ptr, digits: ptr) -> bool {
-    var ctx = EmCtx{ mod: m, buf: out, slot_offs: slot_offs, digits: digits, cur_slot_start: 0, failed: false }
+    var ctx = EmCtx{ mod: m, buf: out, slot_offs: slot_offs, digits: digits, cur_slot_start: 0, cur_ret_ty: TY_VOID, failed: false }
     let d = digits as *u8
     em_s(out, "; Generated by cz_bootstrap (Self-Hosted Cz-lang Compiler v1.0-rc1)\nextern ExitProcess:proc\n")
     var ei: i32 = 0
