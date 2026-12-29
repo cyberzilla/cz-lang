@@ -45,7 +45,12 @@ typedef enum FixKind {
     FIX_LEA_LX_XAUTH,
     FIX_LEA_LX_KEYMAP_N,
     FIX_LEA_LX_KEYMAP_S,
-    FIX_CALL_LX_PAINT
+    FIX_CALL_LX_PAINT,
+    FIX_LEA_CA_STATE,
+    FIX_LEA_CA_PTRS,
+    FIX_LEA_CA_RO,
+    FIX_CALL_DLOPEN,
+    FIX_CALL_DLSYM
 } FixKind;
 
 typedef struct Fixup {
@@ -119,6 +124,7 @@ typedef struct ElfDynTable {
     uint32_t ext_count;
     int32_t *ext_to_dyn;
     uint32_t *dyn_ext_ids;
+    char **dyn_raw_names;
     size_t *dyn_stub_offs;
     size_t *dyn_jmp_offs;
     uint32_t *sym_str_offs;
@@ -171,6 +177,25 @@ bool *elf_compute_reachable(const IrModule *mod);
 void elf_dyn_destroy(ElfDynTable *t);
 bool elf_dyn_init(ElfDynTable *t, uint32_t ext_count);
 bool elf_dyn_push(ElfDynTable *t, uint32_t ext_id, StrView lib_name, size_t stub_off, size_t jmp_off);
+bool elf_dyn_push_raw(ElfDynTable *t, const char *sym_name, const char *lib_name, size_t stub_off, size_t jmp_off);
+typedef struct CairoRoLayout {
+    uint32_t off_libx11;
+    uint32_t off_libcairo;
+    uint32_t off_sans;
+    uint32_t off_wm_del;
+    uint32_t off_title;
+    uint32_t off_x11_syms;
+    uint32_t off_cairo_syms;
+    uint32_t x11_sym_count;
+    uint32_t cairo_sym_count;
+} CairoRoLayout;
+void build_cairo_rodata(const DirectUiLayout *ul, DirectBin *ro_seg, CairoRoLayout *lay);
+void emit_direct_lx_cairo_ui_stubs(
+    DirectBin *c, FixList *fixes, const DirectUiLayout *ul,
+    const CairoRoLayout *lay, uint32_t ui_mode,
+    size_t wire_run_off, size_t wire_mark_dirty_off,
+    size_t *cairo_run_off_out, size_t *cairo_mark_dirty_off_out
+);
 void append_elf64_symtab(
     DirectBin *out, const IrModule *mod, const size_t *fn_offs,
     const LineList *lines, uint64_t text_file_off, uint64_t text_va, size_t text_len

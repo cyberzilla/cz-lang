@@ -1,4 +1,4 @@
-#include "direct_internal.h"
+#include "direct_a64_int.h"
 #include "../common/ui_theme.h"
 
 static bool a64_parse_reg(const char *s, size_t len, uint32_t *out) {
@@ -43,52 +43,9 @@ static bool a64_parse_u64(const char *s, size_t len, uint64_t *out) {
 
 /* ============================= DIRECT ELF64 AARCH64 (ARM64) ============================= */
 
-enum A64FixKind {
-    A64F_B = 1,
-    A64F_BL_FN,
-    A64F_BL_SYS,
-    A64F_BL_OFF,
-    A64F_B_OFF,
-    A64F_CBZ,
-    A64F_CBNZ,
-    A64F_ADR_STR,
-    A64F_ADR_GLOB,
-    A64F_ADR_SYM
-};
 
-enum A64SymId {
-    A64S_FMT_POS = 0,
-    A64S_FMT_BUF,
-    A64S_RT_TRUE,
-    A64S_RT_FALSE,
-    A64S_LX_STATE,
-    A64S_LX_SETUP,
-    A64S_LX_SOCK,
-    A64S_LX_XAUTH,
-    A64S_LX_KEYMAP_N,
-    A64S_LX_KEYMAP_S,
-    A64S_UI_NODES,
-    A64S_UI_TEXTS,
-    A64S_UI_INIT_STRS,
-    A64S_COUNT
-};
 
-typedef struct A64Fix {
-    enum A64FixKind kind;
-    size_t off;
-    uint32_t fn_idx;
-    uint32_t target;
-    uint32_t reg;
-} A64Fix;
-
-typedef struct A64FixList {
-    A64Fix *items;
-    size_t count;
-    size_t cap;
-    bool oom;
-} A64FixList;
-
-static void a64_fix(A64FixList *fl, enum A64FixKind k, size_t off, uint32_t fi, uint32_t t, uint32_t r) {
+void a64_fix(A64FixList *fl, enum A64FixKind k, size_t off, uint32_t fi, uint32_t t, uint32_t r) {
     if (fl->oom) return;
     if (fl->count == fl->cap) {
         size_t nc = fl->cap ? fl->cap * 2u : 64u;
@@ -99,8 +56,8 @@ static void a64_fix(A64FixList *fl, enum A64FixKind k, size_t off, uint32_t fi, 
     fl->items[fl->count++] = (A64Fix){ k, off, fi, t, r };
 }
 
-static void a64_i(DirectBin *c, uint32_t insn) { db_u32(c, insn); }
-static void a64_movz(DirectBin *c, uint32_t rd, uint16_t imm, uint32_t hw) {
+void a64_i(DirectBin *c, uint32_t insn) { db_u32(c, insn); }
+void a64_movz(DirectBin *c, uint32_t rd, uint16_t imm, uint32_t hw) {
     a64_i(c, 0xD2800000u | (hw << 21) | ((uint32_t)imm << 5) | rd);
 }
 static void a64_movk(DirectBin *c, uint32_t rd, uint16_t imm, uint32_t hw) {
@@ -139,12 +96,12 @@ static size_t a64_b_ph(DirectBin *c) { size_t o = c->len; a64_i(c, 0x14000000u);
 static size_t a64_bcond_ph(DirectBin *c, uint32_t cond) { size_t o = c->len; a64_i(c, 0x54000000u | (cond & 0xFu)); return o; }
 static size_t a64_cbz_ph(DirectBin *c, uint32_t rt) { size_t o = c->len; a64_i(c, 0xB4000000u | rt); return o; }
 static size_t a64_cbnz_ph(DirectBin *c, uint32_t rt) { size_t o = c->len; a64_i(c, 0xB5000000u | rt); return o; }
-static void a64_patch_b(DirectBin *c, size_t off, size_t tgt) {
+void a64_patch_b(DirectBin *c, size_t off, size_t tgt) {
     uint32_t old = (uint32_t)c->data[off] | ((uint32_t)c->data[off+1] << 8) | ((uint32_t)c->data[off+2] << 16) | ((uint32_t)c->data[off+3] << 24);
     int64_t d = ((int64_t)tgt - (int64_t)off) >> 2;
     patch_u32(c, off, (old & 0xFC000000u) | ((uint32_t)d & 0x03FFFFFFu));
 }
-static void a64_patch_cb(DirectBin *c, size_t off, size_t tgt) {
+void a64_patch_cb(DirectBin *c, size_t off, size_t tgt) {
     uint32_t old = (uint32_t)c->data[off] | ((uint32_t)c->data[off+1] << 8) | ((uint32_t)c->data[off+2] << 16) | ((uint32_t)c->data[off+3] << 24);
     int64_t d = ((int64_t)tgt - (int64_t)off) >> 2;
     patch_u32(c, off, (old & 0xFF00001Fu) | (((uint32_t)d & 0x7FFFFu) << 5));
@@ -159,7 +116,7 @@ static void a64_adr_sym(DirectBin *c, A64FixList *fl, uint32_t rd, uint32_t sym_
     a64_i(c, 0x90000000u | rd);
     a64_i(c, 0x91000000u | (rd << 5) | rd);
 }
-static void a64_patch_adrp_add(DirectBin *c, size_t off, uint64_t pc_va, uint64_t target_va, uint32_t rd) {
+void a64_patch_adrp_add(DirectBin *c, size_t off, uint64_t pc_va, uint64_t target_va, uint32_t rd) {
     int64_t page_d = ((int64_t)(target_va & ~0xFFFULL) - (int64_t)(pc_va & ~0xFFFULL)) >> 12;
     uint32_t immlo = (uint32_t)page_d & 3u;
     uint32_t immhi = ((uint32_t)page_d >> 2) & 0x7FFFFu;
@@ -239,14 +196,9 @@ static void a64_copy_mem(DirectBin *c, uint32_t dst_r, uint32_t src_r, uint32_t 
     }
 }
 
-typedef struct A64FmtOffs {
-    size_t begin_off;
-    size_t str_off;
-    size_t int_off;
-    size_t fin_off;
-} A64FmtOffs;
+/* A64FmtOffs declared in direct_a64_int.h */
 
-static void a64_emit_fmt_stubs(DirectBin *c, A64FixList *fl, A64FmtOffs *out) {
+void a64_emit_fmt_stubs(DirectBin *c, A64FixList *fl, A64FmtOffs *out) {
     /* begin() -> x0 = &buf[pos] */
     out->begin_off = c->len;
     a64_adr_sym(c, fl, 10, A64S_FMT_POS);
@@ -1165,6 +1117,17 @@ static bool a64_emit_asm_block(DirectBin *c, StrView raw, DiagList *diags) {
     return true;
 }
 
+static bool a64_elf64_emit_finish(
+    const IrModule *mod, DirectBin *out, DiagList *diags,
+    DirectBin code, A64FixList fl, size_t *fn_offs, size_t **lbl_offs,
+    DirectUiLayout ui_layout, bool has_ui, UiStubOffs ui_offs,
+    ElfDynTable dt, bool *reach, LineList lines,
+    size_t s_read, size_t s_write, size_t s_open, size_t s_close, size_t s_mmap, size_t s_munm,
+    size_t s_sock, size_t s_bind, size_t s_lstn, size_t s_acpt, size_t s_conn,
+    size_t s_ssopt, size_t s_snto, size_t s_rcvf, size_t s_clk, size_t s_slp,
+    size_t s_poll, size_t s_unlink, size_t s_mkdir, size_t s_lseek, size_t s_ioctl, size_t s_exit
+);
+
 bool direct_emit_elf64_arm64(const IrModule *mod, uint32_t opt_level, DirectBin *out, DiagList *diags) {
     memset(out, 0, sizeof(*out));
     if (!mod || (mod->main_func_index < 0 && mod->ui_doc == NULL)) return false;
@@ -1246,6 +1209,69 @@ bool direct_emit_elf64_arm64(const IrModule *mod, uint32_t opt_level, DirectBin 
     if (has_ui) a64_emit_lx_ui_stubs(&code, &fl, &ui_layout, &ui_offs, &lx_paint_off);
 
     LineList lines; memset(&lines, 0, sizeof(lines));
+    bool ok = a64_emit_ir_funcs(mod, opt_level, &code, &fl, fn_offs, lbl_offs, &fmt_offs, &ui_offs, &lines, diags);
+    if (!ok) {
+        free(lines.items); free(ui_layout.leaves);
+        for (uint32_t fi = 0; fi < mod->func_count; fi++) free(lbl_offs[fi]);
+        free(lbl_offs); free(fn_offs); free(fl.items);
+        direct_bin_destroy(&code);
+        return false;
+    }
+    ElfDynTable dt;
+    memset(&dt, 0, sizeof(dt));
+    bool *reach = elf_compute_reachable(mod);
+    bool *ext_used = (bool *)calloc(mod->extern_count ? mod->extern_count : 1u, sizeof(bool));
+    if (!reach || !ext_used || !elf_dyn_init(&dt, mod->extern_count)) {
+        free(reach); free(ext_used); elf_dyn_destroy(&dt);
+        free(lines.items); free(ui_layout.leaves);
+        for (uint32_t fi = 0; fi < mod->func_count; fi++) free(lbl_offs[fi]);
+        free(lbl_offs); free(fn_offs); free(fl.items);
+        direct_bin_destroy(&code);
+        return false;
+    }
+    for (size_t i = 0; i < fl.count; i++) {
+        if (fl.items[i].kind == A64F_BL_SYS && fl.items[i].target < mod->extern_count &&
+            fl.items[i].fn_idx < mod->func_count && reach[fl.items[i].fn_idx]) {
+            ext_used[fl.items[i].target] = true;
+        }
+    }
+    for (uint32_t i = 0; i < mod->extern_count; i++) {
+        if (!ext_used[i]) continue;
+        StrView sn = mod->externs[i].sym_name;
+        if (is_cz_linux_syscall(sn)) continue;
+        size_t stub_off = code.len;
+        a64_i(&code, 0x90000010u); a64_i(&code, 0xF9400210u); a64_i(&code, 0xD61F0200u);
+        if (!elf_dyn_push(&dt, i, mod->externs[i].lib_name, stub_off, 0u)) {
+            free(reach); free(ext_used); elf_dyn_destroy(&dt);
+            free(lines.items); free(ui_layout.leaves);
+            for (uint32_t fi = 0; fi < mod->func_count; fi++) free(lbl_offs[fi]);
+            free(lbl_offs); free(fn_offs); free(fl.items);
+            direct_bin_destroy(&code);
+            return false;
+        }
+    }
+    free(ext_used);
+    return a64_elf64_emit_finish(
+        mod, out, diags, code, fl, fn_offs, lbl_offs, ui_layout, has_ui, ui_offs,
+        dt, reach, lines,
+        s_read, s_write, s_open, s_close, s_mmap, s_munm, s_sock, s_bind, s_lstn,
+        s_acpt, s_conn, s_ssopt, s_snto, s_rcvf, s_clk, s_slp, s_poll, s_unlink,
+        s_mkdir, s_lseek, s_ioctl, s_exit
+    );
+}
+
+bool a64_emit_ir_funcs(
+    const IrModule *mod, uint32_t opt_level,
+    DirectBin *code_p, A64FixList *fl_p,
+    size_t *fn_offs, size_t **lbl_offs,
+    const A64FmtOffs *fmt_offs_p, const UiStubOffs *ui_offs_p,
+    LineList *lines_p, DiagList *diags
+) {
+    DirectBin code = *code_p;
+    A64FixList fl = *fl_p;
+    A64FmtOffs fmt_offs = *fmt_offs_p;
+    UiStubOffs ui_offs = *ui_offs_p;
+    LineList lines = *lines_p;
     bool ok = true;
     for (uint32_t fi = 0; fi < mod->func_count && ok; fi++) {
         const IrFunc *fn = &mod->funcs[fi];
@@ -1604,45 +1630,23 @@ bool direct_emit_elf64_arm64(const IrModule *mod, uint32_t opt_level, DirectBin 
         regalloc_destroy(&ra);
         dra_clear();
     }
+    *code_p = code;
+    *fl_p = fl;
+    *lines_p = lines;
+    return ok;
+}
 
-    if (!ok) goto a64_cleanup;
-
-    /* Detect referenced external dynamic .so symbols for AArch64 (heap-grown table). */
-    ElfDynTable dt;
-    memset(&dt, 0, sizeof(dt));
-    bool *reach = elf_compute_reachable(mod);
-    bool *ext_used = (bool *)calloc(mod->extern_count ? mod->extern_count : 1u, sizeof(bool));
-    if (!reach || !ext_used || !elf_dyn_init(&dt, mod->extern_count)) {
-        free(reach);
-        free(ext_used);
-        elf_dyn_destroy(&dt);
-        ok = false;
-        goto a64_cleanup;
-    }
-    for (size_t i = 0; i < fl.count; i++) {
-        if (fl.items[i].kind == A64F_BL_SYS && fl.items[i].target < mod->extern_count &&
-            fl.items[i].fn_idx < mod->func_count && reach[fl.items[i].fn_idx]) {
-            ext_used[fl.items[i].target] = true;
-        }
-    }
-    for (uint32_t i = 0; i < mod->extern_count; i++) {
-        if (!ext_used[i]) continue;
-        StrView sn = mod->externs[i].sym_name;
-        if (is_cz_linux_syscall(sn)) continue;
-        size_t stub_off = code.len;
-        /* AArch64 PLT trampoline: adrp x16, got_slot; ldr x16, [x16, #off]; br x16 */
-        a64_i(&code, 0x90000010u);
-        a64_i(&code, 0xF9400210u);
-        a64_i(&code, 0xD61F0200u);
-        if (!elf_dyn_push(&dt, i, mod->externs[i].lib_name, stub_off, 0u)) {
-            free(reach);
-            free(ext_used);
-            elf_dyn_destroy(&dt);
-            ok = false;
-            goto a64_cleanup;
-        }
-    }
-    free(ext_used);
+static bool a64_elf64_emit_finish(
+    const IrModule *mod, DirectBin *out, DiagList *diags,
+    DirectBin code, A64FixList fl, size_t *fn_offs, size_t **lbl_offs,
+    DirectUiLayout ui_layout, bool has_ui, UiStubOffs ui_offs,
+    ElfDynTable dt, bool *reach, LineList lines,
+    size_t s_read, size_t s_write, size_t s_open, size_t s_close, size_t s_mmap, size_t s_munm,
+    size_t s_sock, size_t s_bind, size_t s_lstn, size_t s_acpt, size_t s_conn,
+    size_t s_ssopt, size_t s_snto, size_t s_rcvf, size_t s_clk, size_t s_slp,
+    size_t s_poll, size_t s_unlink, size_t s_mkdir, size_t s_lseek, size_t s_ioctl, size_t s_exit
+) {
+    bool ok = true;
 
     uint64_t text_va = 0x401000ULL;
     size_t text_file_off = 0x1000u;
@@ -1871,7 +1875,6 @@ bool direct_emit_elf64_arm64(const IrModule *mod, uint32_t opt_level, DirectBin 
     free(reach);
     free(str_vas); free(glob_vas);
     direct_bin_destroy(&rw); direct_bin_destroy(&ro);
-a64_cleanup:
     free(lines.items);
     free(ui_layout.leaves);
     for (uint32_t fi = 0; fi < mod->func_count; fi++) free(lbl_offs[fi]);

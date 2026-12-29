@@ -501,7 +501,7 @@ if ($wsl) {
 if ($wsl) {
     $wRoot = Convert-ToWslPath $root
     $lnxOut = (& $wsl.Source -e bash -c "cd '$wRoot' && gcc -std=c11 -Wall -Wextra -Wpedantic -Werror -O2 -Isrc src/common/*.c src/frontend/*.c src/ir/*.c src/backend/*.c src/driver/*.c src/main.c -lm -o /tmp/cz_linux && /tmp/cz_linux test tests/golden" 2>&1 | Out-String).Trim()
-    Assert-True ($LASTEXITCODE -eq 0 -and $lnxOut -match 'golden tests: 4 passed, 0 failed') "v2.3 full native Linux cz builds (-Werror) & passes golden tests out='$lnxOut'"
+    Assert-True ($LASTEXITCODE -eq 0 -and $lnxOut -match 'golden tests: ([5-9]|[1-9]\d+) passed, 0 failed') "v2.3 full native Linux cz builds (-Werror) & passes golden tests out='$lnxOut'"
 
     # 18. v2.4.0: Linux `cz preview` CLI VM + UI --headless-test
     $pvCli = (& $wsl.Source -e bash -c "cd '$wRoot' && /tmp/cz_linux preview tests/golden/01_hello.cz" 2>&1 | Out-String).Trim()
@@ -2676,8 +2676,140 @@ sys.exit(0 if ok else 1)
         $wUx86 = Convert-ToWslPath $v51UiX86L; $wUx64 = Convert-ToWslPath $v52UiX64L; $wUarm = Convert-ToWslPath $v52UiArmL
         & $wsl.Source -e bash -c "chmod +x '$wUx86' '$wUx64' '$wUarm' && python3 '$wx' '$wUx86' '$wUx64' '$wUarm'"
         Assert-True ($LASTEXITCODE -eq 0) "v5.2 live WSLg X0 pixel parity (linux-x86 + linux-x64 + linux-arm64)"
+
+        # v5.4 opt-in Cairo anti-alias UI on linux-x64 (ui_form, net_diag, sci_calc) + --ui=wire stays phnum=3
+        $v54Wire = Join-Path $tmpDir 'v54_ui_wire.elf'
+        $v54Cairo = Join-Path $tmpDir 'v54_ui_cairo.elf'
+        $v54Net = Join-Path $tmpDir 'v54_net_cairo.elf'
+        $v54Calc = Join-Path $tmpDir 'v54_calc_cairo.elf'
+        & $cz build 'examples/ui_form/main.cz' --target=linux-x64 --ui=wire "--out=$v54Wire"
+        & $cz build 'examples/ui_form/main.cz' --target=linux-x64 --ui=cairo "--out=$v54Cairo"
+        & $cz build 'examples/net_diag/main.cz' --target=linux-x64 --ui=cairo "--out=$v54Net"
+        & $cz build 'examples/sci_calc/main.cz' --target=linux-x64 --ui=cairo "--out=$v54Calc"
+        $v54X86Err = (& $cz build 'examples/ui_form/main.cz' --target=linux-x86 --ui=cairo "--out=$(Join-Path $tmpDir 'v54_x86_no.elf')" 2>&1 | Out-String)
+        Assert-True ($v54X86Err -match 'CZ055') 'v5.4 --ui=cairo on linux-x86 rejects cleanly with CZ055'
+        $wWire = Convert-ToWslPath $v54Wire; $wC1 = Convert-ToWslPath $v54Cairo; $wC2 = Convert-ToWslPath $v54Net; $wC3 = Convert-ToWslPath $v54Calc
+        $wirePh = (& $wsl.Source -e bash -c "readelf -h '$wWire' | awk '/Number of program headers/{print `$NF}'" | Out-String).Trim()
+        Assert-True ($wirePh -eq '3') "v5.4 --ui=wire stays zero-dep phnum=3 (got $wirePh)"
+        & $wsl.Source -e bash -c "chmod +x '$wC1' '$wC2' '$wC3' && python3 '$wx' '$wC1' '$wC2' '$wC3'" 2>$null | Out-Null
+        # Dedicated x64 Cairo pixel check (non-qemu, distinct colors > 100 proves anti-aliasing)
+        $caChk = Join-Path $tmpDir 'v54_cairo_chk.py'
+        @'
+import socket, struct, subprocess, sys, time
+def find_win(s, ra, parent, ww, wh, depth=0):
+    s.sendall(struct.pack("<BBHI", 15, 0, 2, parent)); rep = ra(32)
+    if rep[0] != 1: return None
+    nch = struct.unpack_from("<H", rep, 16)[0]
+    ch = struct.unpack(f"<{nch}I", ra(nch * 4)) if nch else ()
+    for wid in ch:
+        s.sendall(struct.pack("<BBHI", 14, 0, 2, wid)); gr = ra(32)
+        if gr[0] == 1 and struct.unpack_from("<HH", gr, 16) == (ww, wh): return wid
+    if depth < 3:
+        for wid in ch:
+            sub = find_win(s, ra, wid, ww, wh, depth + 1)
+            if sub: return sub
+    return None
+def chk(path, ww, wh):
+    p = subprocess.Popen([path])
+    ok = False
+    try:
+        for _ in range(12):
+            time.sleep(0.25)
+            if p.poll() is not None: return False
+            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); s.settimeout(2.0)
+            s.connect("/tmp/.X11-unix/X0")
+            s.sendall(struct.pack("<BBHHHHH", 0x6c, 0, 11, 0, 0, 0, 0))
+            def ra(n):
+                b = b""
+                while len(b) < n:
+                    c = s.recv(n - len(b))
+                    if not c: break
+                    b += c
+                return b
+            hdr = ra(8); body = ra(struct.unpack_from("<H", hdr, 6)[0] * 4)
+            vlen = struct.unpack_from("<H", body, 16)[0]; nfmt = body[21]
+            root = struct.unpack_from("<I", body, 32 + ((vlen + 3) & ~3) + nfmt * 8)[0]
+            found = find_win(s, ra, root, ww, wh)
+            if found:
+                s.sendall(struct.pack("<BBHIhhHHI", 73, 2, 5, found, 0, 0, ww, wh, 0xFFFFFFFF))
+                ir = ra(32)
+                if ir[0] == 1:
+                    px = ra(struct.unpack_from("<I", ir, 4)[0] * 4)
+                    cols = {px[o:o+3] for o in range(0, min(len(px) - 3, ww * wh * 4), 16)}
+                    if len(cols) > 100: ok = True
+            s.close()
+            if ok: break
+    finally:
+        p.terminate()
+        try: p.wait(timeout=2)
+        except subprocess.TimeoutExpired: p.kill()
+    return ok
+sys.exit(0 if (chk(sys.argv[1], 400, 290) and chk(sys.argv[2], 580, 470) and chk(sys.argv[3], 580, 705)) else 1)
+'@ | Set-Content -Path $caChk -Encoding utf8NoBOM
+        $wCa = Convert-ToWslPath $caChk
+        & $wsl.Source -e bash -c "python3 '$wCa' '$wC1' '$wC2' '$wC3'"
+        Assert-True ($LASTEXITCODE -eq 0) 'v5.4 live WSLg X0 anti-aliased Cairo UI (ui_form + net_diag + sci_calc, >100 colors)'
     }
 }
+
+# v6.0 win-arm64 PE64 header validation + bcrypt tree-shaking + GUI CZ055 check
+$v60H = Join-Path $tmpDir 'v60_hello_arm64.exe'
+$v60C = Join-Path $tmpDir 'v60_cbd_arm64.exe'
+& $cz build 'examples/hello.cz' --target=win-arm64 "--out=$v60H"
+& $cz build 'examples/crypto_barcode_demo.cz' --target=win-arm64 "--out=$v60C"
+$v60UiErr = (& $cz build 'examples/ui_form/main.cz' --target=win-arm64 "--out=$(Join-Path $tmpDir 'v60_ui_no.exe')" 2>&1 | Out-String)
+$v60Hdr = (& python -c "
+import struct, sys
+def info(p):
+    b=open(p,'rb').read(); pe=struct.unpack_from('<I',b,0x3C)[0]
+    m,ns,_,_,_,oh,_=struct.unpack_from('<HHIIIHH',b,pe+4)
+    mg=struct.unpack_from('<H',b,pe+24)[0]; dc=struct.unpack_from('<H',b,pe+24+70)[0]
+    ir,isz=struct.unpack_from('<II',b,pe+24+112+8)
+    secs=[]
+    so=pe+24+oh
+    for _ in range(ns):
+        vsz,va,rsz,rp=struct.unpack_from('<IIII',b,so+8); secs.append((va,vsz,rp,rsz)); so+=40
+    def ro(r):
+        for va,vsz,rp,rsz in secs:
+            if va<=r<va+max(vsz,rsz): return rp+(r-va)
+    io=ro(ir); dlls=[]
+    while True:
+        oilt,_,_,nrva,_=struct.unpack_from('<IIIII',b,io)
+        if not nrva: break
+        no=ro(nrva); dlls.append(b[no:b.index(0,no)].decode()); io+=20
+    return f'{m:04X}|{mg:04X}|{dc:04X}|' + ','.join(dlls)
+print(info(sys.argv[1]) + ';' + info(sys.argv[2]))
+" $v60H $v60C | Out-String).Trim()
+Assert-True ($v60Hdr -eq 'AA64|020B|0160|kernel32.dll;AA64|020B|0160|kernel32.dll,bcrypt.dll' -and $v60UiErr -match 'CZ055') "v6.0 win-arm64 PE64 headers & tree-shaking ('$v60Hdr')"
+
+# v6.0 cross-module generic struct/fn + qualified call + trait/impl + async/await
+$v60Lib = Join-Path $tmpDir 'v60_xlib.cz'
+$v60Main = Join-Path $tmpDir 'v60_xmain.cz'
+@'
+struct Box<T> { value: T }
+fn pick<T>(a: T, b: T) -> T { return a }
+trait Scorer { fn score(self: *Item) -> i64 }
+struct Item { base: i64, bonus: i64 }
+impl Scorer for Item { fn score(self: *Item) -> i64 { return self.base + self.bonus } }
+async fn adbl(x: i64) -> i64 { return x + x }
+'@ | Set-Content -Path $v60Lib -Encoding utf8NoBOM
+@'
+use std.sys
+use v60_xlib
+fn main() -> i32 {
+    let b: Box<i64> = Box<i64> { value: 42 }
+    let p = v60_xlib.pick<i64>(b.value, 9)
+    let it = Item { base: 30, bonus: 12 }
+    let s = it.score()
+    let d = await adbl(21)
+    sys.println("V60_XMOD:{p},{s},{d}")
+    return 0
+}
+'@ | Set-Content -Path $v60Main -Encoding utf8NoBOM
+$v60Exe = Join-Path $tmpDir 'v60_xmain.exe'
+& $cz build $v60Main --target=win-x64 "--out=$v60Exe"
+$v60Out = (& $v60Exe | Out-String).Trim()
+Assert-True ($v60Out -eq 'V60_XMOD:42,42,42') "v6.0 cross-module generic struct/fn + qualified + trait + async ('$v60Out')"
 
 Write-Host "release_e2e tests: $pass passed, $fail failed"
 if ($fail -ne 0) { exit 1 }

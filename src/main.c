@@ -7,7 +7,7 @@
 #include <string.h>
 
 static void print_usage(void) {
-    puts("Cz-lang compiler v5.6.0");
+    puts("Cz-lang compiler v6.0.0");
     puts("Pemakaian:");
     puts("  cz init [dir]");
     puts("  cz preview [file.czi|file.cz|cz.toml] [--headless-test]");
@@ -15,7 +15,7 @@ static void print_usage(void) {
     puts("  cz fmt [file.cz|file.czi|dir] [--check]");
     puts("  cz lsp [--self-test]");
     puts("  cz pkg <list|add <nama> <path>|lock|verify> [--manifest=cz.toml]");
-    puts("  cz build [file.cz|file.czi|cz.toml] [--target=win-x64|win-x86|linux-x64|linux-x86|linux-arm64|wasm32] [--asm=auto|nasm|ml64|direct] [--direct] [--mode=cli|gui] [--opt=0|1] [--aslr] [--out=<path>]");
+    puts("  cz build [file.cz|file.czi|cz.toml] [--target=win-x64|win-x86|win-arm64|linux-x64|linux-x86|linux-arm64|wasm32] [--asm=auto|nasm|ml64|direct] [--direct] [--mode=cli|gui] [--ui=wire|cairo|auto] [--opt=0|1] [--aslr] [--out=<path>]");
     puts("  cz run [file.cz|file.czi|cz.toml] [opsi build]");
     puts("  cz emit-asm [file.cz|file.czi|cz.toml] [--target=win-x64|win-x86|linux-x64|linux-x86|linux-arm64] [--asm=auto|nasm|ml64] [--opt=0|1] [--out=<path>]");
     puts("  cz test [dir] [--opt=0|1]");
@@ -45,7 +45,7 @@ int main(int argc, char **argv) {
         return 0;
     }
     if (strcmp(cmd, "--version") == 0 || strcmp(cmd, "-v") == 0) {
-        puts("cz 5.6.0");
+        puts("cz 6.0.0");
         return 0;
     }
     if (strcmp(cmd, "lsp") == 0) {
@@ -88,6 +88,9 @@ int main(int argc, char **argv) {
         else if (strcmp(arg, "--asm=direct") == 0 || strcmp(arg, "--direct") == 0) opts.asm_tool = ASM_TOOL_DIRECT;
         else if (strcmp(arg, "--mode=cli") == 0) { opts.subsystem = SUBSYSTEM_CONSOLE; opts.mode_explicit = true; }
         else if (strcmp(arg, "--mode=gui") == 0) { opts.subsystem = SUBSYSTEM_WINDOWS; opts.mode_explicit = true; }
+        else if (strcmp(arg, "--ui=wire") == 0)  opts.ui_mode = LINUX_UI_WIRE;
+        else if (strcmp(arg, "--ui=cairo") == 0) opts.ui_mode = LINUX_UI_CAIRO;
+        else if (strcmp(arg, "--ui=auto") == 0)  opts.ui_mode = LINUX_UI_AUTO;
         else if (strcmp(arg, "--opt=0") == 0)    { opts.opt_level = 0; opts.opt_explicit = true; }
         else if (strcmp(arg, "--opt=1") == 0)    { opts.opt_level = 1; opts.opt_explicit = true; }
         else if (strcmp(arg, "--aslr") == 0)     opts.aslr = true;

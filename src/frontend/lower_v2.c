@@ -236,6 +236,12 @@ static Expr *clone_expr(Arena *a, const Expr *e, const TSubst *sub) {
             c->as.sizeof_expr.target = clone_typeref(a, e->as.sizeof_expr.target, sub);
             break;
         case EXPR_STRUCT_LIT:
+            if (e->as.struct_lit.type_arg_count > 0) {
+                c->as.struct_lit.type_args = (TypeRef **)arena_alloc(a, e->as.struct_lit.type_arg_count * sizeof(TypeRef *), 8u);
+                for (size_t i = 0; i < e->as.struct_lit.type_arg_count; i++) {
+                    c->as.struct_lit.type_args[i] = clone_typeref(a, e->as.struct_lit.type_args[i], sub);
+                }
+            }
             if (e->as.struct_lit.item_count > 0) {
                 c->as.struct_lit.items = (StructInitItem *)arena_alloc(a, e->as.struct_lit.item_count * sizeof(StructInitItem), 8u);
                 for (size_t i = 0; i < e->as.struct_lit.item_count; i++) {
@@ -331,8 +337,85 @@ static Decl *find_generic_fn(const LowerV2Ctx *c, StrView name) {
     return NULL;
 }
 
+static Decl *find_generic_struct(const LowerV2Ctx *c, StrView name) {
+    for (size_t i = 0; i < c->prog->decl_count; i++) {
+        Decl *d = c->prog->decls[i];
+        if (d->kind == DECL_STRUCT && d->as.struct_decl.type_param_count > 0 && str_eq(d->name, name)) {
+            return d;
+        }
+    }
+    return NULL;
+}
+
 static void rewrite_expr(LowerV2Ctx *c, Expr *e);
 static void rewrite_stmt(LowerV2Ctx *c, Stmt *s);
+static void rewrite_typeref(LowerV2Ctx *c, TypeRef *tr);
+
+static StrView get_or_monomorphize_struct(LowerV2Ctx *c, Decl *gst, TypeRef **targs, size_t targ_count, SourceSpan sp) {
+    if (targ_count != gst->as.struct_decl.type_param_count) {
+        diag_error(c->diags, 24, sp, c->src,
+                   "jumlah type argument struct '%.*s' tidak cocok: mengharapkan %zu, ditemukan %zu",
+                   (int)gst->name.len, gst->name.data, gst->as.struct_decl.type_param_count, targ_count);
+        return gst->name;
+    }
+    for (size_t i = 0; i < targ_count; i++) rewrite_typeref(c, targs[i]);
+    for (size_t i = 0; i < c->mono_count; i++) {
+        if (!str_eq(c->monos[i].base_name, gst->name) || c->monos[i].targ_count != targ_count) continue;
+        bool match = true;
+        for (size_t k = 0; k < targ_count; k++) {
+            if (!typeref_eq(c->monos[i].targs[k], targs[k])) { match = false; break; }
+        }
+        if (match) return c->monos[i].mangled;
+    }
+    StrBuf sb; strbuf_init(&sb);
+    strbuf_push_view(&sb, gst->name);
+    for (size_t k = 0; k < targ_count; k++) {
+        strbuf_push_cstr(&sb, "__");
+        v2_mangle_type(&sb, targs[k]);
+    }
+    StrView mangled = v2_arena_dup(c->arena, sb.data ? sb.data : "", sb.len);
+    strbuf_destroy(&sb);
+    if (c->mono_count == c->mono_cap) {
+        size_t nc = c->mono_cap ? c->mono_cap * 2u : 16u;
+        MonoEntry *g = (MonoEntry *)realloc(c->monos, nc * sizeof(MonoEntry));
+        if (g) { c->monos = g; c->mono_cap = nc; }
+    }
+    if (c->mono_count < c->mono_cap) {
+        c->monos[c->mono_count++] = (MonoEntry){ gst->name, targs, targ_count, mangled };
+    }
+    TSubst sub = { gst->as.struct_decl.type_params, targs, targ_count };
+    Decl *clone = (Decl *)arena_alloc_zero(c->arena, sizeof(Decl), 8u);
+    *clone = *gst;
+    clone->name = mangled;
+    clone->sym_id = -1;
+    clone->as.struct_decl.type_params = NULL;
+    clone->as.struct_decl.type_param_count = 0;
+    if (gst->as.struct_decl.field_count > 0) {
+        clone->as.struct_decl.fields = (StructFieldDecl *)arena_alloc(c->arena, gst->as.struct_decl.field_count * sizeof(StructFieldDecl), 8u);
+        for (size_t f = 0; f < gst->as.struct_decl.field_count; f++) {
+            clone->as.struct_decl.fields[f] = gst->as.struct_decl.fields[f];
+            clone->as.struct_decl.fields[f].type_ann = clone_typeref(c->arena, gst->as.struct_decl.fields[f].type_ann, &sub);
+            rewrite_typeref(c, clone->as.struct_decl.fields[f].type_ann);
+        }
+    }
+    v2_push_decl(c, clone);
+    return mangled;
+}
+
+static void rewrite_typeref(LowerV2Ctx *c, TypeRef *tr) {
+    if (!tr) return;
+    if (tr->elem) rewrite_typeref(c, tr->elem);
+    for (size_t i = 0; i < tr->type_arg_count; i++) rewrite_typeref(c, tr->type_args[i]);
+    if (tr->type_arg_count > 0) {
+        Decl *gst = find_generic_struct(c, tr->name);
+        if (gst) {
+            tr->name = get_or_monomorphize_struct(c, gst, tr->type_args, tr->type_arg_count, tr->span);
+            tr->kind = TYPEREF_NAME;
+            tr->type_args = NULL;
+            tr->type_arg_count = 0;
+        }
+    }
+}
 
 static StrView get_or_monomorphize(LowerV2Ctx *c, Decl *gfn, TypeRef **targs, size_t targ_count, SourceSpan sp) {
     if (targ_count != gfn->as.fn_decl.type_param_count) {
@@ -384,6 +467,8 @@ static StrView get_or_monomorphize(LowerV2Ctx *c, Decl *gfn, TypeRef **targs, si
         }
     }
     clone->as.fn_decl.body = clone_stmt(c->arena, gfn->as.fn_decl.body, &sub);
+    rewrite_typeref(c, clone->as.fn_decl.ret_type);
+    for (size_t p = 0; p < clone->as.fn_decl.param_count; p++) rewrite_typeref(c, clone->as.fn_decl.params[p].type_ann);
     rewrite_stmt(c, clone->as.fn_decl.body);
     v2_push_decl(c, clone);
     return mangled;
@@ -407,6 +492,10 @@ static void rewrite_expr(LowerV2Ctx *c, Expr *e) {
             break;
         case EXPR_CAST:
             rewrite_expr(c, e->as.cast.expr);
+            rewrite_typeref(c, e->as.cast.target);
+            break;
+        case EXPR_SIZEOF:
+            rewrite_typeref(c, e->as.sizeof_expr.target);
             break;
         case EXPR_FIELD:
             rewrite_expr(c, e->as.field.object);
@@ -416,6 +505,16 @@ static void rewrite_expr(LowerV2Ctx *c, Expr *e) {
             rewrite_expr(c, e->as.index.index);
             break;
         case EXPR_STRUCT_LIT:
+            if (e->as.struct_lit.type_arg_count > 0) {
+                Decl *gst = find_generic_struct(c, e->as.struct_lit.type_name);
+                if (gst) {
+                    e->as.struct_lit.type_name = get_or_monomorphize_struct(
+                        c, gst, e->as.struct_lit.type_args, e->as.struct_lit.type_arg_count, e->span
+                    );
+                    e->as.struct_lit.type_args = NULL;
+                    e->as.struct_lit.type_arg_count = 0;
+                }
+            }
             for (size_t i = 0; i < e->as.struct_lit.item_count; i++) rewrite_expr(c, e->as.struct_lit.items[i].value);
             break;
         case EXPR_ARRAY_LIT:
@@ -438,11 +537,22 @@ static void rewrite_expr(LowerV2Ctx *c, Expr *e) {
                     e->as.call.type_arg_count = 0;
                 }
             }
-            /* 2. Trait / inherent method call: `obj.method(a)` -> `Type__method(&obj, a)` or static `Type.method(a)` */
+            /* 2. Qualified generic call (`mod.id<i32>(x)`) or trait/impl method call */
             else if (callee->kind == EXPR_FIELD && callee->as.field.object &&
                      callee->as.field.object->kind == EXPR_IDENT) {
                 StrView lhs = callee->as.field.object->as.ident.name;
                 StrView mn = callee->as.field.field;
+                Decl *gfn = (e->as.call.type_arg_count > 0) ? find_generic_fn(c, mn) : NULL;
+                if (gfn) {
+                    StrView mangled = get_or_monomorphize(c, gfn, e->as.call.type_args, e->as.call.type_arg_count, e->span);
+                    callee->kind = EXPR_IDENT;
+                    callee->as.ident.name = mangled;
+                    callee->as.ident.type_args = NULL;
+                    callee->as.ident.type_arg_count = 0;
+                    e->as.call.type_args = NULL;
+                    e->as.call.type_arg_count = 0;
+                    break;
+                }
                 /* First try static `Type.method(...)` */
                 StrView m_static = v2_lookup_method(c, lhs, mn);
                 if (m_static.len > 0) {
@@ -502,6 +612,7 @@ static void rewrite_stmt(LowerV2Ctx *c, Stmt *s) {
             for (size_t i = 0; i < s->as.block.count; i++) rewrite_stmt(c, s->as.block.stmts[i]);
             break;
         case STMT_LET: {
+            rewrite_typeref(c, s->as.let_decl.type_ann);
             rewrite_expr(c, s->as.let_decl.init);
             if (s->as.let_decl.type_ann && s->as.let_decl.type_ann->kind == TYPEREF_NAME) {
                 v2_bind_var(c, s->as.let_decl.name, s->as.let_decl.type_ann->name);
@@ -513,6 +624,10 @@ static void rewrite_stmt(LowerV2Ctx *c, Stmt *s) {
             }
             break;
         }
+        case STMT_CONST:
+            rewrite_typeref(c, s->as.const_decl.type_ann);
+            rewrite_expr(c, s->as.const_decl.init);
+            break;
         case STMT_RETURN: rewrite_expr(c, s->as.ret.value); break;
         case STMT_DEFER:  rewrite_stmt(c, s->as.defer_stmt.body); break;
         case STMT_IF:
@@ -1280,6 +1395,7 @@ bool lower_v2_program(Program *program, StrView source_text, DiagList *diags) {
         Decl *d = program->decls[i];
         if (d->kind == DECL_TRAIT || d->kind == DECL_IMPL) continue;
         if (d->kind == DECL_FN && d->as.fn_decl.type_param_count > 0) continue; /* template only */
+        if (d->kind == DECL_STRUCT && d->as.struct_decl.type_param_count > 0) continue; /* template only */
         if (d->kind == DECL_FN && d->as.fn_decl.is_async) {
             lower_async_fn(&ctx, d);
         } else {
@@ -1287,13 +1403,15 @@ bool lower_v2_program(Program *program, StrView source_text, DiagList *diags) {
         }
     }
 
-    /* Pass 3: rewrite calls (generics monomorphization + trait/impl method dispatch) across all emitted bodies. */
+    /* Pass 3: rewrite calls (generics monomorphization + trait/impl method dispatch + generic structs) across all emitted bodies. */
     size_t scan = 0;
     while (scan < ctx.out_count) {
         Decl *d = ctx.out_decls[scan++];
         ctx.var_count = 0;
         if (d->kind == DECL_FN) {
+            rewrite_typeref(&ctx, d->as.fn_decl.ret_type);
             for (size_t p = 0; p < d->as.fn_decl.param_count; p++) {
+                rewrite_typeref(&ctx, d->as.fn_decl.params[p].type_ann);
                 TypeRef *tr = d->as.fn_decl.params[p].type_ann;
                 if (tr && tr->kind == TYPEREF_NAME) v2_bind_var(&ctx, d->as.fn_decl.params[p].name, tr->name);
                 else if (tr && tr->kind == TYPEREF_PTR && tr->elem && tr->elem->kind == TYPEREF_NAME) {
@@ -1301,6 +1419,16 @@ bool lower_v2_program(Program *program, StrView source_text, DiagList *diags) {
                 }
             }
             rewrite_stmt(&ctx, d->as.fn_decl.body);
+        } else if (d->kind == DECL_STRUCT) {
+            for (size_t f = 0; f < d->as.struct_decl.field_count; f++) {
+                rewrite_typeref(&ctx, d->as.struct_decl.fields[f].type_ann);
+            }
+        } else if (d->kind == DECL_CONST) {
+            rewrite_typeref(&ctx, d->as.const_decl.type_ann);
+            rewrite_expr(&ctx, d->as.const_decl.init);
+        } else if (d->kind == DECL_STATE) {
+            rewrite_typeref(&ctx, d->as.state_decl.type_ann);
+            rewrite_expr(&ctx, d->as.state_decl.init);
         } else if (d->kind == DECL_EVENT) {
             rewrite_stmt(&ctx, d->as.event_decl.body);
         }

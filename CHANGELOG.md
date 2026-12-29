@@ -1,5 +1,30 @@
 # Changelog — Cz-lang
 
+## [6.0.0] - 2026-12-30
+
+Rilis **Cz-lang v6.0.0 — Direct Linux Cairo Anti-Alias UI (`v5.4.0`), `win-arm64` PE64 Emitter & Cross-Module Generics (`Box<T>`/`Pair<A,B>`)/Traits/Async**: menuntaskan seluruh gelombang roadmap `v5.3.0 → v6.0.0`.
+
+### Linux Direct Cairo Anti-Alias UI (`v5.4.0`, `src/backend/direct_elf_x64_cairo.c`, `src/driver/build.{h,c}`)
+- Menambah flag CLI **`--ui=wire|cairo|auto`** (default tetap `wire`, 100% zero-dependency `phnum=3`).
+- Mode `cairo` & `auto` memuat `libX11.so.6` + `libcairo.so.2` secara dinamis saat runtime melalui `dlopen`/`dlsym` (`libc.so.6`) memakai token warna/radius `ui_theme.h` yang identik dengan Windows GDI+ — merender sudut rounded rect anti-alias, teks `Sans`, checkmark bundar, knob slider melingkar, progress bar, tab/list aktif, dan `auto` fallback mulus ke X11 wire.
+- Terverifikasi live di **WSLg `X0`** (pixel capture & inspeksi visual):
+  - `ui_form`: `wire` (`17,504 B`, 7 warna) vs `cairo`/`auto` (`21,792 B`, **709 warna**, `nonbg=24,590`)
+  - `net_diag` (`--ui=cairo`): `31,360 B`, **1,406 warna**, `nonbg=116,773`
+  - `sci_calc` (`--ui=cairo`): `99,320 B`, **969 warna**, `nonbg=182,632`
+- Menolak `--ui=cairo` secara jujur dengan `error[CZ055]` pada `linux-x86`/`linux-arm64` (karena lib `i386`/sysroot `arm64` Cairo tidak tersedia secara lokal).
+
+### `win-arm64` PE64 Emitter (`src/backend/direct_pe_arm64.c`, `src/backend/direct_a64_int.h`)
+- Berbagi IR emitter AArch64 (`a64_emit_ir_funcs` + `a64_emit_fmt_stubs`) dengan `direct_elf_arm64.c` (register `x18` yang dicadangkan Windows tidak pernah digunakan).
+- Menghasilkan PE32+ AArch64 murni (`Machine=0xAA64`, `Magic=0x020B`, `ImageBase=0x140000000`, `DllCharacteristics=0x0160` PC-relative `ADRP+ADD`/`BL`, plus tree-shaking IAT): `hello.cz` = **`2,560 B`** (`kernel32.dll`), `crypto_barcode_demo.cz` = **`607,232 B`** (`kernel32.dll`, `bcrypt.dll`).
+- GUI `*.czi` pada `win-arm64` ditolak bersih dengan `error[CZ055]` hingga host Windows ARM64 fisik tersedia untuk verifikasi GDI+.
+
+### Sistem Tipe & Lowering Lintas Modul (`src/frontend/ast.h`, `parser.c`, `parser_expr.c`, `lower_v2.c`)
+- Menambahkan dukungan penuh **generic struct** (`struct Box<T>`, `struct Pair<A, B>`, `Box<i64> { ... }`, `fn wrap<T>(v: T) -> Box<T>`) dan **qualified generic calls** (`mod.pick<i64>(a, b)`).
+- Menambahkan golden test [`tests/golden/05_generic_struct.cz`](tests/golden/05_generic_struct.cz) serta uji lintas modul `Box<T>` + `mod.pick<i64>` + `trait`/`impl` + `async`/`await` di `tests/verify_release.ps1` (`V60_XMOD:42,42,42`).
+
+### Batasan di Luar Lingkungan Lokal
+- Eksekusi live biner `win-arm64` (hanya header/IAT divalidasi), `libX11`/`libcairo` 32-bit `i386` / `arm64`, VM Windows 7 / hardware x86 32-bit / perangkat USB-IoT fisik, endpoint RPC mainnet publik, dan `git push` (remote belum dikonfigurasi) tetap berada di luar lingkungan lokal.
+
 ## [5.6.0] - 2026-12-30
 
 Rilis **Cz-lang v5.6.0 — `cz fmt`, LSP v2 (`hover`/`definition`/`rename`), PE32 `--aslr` `.reloc` & Debug Symbols (`PE32 .cz.map` / `ELF32 .symtab`)**: menyelesaikan gelombang DX/Tooling (`v5.5.0`) dan Enterprise Hardening/Debug (`v5.6.0`) secara menyeluruh.

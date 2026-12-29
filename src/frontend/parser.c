@@ -1001,9 +1001,38 @@ static bool parse_params(Parser *p, Param **out_params, size_t *out_count) {
     return !p->panic;
 }
 
+static bool parse_type_params(Parser *p, StrView **out_tp, size_t *out_cnt) {
+    *out_tp = NULL;
+    *out_cnt = 0;
+    if (!ps_match(p, TOK_LT)) return true;
+    StrView *tmp_tp = NULL;
+    size_t tc = 0, tcap = 0;
+    while (!ps_check(p, TOK_GT) && !ps_at_eof(p)) {
+        const Token *tp = ps_expect(p, TOK_IDENT, 10, "diharapkan nama type parameter");
+        if (tc == tcap) {
+            size_t nc = tcap ? tcap * 2u : 4u;
+            StrView *g = (StrView *)realloc(tmp_tp, nc * sizeof(StrView));
+            if (g) { tmp_tp = g; tcap = nc; }
+        }
+        if (tc < tcap) tmp_tp[tc++] = tp->lexeme;
+        if (!ps_match(p, TOK_COMMA)) break;
+    }
+    ps_expect(p, TOK_GT, 11, "diharapkan '>' penutup parameter generik");
+    if (tc > 0) {
+        *out_tp = (StrView *)arena_alloc(p->arena, tc * sizeof(StrView), 8u);
+        if (*out_tp) memcpy(*out_tp, tmp_tp, tc * sizeof(StrView));
+        *out_cnt = tc;
+    }
+    free(tmp_tp);
+    return !p->panic;
+}
+
 static Decl *parse_struct_decl(Parser *p, bool is_packed, SourceSpan sp) {
     ps_expect(p, TOK_KW_STRUCT, 10, "diharapkan 'struct'");
     const Token *name = ps_expect(p, TOK_IDENT, 10, "diharapkan nama struct");
+    StrView *tparams = NULL;
+    size_t tparam_count = 0;
+    parse_type_params(p, &tparams, &tparam_count);
     ps_expect(p, TOK_LBRACE, 11, "diharapkan '{' pembuka struct");
 
     StructFieldDecl *tmp = NULL;
@@ -1049,6 +1078,8 @@ static Decl *parse_struct_decl(Parser *p, bool is_packed, SourceSpan sp) {
     Decl *d = alloc_decl(p, DECL_STRUCT, sp);
     d->name = name->lexeme;
     d->as.struct_decl.is_packed = is_packed;
+    d->as.struct_decl.type_params = tparams;
+    d->as.struct_decl.type_param_count = tparam_count;
     d->as.struct_decl.field_count = count;
     if (count > 0) {
         d->as.struct_decl.fields = (StructFieldDecl *)arena_alloc(p->arena, count * sizeof(StructFieldDecl), 8u);
@@ -1185,27 +1216,7 @@ static Decl *parse_top_decl(Parser *p) {
             const Token *name = ps_expect(p, TOK_IDENT, 10, "diharapkan nama fungsi");
             StrView *tparams = NULL;
             size_t tparam_count = 0;
-            if (ps_match(p, TOK_LT)) {
-                StrView *tmp_tp = NULL;
-                size_t tc = 0, tcap = 0;
-                while (!ps_check(p, TOK_GT) && !ps_at_eof(p)) {
-                    const Token *tp = ps_expect(p, TOK_IDENT, 10, "diharapkan nama type parameter");
-                    if (tc == tcap) {
-                        size_t nc = tcap ? tcap * 2u : 4u;
-                        StrView *g = (StrView *)realloc(tmp_tp, nc * sizeof(StrView));
-                        if (g) { tmp_tp = g; tcap = nc; }
-                    }
-                    if (tc < tcap) tmp_tp[tc++] = tp->lexeme;
-                    if (!ps_match(p, TOK_COMMA)) break;
-                }
-                ps_expect(p, TOK_GT, 11, "diharapkan '>' penutup parameter generik");
-                if (tc > 0) {
-                    tparams = (StrView *)arena_alloc(p->arena, tc * sizeof(StrView), 8u);
-                    if (tparams) memcpy(tparams, tmp_tp, tc * sizeof(StrView));
-                    tparam_count = tc;
-                }
-                free(tmp_tp);
-            }
+            parse_type_params(p, &tparams, &tparam_count);
             Param *params = NULL;
             size_t param_count = 0;
             parse_params(p, &params, &param_count);

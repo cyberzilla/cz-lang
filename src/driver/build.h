@@ -26,6 +26,12 @@ typedef enum AsmToolChoice {
     ASM_TOOL_DIRECT
 } AsmToolChoice;
 
+typedef enum LinuxUiMode {
+    LINUX_UI_WIRE = 0,
+    LINUX_UI_CAIRO = 1,
+    LINUX_UI_AUTO = 2
+} LinuxUiMode;
+
 typedef struct BuildOptions {
     CliCommand cmd;
     const char *input_path;
@@ -35,6 +41,7 @@ typedef struct BuildOptions {
     AsmToolChoice asm_tool;
     SubsystemKind subsystem;
     bool mode_explicit;
+    LinuxUiMode ui_mode;
     int opt_level; /* 0 = none, 1 = constant folding + DCE (default) */
     bool opt_explicit;
     bool aslr;

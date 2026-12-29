@@ -141,6 +141,8 @@ struct Expr {
         struct {
             Expr *object;
             StrView field;
+            TypeRef **type_args;
+            size_t type_arg_count;
             uint32_t field_offset; /* populated by sema for TY_STRUCT */
             bool is_enum_unit;     /* populated by sema for Enum.UnitVariant */
             bool is_ui_value;      /* populated by sema for Window.id.value */
@@ -160,6 +162,8 @@ struct Expr {
 
         struct {
             StrView type_name;
+            TypeRef **type_args;
+            size_t type_arg_count;
             StructInitItem *items;
             size_t item_count;
         } struct_lit;
@@ -370,6 +374,8 @@ typedef struct Decl {
 
         struct {
             bool is_packed;
+            StrView *type_params;
+            size_t type_param_count;
             StructFieldDecl *fields;
             size_t field_count;
         } struct_decl;

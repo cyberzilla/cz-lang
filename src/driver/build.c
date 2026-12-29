@@ -538,6 +538,10 @@ static bool target_is_arm64(const BuildOptions *opts) {
     return opts->target && strcmp(opts->target, "linux-arm64") == 0;
 }
 
+static bool target_is_win_arm64(const BuildOptions *opts) {
+    return opts->target && strcmp(opts->target, "win-arm64") == 0;
+}
+
 static bool target_is_x86(const BuildOptions *opts) {
     return opts->target &&
            (strcmp(opts->target, "win-x86") == 0 || strcmp(opts->target, "linux-x86") == 0);
@@ -648,8 +652,9 @@ static bool compile_internal(
 ) {
     bool is_wasm = target_is_wasm(opts);
     bool is_x86 = target_is_x86(opts);
-    const BackendTarget *backend = (is_wasm || is_x86) ? NULL : backend_find(opts->target);
-    if (!is_wasm && !is_x86 && !backend) {
+    bool is_win_arm64 = target_is_win_arm64(opts);
+    const BackendTarget *backend = (is_wasm || is_x86 || is_win_arm64) ? NULL : backend_find(opts->target);
+    if (!is_wasm && !is_x86 && !is_win_arm64 && !backend) {
         SourceSpan sp = { str_from_cstr(input_path), 1, 1, 0, 1 };
         diag_error(diags_out, 50, sp, str_view("", 0), "target belum didukung: %s", opts->target ? opts->target : "<null>");
         return false;
@@ -679,7 +684,7 @@ static bool compile_internal(
     bool is_arm64 = target_is_arm64(opts);
     TargetInfo tinfo = {
         is_wasm ? "wasm" : (is_linux ? "linux" : "windows"),
-        is_wasm ? "wasm32" : (is_x86 ? "x86" : (is_arm64 ? "aarch64" : "x86_64"))
+        is_wasm ? "wasm32" : (is_x86 ? "x86" : ((is_arm64 || is_win_arm64) ? "aarch64" : "x86_64"))
     };
     StrView file_view = str_from_cstr(input_path);
     StrView src_view = str_view("", 0);
@@ -777,7 +782,7 @@ static bool compile_internal(
 #endif
 
     if (opts->cmd == CMD_BUILD || opts->cmd == CMD_RUN) {
-        if (is_wasm || is_x86 || opts->asm_tool == ASM_TOOL_DIRECT) {
+        if (is_wasm || is_x86 || is_win_arm64 || opts->asm_tool == ASM_TOOL_DIRECT) {
             if (out_exe_override) { strbuf_clear(out_exe_path); strbuf_push_cstr(out_exe_path, out_exe_override); }
             else if (opts->out_path) { strbuf_clear(out_exe_path); strbuf_push_cstr(out_exe_path, opts->out_path); }
             else derive_path(input_path, is_wasm ? ".wasm" : (is_linux ? ".elf" : ".exe"), out_exe_path);
@@ -785,13 +790,23 @@ static bool compile_internal(
             DirectBin dbin;
             StrBuf map_buf;
             strbuf_init(&map_buf);
+            if (opts->ui_mode == LINUX_UI_CAIRO && is_linux && (is_x86 || is_arm64)) {
+                SourceSpan sp = { file_view, 1, 1, 0, 1 };
+                diag_error(diags_out, 55, sp, src_view,
+                           "--ui=cairo saat ini hanya didukung untuk --target=linux-x64 (gunakan --ui=wire atau --ui=auto)");
+                strbuf_destroy(&map_buf);
+                goto win_cleanup;
+            }
             bool dok = is_wasm  ? direct_emit_wasm32(&ir, &dbin, diags_out)
+                     : is_win_arm64 ? direct_emit_pe_arm64(&ir, opts->opt_level,
+                                                           opts->mode_explicit ? (opts->subsystem == SUBSYSTEM_WINDOWS ? 2u : 3u) : 0u,
+                                                           &dbin, diags_out)
                      : (is_x86 && is_linux) ? direct_emit_elf32_x86(&ir, opts->opt_level, &dbin, diags_out)
                      : is_x86   ? direct_emit_pe32(&ir, opts->opt_level,
                                                    opts->mode_explicit ? (opts->subsystem == SUBSYSTEM_WINDOWS ? 2u : 3u) : 0u,
                                                    opts->aslr, &dbin, &map_buf, diags_out)
                      : is_arm64 ? direct_emit_elf64_arm64(&ir, opts->opt_level, &dbin, diags_out)
-                     : is_linux ? direct_emit_elf64_x64(&ir, opts->opt_level, &dbin, diags_out)
+                     : is_linux ? direct_emit_elf64_x64_ui(&ir, opts->opt_level, (uint32_t)opts->ui_mode, &dbin, diags_out)
                                 : direct_emit_pe64_map(&ir, opts->opt_level,
                                                        opts->mode_explicit ? (opts->subsystem == SUBSYSTEM_WINDOWS ? 2u : 3u) : 0u,
                                                        &dbin, &map_buf, diags_out);

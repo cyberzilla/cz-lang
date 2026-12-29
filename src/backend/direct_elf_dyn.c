@@ -50,6 +50,8 @@ bool *elf_compute_reachable(const IrModule *mod) {
 void elf_dyn_destroy(ElfDynTable *t) {
     free(t->ext_to_dyn);
     free(t->dyn_ext_ids);
+    for (uint32_t i = 0; i < t->dyn_cnt; i++) free(t->dyn_raw_names[i]);
+    free(t->dyn_raw_names);
     free(t->dyn_stub_offs);
     free(t->dyn_jmp_offs);
     free(t->sym_str_offs);
@@ -69,30 +71,7 @@ bool elf_dyn_init(ElfDynTable *t, uint32_t ext_count) {
     return true;
 }
 
-bool elf_dyn_push(ElfDynTable *t, uint32_t ext_id, StrView lib_name, size_t stub_off, size_t jmp_off) {
-    if (t->dyn_cnt == t->dyn_cap) {
-        uint32_t ncap = t->dyn_cap ? t->dyn_cap * 2u : 32u;
-        uint32_t *nid = (uint32_t *)realloc(t->dyn_ext_ids, (size_t)ncap * sizeof(uint32_t));
-        size_t *nso = (size_t *)realloc(t->dyn_stub_offs, (size_t)ncap * sizeof(size_t));
-        size_t *njo = (size_t *)realloc(t->dyn_jmp_offs, (size_t)ncap * sizeof(size_t));
-        uint32_t *nstr = (uint32_t *)realloc(t->sym_str_offs, (size_t)ncap * sizeof(uint32_t));
-        if (nid) t->dyn_ext_ids = nid;
-        if (nso) t->dyn_stub_offs = nso;
-        if (njo) t->dyn_jmp_offs = njo;
-        if (nstr) t->sym_str_offs = nstr;
-        if (!nid || !nso || !njo || !nstr) return false;
-        t->dyn_cap = ncap;
-    }
-    uint32_t k = t->dyn_cnt++;
-    t->ext_to_dyn[ext_id] = (int32_t)k;
-    t->dyn_ext_ids[k] = ext_id;
-    t->dyn_stub_offs[k] = stub_off;
-    t->dyn_jmp_offs[k] = jmp_off;
-    t->sym_str_offs[k] = 0u;
-
-    bool is_libc = (lib_name.len == 0 || str_eq_cstr(lib_name, "linux"));
-    const char *lp = is_libc ? "libc.so.6" : lib_name.data;
-    size_t llen = is_libc ? 9u : lib_name.len;
+static bool elf_dyn_add_lib(ElfDynTable *t, const char *lp, size_t llen) {
     for (uint32_t li = 0; li < t->lib_cnt; li++) {
         if (strlen(t->libs[li]) == llen && memcmp(t->libs[li], lp, llen) == 0) return true;
     }
@@ -113,6 +92,52 @@ bool elf_dyn_push(ElfDynTable *t, uint32_t ext_id, StrView lib_name, size_t stub
     t->lib_str_offs[t->lib_cnt] = 0u;
     t->lib_cnt++;
     return true;
+}
+
+static bool elf_dyn_grow_syms(ElfDynTable *t) {
+    if (t->dyn_cnt < t->dyn_cap) return true;
+    uint32_t ncap = t->dyn_cap ? t->dyn_cap * 2u : 32u;
+    uint32_t *nid = (uint32_t *)realloc(t->dyn_ext_ids, (size_t)ncap * sizeof(uint32_t));
+    char **nraw = (char **)realloc(t->dyn_raw_names, (size_t)ncap * sizeof(char *));
+    size_t *nso = (size_t *)realloc(t->dyn_stub_offs, (size_t)ncap * sizeof(size_t));
+    size_t *njo = (size_t *)realloc(t->dyn_jmp_offs, (size_t)ncap * sizeof(size_t));
+    uint32_t *nstr = (uint32_t *)realloc(t->sym_str_offs, (size_t)ncap * sizeof(uint32_t));
+    if (nid) t->dyn_ext_ids = nid;
+    if (nraw) t->dyn_raw_names = nraw;
+    if (nso) t->dyn_stub_offs = nso;
+    if (njo) t->dyn_jmp_offs = njo;
+    if (nstr) t->sym_str_offs = nstr;
+    if (!nid || !nraw || !nso || !njo || !nstr) return false;
+    t->dyn_cap = ncap;
+    return true;
+}
+
+bool elf_dyn_push(ElfDynTable *t, uint32_t ext_id, StrView lib_name, size_t stub_off, size_t jmp_off) {
+    if (!elf_dyn_grow_syms(t)) return false;
+    uint32_t k = t->dyn_cnt++;
+    t->ext_to_dyn[ext_id] = (int32_t)k;
+    t->dyn_ext_ids[k] = ext_id;
+    t->dyn_raw_names[k] = NULL;
+    t->dyn_stub_offs[k] = stub_off;
+    t->dyn_jmp_offs[k] = jmp_off;
+    t->sym_str_offs[k] = 0u;
+    bool is_libc = (lib_name.len == 0 || str_eq_cstr(lib_name, "linux"));
+    return elf_dyn_add_lib(t, is_libc ? "libc.so.6" : lib_name.data, is_libc ? 9u : lib_name.len);
+}
+
+bool elf_dyn_push_raw(ElfDynTable *t, const char *sym_name, const char *lib_name, size_t stub_off, size_t jmp_off) {
+    if (!elf_dyn_grow_syms(t)) return false;
+    size_t slen = strlen(sym_name);
+    char *sc = (char *)malloc(slen + 1u);
+    if (!sc) return false;
+    memcpy(sc, sym_name, slen + 1u);
+    uint32_t k = t->dyn_cnt++;
+    t->dyn_ext_ids[k] = UINT32_MAX;
+    t->dyn_raw_names[k] = sc;
+    t->dyn_stub_offs[k] = stub_off;
+    t->dyn_jmp_offs[k] = jmp_off;
+    t->sym_str_offs[k] = 0u;
+    return elf_dyn_add_lib(t, lib_name, strlen(lib_name));
 }
 
 static void db_uleb128(DirectBin *b, uint64_t v) {

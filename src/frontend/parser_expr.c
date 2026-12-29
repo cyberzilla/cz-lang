@@ -212,6 +212,49 @@ static Expr *parse_interp_string(Parser *p, const Token *tok) {
     return e;
 }
 
+static void try_parse_type_args(Parser *p, bool allow_lbrace, TypeRef ***out_args, size_t *out_cnt) {
+    *out_args = NULL;
+    *out_cnt = 0;
+    if (!ps_check(p, TOK_LT)) return;
+    size_t saved = p->pos;
+    size_t saved_errs = p->diags ? p->diags->error_count : 0;
+    size_t saved_cnt  = p->diags ? p->diags->count : 0;
+    bool saved_panic  = p->panic;
+    ps_advance(p); /* '<' */
+    TypeRef **tmp_ta = NULL;
+    size_t tc = 0, tcap = 0;
+    bool ok_ta = true;
+    while (!ps_check(p, TOK_GT) && !ps_at_eof(p)) {
+        size_t before = p->pos;
+        TypeRef *tr = ps_parse_type(p);
+        if (!tr || p->pos == before || (p->diags && p->diags->error_count > saved_errs)) {
+            ok_ta = false; break;
+        }
+        if (tc == tcap) {
+            size_t nc = tcap ? tcap * 2u : 4u;
+            TypeRef **g = (TypeRef **)realloc(tmp_ta, nc * sizeof(TypeRef *));
+            if (g) { tmp_ta = g; tcap = nc; }
+        }
+        if (tc < tcap) tmp_ta[tc++] = tr;
+        if (!ps_match(p, TOK_COMMA)) break;
+    }
+    if (ok_ta && tc > 0 && ps_match(p, TOK_GT) &&
+        (ps_check(p, TOK_LPAREN) || (allow_lbrace && ps_check(p, TOK_LBRACE)))) {
+        TypeRef **targs = (TypeRef **)arena_alloc(p->arena, tc * sizeof(TypeRef *), 8u);
+        if (targs) memcpy(targs, tmp_ta, tc * sizeof(TypeRef *));
+        *out_args = targs;
+        *out_cnt = tc;
+    } else {
+        p->pos = saved;
+        p->panic = saved_panic;
+        if (p->diags) {
+            p->diags->error_count = saved_errs;
+            p->diags->count = saved_cnt;
+        }
+    }
+    free(tmp_ta);
+}
+
 static Expr *parse_primary(Parser *p) {
     const Token *t = ps_cur(p);
     switch (t->kind) {
@@ -261,43 +304,15 @@ static Expr *parse_primary(Parser *p) {
             }
             TypeRef **targs = NULL;
             size_t targ_count = 0;
-            /* Parse explicit generic call type arguments: `id<i32>(x)` (never emit diagnostics on speculative probe!) */
-            if (ps_check(p, TOK_LT)) {
-                size_t saved = p->pos;
-                size_t saved_errs = p->diags ? p->diags->error_count : 0;
-                size_t saved_cnt  = p->diags ? p->diags->count : 0;
-                bool saved_panic  = p->panic;
-                ps_advance(p); /* '<' */
-                TypeRef **tmp_ta = NULL;
-                size_t tc = 0, tcap = 0;
-                bool ok_ta = true;
-                while (!ps_check(p, TOK_GT) && !ps_at_eof(p)) {
-                    size_t before = p->pos;
-                    TypeRef *tr = ps_parse_type(p);
-                    if (!tr || p->pos == before || (p->diags && p->diags->error_count > saved_errs)) {
-                        ok_ta = false; break;
-                    }
-                    if (tc == tcap) {
-                        size_t nc = tcap ? tcap * 2u : 4u;
-                        TypeRef **g = (TypeRef **)realloc(tmp_ta, nc * sizeof(TypeRef *));
-                        if (g) { tmp_ta = g; tcap = nc; }
-                    }
-                    if (tc < tcap) tmp_ta[tc++] = tr;
-                    if (!ps_match(p, TOK_COMMA)) break;
+            /* Parse explicit generic type arguments: `id<i32>(x)` or `Box<i64> { ... }` */
+            try_parse_type_args(p, p->allow_struct_lit, &targs, &targ_count);
+            if (targ_count > 0 && p->allow_struct_lit && ps_check(p, TOK_LBRACE)) {
+                Expr *sl = parse_struct_lit(p, t->lexeme, t->span);
+                if (sl) {
+                    sl->as.struct_lit.type_args = targs;
+                    sl->as.struct_lit.type_arg_count = targ_count;
                 }
-                if (ok_ta && tc > 0 && ps_match(p, TOK_GT) && ps_check(p, TOK_LPAREN)) {
-                    targs = (TypeRef **)arena_alloc(p->arena, tc * sizeof(TypeRef *), 8u);
-                    if (targs) memcpy(targs, tmp_ta, tc * sizeof(TypeRef *));
-                    targ_count = tc;
-                } else {
-                    p->pos = saved;
-                    p->panic = saved_panic;
-                    if (p->diags) {
-                        p->diags->error_count = saved_errs;
-                        p->diags->count = saved_cnt;
-                    }
-                }
-                free(tmp_ta);
+                return sl;
             }
             Expr *e = ps_alloc_expr(p, EXPR_IDENT, t->span);
             e->as.ident.name = t->lexeme;
@@ -468,6 +483,9 @@ static Expr *parse_call(Parser *p, Expr *callee) {
     if (callee && callee->kind == EXPR_IDENT && callee->as.ident.type_arg_count > 0) {
         call->as.call.type_args = callee->as.ident.type_args;
         call->as.call.type_arg_count = callee->as.ident.type_arg_count;
+    } else if (callee && callee->kind == EXPR_FIELD && callee->as.field.type_arg_count > 0) {
+        call->as.call.type_args = callee->as.field.type_args;
+        call->as.call.type_arg_count = callee->as.field.type_arg_count;
     }
     if (count > 0) {
         call->as.call.args = (CallArg *)arena_alloc(p->arena, count * sizeof(CallArg), 8u);
@@ -512,9 +530,14 @@ static Expr *parse_expr_bp_impl(Parser *p, int min_bp) {
         if (op == TOK_DOT) {
             ps_advance(p);
             const Token *field = ps_expect(p, TOK_IDENT, 10, "diharapkan nama field setelah '.'");
+            TypeRef **targs = NULL;
+            size_t targ_count = 0;
+            try_parse_type_args(p, false, &targs, &targ_count);
             Expr *fe = ps_alloc_expr(p, EXPR_FIELD, field->span);
             fe->as.field.object = lhs;
             fe->as.field.field = field->lexeme;
+            fe->as.field.type_args = targs;
+            fe->as.field.type_arg_count = targ_count;
             lhs = fe;
             continue;
         }
