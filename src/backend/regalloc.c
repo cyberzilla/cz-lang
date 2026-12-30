@@ -17,6 +17,7 @@ typedef struct LiveInterval {
     int32_t slot;
     uint32_t start;
     uint32_t end;
+    uint32_t weight;
     int8_t reg;
 } LiveInterval;
 
@@ -112,31 +113,61 @@ bool regalloc_linear_scan_ex(const IrFunc *fn, uint32_t max_regs, bool allow_64b
         }
     }
 
-    /* Step 2: exclude any slot whose stack address is taken (IR_ADDR_OF). */
+    /* Step 2: exclude addr-taken slots and single-def imm32 int/bool constants (folded directly in codegen). */
+    uint32_t *defs = (uint32_t *)calloc(fn->slot_count, sizeof(uint32_t));
     for (uint32_t i = 0; i < fn->instr_count; i++) {
         const IrInstr *ins = &fn->instrs[i];
         if (ins->op == IR_ADDR_OF && ins->a >= 0 && (uint32_t)ins->a < fn->slot_count) {
             eligible[ins->a] = false;
+        }
+        if (defs && ins->dst >= 0 && (uint32_t)ins->dst < fn->slot_count) {
+            defs[ins->dst]++;
         }
         if (ins->op == IR_LABEL && ins->label_id < fn->label_count) {
             label_pos[ins->label_id] = i;
             label_known[ins->label_id] = true;
         }
     }
-
-    /* Step 3: compute [first, last] instruction indices and reference counts. */
-    for (uint32_t i = 0; i < fn->instr_count; i++) {
-        const IrInstr *ins = &fn->instrs[i];
-        if (ins->dst >= 0) { record_pos(eligible, seen, first, last, ins->dst, i); if (eligible[ins->dst]) refs[ins->dst]++; }
-        if (ins->a >= 0)   { record_pos(eligible, seen, first, last, ins->a, i);   if (eligible[ins->a])   refs[ins->a]++; }
-        if (ins->b >= 0)   { record_pos(eligible, seen, first, last, ins->b, i);   if (eligible[ins->b])   refs[ins->b]++; }
-        if (ins->op == IR_CALL || ins->op == IR_EXTERN_CALL) {
-            for (uint32_t k = 0; k < ins->arg_count; k++) {
-                int32_t ak = ins->args[k];
-                if (ak >= 0) { record_pos(eligible, seen, first, last, ak, i); if (eligible[ak]) refs[ak]++; }
+    if (defs && allow_64bit) {
+        for (uint32_t i = 0; i < fn->instr_count; i++) {
+            const IrInstr *ins = &fn->instrs[i];
+            if ((ins->op == IR_CONST_INT || ins->op == IR_CONST_BOOL) &&
+                ins->dst >= 0 && (uint32_t)ins->dst < fn->slot_count &&
+                defs[ins->dst] == 1u &&
+                (uint64_t)(int64_t)(int32_t)ins->imm_u64 == ins->imm_u64) {
+                eligible[ins->dst] = false;
             }
         }
     }
+    free(defs);
+
+    /* Step 3: compute [first, last] instruction indices and loop-depth weighted ref counts. */
+    uint32_t *ins_depth = (uint32_t *)calloc(fn->instr_count, sizeof(uint32_t));
+    if (ins_depth) {
+        for (uint32_t i = 0; i < fn->instr_count; i++) {
+            const IrInstr *ins = &fn->instrs[i];
+            if (ins->op == IR_JMP || ins->op == IR_JMP_IF || ins->op == IR_JMP_UNLESS) {
+                if (ins->label_id < fn->label_count && label_known[ins->label_id] && label_pos[ins->label_id] < i) {
+                    for (uint32_t k = label_pos[ins->label_id]; k <= i; k++) ins_depth[k]++;
+                }
+            }
+        }
+    }
+    for (uint32_t i = 0; i < fn->instr_count; i++) {
+        const IrInstr *ins = &fn->instrs[i];
+        uint32_t d = ins_depth ? ins_depth[i] : 0u;
+        uint32_t w = (d == 0u) ? 1u : (d == 1u ? 8u : (d == 2u ? 64u : 512u));
+        if (ins->dst >= 0) { record_pos(eligible, seen, first, last, ins->dst, i); if (eligible[ins->dst]) refs[ins->dst] += w; }
+        if (ins->a >= 0)   { record_pos(eligible, seen, first, last, ins->a, i);   if (eligible[ins->a])   refs[ins->a] += w; }
+        if (ins->b >= 0)   { record_pos(eligible, seen, first, last, ins->b, i);   if (eligible[ins->b])   refs[ins->b] += w; }
+        if (ins->op == IR_CALL || ins->op == IR_EXTERN_CALL) {
+            for (uint32_t k = 0; k < ins->arg_count; k++) {
+                int32_t ak = ins->args[k];
+                if (ak >= 0) { record_pos(eligible, seen, first, last, ak, i); if (eligible[ak]) refs[ak] += w; }
+            }
+        }
+    }
+    free(ins_depth);
 
     /* Step 4: conservatively extend intervals that cross any back-edge loop. */
     for (uint32_t i = 0; i < fn->instr_count; i++) {
@@ -171,6 +202,7 @@ bool regalloc_linear_scan_ex(const IrFunc *fn, uint32_t max_regs, bool allow_64b
             ivs[iv_count].slot = (int32_t)s;
             ivs[iv_count].start = first[s];
             ivs[iv_count].end = last[s];
+            ivs[iv_count].weight = refs[s];
             ivs[iv_count].reg = -1;
             iv_count++;
         }
@@ -205,12 +237,18 @@ bool regalloc_linear_scan_ex(const IrFunc *fn, uint32_t max_regs, bool allow_64b
                 reg_busy[free_reg] = true;
                 active[active_count++] = cur;
             } else if (active_count > 0) {
-                /* Spill the active interval with the farthest endpoint if farther than cur. */
+                /* Cost-aware spill: evict lowest loop-weighted active interval (tie-break farthest end). */
                 uint32_t spill_idx = 0;
                 for (uint32_t a = 1; a < active_count; a++) {
-                    if (active[a]->end > active[spill_idx]->end) spill_idx = a;
+                    if (active[a]->weight < active[spill_idx]->weight ||
+                        (active[a]->weight == active[spill_idx]->weight &&
+                         active[a]->end > active[spill_idx]->end)) {
+                        spill_idx = a;
+                    }
                 }
-                if (active[spill_idx]->end > cur->end) {
+                if (cur->weight > active[spill_idx]->weight ||
+                    (cur->weight == active[spill_idx]->weight &&
+                     active[spill_idx]->end > cur->end)) {
                     cur->reg = active[spill_idx]->reg;
                     active[spill_idx]->reg = -1;
                     active[spill_idx] = cur;
@@ -286,11 +324,24 @@ bool regalloc_linear_scan_xmm(const IrFunc *fn, RegAllocResult *out) {
             label_known[ins->label_id] = true;
         }
     }
+    uint32_t *ins_depth = (uint32_t *)calloc(fn->instr_count, sizeof(uint32_t));
+    if (ins_depth) {
+        for (uint32_t i = 0; i < fn->instr_count; i++) {
+            const IrInstr *ins = &fn->instrs[i];
+            if (ins->op == IR_JMP || ins->op == IR_JMP_IF || ins->op == IR_JMP_UNLESS) {
+                if (ins->label_id < fn->label_count && label_known[ins->label_id] && label_pos[ins->label_id] < i) {
+                    for (uint32_t k = label_pos[ins->label_id]; k <= i; k++) ins_depth[k]++;
+                }
+            }
+        }
+    }
     for (uint32_t i = 0; i < fn->instr_count; i++) {
         const IrInstr *ins = &fn->instrs[i];
-        if (ins->dst >= 0) { record_pos(eligible, seen, first, last, ins->dst, i); if (eligible[ins->dst]) refs[ins->dst]++; }
-        if (ins->a >= 0)   { record_pos(eligible, seen, first, last, ins->a, i);   if (eligible[ins->a])   refs[ins->a]++; }
-        if (ins->b >= 0)   { record_pos(eligible, seen, first, last, ins->b, i);   if (eligible[ins->b])   refs[ins->b]++; }
+        uint32_t d = ins_depth ? ins_depth[i] : 0u;
+        uint32_t w = (d == 0u) ? 1u : (d == 1u ? 8u : (d == 2u ? 64u : 512u));
+        if (ins->dst >= 0) { record_pos(eligible, seen, first, last, ins->dst, i); if (eligible[ins->dst]) refs[ins->dst] += w; }
+        if (ins->a >= 0)   { record_pos(eligible, seen, first, last, ins->a, i);   if (eligible[ins->a])   refs[ins->a] += w; }
+        if (ins->b >= 0)   { record_pos(eligible, seen, first, last, ins->b, i);   if (eligible[ins->b])   refs[ins->b] += w; }
         if (ins->op == IR_CALL || ins->op == IR_EXTERN_CALL) {
             for (uint32_t k = 0; k < ins->arg_count; k++) {
                 int32_t ak = ins->args[k];
@@ -299,6 +350,7 @@ bool regalloc_linear_scan_xmm(const IrFunc *fn, RegAllocResult *out) {
             if (ins->dst >= 0 && (uint32_t)ins->dst < fn->slot_count) eligible[ins->dst] = false;
         }
     }
+    free(ins_depth);
     for (uint32_t i = 0; i < fn->instr_count; i++) {
         const IrInstr *ins = &fn->instrs[i];
         if (ins->op == IR_JMP || ins->op == IR_JMP_IF || ins->op == IR_JMP_UNLESS) {
@@ -338,6 +390,7 @@ bool regalloc_linear_scan_xmm(const IrFunc *fn, RegAllocResult *out) {
             ivs[iv_count].slot = (int32_t)s;
             ivs[iv_count].start = first[s];
             ivs[iv_count].end = last[s];
+            ivs[iv_count].weight = refs[s];
             ivs[iv_count].reg = -1;
             iv_count++;
         }
@@ -365,9 +418,15 @@ bool regalloc_linear_scan_xmm(const IrFunc *fn, RegAllocResult *out) {
             } else if (active_count > 0) {
                 uint32_t spill_idx = 0;
                 for (uint32_t a = 1; a < active_count; a++) {
-                    if (active[a]->end > active[spill_idx]->end) spill_idx = a;
+                    if (active[a]->weight < active[spill_idx]->weight ||
+                        (active[a]->weight == active[spill_idx]->weight &&
+                         active[a]->end > active[spill_idx]->end)) {
+                        spill_idx = a;
+                    }
                 }
-                if (active[spill_idx]->end > cur->end) {
+                if (cur->weight > active[spill_idx]->weight ||
+                    (cur->weight == active[spill_idx]->weight &&
+                     active[spill_idx]->end > cur->end)) {
                     cur->reg = active[spill_idx]->reg;
                     active[spill_idx]->reg = -1;
                     active[spill_idx] = cur;

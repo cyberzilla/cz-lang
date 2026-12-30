@@ -200,7 +200,49 @@ const uint8_t X11_KEYMAP_SHIFT[54] = {
 /* x86-64 micro-emitters (all operate on rbp-relative stack slots) */
 static void em_mov_rax_imm64(DirectBin *c, uint64_t v) {
     if (v == 0) { db_u8(c, 0x31); db_u8(c, 0xC0); } /* xor eax, eax */
+    else if (v <= 0xFFFFFFFFULL) { db_u8(c, 0xB8); db_u32(c, (uint32_t)v); } /* mov eax, imm32 (zero-extends) */
     else { db_u8(c, 0x48); db_u8(c, 0xB8); db_u64(c, v); }
+}
+
+static bool imm_is_canon(uint64_t v, const Type *t) {
+    if (!t || type_is_float(t) || type_is_aggregate(t)) return false;
+    switch (t->kind) {
+        case TY_BOOL: return v == 0u || v == 1u;
+        case TY_U8:   return v <= 0xFFu;
+        case TY_I8:   return v == (uint64_t)(int64_t)(int8_t)(v & 0xFFu);
+        case TY_U16:  return v <= 0xFFFFu;
+        case TY_I16:  return v == (uint64_t)(int64_t)(int16_t)(v & 0xFFFFu);
+        case TY_U32:  return v <= 0xFFFFFFFFu;
+        case TY_I32:  return v == (uint64_t)(int64_t)(int32_t)(v & 0xFFFFFFFFu);
+        default:      return true;
+    }
+}
+
+static bool imm_is_pow2_shift(uint64_t v, uint32_t *out_sh) {
+    if (v == 0u || (v & (v - 1u)) != 0u) return false;
+    uint32_t sh = 0u;
+    while ((v >> sh) != 1u) sh++;
+    *out_sh = sh;
+    return true;
+}
+
+static bool can_fold_b_imm(const IrInstr *in, const bool *cok, const uint64_t *cv, uint32_t sc) {
+    if (!cok || !cv || in->b < 0 || (uint32_t)in->b >= sc || !cok[in->b]) return false;
+    uint64_t v = cv[in->b];
+    switch (in->op) {
+        case IR_ADD: case IR_SUB: case IR_MUL: case IR_AND: case IR_OR: case IR_XOR:
+        case IR_CMP_EQ: case IR_CMP_NE: case IR_CMP_LT: case IR_CMP_LE: case IR_CMP_GT: case IR_CMP_GE:
+            return (uint64_t)(int64_t)(int32_t)v == v;
+        case IR_SHL: case IR_SHR:
+            return v < 64u;
+        case IR_DIV: case IR_MOD: {
+            bool is_s = (in->type && in->type->is_signed) || (in->src_type && in->src_type->is_signed);
+            uint32_t sh = 0u;
+            return !is_s && imm_is_pow2_shift(v, &sh) && (in->op == IR_DIV || v <= 0x80000000ULL);
+        }
+        default:
+            return false;
+    }
 }
 static void em_mov_rcx_imm64(DirectBin *c, uint64_t v) {
     db_u8(c, 0x48); db_u8(c, 0xB9); db_u64(c, v);
@@ -262,17 +304,9 @@ static void em_load_rcx_rbp(DirectBin *c, const Type *t, size_t neg_off) {
     em_load_rax_rbp(c, t, neg_off);
     db_u8(c, 0x48); db_u8(c, 0x89); db_u8(c, 0xC1); /* mov rcx, rax */
 }
-static void em_store_rax_rbp(DirectBin *c, const Type *t, size_t neg_off) {
+static void em_store_rax_rbp_raw(DirectBin *c, const Type *t, size_t neg_off) {
     int8_t rr = dra_find(neg_off);
     if (rr >= 0 && rr < 5) {
-        uint32_t sz = (t && t->size > 0) ? t->size : 8u;
-        bool s = t && !type_is_float(t) && t->is_signed;
-        if (sz == 1u) { db_u8(c, 0x48); db_u8(c, 0x0F); db_u8(c, s ? 0xBE : 0xB6); db_u8(c, 0xC0); }
-        else if (sz == 2u) { db_u8(c, 0x48); db_u8(c, 0x0F); db_u8(c, s ? 0xBF : 0xB7); db_u8(c, 0xC0); }
-        else if (sz == 4u) {
-            if (s) { db_u8(c, 0x48); db_u8(c, 0x63); db_u8(c, 0xC0); }
-            else   { db_u8(c, 0x89); db_u8(c, 0xC0); }
-        }
         uint8_t pr = X64_RA_ENC[rr];
         db_u8(c, (uint8_t)(0x48u | ((pr >> 3) ? 1u : 0u)));
         db_u8(c, 0x89u);
@@ -286,6 +320,19 @@ static void em_store_rax_rbp(DirectBin *c, const Type *t, size_t neg_off) {
     else if (sz == 4u) { db_u8(c, 0x89); db_u8(c, 0x85); }
     else               { db_u8(c, 0x48); db_u8(c, 0x89); db_u8(c, 0x85); }
     db_u32(c, (uint32_t)d);
+}
+static void em_store_rax_rbp(DirectBin *c, const Type *t, size_t neg_off) {
+    if (dra_find(neg_off) >= 0) {
+        uint32_t sz = (t && t->size > 0) ? t->size : 8u;
+        bool s = t && !type_is_float(t) && t->is_signed;
+        if (sz == 1u) { db_u8(c, 0x48); db_u8(c, 0x0F); db_u8(c, s ? 0xBE : 0xB6); db_u8(c, 0xC0); }
+        else if (sz == 2u) { db_u8(c, 0x48); db_u8(c, 0x0F); db_u8(c, s ? 0xBF : 0xB7); db_u8(c, 0xC0); }
+        else if (sz == 4u) {
+            if (s) { db_u8(c, 0x48); db_u8(c, 0x63); db_u8(c, 0xC0); }
+            else   { db_u8(c, 0x89); db_u8(c, 0xC0); }
+        }
+    }
+    em_store_rax_rbp_raw(c, t, neg_off);
 }
 static void em_load_rax_from_rcx(DirectBin *c, const Type *t) {
     uint32_t sz = (t && t->size > 0) ? t->size : 8u;
@@ -998,28 +1045,20 @@ bool emit_direct_code(
         bool *slot_const_ok = NULL;
         uint64_t *slot_const_v = NULL;
         uint32_t *slot_uses = NULL;
+        uint32_t *slot_nonimm_uses = NULL;
         bool *slot_addr = NULL;
         if (opt_level >= 1u && fn->slot_count > 0) {
             uint32_t *defs = (uint32_t *)calloc(fn->slot_count, sizeof(uint32_t));
             slot_addr = (bool *)calloc(fn->slot_count, sizeof(bool));
             slot_uses = (uint32_t *)calloc(fn->slot_count, sizeof(uint32_t));
+            slot_nonimm_uses = (uint32_t *)calloc(fn->slot_count, sizeof(uint32_t));
             slot_const_ok = (bool *)calloc(fn->slot_count, sizeof(bool));
             slot_const_v = (uint64_t *)calloc(fn->slot_count, sizeof(uint64_t));
-            if (defs && slot_addr && slot_uses && slot_const_ok && slot_const_v) {
+            if (defs && slot_addr && slot_uses && slot_nonimm_uses && slot_const_ok && slot_const_v) {
                 for (uint32_t i = 0; i < fn->instr_count; i++) {
                     const IrInstr *in2 = &fn->instrs[i];
                     if (in2->op == IR_ADDR_OF && in2->a >= 0 && (uint32_t)in2->a < fn->slot_count) slot_addr[in2->a] = true;
                     if (in2->dst >= 0 && (uint32_t)in2->dst < fn->slot_count) defs[in2->dst]++;
-                    if (in2->a >= 0 && (uint32_t)in2->a < fn->slot_count) slot_uses[in2->a]++;
-                    if (in2->b >= 0 && (uint32_t)in2->b < fn->slot_count) slot_uses[in2->b]++;
-                    if (in2->op == IR_CALL || in2->op == IR_EXTERN_CALL) {
-                        for (uint32_t k = 0; k < in2->arg_count; k++) {
-                            if (in2->args[k] >= 0 && (uint32_t)in2->args[k] < fn->slot_count) slot_uses[in2->args[k]]++;
-                        }
-                    }
-                    if ((in2->op == IR_ZERO_MEM || in2->op == IR_FMT_APPEND_STR ||
-                         in2->op == IR_FMT_APPEND_INT || in2->op == IR_FMT_FINISH) &&
-                        in2->dst >= 0 && (uint32_t)in2->dst < fn->slot_count) slot_uses[in2->dst]++;
                 }
                 for (uint32_t i = 0; i < fn->instr_count; i++) {
                     const IrInstr *in2 = &fn->instrs[i];
@@ -1030,6 +1069,33 @@ bool emit_direct_code(
                         slot_const_v[in2->dst] = in2->imm_u64;
                     }
                 }
+                for (uint32_t i = 0; i < fn->instr_count; i++) {
+                    const IrInstr *in2 = &fn->instrs[i];
+                    if (in2->a >= 0 && (uint32_t)in2->a < fn->slot_count) {
+                        slot_uses[in2->a]++;
+                        slot_nonimm_uses[in2->a]++;
+                    }
+                    if (in2->b >= 0 && (uint32_t)in2->b < fn->slot_count) {
+                        slot_uses[in2->b]++;
+                        if (!can_fold_b_imm(in2, slot_const_ok, slot_const_v, fn->slot_count)) {
+                            slot_nonimm_uses[in2->b]++;
+                        }
+                    }
+                    if (in2->op == IR_CALL || in2->op == IR_EXTERN_CALL) {
+                        for (uint32_t k = 0; k < in2->arg_count; k++) {
+                            if (in2->args[k] >= 0 && (uint32_t)in2->args[k] < fn->slot_count) {
+                                slot_uses[in2->args[k]]++;
+                                slot_nonimm_uses[in2->args[k]]++;
+                            }
+                        }
+                    }
+                    if ((in2->op == IR_ZERO_MEM || in2->op == IR_FMT_APPEND_STR ||
+                         in2->op == IR_FMT_APPEND_INT || in2->op == IR_FMT_FINISH) &&
+                        in2->dst >= 0 && (uint32_t)in2->dst < fn->slot_count) {
+                        slot_uses[in2->dst]++;
+                        slot_nonimm_uses[in2->dst]++;
+                    }
+                }
             }
             free(defs);
         }
@@ -1037,13 +1103,24 @@ bool emit_direct_code(
         if (lines_out && fn->instr_count > 0 && fn->instrs[0].line > 0) {
             line_push(lines_out, fn_offs[fi], fn->instrs[0].line);
         }
+        size_t rax_hot = 0; const Type *rax_ty = NULL;
+        size_t xmm0_hot = 0; const Type *xmm0_ty = NULL;
         for (uint32_t i = 0; i < fn->instr_count; i++) {
             const IrInstr *ins = &fn->instrs[i];
+            size_t p_rax = (opt_level >= 1u) ? rax_hot : 0u;
+            const Type *p_rax_ty = rax_ty;
+            size_t p_xmm0 = (opt_level >= 1u) ? xmm0_hot : 0u;
+            const Type *p_xmm0_ty = xmm0_ty;
+            rax_hot = 0; rax_ty = NULL;
+            xmm0_hot = 0; xmm0_ty = NULL;
             if (lines_out && ins->op != IR_NOP && ins->op != IR_LABEL && ins->line > 0) {
                 line_push(lines_out, code->len, ins->line);
             }
             switch (ins->op) {
-                case IR_NOP: break;
+                case IR_NOP:
+                    rax_hot = p_rax; rax_ty = p_rax_ty;
+                    xmm0_hot = p_xmm0; xmm0_ty = p_xmm0_ty;
+                    break;
                 case IR_LABEL:
                     if (ins->label_id < fn->label_count) label_offs_out[fi][ins->label_id] = code->len;
                     break;
@@ -1054,7 +1131,9 @@ bool emit_direct_code(
                     break;
                 case IR_JMP_IF:
                 case IR_JMP_UNLESS:
-                    em_load_rax_rbp(code, fn->slots[ins->a].type, offs[ins->a]);
+                    if (p_rax != offs[ins->a] || p_rax_ty != fn->slots[ins->a].type) {
+                        em_load_rax_rbp(code, fn->slots[ins->a].type, offs[ins->a]);
+                    }
                     db_u8(code, 0x48); db_u8(code, 0x85); db_u8(code, 0xC0); /* test rax, rax */
                     db_u8(code, 0x0F); db_u8(code, (ins->op == IR_JMP_IF) ? 0x85 : 0x84);
                     fix_push(fixes, FIX_JMP_LABEL, code->len, code->len + 4u, fi, ins->label_id);
@@ -1062,8 +1141,18 @@ bool emit_direct_code(
                     break;
                 case IR_CONST_INT:
                 case IR_CONST_BOOL:
+                    if (slot_const_ok && slot_nonimm_uses && ins->dst >= 0 &&
+                        (uint32_t)ins->dst < fn->slot_count && slot_const_ok[ins->dst] &&
+                        slot_nonimm_uses[ins->dst] == 0u) {
+                        rax_hot = p_rax; rax_ty = p_rax_ty;
+                        xmm0_hot = p_xmm0; xmm0_ty = p_xmm0_ty;
+                        break; /* Every use folded directly into imm8/imm32/shift/mask. */
+                    }
                     em_mov_rax_imm64(code, ins->imm_u64);
-                    em_store_rax_rbp(code, ins->type, offs[ins->dst]);
+                    em_store_rax_rbp_raw(code, ins->type, offs[ins->dst]);
+                    if (imm_is_canon(ins->imm_u64, ins->type)) {
+                        rax_hot = offs[ins->dst]; rax_ty = ins->type;
+                    }
                     break;
                 case IR_CONST_FLOAT: {
                     int8_t xr = dxra_find(offs[ins->dst]);
@@ -1128,23 +1217,34 @@ bool emit_direct_code(
                              (dxra_find(offs[ins->dst]) >= 0 || dxra_find(offs[ins->a]) >= 0)) {
                         int8_t xd = dxra_find(offs[ins->dst]);
                         int8_t xa = dxra_find(offs[ins->a]);
-                        if (xd >= 0 && xd == xa) break;
-                        em_load_xmm0_rbp(code, fn->slots[ins->a].type, offs[ins->a]);
+                        if (xd >= 0 && xd == xa) { xmm0_hot = p_xmm0; xmm0_ty = p_xmm0_ty; break; }
+                        if (p_xmm0 != offs[ins->a] || p_xmm0_ty != fn->slots[ins->a].type) {
+                            em_load_xmm0_rbp(code, fn->slots[ins->a].type, offs[ins->a]);
+                        }
                         em_store_xmm0_rbp(code, ins->type, offs[ins->dst]);
+                        xmm0_hot = offs[ins->dst]; xmm0_ty = ins->type;
                     } else {
                         int8_t rd = dra_find(offs[ins->dst]);
                         int8_t ra_s = dra_find(offs[ins->a]);
-                        if (rd >= 0 && rd == ra_s && fn->slots[ins->a].type == ins->type) break;
-                        em_load_rax_rbp(code, fn->slots[ins->a].type, offs[ins->a]);
+                        if (rd >= 0 && rd == ra_s && fn->slots[ins->a].type == ins->type) { rax_hot = p_rax; rax_ty = p_rax_ty; break; }
+                        if (p_rax != offs[ins->a] || p_rax_ty != fn->slots[ins->a].type) {
+                            em_load_rax_rbp(code, fn->slots[ins->a].type, offs[ins->a]);
+                        }
                         em_store_rax_rbp(code, ins->type, offs[ins->dst]);
+                        if (dra_find(offs[ins->dst]) >= 0 || fn->slots[ins->a].type == ins->type) {
+                            rax_hot = offs[ins->dst]; rax_ty = ins->type;
+                        }
                     }
                     break;
                 case IR_ADDR_OF:
                     em_lea_rax_rbp(code, offs[ins->a]);
-                    em_store_rax_rbp(code, NULL, offs[ins->dst]);
+                    em_store_rax_rbp_raw(code, NULL, offs[ins->dst]);
+                    rax_hot = offs[ins->dst]; rax_ty = NULL;
                     break;
                 case IR_FIELD_PTR:
-                    em_load_rax_rbp(code, NULL, offs[ins->a]);
+                    if (p_rax != offs[ins->a] || p_rax_ty != NULL) {
+                        em_load_rax_rbp(code, NULL, offs[ins->a]);
+                    }
                     if (ins->imm_u64 > 0 && ins->imm_u64 <= 127ULL) {
                         db_u8(code, 0x48); db_u8(code, 0x83); db_u8(code, 0xC0); db_u8(code, (uint8_t)ins->imm_u64);
                     } else if (ins->imm_u64 > 0 && ins->imm_u64 <= 0x7FFFFFFFULL) {
@@ -1153,28 +1253,38 @@ bool emit_direct_code(
                         em_mov_rcx_imm64(code, ins->imm_u64);
                         db_u8(code, 0x48); db_u8(code, 0x01); db_u8(code, 0xC8); /* add rax, rcx */
                     }
-                    em_store_rax_rbp(code, NULL, offs[ins->dst]);
+                    em_store_rax_rbp_raw(code, NULL, offs[ins->dst]);
+                    rax_hot = offs[ins->dst]; rax_ty = NULL;
                     break;
                 case IR_INDEX_PTR:
                     if (ins->imm_u64 == 0u) {
-                        em_load_rax_rbp(code, NULL, offs[ins->a]);
+                        if (p_rax != offs[ins->a] || p_rax_ty != NULL) em_load_rax_rbp(code, NULL, offs[ins->a]);
                     } else if (ins->imm_u64 == 1u || ins->imm_u64 == 2u || ins->imm_u64 == 4u || ins->imm_u64 == 8u) {
                         uint8_t sc = (ins->imm_u64 == 1u) ? 0u : (ins->imm_u64 == 2u) ? 1u : (ins->imm_u64 == 4u) ? 2u : 3u;
-                        em_load_rax_rbp(code, fn->slots[ins->b].type, offs[ins->b]);
+                        if (p_rax != offs[ins->b] || p_rax_ty != fn->slots[ins->b].type) {
+                            em_load_rax_rbp(code, fn->slots[ins->b].type, offs[ins->b]);
+                        }
                         em_load_rcx_keep_rax(code, offs[ins->a]);
                         db_u8(code, 0x48); db_u8(code, 0x8D); db_u8(code, 0x04);
                         db_u8(code, (uint8_t)((sc << 6) | 0x01u)); /* lea rax, [rcx + rax*scale] */
                     } else {
-                        em_load_rax_rbp(code, fn->slots[ins->b].type, offs[ins->b]);
+                        if (p_rax != offs[ins->b] || p_rax_ty != fn->slots[ins->b].type) {
+                            em_load_rax_rbp(code, fn->slots[ins->b].type, offs[ins->b]);
+                        }
                         em_mov_rcx_imm64(code, ins->imm_u64);
                         db_u8(code, 0x48); db_u8(code, 0x0F); db_u8(code, 0xAF); db_u8(code, 0xC1); /* imul rax, rcx */
                         em_load_rcx_keep_rax(code, offs[ins->a]);
                         db_u8(code, 0x48); db_u8(code, 0x01); db_u8(code, 0xC8); /* add rax, rcx */
                     }
-                    em_store_rax_rbp(code, NULL, offs[ins->dst]);
+                    em_store_rax_rbp_raw(code, NULL, offs[ins->dst]);
+                    rax_hot = offs[ins->dst]; rax_ty = NULL;
                     break;
                 case IR_LOAD:
-                    em_load_rcx_keep_rax(code, offs[ins->a]);
+                    if (p_rax == offs[ins->a] && p_rax_ty == NULL) {
+                        db_u8(code, 0x48); db_u8(code, 0x89); db_u8(code, 0xC1); /* mov rcx, rax */
+                    } else {
+                        em_load_rcx_keep_rax(code, offs[ins->a]);
+                    }
                     if (type_is_aggregate(ins->type)) {
                         em_lea_rax_rbp(code, offs[ins->dst]);
                         db_u8(code, 0x49); db_u8(code, 0x89); db_u8(code, 0xC2);
@@ -1183,9 +1293,11 @@ bool emit_direct_code(
                         bool f32 = (ins->type->kind == TY_F32);
                         db_u8(code, f32 ? 0xF3 : 0xF2); db_u8(code, 0x0F); db_u8(code, 0x10); db_u8(code, 0x01); /* movss/sd xmm0, [rcx] */
                         em_store_xmm0_rbp(code, ins->type, offs[ins->dst]);
+                        xmm0_hot = offs[ins->dst]; xmm0_ty = ins->type;
                     } else {
                         em_load_rax_from_rcx(code, ins->type);
-                        em_store_rax_rbp(code, ins->type, offs[ins->dst]);
+                        em_store_rax_rbp_raw(code, ins->type, offs[ins->dst]);
+                        rax_hot = offs[ins->dst]; rax_ty = ins->type;
                     }
                     break;
                 case IR_STORE:
@@ -1214,21 +1326,30 @@ bool emit_direct_code(
                     em_store_rax_rbp(code, NULL, offs[ins->dst]);
                     break;
                 case IR_CAST:
-                    em_load_rax_rbp(code, fn->slots[ins->a].type, offs[ins->a]);
+                    if (p_rax != offs[ins->a] || p_rax_ty != fn->slots[ins->a].type) {
+                        em_load_rax_rbp(code, fn->slots[ins->a].type, offs[ins->a]);
+                    }
                     em_narrow_rax(code, ins->type);
-                    em_store_rax_rbp(code, ins->type, offs[ins->dst]);
+                    em_store_rax_rbp_raw(code, ins->type, offs[ins->dst]);
+                    rax_hot = offs[ins->dst]; rax_ty = ins->type;
                     break;
                 case IR_NEG:
-                    em_load_rax_rbp(code, fn->slots[ins->a].type, offs[ins->a]);
+                    if (p_rax != offs[ins->a] || p_rax_ty != fn->slots[ins->a].type) {
+                        em_load_rax_rbp(code, fn->slots[ins->a].type, offs[ins->a]);
+                    }
                     db_u8(code, 0x48); db_u8(code, 0xF7); db_u8(code, 0xD8); /* neg rax */
                     em_narrow_rax(code, ins->type);
-                    em_store_rax_rbp(code, ins->type, offs[ins->dst]);
+                    em_store_rax_rbp_raw(code, ins->type, offs[ins->dst]);
+                    rax_hot = offs[ins->dst]; rax_ty = ins->type;
                     break;
                 case IR_NOT:
-                    em_load_rax_rbp(code, fn->slots[ins->a].type, offs[ins->a]);
+                    if (p_rax != offs[ins->a] || p_rax_ty != fn->slots[ins->a].type) {
+                        em_load_rax_rbp(code, fn->slots[ins->a].type, offs[ins->a]);
+                    }
                     if (ins->type && ins->type->kind == TY_BOOL) { db_u8(code, 0x83); db_u8(code, 0xF0); db_u8(code, 0x01); }
                     else { db_u8(code, 0x48); db_u8(code, 0xF7); db_u8(code, 0xD0); em_narrow_rax(code, ins->type); }
-                    em_store_rax_rbp(code, ins->type, offs[ins->dst]);
+                    em_store_rax_rbp_raw(code, ins->type, offs[ins->dst]);
+                    rax_hot = offs[ins->dst]; rax_ty = ins->type;
                     break;
                 case IR_ADD: case IR_SUB: case IR_MUL: case IR_AND: case IR_OR: case IR_XOR: {
                     bool folded_imm = false;
@@ -1236,7 +1357,9 @@ bool emit_direct_code(
                         uint64_t cv = slot_const_v[ins->b];
                         if ((uint64_t)(int64_t)(int32_t)cv == cv) {
                             int32_t iv = (int32_t)cv;
-                            em_load_rax_rbp(code, fn->slots[ins->a].type, offs[ins->a]);
+                            if (p_rax != offs[ins->a] || p_rax_ty != fn->slots[ins->a].type) {
+                                em_load_rax_rbp(code, fn->slots[ins->a].type, offs[ins->a]);
+                            }
                             if (ins->op == IR_MUL) {
                                 if (iv >= -128 && iv <= 127) {
                                     db_u8(code, 0x48); db_u8(code, 0x6B); db_u8(code, 0xC0); db_u8(code, (uint8_t)(int8_t)iv);
@@ -1266,10 +1389,31 @@ bool emit_direct_code(
                         else                        { db_u8(code, 0x48); db_u8(code, 0x31); db_u8(code, 0xC8); }
                     }
                     em_narrow_rax(code, ins->type);
-                    em_store_rax_rbp(code, ins->type, offs[ins->dst]);
+                    em_store_rax_rbp_raw(code, ins->type, offs[ins->dst]);
+                    rax_hot = offs[ins->dst]; rax_ty = ins->type;
                     break;
                 }
                 case IR_DIV: case IR_MOD: {
+                    if (can_fold_b_imm(ins, slot_const_ok, slot_const_v, fn->slot_count)) {
+                        uint64_t cv = slot_const_v[ins->b];
+                        uint32_t sh = 0u;
+                        (void)imm_is_pow2_shift(cv, &sh);
+                        if (p_rax != offs[ins->a] || p_rax_ty != fn->slots[ins->a].type) {
+                            em_load_rax_rbp(code, fn->slots[ins->a].type, offs[ins->a]);
+                        }
+                        if (ins->op == IR_DIV) {
+                            if (sh > 0u) { db_u8(code, 0x48); db_u8(code, 0xC1); db_u8(code, 0xE8); db_u8(code, (uint8_t)sh); }
+                        } else {
+                            uint32_t mask = (uint32_t)(cv - 1u);
+                            if (mask == 0u) { db_u8(code, 0x31); db_u8(code, 0xC0); }
+                            else if (mask <= 127u) { db_u8(code, 0x48); db_u8(code, 0x83); db_u8(code, 0xE0); db_u8(code, (uint8_t)mask); }
+                            else { db_u8(code, 0x48); db_u8(code, 0x25); db_u32(code, mask); } /* and rax, imm32 */
+                        }
+                        em_narrow_rax(code, ins->type);
+                        em_store_rax_rbp_raw(code, ins->type, offs[ins->dst]);
+                        rax_hot = offs[ins->dst]; rax_ty = ins->type;
+                        break;
+                    }
                     em_load_rcx_rbp(code, fn->slots[ins->b].type, offs[ins->b]);
                     em_load_rax_rbp(code, fn->slots[ins->a].type, offs[ins->a]);
                     if (ins->type && ins->type->is_signed) {
@@ -1281,12 +1425,15 @@ bool emit_direct_code(
                     }
                     if (ins->op == IR_MOD) { db_u8(code, 0x48); db_u8(code, 0x89); db_u8(code, 0xD0); } /* mov rax, rdx */
                     em_narrow_rax(code, ins->type);
-                    em_store_rax_rbp(code, ins->type, offs[ins->dst]);
+                    em_store_rax_rbp_raw(code, ins->type, offs[ins->dst]);
+                    rax_hot = offs[ins->dst]; rax_ty = ins->type;
                     break;
                 }
                 case IR_SHL: case IR_SHR:
                     if (slot_const_ok && ins->b >= 0 && slot_const_ok[ins->b] && slot_const_v[ins->b] < 64u) {
-                        em_load_rax_rbp(code, fn->slots[ins->a].type, offs[ins->a]);
+                        if (p_rax != offs[ins->a] || p_rax_ty != fn->slots[ins->a].type) {
+                            em_load_rax_rbp(code, fn->slots[ins->a].type, offs[ins->a]);
+                        }
                         db_u8(code, 0x48); db_u8(code, 0xC1);
                         if (ins->op == IR_SHL)                      db_u8(code, 0xE0);
                         else if (ins->type && ins->type->is_signed) db_u8(code, 0xF8);
@@ -1301,7 +1448,8 @@ bool emit_direct_code(
                         else                                        db_u8(code, 0xE8);
                     }
                     em_narrow_rax(code, ins->type);
-                    em_store_rax_rbp(code, ins->type, offs[ins->dst]);
+                    em_store_rax_rbp_raw(code, ins->type, offs[ins->dst]);
+                    rax_hot = offs[ins->dst]; rax_ty = ins->type;
                     break;
                 case IR_ITOF: {
                     em_load_rax_rbp(code, ins->src_type, offs[ins->a]);
@@ -1350,11 +1498,14 @@ bool emit_direct_code(
                 }
                 case IR_FADD: case IR_FSUB: case IR_FMUL: case IR_FDIV: {
                     bool f32 = (ins->type && ins->type->kind == TY_F32);
-                    em_load_xmm0_rbp(code, ins->type, offs[ins->a]);
+                    if (p_xmm0 != offs[ins->a] || p_xmm0_ty != ins->type) {
+                        em_load_xmm0_rbp(code, ins->type, offs[ins->a]);
+                    }
                     em_load_xmm1_rbp(code, ins->type, offs[ins->b]);
                     uint8_t opb = (ins->op == IR_FADD) ? 0x58u : (ins->op == IR_FSUB) ? 0x5Cu : (ins->op == IR_FMUL) ? 0x59u : 0x5Eu;
                     db_u8(code, f32 ? 0xF3 : 0xF2); db_u8(code, 0x0F); db_u8(code, opb); db_u8(code, 0xC1);
                     em_store_xmm0_rbp(code, ins->type, offs[ins->dst]);
+                    xmm0_hot = offs[ins->dst]; xmm0_ty = ins->type;
                     break;
                 }
                 case IR_FCMP_EQ: case IR_FCMP_NE: case IR_FCMP_LT:
@@ -1369,7 +1520,8 @@ bool emit_direct_code(
                                  (ins->op == IR_FCMP_GE || ins->op == IR_FCMP_LE) ? 0x93u : 0x97u;
                     db_u8(code, 0x0F); db_u8(code, cc); db_u8(code, 0xC0);
                     db_u8(code, 0x0F); db_u8(code, 0xB6); db_u8(code, 0xC0);
-                    em_store_rax_rbp(code, ins->type, offs[ins->dst]);
+                    em_store_rax_rbp_raw(code, ins->type, offs[ins->dst]);
+                    rax_hot = offs[ins->dst]; rax_ty = ins->type;
                     break;
                 }
                 case IR_CMP_EQ: case IR_CMP_NE: case IR_CMP_LT:
@@ -1379,7 +1531,9 @@ bool emit_direct_code(
                         uint64_t cv = slot_const_v[ins->b];
                         if ((uint64_t)(int64_t)(int32_t)cv == cv) {
                             int32_t iv = (int32_t)cv;
-                            em_load_rax_rbp(code, ins->src_type, offs[ins->a]);
+                            if (p_rax != offs[ins->a] || p_rax_ty != ins->src_type) {
+                                em_load_rax_rbp(code, ins->src_type, offs[ins->a]);
+                            }
                             if (iv == 0) {
                                 db_u8(code, 0x48); db_u8(code, 0x85); db_u8(code, 0xC0); /* test rax, rax */
                             } else if (iv >= -128 && iv <= 127) {
@@ -1418,7 +1572,8 @@ bool emit_direct_code(
                     }
                     db_u8(code, 0x0F); db_u8(code, cc); db_u8(code, 0xC0); /* setCC al */
                     db_u8(code, 0x0F); db_u8(code, 0xB6); db_u8(code, 0xC0); /* movzx eax, al */
-                    em_store_rax_rbp(code, ins->type, offs[ins->dst]);
+                    em_store_rax_rbp_raw(code, ins->type, offs[ins->dst]);
+                    rax_hot = offs[ins->dst]; rax_ty = ins->type;
                     break;
                 }
                 case IR_CALL:
@@ -1630,7 +1785,7 @@ bool emit_direct_code(
                     break;
                 case IR_ASM:
                     if (!emit_asm_block(code, ins->raw_asm, diags)) {
-                        free(slot_const_ok); free(slot_const_v); free(slot_uses); free(slot_addr);
+                        free(slot_const_ok); free(slot_const_v); free(slot_uses); free(slot_nonimm_uses); free(slot_addr);
                         free(ret_jmps);
                         free(offs);
                         regalloc_destroy(&ra);
@@ -1643,7 +1798,7 @@ bool emit_direct_code(
                 default: break;
             }
         }
-        free(slot_const_ok); free(slot_const_v); free(slot_uses); free(slot_addr);
+        free(slot_const_ok); free(slot_const_v); free(slot_uses); free(slot_nonimm_uses); free(slot_addr);
 
         size_t epi_off = code->len;
         for (size_t k = 0; k < ret_jmp_cnt; k++) {

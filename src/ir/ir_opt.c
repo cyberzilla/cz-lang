@@ -371,8 +371,121 @@ static bool licm_hoist(IrFunc *fn, const uint32_t *def_count, const bool *addr_t
     return changed_any;
 }
 
+static bool promote_local_addr_of(IrFunc *fn) {
+    if (!fn || fn->instr_count < 2u || fn->slot_count == 0u) return false;
+    for (uint32_t i = 0; i < fn->instr_count; i++) {
+        if (fn->instrs[i].op == IR_ASM) return false;
+    }
+    uint32_t sn = fn->slot_count;
+    uint32_t *defs = (uint32_t *)calloc(sn, sizeof(uint32_t));
+    uint32_t *addr_cnt = (uint32_t *)calloc(sn, sizeof(uint32_t));
+    int32_t *ptr_of = (int32_t *)malloc(sn * sizeof(int32_t));
+    bool *ptr_bad = (bool *)calloc(sn, sizeof(bool));
+    bool *slot_bad = (bool *)calloc(sn, sizeof(bool));
+    if (!defs || !addr_cnt || !ptr_of || !ptr_bad || !slot_bad) {
+        free(defs); free(addr_cnt); free(ptr_of); free(ptr_bad); free(slot_bad);
+        return false;
+    }
+    for (uint32_t s = 0; s < sn; s++) ptr_of[s] = -1;
+
+    /* Pass 1: identify pointer slots produced strictly by IR_ADDR_OF(&scalar_slot). */
+    for (uint32_t i = 0; i < fn->instr_count; i++) {
+        const IrInstr *in = &fn->instrs[i];
+        if (in->op == IR_NOP) continue;
+        if (in->dst >= 0 && (uint32_t)in->dst < sn) defs[in->dst]++;
+        if (in->op == IR_ADDR_OF && in->dst >= 0 && in->a >= 0 &&
+            (uint32_t)in->dst < sn && (uint32_t)in->a < sn) {
+            addr_cnt[in->a]++;
+            const Type *st = fn->slots[in->a].type;
+            if (!st || type_is_aggregate(st) || st->kind == TY_VOID || fn->slots[in->dst].is_param) {
+                slot_bad[in->a] = true;
+                ptr_bad[in->dst] = true;
+            } else {
+                ptr_of[in->dst] = in->a;
+            }
+        }
+    }
+    for (uint32_t s = 0; s < sn; s++) {
+        if (ptr_of[s] >= 0 && defs[s] != 1u) {
+            ptr_bad[s] = true;
+            slot_bad[ptr_of[s]] = true;
+        }
+    }
+
+    /* Pass 2: verify every use of a candidate pointer slot is a matching-type LOAD or STORE target. */
+    for (uint32_t i = 0; i < fn->instr_count; i++) {
+        const IrInstr *in = &fn->instrs[i];
+        if (in->op == IR_NOP || in->op == IR_ADDR_OF) {
+            if (in->op == IR_ADDR_OF && in->a >= 0 && (uint32_t)in->a < sn && ptr_of[in->a] >= 0) {
+                ptr_bad[in->a] = true;
+                slot_bad[ptr_of[in->a]] = true;
+            }
+            continue;
+        }
+        if (in->a >= 0 && (uint32_t)in->a < sn && ptr_of[in->a] >= 0) {
+            int32_t base = ptr_of[in->a];
+            const Type *bt = fn->slots[base].type;
+            bool ok = false;
+            if (in->op == IR_LOAD && in->type && bt && in->type->kind == bt->kind) ok = true;
+            else if (in->op == IR_STORE && in->src_type && bt && in->src_type->kind == bt->kind) ok = true;
+            if (!ok) { ptr_bad[in->a] = true; slot_bad[base] = true; }
+        }
+        if (in->b >= 0 && (uint32_t)in->b < sn && ptr_of[in->b] >= 0) {
+            ptr_bad[in->b] = true; slot_bad[ptr_of[in->b]] = true;
+        }
+        if ((in->op == IR_CALL || in->op == IR_EXTERN_CALL) && in->args) {
+            for (uint32_t k = 0; k < in->arg_count; k++) {
+                int32_t ak = in->args[k];
+                if (ak >= 0 && (uint32_t)ak < sn && ptr_of[ak] >= 0) {
+                    ptr_bad[ak] = true; slot_bad[ptr_of[ak]] = true;
+                }
+            }
+        }
+        if ((in->op == IR_ZERO_MEM || in->op == IR_FMT_APPEND_STR ||
+             in->op == IR_FMT_APPEND_INT || in->op == IR_FMT_FINISH) &&
+            in->dst >= 0 && (uint32_t)in->dst < sn && ptr_of[in->dst] >= 0) {
+            ptr_bad[in->dst] = true; slot_bad[ptr_of[in->dst]] = true;
+        }
+    }
+
+    /* Pass 3: rewrite non-escaped LOAD/STORE through &s directly into IR_COPY on s. */
+    bool changed = false;
+    for (uint32_t i = 0; i < fn->instr_count; i++) {
+        IrInstr *in = &fn->instrs[i];
+        if (in->op == IR_ADDR_OF && in->dst >= 0 && (uint32_t)in->dst < sn &&
+            ptr_of[in->dst] >= 0 && !ptr_bad[in->dst] && !slot_bad[ptr_of[in->dst]]) {
+            in->op = IR_NOP;
+            changed = true;
+        } else if (in->op == IR_LOAD && in->a >= 0 && (uint32_t)in->a < sn &&
+                   ptr_of[in->a] >= 0 && !ptr_bad[in->a] && !slot_bad[ptr_of[in->a]]) {
+            int32_t base = ptr_of[in->a];
+            in->op = IR_COPY;
+            in->a = base;
+            in->b = -1;
+            in->type = fn->slots[base].type;
+            in->src_type = NULL;
+            changed = true;
+        } else if (in->op == IR_STORE && in->a >= 0 && (uint32_t)in->a < sn &&
+                   ptr_of[in->a] >= 0 && !ptr_bad[in->a] && !slot_bad[ptr_of[in->a]]) {
+            int32_t base = ptr_of[in->a];
+            in->op = IR_COPY;
+            in->dst = base;
+            in->a = in->b;
+            in->b = -1;
+            in->type = fn->slots[base].type;
+            in->src_type = NULL;
+            changed = true;
+        }
+    }
+
+    free(defs); free(addr_cnt); free(ptr_of); free(ptr_bad); free(slot_bad);
+    return changed;
+}
+
 static bool optimize_func(IrFunc *fn) {
     if (!fn || fn->instr_count == 0 || fn->slot_count == 0) return false;
+
+    bool changed_any = promote_local_addr_of(fn);
 
     uint32_t slot_cap_alloc = fn->slot_count + 64u;
     uint32_t *def_count = (uint32_t *)calloc(slot_cap_alloc, sizeof(uint32_t));
@@ -382,10 +495,9 @@ static bool optimize_func(IrFunc *fn) {
     bool *used = (bool *)calloc(slot_cap_alloc, sizeof(bool));
     if (!def_count || !addr_taken || !is_const || !const_val || !used) {
         free(def_count); free(addr_taken); free(is_const); free(const_val); free(used);
-        return false;
+        return changed_any;
     }
 
-    bool changed_any = false;
     for (int iter = 0; iter < 6; iter++) {
         if (fn->slot_count > slot_cap_alloc) break;
         bool changed = false;

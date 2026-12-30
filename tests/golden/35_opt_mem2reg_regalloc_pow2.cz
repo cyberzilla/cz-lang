@@ -1,0 +1,55 @@
+use std.crypto
+use std.encoding
+
+fn add_via_ptr(x: i32, delta: i32) -> i32 {
+    var acc = x
+    let p = &acc
+    *p = *p + delta
+    return *p
+}
+
+fn main() -> i32 {
+    if add_via_ptr(10, 32) != 42 { return 1 }
+
+    // Signed narrow negative constant soundness guard.
+    let neg_i32: i32 = -1
+    if neg_i32 >= 0 { return 2 }
+    let neg_i8: i8 = -5
+    if (neg_i8 as i32) != -5 { return 3 }
+
+    // Unsigned power-of-two div/mod strength reduction.
+    var u: u64 = 1000
+    var q: u64 = u / 16
+    var r: u64 = u % 64
+    if q != 62 || r != 40 { return 4 }
+
+    // Nested loop with weighted register allocation pressure.
+    var hits: i64 = 0
+    var i: usize = 0
+    while i < 64 {
+        var j: usize = 0
+        while j < 64 {
+            if ((i + j) & 3) == 0 {
+                hits += 1
+            }
+            j += 1
+        }
+        i += 1
+    }
+    if hits != 1024 { return 5 }
+
+    // Full FIPS 180-4 SHA-256("abc") vector verifying .rodata sha256_k table.
+    let msg = "abc"
+    var dig: [32]u8 = [0; 32]
+    sha256_hash(msg.ptr as *u8, msg.len, &dig[0])
+    var hx: [65]u8 = [0; 65]
+    if hex_encode(&dig[0], 32, &hx[0], 64) != 64 { return 6 }
+    let exp = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    let ep = exp.ptr as *u8
+    i = 0
+    while i < 64 {
+        if hx[i] != ep[i] { return 7 }
+        i += 1
+    }
+    return 0
+}
