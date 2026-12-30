@@ -1081,7 +1081,7 @@ bool emit_direct_code(
                             slot_nonimm_uses[in2->b]++;
                         }
                     }
-                    if (in2->op == IR_CALL || in2->op == IR_EXTERN_CALL) {
+                    if (in2->op == IR_CALL || in2->op == IR_EXTERN_CALL || in2->op == IR_ATOMIC_CAS) {
                         for (uint32_t k = 0; k < in2->arg_count; k++) {
                             if (in2->args[k] >= 0 && (uint32_t)in2->args[k] < fn->slot_count) {
                                 slot_uses[in2->args[k]]++;
@@ -1279,6 +1279,45 @@ bool emit_direct_code(
                     em_store_rax_rbp_raw(code, NULL, offs[ins->dst]);
                     rax_hot = offs[ins->dst]; rax_ty = NULL;
                     break;
+                case IR_FENCE:
+                    db_bytes(code, "\x0F\xAE\xF0", 3); /* mfence */
+                    break;
+                case IR_ATOMIC_LOAD:
+                    em_load_rcx_keep_rax(code, offs[ins->a]);
+                    em_load_rax_from_rcx(code, ins->type);
+                    em_store_rax_rbp_raw(code, ins->type, offs[ins->dst]);
+                    break;
+                case IR_ATOMIC_STORE: {
+                    bool is64 = (ins->src_type && ins->src_type->size == 8u);
+                    em_load_rax_rbp(code, ins->src_type, offs[ins->b]);
+                    em_load_rcx_keep_rax(code, offs[ins->a]);
+                    if (is64) db_u8(code, 0x48u);
+                    db_bytes(code, "\x87\x01", 2); /* xchg [rcx], eax/rax */
+                    break;
+                }
+                case IR_ATOMIC_FAA: {
+                    bool is64 = (ins->type && ins->type->size == 8u);
+                    em_load_rax_rbp(code, ins->type, offs[ins->b]);
+                    em_load_rcx_keep_rax(code, offs[ins->a]);
+                    db_u8(code, 0xF0u);
+                    if (is64) db_u8(code, 0x48u);
+                    db_bytes(code, "\x0F\xC1\x01", 3); /* lock xadd [rcx], eax/rax */
+                    em_store_rax_rbp_raw(code, ins->type, offs[ins->dst]);
+                    break;
+                }
+                case IR_ATOMIC_CAS: {
+                    bool is64 = (ins->type && ins->type->size == 8u);
+                    em_load_rax_rbp(code, NULL, offs[ins->a]);
+                    db_bytes(code, "\x49\x89\xC2", 3); /* mov r10, rax (ptr) */
+                    em_load_rax_rbp(code, ins->type, offs[ins->args[0]]);
+                    db_bytes(code, "\x48\x89\xC1", 3); /* mov rcx, rax (desired) */
+                    em_load_rax_rbp(code, ins->type, offs[ins->b]); /* rax = expected */
+                    db_u8(code, 0xF0u);
+                    db_u8(code, is64 ? 0x49u : 0x41u);
+                    db_bytes(code, "\x0F\xB1\x0A", 3); /* lock cmpxchg [r10], ecx/rcx */
+                    em_store_rax_rbp_raw(code, ins->type, offs[ins->dst]);
+                    break;
+                }
                 case IR_LOAD:
                     if (p_rax == offs[ins->a] && p_rax_ty == NULL) {
                         db_u8(code, 0x48); db_u8(code, 0x89); db_u8(code, 0xC1); /* mov rcx, rax */

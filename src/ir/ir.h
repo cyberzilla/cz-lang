@@ -96,6 +96,13 @@ typedef enum IrOp {
     /* Inline assembly (Fase 3) */
     IR_ASM,
 
+    /* Atomic & memory-order primitives (Fase 3A) */
+    IR_ATOMIC_LOAD,    /* dst = atomic_load(*a) */
+    IR_ATOMIC_STORE,   /* atomic_store(*a, b) */
+    IR_ATOMIC_CAS,     /* dst = atomic_cas(*a, expected=b, desired=args[0]) -> old value */
+    IR_ATOMIC_FAA,     /* dst = atomic_fetch_add(*a, delta=b) -> old value */
+    IR_FENCE,          /* full seq_cst memory fence */
+
     /* Minimal string interpolation runtime (emitted only when used) */
     IR_FMT_BEGIN,      /* dst: str */
     IR_FMT_APPEND_STR, /* dst: str (updated), a: str */

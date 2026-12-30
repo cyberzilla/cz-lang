@@ -47,6 +47,7 @@ bool sema_parse_u64_literal(StrView raw, uint64_t *out_val);
 bool sema_parse_f64_literal(StrView raw, double *out_val);
 bool sema_check_int_range(SemaCtx *ctx, StrView raw, bool is_neg, Type *target, SourceSpan span, uint64_t *out_mag);
 bool sema_is_lvalue(const SemaCtx *ctx, const Expr *e, bool *out_mutable);
+bool sema_check_or_block(SemaCtx *ctx, Stmt *blk, Type *expected_ty, SourceSpan sp);
 Type *sema_check_expr(SemaCtx *ctx, Expr *e, Type *expected);
 
 #endif /* CZ_FRONTEND_SEMA_INTERNAL_H */

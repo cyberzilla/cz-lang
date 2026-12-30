@@ -547,6 +547,38 @@ static bool emit_linux_function(
                 strbuf_push_cstr(out, "    add rax, rcx\n");
                 emit_store_slot_rax_lnx(out, d, fn, offsets, ra, ins->dst);
                 break;
+            case IR_FENCE:
+                strbuf_push_cstr(out, "    mfence\n");
+                break;
+            case IR_ATOMIC_LOAD:
+                emit_load_slot_lnx(out, d, "rcx", fn, offsets, ra, ins->a);
+                emit_load_scalar_addr(out, d, "rax", ins->type, "rcx");
+                emit_store_slot_rax_lnx(out, d, fn, offsets, ra, ins->dst);
+                break;
+            case IR_ATOMIC_STORE:
+                emit_load_slot_lnx(out, d, "rcx", fn, offsets, ra, ins->a);
+                emit_load_slot_lnx(out, d, "rax", fn, offsets, ra, ins->b);
+                strbuf_push_fmt(out, "    xchg %s [rcx], %s\n",
+                                (ins->src_type && ins->src_type->size == 8u) ? d->qword_ptr : d->dword_ptr,
+                                (ins->src_type && ins->src_type->size == 8u) ? "rax" : "eax");
+                break;
+            case IR_ATOMIC_FAA:
+                emit_load_slot_lnx(out, d, "rcx", fn, offsets, ra, ins->a);
+                emit_load_slot_lnx(out, d, "rax", fn, offsets, ra, ins->b);
+                strbuf_push_fmt(out, "    lock xadd %s [rcx], %s\n",
+                                (ins->type && ins->type->size == 8u) ? d->qword_ptr : d->dword_ptr,
+                                (ins->type && ins->type->size == 8u) ? "rax" : "eax");
+                emit_store_slot_rax_lnx(out, d, fn, offsets, ra, ins->dst);
+                break;
+            case IR_ATOMIC_CAS:
+                emit_load_slot_lnx(out, d, "r10", fn, offsets, ra, ins->a);
+                emit_load_slot_lnx(out, d, "rcx", fn, offsets, ra, ins->args[0]);
+                emit_load_slot_lnx(out, d, "rax", fn, offsets, ra, ins->b);
+                strbuf_push_fmt(out, "    lock cmpxchg %s [r10], %s\n",
+                                (ins->type && ins->type->size == 8u) ? d->qword_ptr : d->dword_ptr,
+                                (ins->type && ins->type->size == 8u) ? "rcx" : "ecx");
+                emit_store_slot_rax_lnx(out, d, fn, offsets, ra, ins->dst);
+                break;
             case IR_LOAD:
                 emit_load_slot_lnx(out, d, "rcx", fn, offsets, ra, ins->a);
                 if (type_is_aggregate(ins->type)) {

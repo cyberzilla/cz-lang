@@ -441,6 +441,75 @@ bool x32_emit_module(
                     x32_emit_load_slot(code, sa + 4);
                     x32_st32(code, &ra, in->dst, sd);
                     break;
+                case IR_FENCE:
+                    db_bytes(code, "\x0F\xAE\xF0", 3); /* mfence */
+                    break;
+                case IR_ATOMIC_LOAD: {
+                    const Type *lt = in->src_type ? in->src_type : dt;
+                    x32_ld32(code, &ra, in->a, sa);
+                    if (x32_is_i64(lt)) {
+                        db_bytes(code, "\x56\x53\x89\xC6\x31\xC0\x31\xD2\x31\xDB\x31\xC9\xF0\x0F\xC7\x0E\x5B\x5E", 18);
+                        x32_emit_store_slot64(code, sd);
+                    } else {
+                        db_bytes(code, "\x8B\x00", 2);
+                        x32_st32(code, &ra, in->dst, sd);
+                    }
+                    break;
+                }
+                case IR_ATOMIC_STORE: {
+                    const Type *vt = in->src_type ? in->src_type : fn->slots[in->b].type;
+                    if (x32_is_i64(vt)) {
+                        db_bytes(code, "\x53\x56\x57", 3);
+                        x32_ld32(code, &ra, in->a, sa); db_bytes(code, "\x89\xC7", 2); /* edi = ptr */
+                        x32_emit_load_slot64(code, sb); db_bytes(code, "\x89\xC3\x89\xD1", 4); /* ecx:ebx = val */
+                        db_bytes(code, "\x8B\x07\x8B\x57\x04", 5);
+                        db_bytes(code, "\xF0\x0F\xC7\x0F\x75\xFA", 6); /* retry until stored */
+                        db_bytes(code, "\x5F\x5E\x5B", 3);
+                    } else {
+                        x32_ld32(code, &ra, in->a, sa); db_bytes(code, "\x89\xC1", 2);
+                        x32_ld32(code, &ra, in->b, sb); db_bytes(code, "\x87\x01", 2);
+                    }
+                    break;
+                }
+                case IR_ATOMIC_FAA: {
+                    const Type *vt = in->src_type ? in->src_type : dt;
+                    if (x32_is_i64(vt)) {
+                        db_bytes(code, "\x53\x56\x57", 3);
+                        x32_ld32(code, &ra, in->a, sa); db_bytes(code, "\x89\xC7", 2); /* edi = ptr */
+                        x32_emit_load_slot64(code, sb); db_bytes(code, "\x50\x52", 2); /* [esp]=d_hi, [esp+4]=d_lo */
+                        db_bytes(code, "\x8B\x07\x8B\x57\x04", 5); /* edx:eax = old */
+                        db_bytes(code, "\x8B\x5C\x24\x04\x8B\x0C\x24\x01\xC3\x11\xD1", 11); /* ecx:ebx = old + delta */
+                        db_bytes(code, "\xF0\x0F\xC7\x0F\x75\xEF", 6); /* lock cmpxchg8b [edi]; jne -17 */
+                        db_bytes(code, "\x83\xC4\x08\x5F\x5E\x5B", 6);
+                        x32_emit_store_slot64(code, sd);
+                    } else {
+                        x32_ld32(code, &ra, in->a, sa); db_bytes(code, "\x89\xC1", 2);
+                        x32_ld32(code, &ra, in->b, sb); db_bytes(code, "\xF0\x0F\xC1\x01", 4);
+                        x32_st32(code, &ra, in->dst, sd);
+                    }
+                    break;
+                }
+                case IR_ATOMIC_CAS: {
+                    const Type *vt = in->src_type ? in->src_type : dt;
+                    int32_t sdes = soff[in->args[0]];
+                    if (x32_is_i64(vt)) {
+                        db_bytes(code, "\x53\x56\x57", 3);
+                        x32_ld32(code, &ra, in->a, sa); db_bytes(code, "\x89\xC7", 2); /* edi = ptr */
+                        x32_emit_load_slot64(code, sdes); db_bytes(code, "\x52\x50", 2); /* push des_hi, des_lo */
+                        x32_emit_load_slot64(code, sb); /* edx:eax = expected */
+                        db_bytes(code, "\x5B\x59", 2); /* pop ebx=des_lo, ecx=des_hi */
+                        db_bytes(code, "\xF0\x0F\xC7\x0F", 4); /* lock cmpxchg8b [edi] */
+                        db_bytes(code, "\x5F\x5E\x5B", 3);
+                        x32_emit_store_slot64(code, sd);
+                    } else {
+                        x32_ld32(code, &ra, in->a, sa); db_bytes(code, "\x50", 1); /* push ptr */
+                        x32_ld32(code, &ra, in->args[0], sdes); db_bytes(code, "\x89\xC1", 2); /* ecx = desired */
+                        x32_ld32(code, &ra, in->b, sb); /* eax = expected */
+                        db_bytes(code, "\x5A\xF0\x0F\xB1\x0A", 5); /* pop edx; lock cmpxchg [edx], ecx */
+                        x32_st32(code, &ra, in->dst, sd);
+                    }
+                    break;
+                }
                 case IR_LOAD: {
                     const Type *lt = dt ? dt : in->src_type;
                     uint32_t sz = x32_size(lt);

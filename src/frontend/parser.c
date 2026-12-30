@@ -939,7 +939,8 @@ static Stmt *parse_block_impl(Parser *p) {
     return blk;
 }
 
-static Stmt *parse_block(Parser *p) {
+static Stmt *parse_block(Parser *p) { return ps_parse_block(p); }
+Stmt *ps_parse_block(Parser *p) {
     if (p->recursion_depth >= CZ_MAX_PARSE_DEPTH) {
         ps_err_at(p, 15, ps_cur(p)->span, "kedalaman nesting blok melebihi batas (256)");
         return NULL;

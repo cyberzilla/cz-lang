@@ -472,6 +472,42 @@ static bool emit_arm64_function(StrBuf *out, const IrModule *mod, uint32_t fn_id
                 strbuf_push_cstr(out, "    madd x9, x9, x11, x10\n");
                 emit_store_slot_ra(out, &ra, offsets, ins->dst, NULL, "x9", "w9");
                 break;
+            case IR_FENCE:
+                strbuf_push_cstr(out, "    dmb ish\n");
+                break;
+            case IR_ATOMIC_LOAD:
+                emit_load_slot_ra(out, &ra, offsets, ins->a, NULL, "x10", "w10");
+                strbuf_push_fmt(out, "    ldar %s, [x10]\n",
+                                (ins->type && ins->type->size == 8u) ? "x9" : "w9");
+                emit_store_slot_ra(out, &ra, offsets, ins->dst, ins->type, "x9", "w9");
+                break;
+            case IR_ATOMIC_STORE:
+                emit_load_slot_ra(out, &ra, offsets, ins->a, NULL, "x10", "w10");
+                emit_load_slot_ra(out, &ra, offsets, ins->b, ins->src_type, "x9", "w9");
+                strbuf_push_fmt(out, "    stlr %s, [x10]\n",
+                                (ins->src_type && ins->src_type->size == 8u) ? "x9" : "w9");
+                break;
+            case IR_ATOMIC_FAA: {
+                bool is64 = (ins->type && ins->type->size == 8u);
+                emit_load_slot_ra(out, &ra, offsets, ins->a, NULL, "x10", "w10");
+                emit_load_slot_ra(out, &ra, offsets, ins->b, ins->type, "x11", "w11");
+                strbuf_push_fmt(out, "1:  ldaxr %s, [x10]\n    add %s, %s, %s\n    stlxr w13, %s, [x10]\n    cbnz w13, 1b\n",
+                                is64 ? "x9" : "w9", is64 ? "x12" : "w12", is64 ? "x9" : "w9",
+                                is64 ? "x11" : "w11", is64 ? "x12" : "w12");
+                emit_store_slot_ra(out, &ra, offsets, ins->dst, ins->type, "x9", "w9");
+                break;
+            }
+            case IR_ATOMIC_CAS: {
+                bool is64 = (ins->type && ins->type->size == 8u);
+                emit_load_slot_ra(out, &ra, offsets, ins->a, NULL, "x10", "w10");
+                emit_load_slot_ra(out, &ra, offsets, ins->b, ins->type, "x11", "w11");
+                emit_load_slot_ra(out, &ra, offsets, ins->args[0], ins->type, "x12", "w12");
+                strbuf_push_fmt(out, "1:  ldaxr %s, [x10]\n    cmp %s, %s\n    b.ne 2f\n    stlxr w13, %s, [x10]\n    cbnz w13, 1b\n2:\n",
+                                is64 ? "x9" : "w9", is64 ? "x9" : "w9",
+                                is64 ? "x11" : "w11", is64 ? "x12" : "w12");
+                emit_store_slot_ra(out, &ra, offsets, ins->dst, ins->type, "x9", "w9");
+                break;
+            }
             case IR_LOAD:
                 emit_load_slot_ra(out, &ra, offsets, ins->a, NULL, "x10", "w10");
                 if (type_is_aggregate(ins->type)) {

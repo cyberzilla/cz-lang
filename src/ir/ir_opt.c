@@ -200,7 +200,7 @@ static bool bb_copy_and_cse(IrFunc *fn, const bool *addr_taken) {
                 changed = true;
             }
         }
-        if (ins->op == IR_CALL || ins->op == IR_EXTERN_CALL) {
+        if (ins->op == IR_CALL || ins->op == IR_EXTERN_CALL || ins->op == IR_ATOMIC_CAS) {
             for (uint32_t k = 0; k < ins->arg_count; k++) {
                 int32_t ak = ins->args[k];
                 if (ak >= 0 && (uint32_t)ak < fn->slot_count && copy_of[ak] >= 0) {
@@ -682,7 +682,7 @@ static bool optimize_func(IrFunc *fn) {
             if (ins->op == IR_NOP) continue;
             if (ins->a >= 0) used[ins->a] = true;
             if (ins->b >= 0) used[ins->b] = true;
-            if (ins->op == IR_CALL || ins->op == IR_EXTERN_CALL) {
+            if (ins->op == IR_CALL || ins->op == IR_EXTERN_CALL || ins->op == IR_ATOMIC_CAS) {
                 for (uint32_t k = 0; k < ins->arg_count; k++) {
                     if (ins->args[k] >= 0) used[ins->args[k]] = true;
                 }
@@ -742,7 +742,9 @@ static bool can_inline_leaf(const IrFunc *cal, uint32_t max_instrs) {
             op == IR_ZERO_MEM || op == IR_FMT_BEGIN || op == IR_FMT_APPEND_STR ||
             op == IR_FMT_APPEND_INT || op == IR_FMT_FINISH ||
             op == IR_UI_SET_TEXT || op == IR_UI_GET_TEXT || op == IR_UI_SET_VALUE ||
-            op == IR_UI_GET_VALUE || op == IR_UI_MARK_DIRTY) {
+            op == IR_UI_GET_VALUE || op == IR_UI_MARK_DIRTY ||
+            op == IR_ATOMIC_LOAD || op == IR_ATOMIC_STORE ||
+            op == IR_ATOMIC_CAS || op == IR_ATOMIC_FAA || op == IR_FENCE) {
             return false;
         }
         if (op == IR_RET && i + 1u != cal->instr_count) return false;
@@ -1003,6 +1005,41 @@ bool ir_borrow_check(const IrModule *mod, StrView source_text, DiagList *diags) 
                 }
                 ok = false;
             }
+        }
+        bool *freed = (bool *)calloc(fn->slot_count, sizeof(bool));
+        if (freed) {
+            for (uint32_t i = 0; i < fn->instr_count; i++) {
+                const IrInstr *in = &fn->instrs[i];
+                if (in->op == IR_LABEL || in->op == IR_JMP || in->op == IR_JMP_IF || in->op == IR_JMP_UNLESS) {
+                    memset(freed, 0, fn->slot_count * sizeof(bool));
+                    continue;
+                }
+                bool is_free_call = false;
+                if (in->op == IR_CALL && in->sym_index < mod->func_count) {
+                    StrView nm = mod->funcs[in->sym_index].name;
+                    is_free_call = str_eq_cstr(nm, "sys_free") || str_eq_cstr(nm, "sys_free_sized");
+                } else if (in->op == IR_EXTERN_CALL && in->sym_index < mod->extern_count) {
+                    is_free_call = str_eq_cstr(mod->externs[in->sym_index].sym_name, "free");
+                }
+                if (is_free_call && in->arg_count >= 1u && in->args && in->args[0] >= 0 &&
+                    (uint32_t)in->args[0] < fn->slot_count) {
+                    int32_t p = in->args[0];
+                    if (freed[p]) {
+                        SourceSpan sp = { mod->source_file, in->line ? in->line : 1u, 1u, 0u, 1u };
+                        if (diags) {
+                            diag_error(diags, 38, sp, source_text,
+                                       "borrow-check: double-free terdeteksi pada pointer di fungsi '%.*s'",
+                                       (int)fn->name.len, fn->name.data);
+                        }
+                        ok = false;
+                    } else {
+                        freed[p] = true;
+                    }
+                } else if (in->dst >= 0 && (uint32_t)in->dst < fn->slot_count && in->op != IR_STORE) {
+                    freed[in->dst] = false;
+                }
+            }
+            free(freed);
         }
         free(is_local_ptr);
     }

@@ -1,0 +1,30 @@
+fn parse_pos(n: i32) -> Result<i32, i32> {
+    if n < 0 { return Err(-1) }
+    return Ok(n * 2)
+}
+
+fn find_even(n: i32) -> Option<i32> {
+    if n % 2 != 0 { return None }
+    return Some(n / 2)
+}
+
+fn early_exit(n: i32) -> i32 {
+    let v = parse_pos(n) or { return 99 }
+    return v + 1
+}
+
+fn main() -> i32 {
+    let a = parse_pos(5) or { 0 }
+    let b = parse_pos(-3) or { 42 }
+    let c = find_even(8) or { 0 }
+    let d = find_even(7) or { var t: i32 = 3; t + 4 }
+    let e = early_exit(-1)
+    let f = early_exit(4)
+    if a != 10 { return 1 }
+    if b != 42 { return 2 }
+    if c != 4 { return 3 }
+    if d != 7 { return 4 }
+    if e != 99 { return 5 }
+    if f != 9 { return 6 }
+    return 0
+}

@@ -162,6 +162,52 @@ static Type *check_call(SemaCtx *ctx, Expr *e, Type *expected) {
     Expr *callee = e->as.call.callee;
     if (!callee) return ctx->res->ty_error;
 
+    if (callee->kind == EXPR_IDENT) {
+        StrView bn = callee->as.ident.name;
+        bool is_i32 = str_eq_cstr(bn, "atomic_load_i32") || str_eq_cstr(bn, "atomic_store_i32") ||
+                      str_eq_cstr(bn, "atomic_cas_i32") || str_eq_cstr(bn, "atomic_faa_i32");
+        bool is_i64 = str_eq_cstr(bn, "atomic_load_i64") || str_eq_cstr(bn, "atomic_store_i64") ||
+                      str_eq_cstr(bn, "atomic_cas_i64") || str_eq_cstr(bn, "atomic_faa_i64");
+        if (str_eq_cstr(bn, "atomic_fence")) {
+            if (e->as.call.arg_count != 0u) {
+                diag_error(ctx->diags, 24, e->span, ctx->source_text, "atomic_fence() tidak menerima argumen");
+                return ctx->res->ty_error;
+            }
+            e->sym_id = -1;
+            return ctx->res->ty_void;
+        }
+        if (is_i32 || is_i64) {
+            Type *vt = is_i32 ? ctx->res->ty_i32 : ctx->res->ty_i64;
+            Type *pt = sema_make_ptr_type(ctx, vt);
+            size_t need = 1u;
+            bool ret_void = false;
+            if (str_eq_cstr(bn, "atomic_store_i32") || str_eq_cstr(bn, "atomic_store_i64")) { need = 2u; ret_void = true; }
+            else if (str_eq_cstr(bn, "atomic_faa_i32") || str_eq_cstr(bn, "atomic_faa_i64")) { need = 2u; }
+            else if (str_eq_cstr(bn, "atomic_cas_i32") || str_eq_cstr(bn, "atomic_cas_i64")) { need = 3u; }
+            if (e->as.call.arg_count != need) {
+                diag_error(ctx->diags, 24, e->span, ctx->source_text,
+                           "jumlah argumen '%.*s' harus %zu", (int)bn.len, bn.data, need);
+                return ctx->res->ty_error;
+            }
+            Type *a0 = sema_check_expr(ctx, e->as.call.args[0].value, pt);
+            if (a0->kind != TY_ERROR && !sema_type_assignable(pt, a0)) {
+                diag_error(ctx->diags, 21, e->as.call.args[0].span, ctx->source_text,
+                           "argumen pertama '%.*s' harus pointer '%s'", (int)bn.len, bn.data, is_i32 ? "*i32" : "*i64");
+                return ctx->res->ty_error;
+            }
+            for (size_t k = 1u; k < need; k++) {
+                Type *ak = sema_check_expr(ctx, e->as.call.args[k].value, vt);
+                if (ak->kind != TY_ERROR && !sema_type_assignable(vt, ak)) {
+                    diag_error(ctx->diags, 21, e->as.call.args[k].span, ctx->source_text,
+                               "argumen '%.*s' tidak cocok dengan tipe '%s'", (int)bn.len, bn.data, is_i32 ? "i32" : "i64");
+                    return ctx->res->ty_error;
+                }
+            }
+            e->sym_id = -1;
+            return ret_void ? ctx->res->ty_void : vt;
+        }
+    }
+
     /* Note: module-prefixed calls (e.g. fs.open) resolve seamlessly via global scope. */
     if (callee->kind == EXPR_FIELD && callee->as.field.object &&
         callee->as.field.object->kind == EXPR_IDENT) {
@@ -415,6 +461,25 @@ Type *sema_check_expr(SemaCtx *ctx, Expr *e, Type *expected) {
             if (inner->enum_builtin == 2u && !sema_type_assignable(ret->type_arg1, inner->type_arg1)) {
                 diag_error(ctx->diags, 22, e->span, ctx->source_text,
                            "tipe error pada operator '?' tidak cocok dengan tipe return Result<..., E>");
+                t = ctx->res->ty_error;
+                break;
+            }
+            t = inner->type_arg0;
+            break;
+        }
+        case EXPR_OR_ELSE: {
+            Type *inner = sema_check_expr(ctx, e->as.or_else.expr, NULL);
+            if (!inner || inner->kind == TY_ERROR) {
+                t = ctx->res->ty_error;
+                break;
+            }
+            if (inner->kind != TY_ENUM || (inner->enum_builtin != 1u && inner->enum_builtin != 2u)) {
+                diag_error(ctx->diags, 29, e->span, ctx->source_text,
+                           "ekspresi 'or { ... }' hanya valid untuk Option<T> atau Result<T, E>");
+                t = ctx->res->ty_error;
+                break;
+            }
+            if (!sema_check_or_block(ctx, e->as.or_else.fallback, inner->type_arg0, e->span)) {
                 t = ctx->res->ty_error;
                 break;
             }

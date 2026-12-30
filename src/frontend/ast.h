@@ -51,7 +51,8 @@ typedef enum ExprKind {
     EXPR_STRUCT_LIT,
     EXPR_ARRAY_LIT,
     EXPR_AWAIT,
-    EXPR_TRY
+    EXPR_TRY,
+    EXPR_OR_ELSE
 } ExprKind;
 
 typedef struct Expr Expr;
@@ -175,6 +176,11 @@ struct Expr {
             bool is_repeat;
             uint32_t repeat_count;
         } array_lit;
+
+        struct {
+            Expr *expr;
+            struct Stmt *fallback; /* STMT_BLOCK */
+        } or_else;
     } as;
 };
 

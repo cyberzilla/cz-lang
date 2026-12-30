@@ -503,6 +503,17 @@ static Expr *parse_expr_bp_impl(Parser *p, int min_bp) {
 
     for (;;) {
         TokenKind op = ps_cur(p)->kind;
+        if (op == TOK_IDENT && str_eq_cstr(ps_cur(p)->lexeme, "or") &&
+            ps_peek(p, 1)->kind == TOK_LBRACE && min_bp <= 10) {
+            SourceSpan sp = ps_cur(p)->span;
+            ps_advance(p);
+            Stmt *blk = ps_parse_block(p);
+            Expr *oe = ps_alloc_expr(p, EXPR_OR_ELSE, sp);
+            oe->as.or_else.expr = lhs;
+            oe->as.or_else.fallback = blk;
+            lhs = oe;
+            continue;
+        }
         int lbp = ps_infix_lbp(op);
         if (lbp == 0 || lbp < min_bp) break;
 

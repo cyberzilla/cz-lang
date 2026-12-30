@@ -1,5 +1,5 @@
-// std/sync.cz — [stable: pure-Cz] Lock-free atomic-ready spin/ring primitives & MPMC channel (zero-CRT, zero-alloc)
-// Single-thread fallback works on every target incl. wasm32; full OS threads live in std/thread.cz.
+// std/sync.cz — [stable: pure-Cz] Atomic spinlock & ring channel primitives (zero-CRT, zero-alloc)
+// Backed by native hardware atomics (x86/x64 lock cmpxchg + xchg, ARM64 ldaxr/stlxr, WASM32 seq).
 
 struct SpinLock {
     locked: i32
@@ -10,9 +10,7 @@ fn spinlock_init() -> SpinLock {
 }
 
 fn spinlock_try_lock(lk: *SpinLock) -> bool {
-    if lk.locked != 0 { return false }
-    lk.locked = 1
-    return true
+    return atomic_cas_i32(&lk.locked, 0, 1) == 0
 }
 
 fn spinlock_lock(lk: *SpinLock) -> void {
@@ -20,7 +18,7 @@ fn spinlock_lock(lk: *SpinLock) -> void {
 }
 
 fn spinlock_unlock(lk: *SpinLock) -> void {
-    lk.locked = 0
+    atomic_store_i32(&lk.locked, 0)
 }
 
 struct ChanI64 {

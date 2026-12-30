@@ -1144,7 +1144,42 @@ static uint64_t vm_exec_func(
                 break;
             }
             case IR_ASM:
+            case IR_FENCE:
                 break;
+            case IR_ATOMIC_LOAD: {
+                const uint8_t *src = (const uint8_t *)(uintptr_t)vm_read_scalar(mem + offs[ins->a], NULL);
+                if (src) memcpy(mem + offs[ins->dst], src, vm_slot_sz(ins->type));
+                break;
+            }
+            case IR_ATOMIC_STORE: {
+                uint8_t *dst = (uint8_t *)(uintptr_t)vm_read_scalar(mem + offs[ins->a], NULL);
+                if (dst) memcpy(dst, mem + offs[ins->b], vm_slot_sz(ins->src_type));
+                break;
+            }
+            case IR_ATOMIC_FAA: {
+                uint8_t *ptr = (uint8_t *)(uintptr_t)vm_read_scalar(mem + offs[ins->a], NULL);
+                if (ptr) {
+                    size_t sz = vm_slot_sz(ins->type);
+                    uint64_t oldv = 0, addv = vm_read_scalar(mem + offs[ins->b], ins->type);
+                    memcpy(&oldv, ptr, sz);
+                    memcpy(mem + offs[ins->dst], &oldv, sz);
+                    uint64_t newv = oldv + addv;
+                    memcpy(ptr, &newv, sz);
+                }
+                break;
+            }
+            case IR_ATOMIC_CAS: {
+                uint8_t *ptr = (uint8_t *)(uintptr_t)vm_read_scalar(mem + offs[ins->a], NULL);
+                if (ptr) {
+                    size_t sz = vm_slot_sz(ins->type);
+                    uint64_t oldv = 0, expv = vm_read_scalar(mem + offs[ins->b], ins->type);
+                    uint64_t desv = vm_read_scalar(mem + offs[ins->args[0]], ins->type);
+                    memcpy(&oldv, ptr, sz);
+                    memcpy(mem + offs[ins->dst], &oldv, sz);
+                    if (oldv == expv) memcpy(ptr, &desv, sz);
+                }
+                break;
+            }
             case IR_RET:
                 if (ins->a >= 0) {
                     if (ret_out) memcpy(ret_out, mem + offs[ins->a], vm_slot_sz(fn->ret_type));

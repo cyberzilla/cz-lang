@@ -1,0 +1,28 @@
+use std.sync
+
+fn main() -> i32 {
+    var c32: i32 = 10
+    if atomic_load_i32(&c32) != 10 { return 1 }
+    atomic_store_i32(&c32, 20)
+    if atomic_faa_i32(&c32, 5) != 20 { return 2 }
+    if atomic_load_i32(&c32) != 25 { return 3 }
+    if atomic_cas_i32(&c32, 99, 7) != 25 { return 4 }
+    if atomic_cas_i32(&c32, 25, 42) != 25 { return 5 }
+    if atomic_load_i32(&c32) != 42 { return 6 }
+
+    var c64: i64 = 100
+    if atomic_load_i64(&c64) != 100 { return 7 }
+    atomic_store_i64(&c64, 200)
+    if atomic_faa_i64(&c64, 50) != 200 { return 8 }
+    if atomic_cas_i64(&c64, 250, 777) != 250 { return 9 }
+    if atomic_load_i64(&c64) != 777 { return 10 }
+    atomic_fence()
+
+    var lk = spinlock_init()
+    if !spinlock_try_lock(&lk) { return 11 }
+    if spinlock_try_lock(&lk) { return 12 }
+    spinlock_unlock(&lk)
+    spinlock_lock(&lk)
+    spinlock_unlock(&lk)
+    return 0
+}

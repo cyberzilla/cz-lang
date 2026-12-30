@@ -1476,6 +1476,47 @@ bool a64_emit_ir_funcs(
                     a64_add_reg(&code, 9, 10, 9);
                     a64_st_slot(&code, 9, NULL, offs[ins->dst]);
                     break;
+                case IR_FENCE:
+                    a64_i(&code, 0xD5033BBFu); /* dmb ish */
+                    break;
+                case IR_ATOMIC_LOAD: {
+                    bool is64 = (ins->type && ins->type->size == 8u);
+                    a64_ld_slot(&code, 10, NULL, offs[ins->a]);
+                    a64_i(&code, is64 ? 0xC8DFFD49u : 0x88DFFD49u); /* ldar x9/w9, [x10] */
+                    a64_st_slot(&code, 9, ins->type, offs[ins->dst]);
+                    break;
+                }
+                case IR_ATOMIC_STORE: {
+                    bool is64 = (ins->src_type && ins->src_type->size == 8u);
+                    a64_ld_slot(&code, 10, NULL, offs[ins->a]);
+                    a64_ld_slot(&code, 9, ins->src_type, offs[ins->b]);
+                    a64_i(&code, is64 ? 0xC89FFD49u : 0x889FFD49u); /* stlr x9/w9, [x10] */
+                    break;
+                }
+                case IR_ATOMIC_FAA: {
+                    bool is64 = (ins->type && ins->type->size == 8u);
+                    a64_ld_slot(&code, 10, NULL, offs[ins->a]);
+                    a64_ld_slot(&code, 11, ins->type, offs[ins->b]);
+                    a64_i(&code, is64 ? 0xC85FFD49u : 0x885FFD49u); /* ldaxr x9/w9, [x10] */
+                    a64_i(&code, 0x8B0B012Cu); /* add x12, x9, x11 */
+                    a64_i(&code, is64 ? 0xC80DFD4Cu : 0x880DFD4Cu); /* stlxr w13, x12/w12, [x10] */
+                    a64_i(&code, 0x35FFFFADu); /* cbnz w13, -12 */
+                    a64_st_slot(&code, 9, ins->type, offs[ins->dst]);
+                    break;
+                }
+                case IR_ATOMIC_CAS: {
+                    bool is64 = (ins->type && ins->type->size == 8u);
+                    a64_ld_slot(&code, 10, NULL, offs[ins->a]);
+                    a64_ld_slot(&code, 11, ins->type, offs[ins->b]); /* expected */
+                    a64_ld_slot(&code, 12, ins->type, offs[ins->args[0]]); /* desired */
+                    a64_i(&code, is64 ? 0xC85FFD49u : 0x885FFD49u); /* ldaxr x9/w9, [x10] */
+                    a64_i(&code, is64 ? 0xEB0B013Fu : 0x6B0B013Fu); /* cmp x9/w9, x11/w11 */
+                    a64_i(&code, 0x54000061u); /* b.ne +12 */
+                    a64_i(&code, is64 ? 0xC80DFD4Cu : 0x880DFD4Cu); /* stlxr w13, x12/w12, [x10] */
+                    a64_i(&code, 0x35FFFF8Du); /* cbnz w13, -16 */
+                    a64_st_slot(&code, 9, ins->type, offs[ins->dst]);
+                    break;
+                }
                 case IR_LOAD:
                     a64_ld_slot(&code, 11, NULL, offs[ins->a]);
                     if (type_is_aggregate(ins->type)) { a64_sub_fp(&code, 10, offs[ins->dst]); a64_copy_mem(&code, 10, 11, ins->type->size); }

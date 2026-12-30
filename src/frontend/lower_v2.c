@@ -202,6 +202,10 @@ static Expr *clone_expr(Arena *a, const Expr *e, const TSubst *sub) {
         case EXPR_TRY:
             c->as.unary.operand = clone_expr(a, e->as.unary.operand, sub);
             break;
+        case EXPR_OR_ELSE:
+            c->as.or_else.expr = clone_expr(a, e->as.or_else.expr, sub);
+            c->as.or_else.fallback = clone_stmt(a, e->as.or_else.fallback, sub);
+            break;
         case EXPR_BINARY:
             c->as.binary.lhs = clone_expr(a, e->as.binary.lhs, sub);
             c->as.binary.rhs = clone_expr(a, e->as.binary.rhs, sub);
@@ -488,6 +492,10 @@ static void rewrite_expr(LowerV2Ctx *c, Expr *e) {
         case EXPR_TRY:
             rewrite_expr(c, e->as.unary.operand);
             break;
+        case EXPR_OR_ELSE:
+            rewrite_expr(c, e->as.or_else.expr);
+            rewrite_stmt(c, e->as.or_else.fallback);
+            break;
         case EXPR_BINARY:
             rewrite_expr(c, e->as.binary.lhs);
             rewrite_expr(c, e->as.binary.rhs);
@@ -754,6 +762,10 @@ static void hoist_rewrite_expr(Arena *a, Expr **ep, const StrView *hoisted, size
         case EXPR_AWAIT:
         case EXPR_TRY:
             hoist_rewrite_expr(a, &e->as.unary.operand, hoisted, hcount, f_param);
+            break;
+        case EXPR_OR_ELSE:
+            hoist_rewrite_expr(a, &e->as.or_else.expr, hoisted, hcount, f_param);
+            hoist_rewrite_stmt(a, e->as.or_else.fallback, hoisted, hcount, f_param, false);
             break;
         case EXPR_BINARY:
             hoist_rewrite_expr(a, &e->as.binary.lhs, hoisted, hcount, f_param);

@@ -28,6 +28,7 @@ typedef struct Parser {
 } Parser;
 
 /* Shared parser utilities implemented in parser.c */
+Stmt *ps_parse_block(Parser *p);
 const Token *ps_cur(const Parser *p);
 const Token *ps_peek(const Parser *p, size_t ahead);
 bool ps_at_eof(const Parser *p);

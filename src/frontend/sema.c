@@ -652,6 +652,38 @@ static bool check_block(SemaCtx *ctx, Stmt *blk, bool push_scope) {
     return guaranteed_ret;
 }
 
+bool sema_check_or_block(SemaCtx *ctx, Stmt *blk, Type *expected_ty, SourceSpan sp) {
+    if (!blk || blk->kind != STMT_BLOCK) return false;
+    scope_push(ctx);
+    size_t n = blk->as.block.count;
+    bool guaranteed_diverge = false;
+    for (size_t i = 0; i < n; i++) {
+        Stmt *st = blk->as.block.stmts[i];
+        bool is_last = (i + 1u == n);
+        if (is_last && st->kind == STMT_EXPR && !guaranteed_diverge) {
+            Type *vt = sema_check_expr(ctx, st->as.expr_stmt.expr, expected_ty);
+            if (expected_ty && expected_ty->kind != TY_VOID && vt->kind != TY_ERROR &&
+                !sema_type_assignable(expected_ty, vt)) {
+                diag_error(ctx->diags, 22, st->span, ctx->source_text,
+                           "tipe nilai fallback 'or { ... }' tidak cocok dengan tipe hasil");
+                scope_pop(ctx, true);
+                return false;
+            }
+            scope_pop(ctx, true);
+            return true;
+        }
+        if (check_stmt(ctx, st)) guaranteed_diverge = true;
+        if (st->kind == STMT_BREAK || st->kind == STMT_CONTINUE) guaranteed_diverge = true;
+    }
+    scope_pop(ctx, true);
+    if (!guaranteed_diverge && expected_ty && expected_ty->kind != TY_VOID) {
+        diag_error(ctx->diags, 22, sp, ctx->source_text,
+                   "blok 'or { ... }' harus menghasilkan nilai fallback atau keluar (return/break/continue)");
+        return false;
+    }
+    return true;
+}
+
 static bool check_match(SemaCtx *ctx, Stmt *s) {
     Type *scrut_t = sema_check_expr(ctx, s->as.match_stmt.scrutinee, NULL);
     bool has_wildcard = false;

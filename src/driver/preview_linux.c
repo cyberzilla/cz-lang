@@ -424,7 +424,33 @@ static uint64_t lvm_exec(LpCtx *ctx, uint32_t fn_idx, const uint8_t **args, uint
     for (uint32_t pc = 0; pc < fn->instr_count && !p->exit_requested; pc++) {
         const IrInstr *ins = &fn->instrs[pc];
         switch (ins->op) {
-            case IR_NOP: case IR_LABEL: case IR_ASM: break;
+            case IR_NOP: case IR_LABEL: case IR_ASM: case IR_FENCE: break;
+            case IR_ATOMIC_LOAD: memcpy(mem + offs[ins->dst], (const void *)(uintptr_t)lvm_rd(mem + offs[ins->a], NULL), lvm_sz(ins->type)); break;
+            case IR_ATOMIC_STORE: memcpy((void *)(uintptr_t)lvm_rd(mem + offs[ins->a], NULL), mem + offs[ins->b], lvm_sz(ins->src_type)); break;
+            case IR_ATOMIC_FAA: {
+                uint8_t *ptr = (uint8_t *)(uintptr_t)lvm_rd(mem + offs[ins->a], NULL);
+                if (ptr) {
+                    size_t sz = lvm_sz(ins->type);
+                    uint64_t oldv = 0, addv = lvm_rd(mem + offs[ins->b], ins->type);
+                    memcpy(&oldv, ptr, sz);
+                    memcpy(mem + offs[ins->dst], &oldv, sz);
+                    uint64_t newv = oldv + addv;
+                    memcpy(ptr, &newv, sz);
+                }
+                break;
+            }
+            case IR_ATOMIC_CAS: {
+                uint8_t *ptr = (uint8_t *)(uintptr_t)lvm_rd(mem + offs[ins->a], NULL);
+                if (ptr) {
+                    size_t sz = lvm_sz(ins->type);
+                    uint64_t oldv = 0, expv = lvm_rd(mem + offs[ins->b], ins->type);
+                    uint64_t desv = lvm_rd(mem + offs[ins->args[0]], ins->type);
+                    memcpy(&oldv, ptr, sz);
+                    memcpy(mem + offs[ins->dst], &oldv, sz);
+                    if (oldv == expv) memcpy(ptr, &desv, sz);
+                }
+                break;
+            }
             case IR_CONST_INT: case IR_CONST_BOOL: case IR_CONST_FLOAT: lvm_wr(mem + offs[ins->dst], ins->type, ins->imm_u64); break;
             case IR_CONST_NULL: lvm_wr(mem + offs[ins->dst], ins->type, 0); break;
             case IR_CONST_STR: {

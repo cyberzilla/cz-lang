@@ -788,6 +788,60 @@ static bool w_emit_func_body(
                     w_write_slot(&ctx, (uint32_t)in->dst, 0x7Fu);
                     break;
                 }
+                case IR_FENCE:
+                    break;
+                case IR_ATOMIC_LOAD: {
+                    const Type *lt = in->src_type ? in->src_type : dt;
+                    w_read_slot(&ctx, (uint32_t)in->a, 0x7Fu);
+                    w_emit_load(&body, lt, 0);
+                    w_write_slot(&ctx, (uint32_t)in->dst, w_valtype(lt));
+                    break;
+                }
+                case IR_ATOMIC_STORE: {
+                    const Type *vt = in->src_type ? in->src_type : fn->slots[in->b].type;
+                    w_read_slot(&ctx, (uint32_t)in->a, 0x7Fu);
+                    w_read_slot(&ctx, (uint32_t)in->b, w_valtype(vt));
+                    w_emit_store(&body, vt, 0);
+                    w_peep_reset(&ctx);
+                    break;
+                }
+                case IR_ATOMIC_FAA: {
+                    const Type *vt = in->src_type ? in->src_type : dt;
+                    uint8_t wt = w_valtype(vt);
+                    w_peep_reset(&ctx);
+                    w_read_slot(&ctx, (uint32_t)in->a, 0x7Fu);
+                    w_local_set(&body, tmp_local);
+                    w_local_get(&body, tmp_local);
+                    w_emit_load(&body, vt, 0);
+                    w_write_slot(&ctx, (uint32_t)in->dst, wt);
+                    w_local_get(&body, tmp_local);
+                    w_read_slot(&ctx, (uint32_t)in->dst, wt);
+                    w_read_slot(&ctx, (uint32_t)in->b, wt);
+                    db_u8(&body, (wt == 0x7Eu) ? 0x7Cu : 0x6Au); /* i64.add / i32.add */
+                    w_emit_store(&body, vt, 0);
+                    w_peep_reset(&ctx);
+                    break;
+                }
+                case IR_ATOMIC_CAS: {
+                    const Type *vt = in->src_type ? in->src_type : dt;
+                    uint8_t wt = w_valtype(vt);
+                    w_peep_reset(&ctx);
+                    w_read_slot(&ctx, (uint32_t)in->a, 0x7Fu);
+                    w_local_set(&body, tmp_local);
+                    w_local_get(&body, tmp_local);
+                    w_emit_load(&body, vt, 0);
+                    w_write_slot(&ctx, (uint32_t)in->dst, wt);
+                    w_read_slot(&ctx, (uint32_t)in->dst, wt);
+                    w_read_slot(&ctx, (uint32_t)in->b, wt);
+                    db_u8(&body, (wt == 0x7Eu) ? 0x51u : 0x46u); /* i64.eq / i32.eq */
+                    db_u8(&body, 0x04u); db_u8(&body, 0x40u); /* if void */
+                    w_local_get(&body, tmp_local);
+                    w_read_slot(&ctx, (uint32_t)in->args[0], wt);
+                    w_emit_store(&body, vt, 0);
+                    db_u8(&body, 0x0Bu); /* end */
+                    w_peep_reset(&ctx);
+                    break;
+                }
                 case IR_LOAD: {
                     const Type *lt = in->src_type ? in->src_type : dt;
                     if (w_is_agg(lt) && slot_mem[in->dst] != UINT32_MAX) {

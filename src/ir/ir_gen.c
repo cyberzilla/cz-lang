@@ -100,6 +100,11 @@ const char *ir_op_name(IrOp op) {
         case IR_UI_GET_VALUE:   return "UI_GET_VALUE";
         case IR_UI_MARK_DIRTY:  return "UI_MARK_DIRTY";
         case IR_ASM:            return "ASM";
+        case IR_ATOMIC_LOAD:    return "ATOMIC_LOAD";
+        case IR_ATOMIC_STORE:   return "ATOMIC_STORE";
+        case IR_ATOMIC_CAS:     return "ATOMIC_CAS";
+        case IR_ATOMIC_FAA:     return "ATOMIC_FAA";
+        case IR_FENCE:          return "FENCE";
         case IR_FMT_BEGIN:      return "FMT_BEGIN";
         case IR_FMT_APPEND_STR: return "FMT_APPEND_STR";
         case IR_FMT_APPEND_INT: return "FMT_APPEND_INT";
@@ -622,6 +627,65 @@ static int32_t lower_expr(IrGenCtx *ctx, const Expr *e) {
             old->dst = dst; old->a = optr; old->type = e->resolved_type; old->src_type = e->resolved_type;
             return dst;
         }
+        case EXPR_OR_ELSE: {
+            Type *et = e->as.or_else.expr->resolved_type;
+            int32_t eval = lower_expr(ctx, e->as.or_else.expr);
+            int32_t ebase = new_slot(fn, ctx->sema->ty_ptr, false, 0);
+            IrInstr *ad = emit(fn, IR_ADDR_OF);
+            ad->dst = ebase; ad->a = eval; ad->type = ctx->sema->ty_ptr;
+
+            int32_t tag_slot = new_slot(fn, ctx->sema->ty_u32, false, 0);
+            IrInstr *ldt = emit(fn, IR_LOAD);
+            ldt->dst = tag_slot; ldt->a = ebase; ldt->type = ctx->sema->ty_u32; ldt->src_type = ctx->sema->ty_u32;
+
+            bool is_opt = (et->enum_builtin == 1u);
+            int32_t ok_tag = new_slot(fn, ctx->sema->ty_u32, false, 0);
+            IrInstr *ct = emit(fn, IR_CONST_INT);
+            ct->dst = ok_tag; ct->type = ctx->sema->ty_u32; ct->imm_u64 = is_opt ? 1u : 0u;
+
+            int32_t is_ok = new_slot(fn, ctx->sema->ty_bool, false, 0);
+            IrInstr *cmp = emit(fn, IR_CMP_EQ);
+            cmp->dst = is_ok; cmp->a = tag_slot; cmp->b = ok_tag;
+            cmp->type = ctx->sema->ty_bool; cmp->src_type = ctx->sema->ty_u32;
+
+            uint32_t lbl_ok = new_label(fn);
+            uint32_t lbl_end = new_label(fn);
+            IrInstr *br = emit(fn, IR_JMP_IF);
+            br->a = is_ok; br->label_id = lbl_ok;
+
+            bool has_val = (e->resolved_type && e->resolved_type->kind != TY_VOID);
+            int32_t dst = has_val ? new_slot(fn, e->resolved_type, false, 0) : -1;
+
+            const Stmt *blk = e->as.or_else.fallback;
+            if (blk && blk->kind == STMT_BLOCK) {
+                for (size_t i = 0; i < blk->as.block.count; i++) {
+                    const Stmt *st = blk->as.block.stmts[i];
+                    if (i + 1u == blk->as.block.count && st->kind == STMT_EXPR && has_val) {
+                        int32_t fb = lower_expr(ctx, st->as.expr_stmt.expr);
+                        IrInstr *cp = emit(fn, IR_COPY);
+                        cp->dst = dst; cp->a = fb; cp->type = e->resolved_type;
+                    } else {
+                        lower_stmt(ctx, st);
+                    }
+                }
+            }
+            IrInstr *je = emit(fn, IR_JMP);
+            je->label_id = lbl_end;
+
+            IrInstr *lok = emit(fn, IR_LABEL);
+            lok->label_id = lbl_ok;
+            if (has_val) {
+                const EnumVariant *ok_ev = &et->variants[is_opt ? 1 : 0];
+                int32_t optr = new_slot(fn, ctx->sema->ty_ptr, false, 0);
+                IrInstr *ofp = emit(fn, IR_FIELD_PTR);
+                ofp->dst = optr; ofp->a = ebase; ofp->imm_u64 = (uint64_t)ok_ev->payload_offsets[0]; ofp->type = ctx->sema->ty_ptr;
+                IrInstr *old = emit(fn, IR_LOAD);
+                old->dst = dst; old->a = optr; old->type = e->resolved_type; old->src_type = e->resolved_type;
+            }
+            IrInstr *lend = emit(fn, IR_LABEL);
+            lend->label_id = lbl_end;
+            return dst;
+        }
         case EXPR_SIZEOF: {
             int32_t dst = new_slot(fn, ctx->sema->ty_usize, false, 0);
             IrInstr *ins = emit(fn, IR_CONST_INT);
@@ -919,6 +983,41 @@ static int32_t lower_expr(IrGenCtx *ctx, const Expr *e) {
             }
             if (e->as.call.is_enum_ctor) {
                 return emit_enum_construct(ctx, e->resolved_type, e->variant_index, arg_slots, argc);
+            }
+            if (e->sym_id < 0 && e->as.call.callee && e->as.call.callee->kind == EXPR_IDENT) {
+                StrView bn = e->as.call.callee->as.ident.name;
+                if (str_eq_cstr(bn, "atomic_fence")) {
+                    (void)emit(fn, IR_FENCE);
+                    return -1;
+                }
+                bool is_i32 = str_eq_cstr(bn, "atomic_load_i32") || str_eq_cstr(bn, "atomic_store_i32") ||
+                              str_eq_cstr(bn, "atomic_cas_i32") || str_eq_cstr(bn, "atomic_faa_i32");
+                Type *vt = is_i32 ? ctx->sema->ty_i32 : ctx->sema->ty_i64;
+                if (str_eq_cstr(bn, "atomic_load_i32") || str_eq_cstr(bn, "atomic_load_i64")) {
+                    int32_t dst = new_slot(fn, vt, false, 0);
+                    IrInstr *ins = emit(fn, IR_ATOMIC_LOAD);
+                    ins->dst = dst; ins->a = arg_slots[0]; ins->type = vt; ins->src_type = vt;
+                    return dst;
+                }
+                if (str_eq_cstr(bn, "atomic_store_i32") || str_eq_cstr(bn, "atomic_store_i64")) {
+                    IrInstr *ins = emit(fn, IR_ATOMIC_STORE);
+                    ins->a = arg_slots[0]; ins->b = arg_slots[1]; ins->src_type = vt;
+                    return -1;
+                }
+                if (str_eq_cstr(bn, "atomic_faa_i32") || str_eq_cstr(bn, "atomic_faa_i64")) {
+                    int32_t dst = new_slot(fn, vt, false, 0);
+                    IrInstr *ins = emit(fn, IR_ATOMIC_FAA);
+                    ins->dst = dst; ins->a = arg_slots[0]; ins->b = arg_slots[1]; ins->type = vt; ins->src_type = vt;
+                    return dst;
+                }
+                if (str_eq_cstr(bn, "atomic_cas_i32") || str_eq_cstr(bn, "atomic_cas_i64")) {
+                    int32_t dst = new_slot(fn, vt, false, 0);
+                    IrInstr *ins = emit(fn, IR_ATOMIC_CAS);
+                    ins->dst = dst; ins->a = arg_slots[0]; ins->b = arg_slots[1];
+                    ins->args = &arg_slots[2]; ins->arg_count = 1u;
+                    ins->type = vt; ins->src_type = vt;
+                    return dst;
+                }
             }
             const Symbol *sym = &ctx->sema->symbols[e->sym_id];
             int32_t dst = (sym->type->kind != TY_VOID) ? new_slot(fn, sym->type, false, 0) : -1;
