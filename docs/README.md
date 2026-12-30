@@ -35,7 +35,7 @@ Every page below reflects the actual implementation of compiler **`v7.5.0`** (`s
 | `examples/http_client.cz` | CLI / Net | Zero-allocation HTTP/1.1 client with `std.http` & `std.net`. |
 | `examples/http_server.cz` | CLI / Net | Loopback HTTP/1.1 server with `std.http` & `std.net`. |
 | `examples/webview_demo.cz` | CLI / WebView | Cross-platform WebView2/WebKitGTK runtime discovery, app-window launcher, and loopback JS↔Cz IPC (`std.webview`). |
-| `examples/whatsapp_web.cz` | CLI / WebView | Opens `https://web.whatsapp.com` in a standalone WebView / Chromium app window (`std.webview`). |
+| `examples/whatsapp_web.cz` | GUI / WebView | Opens `https://web.whatsapp.com` in a single WebView / Chromium app window with no console (`--mode=gui`, `std.webview`). |
 | `examples/iot_gateway.cz` | CLI / IoT | IoT sensor gateway (MQTT/GPIO/I2C/SPI/serial). |
 | `examples/crypto_barcode_demo.cz` | CLI | Modern crypto (`aead`, `x25519`, `pqc`) + 1D barcodes & QR/DataMatrix/Aztec. |
 | `examples/web3_demo.cz` | CLI / Web3 | Keccak-256, `secp256k1`/`ecrecover`, `ed25519`, BIP-39/32, EIP-1559, RLP/ABI. |
