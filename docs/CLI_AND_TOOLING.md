@@ -16,7 +16,7 @@ cz emit-asm [file.cz|file.czi|cz.toml] [--target=...] [--asm=auto|nasm|ml64] [--
 cz fmt [file.cz|file.czi|dir] [--check]
 cz lsp [--self-test]
 cz pkg <list|add <name> (<path>|--git=<url> [--ref=<ref>])|fetch <name> --registry=<url_or_dir>|lock|verify> [--manifest=cz.toml]
-cz test [dir] [--opt=0|1]
+cz test [dir] [--opt=0|1] [--filter=<substr>] [--junit=<out.xml>] [--json=<out.json>]
 cz bench <file.cz> [--iters=N] [--warmup=W] [--opt=0|1|2|3] [--target=<t>]
 cz doc [file.cz|dir] [-o <out.md>|--out=<out.md>]
 cz bindgen-c <header.h> [--lib=<name>] [-o <out.cz>|--out=<out.cz>]
@@ -108,7 +108,7 @@ utils = "./vendor/utils"
 
 ## 6. VS Code Extension & LSP (`editors/vscode/`)
 
-- `cz lsp` implements a **JSON-RPC stdio** server supporting: `publishDiagnostics`, `completion`, `hover`, `definition`, `rename`, and `documentSymbol`.
+- `cz lsp` implements a **JSON-RPC stdio** server supporting **10 capabilities**: `publishDiagnostics`, `completion`, `hover`, `definition`, `references`, `workspace/symbol`, `signatureHelp`, `codeAction` (auto-import `use std.*` quick-fixes), `rename`, and `documentSymbol`.
 - Quick LSP self-check: `cz lsp --self-test`.
 - The VS Code extension in [`editors/vscode/`](https://github.com/cyberzilla/cz-lang/tree/main/editors/vscode) has **zero `npm` dependencies** (copy or symlink the folder into your VS Code extensions directory; set `cz.compilerPath` if `cz` is not on `PATH`).
 - Editor commands: `Cz-lang: Run Current File`, `Build Current File`, `Format Current File`, `Live Preview`, `Open Form Designer`, and `Restart Language Server`.

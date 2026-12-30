@@ -56,6 +56,9 @@ typedef struct BuildOptions {
     const char *app_version;
     const char *app_company;
     const char *icon_path;
+    const char *test_filter;
+    const char *test_junit_path;
+    const char *test_json_path;
 } BuildOptions;
 
 int driver_execute(const BuildOptions *opts);

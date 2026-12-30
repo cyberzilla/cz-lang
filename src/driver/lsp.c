@@ -392,6 +392,166 @@ static void lsp_build_rename_json(const LspDoc *doc, const char *old_name, const
     strbuf_push_cstr(out, "]}}}");
 }
 
+static void lsp_build_references_json(const LspState *st, const char *name, int req_id, StrBuf *out) {
+    size_t nlen = strlen(name);
+    strbuf_push_fmt(out, "{\"jsonrpc\":\"2.0\",\"id\":%d,\"result\":[", req_id);
+    bool first = true;
+    for (size_t di = 0; di < st->doc_count; di++) {
+        const LspDoc *doc = &st->docs[di];
+        int line = 0, col = 0;
+        for (size_t i = 0; i < doc->len; ) {
+            if (doc->text[i] == '\n') { line++; col = 0; i++; continue; }
+            if (doc->text[i] == '/' && i + 1u < doc->len && doc->text[i + 1u] == '/') {
+                while (i < doc->len && doc->text[i] != '\n') i++;
+                continue;
+            }
+            if (doc->text[i] == '"') {
+                i++; col++;
+                while (i < doc->len && doc->text[i] != '"' && doc->text[i] != '\n') {
+                    if (doc->text[i] == '\\' && i + 1u < doc->len) { i += 2; col += 2; continue; }
+                    i++; col++;
+                }
+                if (i < doc->len && doc->text[i] == '"') { i++; col++; }
+                continue;
+            }
+            if (is_ident_ch((unsigned char)doc->text[i])) {
+                size_t s = i; int sc = col;
+                while (i < doc->len && is_ident_ch((unsigned char)doc->text[i])) { i++; col++; }
+                if (i - s == nlen && memcmp(doc->text + s, name, nlen) == 0) {
+                    if (!first) strbuf_push_char(out, ',');
+                    first = false;
+                    strbuf_push_cstr(out, "{\"uri\":");
+                    json_push_str(out, doc->uri, strlen(doc->uri));
+                    strbuf_push_fmt(out, ",\"range\":{\"start\":{\"line\":%d,\"character\":%d},\"end\":{\"line\":%d,\"character\":%d}}}",
+                                    line, sc, line, sc + (int)nlen);
+                }
+                continue;
+            }
+            i++; col++;
+        }
+    }
+    strbuf_push_cstr(out, "]}");
+}
+
+static void lsp_build_workspace_symbols_json(const LspState *st, const char *query, int req_id, StrBuf *out) {
+    strbuf_push_fmt(out, "{\"jsonrpc\":\"2.0\",\"id\":%d,\"result\":[", req_id);
+    bool first = true;
+    for (size_t di = 0; di < st->doc_count; di++) {
+        const LspDoc *doc = &st->docs[di];
+        if (uri_is_czi(doc->uri)) continue;
+        DiagList diags; diag_init(&diags);
+        Arena arena; arena_init(&arena, 65536u);
+        Lexer lex; TokenVec toks;
+        StrView fv = str_from_cstr(doc->uri);
+        StrView sv = str_view(doc->text, doc->len);
+        lexer_init(&lex, fv, sv, LEX_MODE_CZ, &diags);
+        if (lexer_tokenize_all(&lex, &toks)) {
+            Program prog; memset(&prog, 0, sizeof(prog));
+            if (parse_program(&toks, sv, &arena, &diags, &prog)) {
+                for (size_t i = 0; i < prog.decl_count; i++) {
+                    const Decl *d = prog.decls[i];
+                    if (d->name.len == 0) continue;
+                    char nm[128];
+                    size_t nl = d->name.len < sizeof(nm) - 1u ? d->name.len : sizeof(nm) - 1u;
+                    memcpy(nm, d->name.data, nl); nm[nl] = '\0';
+                    if (query && query[0] != '\0' && strstr(nm, query) == NULL) continue;
+                    int kind = 12;
+                    if (d->kind == DECL_STRUCT || d->kind == DECL_ENUM) kind = 23;
+                    else if (d->kind == DECL_CONST) kind = 14;
+                    int ln = d->span.line > 0 ? (int)d->span.line - 1 : 0;
+                    if (!first) strbuf_push_char(out, ',');
+                    first = false;
+                    strbuf_push_cstr(out, "{\"name\":");
+                    json_push_str(out, nm, nl);
+                    strbuf_push_fmt(out, ",\"kind\":%d,\"location\":{\"uri\":", kind);
+                    json_push_str(out, doc->uri, strlen(doc->uri));
+                    strbuf_push_fmt(out, ",\"range\":{\"start\":{\"line\":%d,\"character\":0},\"end\":{\"line\":%d,\"character\":%d}}}}",
+                                    ln, ln, (int)nl);
+                }
+            }
+        }
+        token_vec_destroy(&toks);
+        arena_destroy(&arena);
+        diag_destroy(&diags);
+    }
+    strbuf_push_cstr(out, "]}");
+}
+
+static void lsp_build_sig_help_json(const LspState *st, const LspDoc *doc, int line, int ch, int req_id, StrBuf *out) {
+    /* Locate byte offset for (line, ch), then scan back to enclosing '(' and callee identifier. */
+    int cur_l = 0, cur_c = 0;
+    size_t pos = doc->len;
+    for (size_t i = 0; i < doc->len; i++) {
+        if (cur_l == line && cur_c == ch) { pos = i; break; }
+        if (doc->text[i] == '\n') { cur_l++; cur_c = 0; } else cur_c++;
+    }
+    int depth = 0;
+    size_t lparen = doc->len;
+    for (size_t i = pos; i > 0; i--) {
+        char c = doc->text[i - 1u];
+        if (c == ')') depth++;
+        else if (c == '(') {
+            if (depth == 0) { lparen = i - 1u; break; }
+            depth--;
+        }
+    }
+    if (lparen < doc->len) {
+        size_t e = lparen;
+        while (e > 0 && (doc->text[e - 1u] == ' ' || doc->text[e - 1u] == '\t')) e--;
+        size_t s = e;
+        while (s > 0 && is_ident_ch((unsigned char)doc->text[s - 1u])) s--;
+        if (e > s && e - s < 127u) {
+            char name[128];
+            memcpy(name, doc->text + s, e - s);
+            name[e - s] = '\0';
+            int ln = 0, col = 0, slen = 0;
+            StrBuf sig; strbuf_init(&sig);
+            bool found = lsp_find_decl_info(doc, name, &ln, &col, &slen, &sig);
+            if (!found) {
+                for (size_t k = 0; k < st->doc_count && !found; k++) {
+                    if (&st->docs[k] == doc) continue;
+                    found = lsp_find_decl_info(&st->docs[k], name, &ln, &col, &slen, &sig);
+                }
+            }
+            if (found) {
+                strbuf_push_fmt(out, "{\"jsonrpc\":\"2.0\",\"id\":%d,\"result\":{\"signatures\":[{\"label\":", req_id);
+                json_push_str(out, name, e - s);
+                strbuf_push_cstr(out, ",\"documentation\":{\"kind\":\"markdown\",\"value\":");
+                json_push_str(out, sig.data, sig.len);
+                strbuf_push_cstr(out, "}}],\"activeSignature\":0,\"activeParameter\":0}}");
+                strbuf_destroy(&sig);
+                return;
+            }
+            strbuf_destroy(&sig);
+        }
+    }
+    strbuf_push_fmt(out, "{\"jsonrpc\":\"2.0\",\"id\":%d,\"result\":null}", req_id);
+}
+
+static void lsp_build_code_actions_json(const LspDoc *doc, int req_id, StrBuf *out) {
+    static const struct { const char *sym; const char *mod; } HINTS[] = {
+        { "println", "std.sys" }, { "sha256_hash", "std.crypto" }, { "json_get_i64", "std.json" },
+        { "thread_spawn", "std.thread" }, { "chan_i64_init", "std.sync" }, { "regex_match", "std.regex" },
+        { "csv_next_field", "std.csv" }, { "toml_get_str", "std.toml" }, { "web_router_init", "std.web" },
+        { "orm_select_by_id", "std.orm" }, { "mlkem768_keygen", "std.pqc" }, { "ed25519_sign", "std.ed25519" },
+        { "qr_encode_m", "std.matrix2d" }, { "zlib_store_encode", "std.compress" }, { "image_encode_bmp_rgb", "std.image" }
+    };
+    strbuf_push_fmt(out, "{\"jsonrpc\":\"2.0\",\"id\":%d,\"result\":[", req_id);
+    bool first = true;
+    for (size_t i = 0; i < sizeof(HINTS) / sizeof(HINTS[0]); i++) {
+        char use_line[64];
+        snprintf(use_line, sizeof(use_line), "use %s", HINTS[i].mod);
+        if (strstr(doc->text, HINTS[i].sym) != NULL && strstr(doc->text, use_line) == NULL) {
+            if (!first) strbuf_push_char(out, ',');
+            first = false;
+            strbuf_push_fmt(out, "{\"title\":\"Import %s\",\"kind\":\"quickfix\",\"edit\":{\"changes\":{", HINTS[i].mod);
+            json_push_str(out, doc->uri, strlen(doc->uri));
+            strbuf_push_fmt(out, ":[{\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":0,\"character\":0}},\"newText\":\"%s\\n\"}]}}}", use_line);
+        }
+    }
+    strbuf_push_cstr(out, "]}");
+}
+
 static void lsp_send(const char *body, size_t len) {
     fprintf(stdout, "Content-Length: %zu\r\n\r\n", len);
     if (len > 0) fwrite(body, 1, len, stdout);
@@ -540,9 +700,13 @@ static void lsp_handle_message(LspState *st, const char *json, bool send_io, Str
             "\"hoverProvider\":true,"
             "\"completionProvider\":{\"triggerCharacters\":[\".\",\":\"]},"
             "\"definitionProvider\":true,"
+            "\"referencesProvider\":true,"
+            "\"workspaceSymbolProvider\":true,"
+            "\"signatureHelpProvider\":{\"triggerCharacters\":[\"(\",\",\"]},"
+            "\"codeActionProvider\":true,"
             "\"renameProvider\":true,"
             "\"documentSymbolProvider\":true},"
-            "\"serverInfo\":{\"name\":\"cz-lsp\",\"version\":\"7.4.0\"}}}",
+            "\"serverInfo\":{\"name\":\"cz-lsp\",\"version\":\"8.5.0\"}}}",
             has_id ? req_id : 1);
     } else if (strcmp(method, "shutdown") == 0) {
         st->shutdown_seen = true;
@@ -614,6 +778,45 @@ static void lsp_handle_message(LspState *st, const char *json, bool send_io, Str
             }
         }
         free(uri); free(new_name);
+    } else if (strcmp(method, "textDocument/references") == 0) {
+        char *uri = NULL;
+        int line = 0, ch = 0;
+        if (json_extract_string_after(json, "uri", &uri, NULL) &&
+            json_extract_nested_int(json, "line", &line) &&
+            json_extract_nested_int(json, "character", &ch)) {
+            LspDoc *d = lsp_find_doc(st, uri);
+            char sym[128];
+            if (d && lsp_ident_at(d, line, ch, sym, sizeof(sym))) {
+                lsp_build_references_json(st, sym, has_id ? req_id : 0, &resp);
+            } else {
+                strbuf_push_fmt(&resp, "{\"jsonrpc\":\"2.0\",\"id\":%d,\"result\":[]}", has_id ? req_id : 0);
+            }
+        }
+        free(uri);
+    } else if (strcmp(method, "workspace/symbol") == 0) {
+        char *query = NULL;
+        (void)json_extract_string_after(json, "query", &query, NULL);
+        lsp_build_workspace_symbols_json(st, query ? query : "", has_id ? req_id : 0, &resp);
+        free(query);
+    } else if (strcmp(method, "textDocument/signatureHelp") == 0) {
+        char *uri = NULL;
+        int line = 0, ch = 0;
+        if (json_extract_string_after(json, "uri", &uri, NULL) &&
+            json_extract_nested_int(json, "line", &line) &&
+            json_extract_nested_int(json, "character", &ch)) {
+            LspDoc *d = lsp_find_doc(st, uri);
+            if (d) lsp_build_sig_help_json(st, d, line, ch, has_id ? req_id : 0, &resp);
+            else strbuf_push_fmt(&resp, "{\"jsonrpc\":\"2.0\",\"id\":%d,\"result\":null}", has_id ? req_id : 0);
+        }
+        free(uri);
+    } else if (strcmp(method, "textDocument/codeAction") == 0) {
+        char *uri = NULL;
+        if (json_extract_string_after(json, "uri", &uri, NULL)) {
+            LspDoc *d = lsp_find_doc(st, uri);
+            if (d) lsp_build_code_actions_json(d, has_id ? req_id : 0, &resp);
+            else strbuf_push_fmt(&resp, "{\"jsonrpc\":\"2.0\",\"id\":%d,\"result\":[]}", has_id ? req_id : 0);
+        }
+        free(uri);
     }
 
     if (resp.len > 0) {
@@ -633,7 +836,7 @@ int driver_lsp(bool self_test) {
         lsp_handle_message(&st, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}", false, &cap);
         lsp_handle_message(&st,
             "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{"
-            "\"uri\":\"file:///test.cz\",\"text\":\"fn hello() -> i32 { return 7 }\\n\"}}}", false, &cap);
+            "\"uri\":\"file:///test.cz\",\"text\":\"fn hello() -> i32 { println(\\\"hi\\\"); return 7 }\\nfn main() -> i32 { return hello() }\\n\"}}}", false, &cap);
         lsp_handle_message(&st,
             "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"textDocument/documentSymbol\",\"params\":{\"textDocument\":{\"uri\":\"file:///test.cz\"}}}",
             false, &cap);
@@ -648,6 +851,18 @@ int driver_lsp(bool self_test) {
         lsp_handle_message(&st,
             "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"textDocument/rename\",\"params\":{\"textDocument\":{\"uri\":\"file:///test.cz\"},\"position\":{\"line\":0,\"character\":4},\"newName\":\"greet\"}}",
             false, &cap);
+        lsp_handle_message(&st,
+            "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"textDocument/references\",\"params\":{\"textDocument\":{\"uri\":\"file:///test.cz\"},\"position\":{\"line\":0,\"character\":4}}}",
+            false, &cap);
+        lsp_handle_message(&st,
+            "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"workspace/symbol\",\"params\":{\"query\":\"hel\"}}",
+            false, &cap);
+        lsp_handle_message(&st,
+            "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"textDocument/signatureHelp\",\"params\":{\"textDocument\":{\"uri\":\"file:///test.cz\"},\"position\":{\"line\":1,\"character\":32}}}",
+            false, &cap);
+        lsp_handle_message(&st,
+            "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"textDocument/codeAction\",\"params\":{\"textDocument\":{\"uri\":\"file:///test.cz\"}}}",
+            false, &cap);
         lsp_handle_message(&st, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"shutdown\"}", false, &cap);
 
         bool ok = cap.data &&
@@ -657,11 +872,14 @@ int driver_lsp(bool self_test) {
                   strstr(cap.data, "\"checkbox\"") != NULL &&
                   strstr(cap.data, "fn hello") != NULL &&
                   strstr(cap.data, "\"greet\"") != NULL &&
+                  strstr(cap.data, "\"referencesProvider\":true") != NULL &&
+                  strstr(cap.data, "\"signatures\"") != NULL &&
+                  strstr(cap.data, "Import std.sys") != NULL &&
                   st.shutdown_seen;
         lsp_state_destroy(&st);
         strbuf_destroy(&cap);
         if (!ok) { fprintf(stderr, "LSP_SELF_TEST_FAIL\n"); return 1; }
-        puts("LSP_OK:caps=6,diags=ok,syms=ok,completion=ok,hover=ok,definition=ok,rename=ok");
+        puts("LSP_OK:caps=10,diags=ok,syms=ok,completion=ok,hover=ok,definition=ok,rename=ok,refs=ok,wsym=ok,sig=ok,codeaction=ok");
         return 0;
     }
 

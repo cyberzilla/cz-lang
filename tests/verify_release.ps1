@@ -270,7 +270,7 @@ if (Test-Path $dfExe) {
 
 # 8. v2.0/v5.5 LSP server (`cz lsp --self-test` incl. hover/definition/rename) + `cz fmt`
 $lspOut = (& $cz lsp --self-test 2>&1 | Out-String).Trim()
-Assert-True ($LASTEXITCODE -eq 0 -and $lspOut -eq 'LSP_OK:caps=6,diags=ok,syms=ok,completion=ok,hover=ok,definition=ok,rename=ok') "cz lsp --self-test out='$lspOut' rc=$LASTEXITCODE"
+Assert-True ($LASTEXITCODE -eq 0 -and $lspOut -eq 'LSP_OK:caps=10,diags=ok,syms=ok,completion=ok,hover=ok,definition=ok,rename=ok,refs=ok,wsym=ok,sig=ok,codeaction=ok') "cz lsp --self-test out='$lspOut' rc=$LASTEXITCODE"
 $fmtTest = Join-Path $tmpDir 'v55_fmt.cz'
 "fn demo() -> i32 {`r`nlet x: i32 = 1   `r`n`r`n`r`nreturn x`r`n}`r`n" | Set-Content -Path $fmtTest -NoNewline
 & $cz fmt $fmtTest --check | Out-Null
@@ -3028,7 +3028,7 @@ r3 = recv()
 send({'jsonrpc':'2.0','id':3,'method':'shutdown'})
 r4 = recv()
 p.wait(timeout=5)
-ok = (r1['result']['serverInfo']['version'] == '7.4.0' and r2['method'] == 'textDocument/publishDiagnostics' and 'calc' in json.dumps(r3) and r4['result'] is None)
+ok = (r1['result']['serverInfo']['version'] == '8.5.0' and r1['result']['capabilities']['referencesProvider'] is True and r2['method'] == 'textDocument/publishDiagnostics' and 'calc' in json.dumps(r3) and r4['result'] is None)
 print('LSP_WIRE_OK' if ok else f'LSP_WIRE_FAIL:{r1},{r2},{r3},{r4}')
 " $cz | Out-String).Trim()
 Assert-True ($lspOut -eq 'LSP_WIRE_OK') "v6.2 live stdio JSON-RPC cz lsp round-trip ('$lspOut')"

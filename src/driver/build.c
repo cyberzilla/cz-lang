@@ -1179,6 +1179,9 @@ static int run_golden_tests(const BuildOptions *base_opts) {
         return 1;
     }
     int pass = 0, fail = 0;
+    StrBuf junit, json;
+    strbuf_init(&junit); strbuf_init(&json);
+    bool first_json = true;
     BuildOptions bopts = *base_opts;
     bopts.cmd = CMD_BUILD;
     bopts.target = "linux-x64";
@@ -1188,6 +1191,8 @@ static int run_golden_tests(const BuildOptions *base_opts) {
     struct dirent *de;
     while ((de = readdir(dp)) != NULL) {
         if (!has_ext(de->d_name, ".cz")) continue;
+        if (base_opts->test_filter && base_opts->test_filter[0] != '\0' &&
+            strstr(de->d_name, base_opts->test_filter) == NULL) continue;
         StrBuf cz_path, exp_path, err_path, tmp_bin;
         strbuf_init(&cz_path); strbuf_init(&exp_path); strbuf_init(&err_path); strbuf_init(&tmp_bin);
         strbuf_push_fmt(&cz_path, "%s/%s", dir, de->d_name);
@@ -1197,6 +1202,7 @@ static int run_golden_tests(const BuildOptions *base_opts) {
 
         DiagList diags; diag_init(&diags);
         StrBuf built_bin; strbuf_init(&built_bin);
+        bool case_ran = false, case_ok = false;
 
         if (file_exists(err_path.data)) {
             size_t elen = 0;
@@ -1205,8 +1211,9 @@ static int run_golden_tests(const BuildOptions *base_opts) {
             if (eraw) normalize_lf(eraw, elen, &want);
             bool ok = compile_internal(&bopts, cz_path.data, tmp_bin.data, &diags, &built_bin);
             diag_format_all(&diags, &got_fmt);
+            case_ran = true;
             if (!ok && want.data && got_fmt.data && strstr(got_fmt.data, want.data) != NULL) {
-                printf("PASS [err] %s\n", de->d_name); pass++;
+                printf("PASS [err] %s\n", de->d_name); pass++; case_ok = true;
             } else {
                 printf("FAIL [err] %s (expected '%s')\n", de->d_name, want.data ? want.data : ""); fail++;
             }
@@ -1228,6 +1235,7 @@ static int run_golden_tests(const BuildOptions *base_opts) {
                 }
                 normalize_lf(body, strlen(body), &want_out);
             }
+            case_ran = true;
             if (!compile_internal(&bopts, cz_path.data, tmp_bin.data, &diags, &built_bin)) {
                 printf("FAIL [build] %s\n", de->d_name); print_diags(&diags); fail++;
             } else {
@@ -1237,7 +1245,7 @@ static int run_golden_tests(const BuildOptions *base_opts) {
                 const char *wn = want_out.data ? want_out.data : "";
                 const char *gn = got_norm.data ? got_norm.data : "";
                 if (rc == want_exit && strcmp(wn, gn) == 0) {
-                    printf("PASS [run] %s\n", de->d_name); pass++;
+                    printf("PASS [run] %s\n", de->d_name); pass++; case_ok = true;
                 } else {
                     printf("FAIL [run] %s (exit got=%d want=%d; out got='%s' want='%s')\n",
                            de->d_name, rc, want_exit, gn, wn); fail++;
@@ -1246,11 +1254,37 @@ static int run_golden_tests(const BuildOptions *base_opts) {
             remove(tmp_bin.data);
             strbuf_destroy(&want_out); strbuf_destroy(&got_raw); strbuf_destroy(&got_norm); free(eraw);
         }
+        if (case_ran) {
+            if (base_opts->test_junit_path) {
+                strbuf_push_fmt(&junit, "  <testcase name=\"%s\">%s</testcase>\n",
+                                de->d_name, case_ok ? "" : "<failure message=\"failed\"/>");
+            }
+            if (base_opts->test_json_path) {
+                if (!first_json) strbuf_push_char(&json, ',');
+                first_json = false;
+                strbuf_push_fmt(&json, "{\"name\":\"%s\",\"ok\":%s}", de->d_name, case_ok ? "true" : "false");
+            }
+        }
 
         strbuf_destroy(&built_bin); diag_destroy(&diags);
         strbuf_destroy(&cz_path); strbuf_destroy(&exp_path); strbuf_destroy(&err_path); strbuf_destroy(&tmp_bin);
     }
     closedir(dp);
+    if (base_opts->test_junit_path) {
+        StrBuf full; strbuf_init(&full);
+        strbuf_push_fmt(&full, "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<testsuite name=\"cz-golden\" tests=\"%d\" failures=\"%d\">\n%s</testsuite>\n",
+                        pass + fail, fail, junit.data ? junit.data : "");
+        (void)write_entire_file(base_opts->test_junit_path, full.data, full.len);
+        strbuf_destroy(&full);
+    }
+    if (base_opts->test_json_path) {
+        StrBuf full; strbuf_init(&full);
+        strbuf_push_fmt(&full, "{\"passed\":%d,\"failed\":%d,\"cases\":[%s]}\n",
+                        pass, fail, json.data ? json.data : "");
+        (void)write_entire_file(base_opts->test_json_path, full.data, full.len);
+        strbuf_destroy(&full);
+    }
+    strbuf_destroy(&junit); strbuf_destroy(&json);
     printf("golden tests: %d passed, %d failed\n", pass, fail);
     return (fail == 0 && pass > 0) ? 0 : 1;
 #else
@@ -1268,12 +1302,17 @@ static int run_golden_tests(const BuildOptions *base_opts) {
     }
 
     int pass = 0, fail = 0;
+    StrBuf junit, json;
+    strbuf_init(&junit); strbuf_init(&json);
+    bool first_json = true;
     BuildOptions bopts = *base_opts;
     bopts.cmd = CMD_BUILD;
     bopts.out_path = NULL;
 
     do {
         if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+        if (base_opts->test_filter && base_opts->test_filter[0] != '\0' &&
+            strstr(fd.cFileName, base_opts->test_filter) == NULL) continue;
         StrBuf cz_path, exp_path, err_path, tmp_exe;
         strbuf_init(&cz_path); strbuf_init(&exp_path); strbuf_init(&err_path); strbuf_init(&tmp_exe);
         strbuf_push_fmt(&cz_path, "%s\\%s", dir, fd.cFileName);
@@ -1285,6 +1324,7 @@ static int run_golden_tests(const BuildOptions *base_opts) {
         diag_init(&diags);
         StrBuf built_exe;
         strbuf_init(&built_exe);
+        bool case_ran = false, case_ok = false;
 
         if (file_exists(err_path.data)) {
             size_t elen = 0;
@@ -1294,9 +1334,10 @@ static int run_golden_tests(const BuildOptions *base_opts) {
             if (eraw) normalize_lf(eraw, elen, &want);
             bool ok = compile_internal(&bopts, cz_path.data, tmp_exe.data, &diags, &built_exe);
             diag_format_all(&diags, &got_fmt);
+            case_ran = true;
             if (!ok && want.data && got_fmt.data && strstr(got_fmt.data, want.data) != NULL) {
                 printf("PASS [err] %s\n", fd.cFileName);
-                pass++;
+                pass++; case_ok = true;
             } else {
                 printf("FAIL [err] %s (expected '%s')\n", fd.cFileName, want.data ? want.data : "");
                 fail++;
@@ -1320,6 +1361,7 @@ static int run_golden_tests(const BuildOptions *base_opts) {
                 }
                 normalize_lf(body, strlen(body), &want_out);
             }
+            case_ran = true;
             if (!compile_internal(&bopts, cz_path.data, tmp_exe.data, &diags, &built_exe)) {
                 printf("FAIL [build] %s\n", fd.cFileName);
                 print_diags(&diags);
@@ -1335,7 +1377,7 @@ static int run_golden_tests(const BuildOptions *base_opts) {
                 const char *gn = got_norm.data ? got_norm.data : "";
                 if (rc == want_exit && strcmp(wn, gn) == 0) {
                     printf("PASS [run] %s\n", fd.cFileName);
-                    pass++;
+                    pass++; case_ok = true;
                 } else {
                     printf("FAIL [run] %s (exit got=%d want=%d; out got='%s' want='%s')\n",
                            fd.cFileName, rc, want_exit, gn, wn);
@@ -1346,12 +1388,38 @@ static int run_golden_tests(const BuildOptions *base_opts) {
             { StrBuf mp; strbuf_init(&mp); strbuf_push_fmt(&mp, "%s.cz.map", tmp_exe.data); remove(mp.data); strbuf_destroy(&mp); }
             strbuf_destroy(&want_out); strbuf_destroy(&got_raw); strbuf_destroy(&got_norm); free(eraw);
         }
+        if (case_ran) {
+            if (base_opts->test_junit_path) {
+                strbuf_push_fmt(&junit, "  <testcase name=\"%s\">%s</testcase>\n",
+                                fd.cFileName, case_ok ? "" : "<failure message=\"failed\"/>");
+            }
+            if (base_opts->test_json_path) {
+                if (!first_json) strbuf_push_char(&json, ',');
+                first_json = false;
+                strbuf_push_fmt(&json, "{\"name\":\"%s\",\"ok\":%s}", fd.cFileName, case_ok ? "true" : "false");
+            }
+        }
 
         strbuf_destroy(&built_exe);
         diag_destroy(&diags);
         strbuf_destroy(&cz_path); strbuf_destroy(&exp_path); strbuf_destroy(&err_path); strbuf_destroy(&tmp_exe);
     } while (FindNextFileA(h, &fd));
     FindClose(h);
+    if (base_opts->test_junit_path) {
+        StrBuf full; strbuf_init(&full);
+        strbuf_push_fmt(&full, "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<testsuite name=\"cz-golden\" tests=\"%d\" failures=\"%d\">\n%s</testsuite>\n",
+                        pass + fail, fail, junit.data ? junit.data : "");
+        (void)write_entire_file(base_opts->test_junit_path, full.data, full.len);
+        strbuf_destroy(&full);
+    }
+    if (base_opts->test_json_path) {
+        StrBuf full; strbuf_init(&full);
+        strbuf_push_fmt(&full, "{\"passed\":%d,\"failed\":%d,\"cases\":[%s]}\n",
+                        pass, fail, json.data ? json.data : "");
+        (void)write_entire_file(base_opts->test_json_path, full.data, full.len);
+        strbuf_destroy(&full);
+    }
+    strbuf_destroy(&junit); strbuf_destroy(&json);
 
     printf("golden tests: %d passed, %d failed\n", pass, fail);
     return (fail == 0 && pass > 0) ? 0 : 1;
