@@ -2978,7 +2978,7 @@ r3 = recv()
 send({'jsonrpc':'2.0','id':3,'method':'shutdown'})
 r4 = recv()
 p.wait(timeout=5)
-ok = (r1['result']['serverInfo']['version'] == '7.2.0' and r2['method'] == 'textDocument/publishDiagnostics' and 'calc' in json.dumps(r3) and r4['result'] is None)
+ok = (r1['result']['serverInfo']['version'] == '7.3.0' and r2['method'] == 'textDocument/publishDiagnostics' and 'calc' in json.dumps(r3) and r4['result'] is None)
 print('LSP_WIRE_OK' if ok else f'LSP_WIRE_FAIL:{r1},{r2},{r3},{r4}')
 " $cz | Out-String).Trim()
 Assert-True ($lspOut -eq 'LSP_WIRE_OK') "v6.2 live stdio JSON-RPC cz lsp round-trip ('$lspOut')"
@@ -3200,7 +3200,7 @@ def check_rsrc(p):
 print(';'.join(check_rsrc(p) for p in sys.argv[1:]))
 " $v71Win $v71X86 $v71A64 | Out-String).Trim()
 $vi71 = (Get-Item $v71Win).VersionInfo
-Assert-True ($rsrcChk -eq '3,14,16,24|xml=1;3,14,16,24|xml=1;3,14,16,24|xml=1' -and $vi71.CompanyName -eq 'Cz-lang' -and $vi71.FileVersion -eq '7.2.0.0' -and $vi71.ProductName -match 'Notes') "v7.1 PE .rsrc icon+group+version+manifest across win-x64/x86/arm64 ('$rsrcChk', prod='$($vi71.ProductName)')"
+Assert-True ($rsrcChk -eq '3,14,16,24|xml=1;3,14,16,24|xml=1;3,14,16,24|xml=1' -and $vi71.CompanyName -eq 'Cz-lang' -and $vi71.FileVersion -eq '7.3.0.0' -and $vi71.ProductName -match 'Notes') "v7.1 PE .rsrc icon+group+version+manifest across win-x64/x86/arm64 ('$rsrcChk', prod='$($vi71.ProductName)')"
 if ($wsl) {
     $v71Elf = Join-Path $tmpDir 'v71_meta_x64.elf'
     $v71Elf86 = Join-Path $tmpDir 'v71_meta_x86.elf'
@@ -3281,7 +3281,7 @@ foreach ($ta in @('win-x64','win-x86','win-arm64','linux-x64','linux-x86','linux
     & $cz build $v72All "--target=$ta" "--out=$(Join-Path $tmpDir "v72_all_$ta$extA")" 2>&1 | Out-Null
     if ($LASTEXITCODE -ne 0) { $v72AllOk = $false }
 }
-Assert-True $v72AllOk 'v7.2 all 44 std/*.cz imported together compile cleanly on all 6 native targets'
+Assert-True ($v72AllOk) 'v7.3 all 45 std/*.cz imported together compile cleanly on all 6 native targets'
 
 $v72Czi = Join-Path $tmpDir 'v72_g.czi'
 $v72Cz  = Join-Path $tmpDir 'v72_g.cz'
@@ -3310,6 +3310,119 @@ $v72Cust = Join-Path $tmpDir 'v72_custom.exe'
 $vi72 = (Get-Item $v72Cust).VersionInfo
 $missIcoErr = (& $cz build 'examples/hello.cz' --target=win-x64 "--icon=$(Join-Path $tmpDir 'nope_missing.ico')" "--out=$(Join-Path $tmpDir 'v72_noico.exe')" 2>&1 | Out-String)
 Assert-True ($vi72.ProductName -eq 'Demo & Tool' -and $vi72.FileVersion -eq '2.3.4.5' -and $vi72.CompanyName -eq 'Acme Labs' -and $missIcoErr -match 'CZ076') "v7.2 custom .ico + metadata ('$($vi72.ProductName)', '$($vi72.FileVersion)', '$($vi72.CompanyName)')"
+
+# v7.3 daily-driver upgrade: corrupt .ico CZ076, PE64 CodeView RSDS + PDB v7.0, cz pkg --git, std/async, table widget
+$badIco = Join-Path $tmpDir 'v73_corrupt.ico'
+'not-an-ico' | Set-Content -Path $badIco -Encoding ascii
+$badIcoErr = (& $cz build 'examples/hello.cz' --target=win-x64 "--icon=$badIco" "--out=$(Join-Path $tmpDir 'v73_badico.exe')" 2>&1 | Out-String)
+Assert-True ($badIcoErr -match 'CZ076') 'v7.3 corrupt .ico file rejected with error[CZ076]'
+
+$v73DbgExe = Join-Path $tmpDir 'v73_dbg.exe'
+$v73DbgPdb = Join-Path $tmpDir 'v73_dbg.pdb'
+& $cz build 'examples/hello.cz' --target=win-x64 -g "--out=$v73DbgExe"
+$pdbOk = (& python -c "
+import struct, sys
+pe = open(sys.argv[1], 'rb').read()
+pdb = open(sys.argv[2], 'rb').read()
+pe_off = struct.unpack_from('<I', pe, 0x3C)[0]
+opt = pe_off + 24
+dd_dbg_rva, dd_dbg_sz = struct.unpack_from('<II', pe, opt + 112 + 6*8)
+nsec = struct.unpack_from('<H', pe, pe_off + 6)[0]
+opt_sz = struct.unpack_from('<H', pe, pe_off + 20)[0]
+secs = [struct.unpack_from('<8sIIII', pe, opt + opt_sz + i*40) for i in range(nsec)]
+def r2f(rva):
+    for _, vsz, va, rsz, rp in secs:
+        if va <= rva < va + max(vsz, rsz): return rp + (rva - va)
+    return None
+dfo = r2f(dd_dbg_rva)
+_, _, _, _, dbg_type, cv_sz, cv_rva, _ = struct.unpack_from('<IIHHIIII', pe, dfo)
+cvo = r2f(cv_rva)
+cv_sig = pe[cvo:cvo+4]
+pe_guid = pe[cvo+4:cvo+20]
+magic = pdb[:29]
+has_fn = b'main' in pdb
+has_guid = pe_guid in pdb
+ok = (dd_dbg_sz == 28 and dbg_type == 2 and cv_sig == b'RSDS' and magic == b'Microsoft C/C++ MSF 7.00\r\n\x1aDS' and has_guid and has_fn)
+print('PDB_OK' if ok else f'PDB_FAIL:t={dbg_type},cv={cv_sig},g={has_guid},fn={has_fn}')
+" $v73DbgExe $v73DbgPdb | Out-String).Trim()
+Assert-True ($LASTEXITCODE -eq 0 -and $pdbOk -eq 'PDB_OK') "v7.3 PE64 -g emits matching CodeView RSDS + MSF 7.00 PDB ('$pdbOk')"
+
+$gitRepo = Join-Path $tmpDir 'v73_git_lib'
+$gitProj = Join-Path $tmpDir 'v73_git_proj'
+New-Item -ItemType Directory -Force -Path $gitRepo, $gitProj | Out-Null
+'fn helper_ver() -> i32 { return 73 }' | Set-Content -Path (Join-Path $gitRepo 'main.cz') -Encoding utf8NoBOM
+Push-Location $gitRepo
+try {
+    git init --quiet
+    git config user.email 'ci@cz-lang.local'
+    git config user.name 'Cz CI'
+    git add main.cz
+    git commit --quiet -m 'init'
+} finally { Pop-Location }
+Push-Location $gitProj
+try {
+    'name = "git_demo"' | Set-Content -Path 'cz.toml' -Encoding utf8NoBOM
+    $ga = (& $cz pkg add mylib "--git=$gitRepo" 2>&1 | Out-String).Trim()
+    $gl = (& $cz pkg lock 2>&1 | Out-String).Trim()
+    $gv = (& $cz pkg verify 2>&1 | Out-String).Trim()
+    $lockTxt = Get-Content 'cz.lock' -Raw
+    $gitOk = ($ga -match 'PKG_ADDED:mylib=.*git=' -and $gl -eq 'PKG_LOCKED:1' -and $gv -eq 'PKG_VERIFY_OK:1' -and $lockTxt -match '\|git:')
+} finally { Pop-Location }
+Assert-True $gitOk "v7.3 cz pkg add --git + commit-pinned cz.lock + verify ('$ga')"
+
+$v73Sched = Join-Path $tmpDir 'v73_sched.cz'
+$v73SchedExe = Join-Path $tmpDir 'v73_sched.exe'
+@'
+use std.sched
+
+fn main() -> i32 {
+    var empty = SchedTask { id: 0, kind: 0, status: 0, step: 0, wake_ms: 0, interval_ms: 0, wait_fd: -1, arg0: 0, arg1: 0, result: 0 }
+    var pool: [4]SchedTask = [empty, empty, empty, empty]
+    var lp = sched_loop_init(&pool[0], 4)
+    var qbuf: [4]i64 = [0; 4]
+    var ch = sched_chan_init(&qbuf[0], 4)
+    let t1 = sched_spawn(&lp, 1, 10, 0)
+    let t2 = sched_spawn_after_ms(&lp, 2, 100, 50, 20, 0)
+    var cur = SchedTask { id: 0, kind: 0, status: 0, step: 0, wake_ms: 0, interval_ms: 0, wait_fd: -1, arg0: 0, arg1: 0, result: 0 }
+    if sched_next_ready(&lp, 120, &cur) != t1 { return 1 }
+    if !sched_wait_fd(&lp, t1, 7, 1) { return 2 }
+    if sched_next_ready(&lp, 120, &cur) != 0 { return 3 }
+    if sched_wake_fd(&lp, 7) != 1 { return 4 }
+    if sched_next_ready(&lp, 140, &cur) != t1 { return 5 }
+    if !sched_complete(&lp, t1, 42) { return 6 }
+    if sched_next_ready(&lp, 150, &cur) != t2 { return 7 }
+    if !sched_chan_push(&ch, 99) { return 8 }
+    var v: i64 = 0
+    if !sched_chan_pop(&ch, &v) || v != 99 { return 9 }
+    var r: i64 = 0
+    if !sched_task_result(&lp, t1, &r) || r != 42 { return 10 }
+    if !sched_cancel(&lp, t2) { return 11 }
+    if sched_active_count(&lp) != 0 { return 12 }
+    return 0
+}
+'@ | Set-Content -Path $v73Sched -Encoding utf8NoBOM
+& $cz build $v73Sched --target=win-x64 "--out=$v73SchedExe"
+if ($LASTEXITCODE -eq 0) { & $v73SchedExe }
+Assert-True ($LASTEXITCODE -eq 0) 'v7.3 std/sched cooperative scheduler + timer + wait_fd + chan runs cleanly'
+
+$v73TblCzi = Join-Path $tmpDir 'v73_tbl.czi'
+$v73TblCz  = Join-Path $tmpDir 'v73_tbl.cz'
+@'
+window TblWin(title: "Grid", width: 420, height: 220) {
+    column(padding: 10, gap: 6) {
+        table(id: grid, text: "Nama|Kota|Skor\nAni|Jakarta|90\nBudi|Bandung|85", value: 1)
+    }
+}
+'@ | Set-Content -Path $v73TblCzi -Encoding utf8NoBOM
+"use ui `"v73_tbl.czi`"`n" | Set-Content -Path $v73TblCz -Encoding utf8NoBOM
+$v73Pv = (& $cz preview $v73TblCz --headless-test 2>&1 | Out-String)
+& $cz build $v73TblCz --target=win-x64 "--out=$(Join-Path $tmpDir 'v73_tbl64.exe')"
+$t64 = ($LASTEXITCODE -eq 0)
+& $cz build $v73TblCz --target=win-x86 "--out=$(Join-Path $tmpDir 'v73_tbl32.exe')"
+$t32 = ($LASTEXITCODE -eq 0)
+& $cz build $v73TblCz --target=linux-x64 --ui=cairo "--out=$(Join-Path $tmpDir 'v73_tbl64.elf')"
+$tlx = ($LASTEXITCODE -eq 0)
+Assert-True ($v73Pv -match 'PREVIEW_VAL:grid=1' -and $t64 -and $t32 -and $tlx) "v7.3 table widget preview + PE64/PE32/Cairo build"
 
 Write-Host "release_e2e tests: $pass passed, $fail failed"
 if ($fail -ne 0) { exit 1 }

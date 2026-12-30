@@ -729,11 +729,16 @@ void e32_emit_lx_cairo_ui_stubs(
             db_bytes(c, "\x69\xC0", 2); db_u32(c, segs);
             db_bytes(c, "\x31\xD2\xB9", 3); db_u32(c, (uint32_t)lf->w);
             db_bytes(c, "\xF7\xF1\x89\x87", 4); db_u32(c, i * 32u + 28u);
-        } else if (lf->kind == 11) {
+        } else if (lf->kind == 11 || lf->kind == 12) {
             uint32_t segs = 1u;
             for (size_t si = 0; lf->text[si]; si++) if (lf->text[si] == '|' || lf->text[si] == '\n') segs++;
+            if (lf->kind == 12) {
+                segs = 1u;
+                for (size_t si = 0; lf->text[si]; si++) if (lf->text[si] == '\n') segs++;
+                if (segs > 1u) segs--;
+            }
             db_bytes(c, "\x8B\x85", 2); db_u32(c, (uint32_t)-160);
-            db_bytes(c, "\x2D", 1); db_u32(c, (uint32_t)lf->y);
+            db_bytes(c, "\x2D", 1); db_u32(c, (uint32_t)(lf->y + (lf->kind == 12 ? 22 : 0)));
             db_bytes(c, "\x31\xD2\xB9\x14\x00\x00\x00\xF7\xF1\x3D", 10); db_u32(c, segs);
             size_t ok_l = db_jcc_rel32(c, 0x82); db_u8(c, 0xB8u); db_u32(c, segs - 1u);
             db_patch_here(c, ok_l); db_bytes(c, "\x89\x87", 2); db_u32(c, i * 32u + 28u);

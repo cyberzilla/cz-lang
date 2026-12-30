@@ -1,4 +1,4 @@
-# Cz-lang v7.2.0
+# Cz-lang v7.3.0
 
 **Cz-lang** adalah bahasa pemrograman sistem native *zero-CRT* dengan disiplin dua ekstensi file:
 - `*.cz` — logika, modul, struct/packed struct, enum/match, `defer`, akses hardware/FFI, event handler, serta `trait`/`impl`/`async`/`await`/generic `<T>`.

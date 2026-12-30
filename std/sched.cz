@@ -1,0 +1,294 @@
+// std/sched.cz — Event loop & task scheduler kooperatif zero-allocation (zero-CRT, lintas OS + wasm32)
+// Menggunakan pool task & ring-channel milik caller agar tidak menambah ukuran binary bila tidak di-import.
+// Status task:
+//   TASK_FREE      = 0
+//   TASK_READY     = 1
+//   TASK_TIMER     = 2
+//   TASK_WAIT_IO   = 3
+//   TASK_DONE      = 4
+//   TASK_CANCELLED = 5
+
+const TASK_FREE: i32 = 0
+const TASK_READY: i32 = 1
+const TASK_TIMER: i32 = 2
+const TASK_WAIT_IO: i32 = 3
+const TASK_DONE: i32 = 4
+const TASK_CANCELLED: i32 = 5
+
+struct SchedTask {
+    id: i32,
+    kind: i32,
+    status: i32,
+    step: i32,
+    wake_ms: i64,
+    interval_ms: i64,
+    wait_fd: i64,
+    arg0: i64,
+    arg1: i64,
+    result: i64
+}
+
+struct SchedLoop {
+    tasks: *SchedTask,
+    cap: usize,
+    next_id: i32,
+    cursor: usize
+}
+
+struct SchedChanI64 {
+    buf: *i64,
+    cap: usize,
+    head: usize,
+    tail: usize,
+    len: usize
+}
+
+fn sched_loop_init(tasks: *SchedTask, cap: usize) -> SchedLoop {
+    var i: usize = 0
+    while i < cap {
+        tasks[i] = SchedTask {
+            id: 0,
+            kind: 0,
+            status: 0,
+            step: 0,
+            wake_ms: 0,
+            interval_ms: 0,
+            wait_fd: -1,
+            arg0: 0,
+            arg1: 0,
+            result: 0
+        }
+        i += 1
+    }
+    return SchedLoop { tasks: tasks, cap: cap, next_id: 1, cursor: 0 }
+}
+
+fn sched_find_slot(lp: *SchedLoop, id: i32) -> i64 {
+    if id <= 0 { return -1 }
+    var i: usize = 0
+    while i < lp.cap {
+        if lp.tasks[i].id == id && lp.tasks[i].status != 0 {
+            return i as i64
+        }
+        i += 1
+    }
+    return -1
+}
+
+fn sched_alloc_slot(lp: *SchedLoop) -> i64 {
+    var i: usize = 0
+    while i < lp.cap {
+        let st = lp.tasks[i].status
+        if st == 0 || st == 4 || st == 5 {
+            return i as i64
+        }
+        i += 1
+    }
+    return -1
+}
+
+fn sched_spawn(lp: *SchedLoop, kind: i32, arg0: i64, arg1: i64) -> i32 {
+    let slot = sched_alloc_slot(lp)
+    if slot < 0 { return -1 }
+    let idx = slot as usize
+    let tid = lp.next_id
+    lp.next_id += 1
+    if lp.next_id <= 0 { lp.next_id = 1 }
+    lp.tasks[idx] = SchedTask {
+        id: tid,
+        kind: kind,
+        status: 1,
+        step: 0,
+        wake_ms: 0,
+        interval_ms: 0,
+        wait_fd: -1,
+        arg0: arg0,
+        arg1: arg1,
+        result: 0
+    }
+    return tid
+}
+
+fn sched_spawn_after_ms(lp: *SchedLoop, kind: i32, now_ms: i64, delay_ms: i64, arg0: i64, arg1: i64) -> i32 {
+    let tid = sched_spawn(lp, kind, arg0, arg1)
+    if tid <= 0 { return -1 }
+    let slot = sched_find_slot(lp, tid)
+    if slot < 0 { return -1 }
+    let idx = slot as usize
+    var d = delay_ms
+    if d < 0 { d = 0 }
+    lp.tasks[idx].status = 2
+    lp.tasks[idx].wake_ms = now_ms + d
+    return tid
+}
+
+fn sched_spawn_interval_ms(lp: *SchedLoop, kind: i32, now_ms: i64, interval_ms: i64, arg0: i64, arg1: i64) -> i32 {
+    var iv = interval_ms
+    if iv < 1 { iv = 1 }
+    let tid = sched_spawn_after_ms(lp, kind, now_ms, iv, arg0, arg1)
+    if tid <= 0 { return -1 }
+    let slot = sched_find_slot(lp, tid)
+    if slot < 0 { return -1 }
+    lp.tasks[slot as usize].interval_ms = iv
+    return tid
+}
+
+fn sched_yield_step(lp: *SchedLoop, id: i32, next_step: i32) -> bool {
+    let slot = sched_find_slot(lp, id)
+    if slot < 0 { return false }
+    let idx = slot as usize
+    lp.tasks[idx].step = next_step
+    lp.tasks[idx].status = 1
+    lp.tasks[idx].wait_fd = -1
+    return true
+}
+
+fn sched_sleep_task(lp: *SchedLoop, id: i32, now_ms: i64, delay_ms: i64, next_step: i32) -> bool {
+    let slot = sched_find_slot(lp, id)
+    if slot < 0 { return false }
+    let idx = slot as usize
+    var d = delay_ms
+    if d < 0 { d = 0 }
+    lp.tasks[idx].step = next_step
+    lp.tasks[idx].status = 2
+    lp.tasks[idx].wake_ms = now_ms + d
+    return true
+}
+
+fn sched_wait_fd(lp: *SchedLoop, id: i32, fd: i64, next_step: i32) -> bool {
+    let slot = sched_find_slot(lp, id)
+    if slot < 0 { return false }
+    let idx = slot as usize
+    lp.tasks[idx].step = next_step
+    lp.tasks[idx].status = 3
+    lp.tasks[idx].wait_fd = fd
+    return true
+}
+
+fn sched_wake_fd(lp: *SchedLoop, fd: i64) -> i32 {
+    var woke: i32 = 0
+    var i: usize = 0
+    while i < lp.cap {
+        if lp.tasks[i].status == 3 && lp.tasks[i].wait_fd == fd {
+            lp.tasks[i].status = 1
+            lp.tasks[i].wait_fd = -1
+            woke += 1
+        }
+        i += 1
+    }
+    return woke
+}
+
+fn sched_complete(lp: *SchedLoop, id: i32, result: i64) -> bool {
+    let slot = sched_find_slot(lp, id)
+    if slot < 0 { return false }
+    let idx = slot as usize
+    lp.tasks[idx].result = result
+    lp.tasks[idx].status = 4
+    lp.tasks[idx].interval_ms = 0
+    lp.tasks[idx].wait_fd = -1
+    return true
+}
+
+fn sched_cancel(lp: *SchedLoop, id: i32) -> bool {
+    let slot = sched_find_slot(lp, id)
+    if slot < 0 { return false }
+    let idx = slot as usize
+    lp.tasks[idx].status = 5
+    lp.tasks[idx].interval_ms = 0
+    lp.tasks[idx].wait_fd = -1
+    return true
+}
+
+// Bangunkan semua timer yang sudah jatuh tempo dan kembalikan id task READY berikutnya (round-robin), atau 0 bila idle.
+fn sched_next_ready(lp: *SchedLoop, now_ms: i64, out_task: *SchedTask) -> i32 {
+    if lp.cap == 0 { return 0 }
+    var i: usize = 0
+    while i < lp.cap {
+        if lp.tasks[i].status == 2 && now_ms >= lp.tasks[i].wake_ms {
+            lp.tasks[i].status = 1
+        }
+        i += 1
+    }
+    var checked: usize = 0
+    while checked < lp.cap {
+        let idx = (lp.cursor + checked) % lp.cap
+        if lp.tasks[idx].status == 1 {
+            lp.cursor = (idx + 1) % lp.cap
+            if lp.tasks[idx].interval_ms > 0 {
+                lp.tasks[idx].wake_ms = now_ms + lp.tasks[idx].interval_ms
+                lp.tasks[idx].status = 2
+            }
+            if out_task != null {
+                *out_task = lp.tasks[idx]
+            }
+            return lp.tasks[idx].id
+        }
+        checked += 1
+    }
+    return 0
+}
+
+fn sched_active_count(lp: *SchedLoop) -> i32 {
+    var cnt: i32 = 0
+    var i: usize = 0
+    while i < lp.cap {
+        let st = lp.tasks[i].status
+        if st == 1 || st == 2 || st == 3 { cnt += 1 }
+        i += 1
+    }
+    return cnt
+}
+
+fn sched_nearest_wait_ms(lp: *SchedLoop, now_ms: i64) -> i64 {
+    var best: i64 = -1
+    var i: usize = 0
+    while i < lp.cap {
+        let st = lp.tasks[i].status
+        if st == 1 { return 0 }
+        if st == 2 {
+            var diff = lp.tasks[i].wake_ms - now_ms
+            if diff < 0 { diff = 0 }
+            if best < 0 || diff < best { best = diff }
+        }
+        i += 1
+    }
+    return best
+}
+
+fn sched_task_result(lp: *SchedLoop, id: i32, out_res: *i64) -> bool {
+    let slot = sched_find_slot(lp, id)
+    if slot < 0 { return false }
+    let idx = slot as usize
+    if lp.tasks[idx].status != 4 { return false }
+    *out_res = lp.tasks[idx].result
+    return true
+}
+
+fn sched_chan_init(buf: *i64, cap: usize) -> SchedChanI64 {
+    return SchedChanI64 { buf: buf, cap: cap, head: 0, tail: 0, len: 0 }
+}
+
+fn sched_chan_push(ch: *SchedChanI64, val: i64) -> bool {
+    if ch.cap == 0 || ch.len >= ch.cap { return false }
+    ch.buf[ch.tail] = val
+    ch.tail = (ch.tail + 1) % ch.cap
+    ch.len += 1
+    return true
+}
+
+fn sched_chan_pop(ch: *SchedChanI64, out: *i64) -> bool {
+    if ch.len == 0 { return false }
+    *out = ch.buf[ch.head]
+    ch.head = (ch.head + 1) % ch.cap
+    ch.len -= 1
+    return true
+}
+
+fn sched_chan_is_empty(ch: *SchedChanI64) -> bool {
+    return ch.len == 0
+}
+
+fn sched_chan_len(ch: *SchedChanI64) -> usize {
+    return ch.len
+}

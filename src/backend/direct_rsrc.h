@@ -21,6 +21,8 @@
 
 void cz_icon_fill_argb32(uint32_t out[32 * 32]);
 
+bool cz_ico_validate_file(const char *path);
+
 bool cz_pe_build_rsrc(
     const IrModule *mod,
     bool is_gui,

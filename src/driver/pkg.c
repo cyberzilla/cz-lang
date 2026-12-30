@@ -1,3 +1,8 @@
+#ifndef _WIN32
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
+#endif
 #include "pkg.h"
 
 #include "../common/str.h"
@@ -17,10 +22,13 @@
 #define pkg_close_sock(s) closesocket((SOCKET)(s))
 #else
 #include <arpa/inet.h>
+#include <fcntl.h>
+#include <netdb.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/time.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #define pkg_mkdir(p) mkdir((p), 0755)
 #define pkg_close_sock(s) close((int)(s))
@@ -383,48 +391,270 @@ static char *pkg_decode_chunked_body(const char *raw, size_t rlen, size_t *out_l
     return NULL;
 }
 
+static bool pkg_is_safe_url(const char *s, bool allow_local_dir) {
+    if (!s || s[0] == '\0' || s[0] == '-') return false;
+    size_t n = strlen(s);
+    if (n > 512u) return false;
+    for (size_t i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (c <= 0x20u || c == 0x7Fu || c == '"' || c == '\'' || c == '`' || c == ';') return false;
+    }
+    if (strncmp(s, "https://", 8) == 0 || strncmp(s, "http://", 7) == 0 ||
+        strncmp(s, "file://", 7) == 0 || strncmp(s, "git://", 6) == 0) {
+        return true;
+    }
+    if (allow_local_dir) {
+        if (s[0] == '/' || (n >= 2u && s[0] == '.' && (s[1] == '/' || s[1] == '\\')) ||
+            (n >= 3u && s[0] == '.' && s[1] == '.' && (s[2] == '/' || s[2] == '\\')) ||
+            (n >= 3u && ((s[0] >= 'A' && s[0] <= 'Z') || (s[0] >= 'a' && s[0] <= 'z')) && s[1] == ':' && (s[2] == '/' || s[2] == '\\'))) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool pkg_is_safe_ref(const char *s) {
+    if (!s || s[0] == '\0' || s[0] == '-') return false;
+    size_t n = strlen(s);
+    if (n > 127u) return false;
+    for (size_t i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)s[i];
+        bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                  (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-' || c == '/';
+        if (!ok) return false;
+        if (c == '.' && i + 1u < n && s[i + 1u] == '.') return false;
+    }
+    return true;
+}
+
+/* Zero-shell subprocess runner (CreateProcessA / fork+execvp). Optionally redirects stdout to capture_path. */
+static int pkg_run_argv(const char *const *argv, const char *capture_path) {
+    if (!argv || !argv[0]) return -1;
+#ifdef _WIN32
+    StrBuf cmd;
+    strbuf_init(&cmd);
+    for (int i = 0; argv[i] != NULL; i++) {
+        if (i > 0) strbuf_push_char(&cmd, ' ');
+        const char *a = argv[i];
+        bool need_q = (a[0] == '\0');
+        for (const char *p = a; *p; p++) {
+            if (*p == ' ' || *p == '\t' || *p == '"') { need_q = true; break; }
+        }
+        if (!need_q) {
+            strbuf_push_cstr(&cmd, a);
+        } else {
+            strbuf_push_char(&cmd, '"');
+            size_t bs = 0;
+            for (const char *p = a; *p; p++) {
+                if (*p == '\\') { bs++; }
+                else if (*p == '"') {
+                    for (size_t k = 0; k < bs * 2u + 1u; k++) strbuf_push_char(&cmd, '\\');
+                    strbuf_push_char(&cmd, '"');
+                    bs = 0;
+                } else {
+                    for (size_t k = 0; k < bs; k++) strbuf_push_char(&cmd, '\\');
+                    bs = 0;
+                    strbuf_push_char(&cmd, *p);
+                }
+            }
+            for (size_t k = 0; k < bs * 2u; k++) strbuf_push_char(&cmd, '\\');
+            strbuf_push_char(&cmd, '"');
+        }
+    }
+    strbuf_push_char(&cmd, '\0');
+    STARTUPINFOA si;
+    PROCESS_INFORMATION pi;
+    memset(&si, 0, sizeof(si));
+    memset(&pi, 0, sizeof(pi));
+    si.cb = sizeof(si);
+    HANDLE out_h = INVALID_HANDLE_VALUE;
+    BOOL inherit = FALSE;
+    if (capture_path) {
+        SECURITY_ATTRIBUTES sa;
+        memset(&sa, 0, sizeof(sa));
+        sa.nLength = sizeof(sa);
+        sa.bInheritHandle = TRUE;
+        out_h = CreateFileA(capture_path, GENERIC_WRITE, FILE_SHARE_READ, &sa, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (out_h == INVALID_HANDLE_VALUE) { strbuf_destroy(&cmd); return -1; }
+        si.dwFlags = STARTF_USESTDHANDLES;
+        si.hStdOutput = out_h;
+        si.hStdError = GetStdHandle(STD_ERROR_HANDLE);
+        si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+        inherit = TRUE;
+    }
+    BOOL ok = CreateProcessA(NULL, cmd.data, NULL, NULL, inherit, 0, NULL, NULL, &si, &pi);
+    strbuf_destroy(&cmd);
+    if (!ok) {
+        if (out_h != INVALID_HANDLE_VALUE) CloseHandle(out_h);
+        return -1;
+    }
+    WaitForSingleObject(pi.hProcess, 120000u);
+    DWORD code = 1;
+    if (!GetExitCodeProcess(pi.hProcess, &code)) code = 1;
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    if (out_h != INVALID_HANDLE_VALUE) CloseHandle(out_h);
+    return (int)code;
+#else
+    pid_t pid = fork();
+    if (pid < 0) return -1;
+    if (pid == 0) {
+        if (capture_path) {
+            int fd = open(capture_path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+            if (fd < 0) _exit(126);
+            if (dup2(fd, STDOUT_FILENO) < 0) { close(fd); _exit(126); }
+            close(fd);
+        }
+        execvp(argv[0], (char *const *)(uintptr_t)argv);
+        _exit(127);
+    }
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0) {
+        return -1;
+    }
+    if (WIFEXITED(status)) return WEXITSTATUS(status);
+    return -1;
+#endif
+}
+
+static bool pkg_read_git_meta(const char *dep_path, char out_meta[600]) {
+    char mpath[360];
+    snprintf(mpath, sizeof(mpath), "%s/.cz_git", dep_path);
+    size_t n = 0;
+    char *raw = pkg_read_file(mpath, &n);
+    if (!raw) return false;
+    trim_ws(raw);
+    if (raw[0] == '\0') { free(raw); return false; }
+    snprintf(out_meta, 600u, "%s", raw);
+    free(raw);
+    return true;
+}
+
+static bool pkg_dir_exists(const char *path) {
+#ifdef _WIN32
+    DWORD attr = GetFileAttributesA(path);
+    return (attr != INVALID_FILE_ATTRIBUTES) && ((attr & FILE_ATTRIBUTE_DIRECTORY) != 0);
+#else
+    struct stat st;
+    return stat(path, &st) == 0 && S_ISDIR(st.st_mode);
+#endif
+}
+
+static bool pkg_mkdir_p(const char *path) {
+    char tmp[320];
+    size_t n = strlen(path);
+    if (n == 0 || n >= sizeof(tmp)) return false;
+    memcpy(tmp, path, n + 1u);
+    for (size_t i = 1; i < n; i++) {
+        if (tmp[i] == '/' || tmp[i] == '\\') {
+            char old = tmp[i];
+            tmp[i] = '\0';
+            if (tmp[0] != '\0' && !(i == 2u && tmp[1] == ':')) (void)pkg_mkdir(tmp);
+            tmp[i] = old;
+        }
+    }
+    (void)pkg_mkdir(tmp);
+    return pkg_dir_exists(path);
+}
+
+static char *pkg_https_get(const char *url, size_t *out_len) {
+    if (!pkg_is_safe_url(url, false)) return NULL;
+#ifdef _WIN32
+    char tmp_path[MAX_PATH];
+    DWORD tn = GetTempPathA(sizeof(tmp_path), tmp_path);
+    if (tn == 0 || tn + 32u >= sizeof(tmp_path)) return NULL;
+    char out_file[MAX_PATH];
+    snprintf(out_file, sizeof(out_file), "%scz_pkg_dl_%lu.tmp", tmp_path, (unsigned long)GetCurrentProcessId());
+    const char *curl_bin = "curl.exe";
+#else
+    char out_file[128];
+    snprintf(out_file, sizeof(out_file), "/tmp/cz_pkg_dl_%ld.tmp", (long)getpid());
+    const char *curl_bin = "curl";
+#endif
+    const char *argv[] = { curl_bin, "-fsSL", "--max-time", "20", "-o", out_file, url, NULL };
+    int rc = pkg_run_argv(argv, NULL);
+    if (rc != 0) { (void)remove(out_file); return NULL; }
+    char *data = pkg_read_file(out_file, out_len);
+    (void)remove(out_file);
+    return data;
+}
+
 static char *pkg_http_get(const char *url, size_t *out_len) {
     if (strncmp(url, "http://", 7) != 0) return NULL;
     const char *hp = url + 7;
     const char *sl = strchr(hp, '/');
-    char host_port[128];
+    char host_port[256];
     const char *path = sl ? sl : "/";
     size_t hplen = sl ? (size_t)(sl - hp) : strlen(hp);
     if (hplen == 0 || hplen >= sizeof(host_port)) return NULL;
     memcpy(host_port, hp, hplen);
     host_port[hplen] = '\0';
-    char host[64];
+    char host[256];
     int port = 80;
-    char *col = strchr(host_port, ':');
-    if (col) {
-        *col = '\0';
-        if (!cz_parse_int_checked(col + 1, &port) || port <= 0 || port > 65535) return NULL;
+    if (host_port[0] == '[') {
+        char *rb = strchr(host_port, ']');
+        if (!rb) return NULL;
+        *rb = '\0';
+        size_t hl = strlen(host_port + 1);
+        if (hl == 0 || hl >= sizeof(host)) return NULL;
+        memcpy(host, host_port + 1, hl + 1u);
+        if (rb[1] == ':') {
+            if (!cz_parse_int_checked(rb + 2, &port) || port <= 0 || port > 65535) return NULL;
+        } else if (rb[1] != '\0') {
+            return NULL;
+        }
+    } else {
+        char *col = strchr(host_port, ':');
+        if (col) {
+            *col = '\0';
+            if (!cz_parse_int_checked(col + 1, &port) || port <= 0 || port > 65535) return NULL;
+        }
+        if (strlen(host_port) >= sizeof(host)) return NULL;
+        memcpy(host, host_port, strlen(host_port) + 1u);
     }
-    if (strlen(host_port) >= sizeof(host)) return NULL;
-    memcpy(host, host_port, strlen(host_port) + 1u);
+    char port_str[16];
+    snprintf(port_str, sizeof(port_str), "%d", port);
 
 #ifdef _WIN32
     WSADATA wsa;
     if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) return NULL;
-    SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-    if (s == INVALID_SOCKET) { WSACleanup(); return NULL; }
+    SOCKET s = INVALID_SOCKET;
 #else
-    int s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-    if (s < 0) return NULL;
+    int s = -1;
 #endif
-    struct sockaddr_in sa;
-    memset(&sa, 0, sizeof(sa));
-    sa.sin_family = AF_INET;
-    sa.sin_port = htons((unsigned short)port);
-    if (inet_pton(AF_INET, host, &sa.sin_addr) != 1) {
-        pkg_close_sock(s);
+    struct addrinfo hints, *res = NULL, *ai = NULL;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_protocol = IPPROTO_TCP;
+    if (getaddrinfo(host, port_str, &hints, &res) != 0 || !res) {
 #ifdef _WIN32
         WSACleanup();
 #endif
         return NULL;
     }
-    if (connect(s, (struct sockaddr *)&sa, sizeof(sa)) != 0) {
+    bool connected = false;
+    for (ai = res; ai != NULL; ai = ai->ai_next) {
+#ifdef _WIN32
+        s = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+        if (s == INVALID_SOCKET) continue;
+#else
+        s = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+        if (s < 0) continue;
+#endif
+        if (connect(s, ai->ai_addr, (int)ai->ai_addrlen) == 0) {
+            connected = true;
+            break;
+        }
         pkg_close_sock(s);
+#ifdef _WIN32
+        s = INVALID_SOCKET;
+#else
+        s = -1;
+#endif
+    }
+    freeaddrinfo(res);
+    if (!connected) {
 #ifdef _WIN32
         WSACleanup();
 #endif
@@ -494,24 +724,29 @@ static char *pkg_reg_read(const char *reg, const char *rel, size_t *out_len) {
     size_t rl = strlen(reg);
     while (rl > 0 && reg[rl - 1] == '/') rl--;
     snprintf(url, sizeof(url), "%.*s/%s", (int)rl, reg, rel);
+    if (strncmp(url, "https://", 8) == 0) return pkg_https_get(url, out_len);
     if (strncmp(url, "http://", 7) == 0) return pkg_http_get(url, out_len);
     return pkg_read_file(url, out_len);
 }
 
 int driver_pkg(int argc, const char *const *argv) {
     if (argc < 1) {
-        puts("Pemakaian: cz pkg <list|add <nama> <path>|fetch <nama> --registry=<url_atau_dir>|lock|verify> [--manifest=cz.toml]");
+        puts("Pemakaian: cz pkg <list|add <nama> <path>|add <nama> --git=<url> [--ref=<ref>]|fetch <nama> --registry=<url_atau_dir>|lock|verify> [--manifest=cz.toml]");
         return 1;
     }
     const char *sub = argv[0];
     const char *manifest = "cz.toml";
     const char *lock_path = "cz.lock";
     const char *registry = NULL;
+    const char *git_url = NULL;
+    const char *git_ref = NULL;
     const char *cache_dir = ".cz_cache";
     for (int i = 1; i < argc; i++) {
         if (strncmp(argv[i], "--manifest=", 11) == 0) manifest = argv[i] + 11;
         else if (strncmp(argv[i], "--lock=", 7) == 0) lock_path = argv[i] + 7;
         else if (strncmp(argv[i], "--registry=", 11) == 0) registry = argv[i] + 11;
+        else if (strncmp(argv[i], "--git=", 6) == 0) git_url = argv[i] + 6;
+        else if (strncmp(argv[i], "--ref=", 6) == 0) git_ref = argv[i] + 6;
         else if (strncmp(argv[i], "--cache=", 8) == 0) cache_dir = argv[i] + 8;
     }
 
@@ -600,16 +835,101 @@ int driver_pkg(int argc, const char *const *argv) {
     }
 
     if (strcmp(sub, "add") == 0) {
-        if (argc < 3) {
-            fprintf(stderr, "error[CZ072]: pemakaian: cz pkg add <nama> <path>\n");
+        if (argc < 2) {
+            fprintf(stderr, "error[CZ072]: pemakaian: cz pkg add <nama> (<path> | --git=<url> [--ref=<ref>])\n");
             return 1;
         }
         const char *name = argv[1];
-        const char *path = argv[2];
         if (!pkg_is_safe_name(name)) {
             fprintf(stderr, "error[CZ070]: nama paket tidak valid: %s\n", name);
             return 1;
         }
+        if (git_url) {
+            if (!pkg_is_safe_url(git_url, true)) {
+                fprintf(stderr, "error[CZ070]: URL git tidak aman: %s\n", git_url);
+                return 1;
+            }
+            if (git_ref && !pkg_is_safe_ref(git_ref)) {
+                fprintf(stderr, "error[CZ070]: ref git tidak aman: %s\n", git_ref);
+                return 1;
+            }
+            if (!pkg_mkdir_p(cache_dir)) {
+                fprintf(stderr, "error[CZ070]: gagal membuat cache: %s\n", cache_dir);
+                return 1;
+            }
+            char pkg_dir[320], git_dir[340];
+            snprintf(pkg_dir, sizeof(pkg_dir), "%s/%s", cache_dir, name);
+            snprintf(git_dir, sizeof(git_dir), "%s/.git", pkg_dir);
+            int rc = 0;
+            if (pkg_dir_exists(git_dir)) {
+                const char *fargv[] = { "git", "-C", pkg_dir, "fetch", "--depth", "1", "origin", git_ref ? git_ref : "HEAD", NULL };
+                rc = pkg_run_argv(fargv, NULL);
+                if (rc == 0) {
+                    const char *cargv[] = { "git", "-C", pkg_dir, "checkout", "--quiet", "FETCH_HEAD", NULL };
+                    rc = pkg_run_argv(cargv, NULL);
+                }
+            } else {
+                if (git_ref) {
+                    const char *bargv[] = { "git", "clone", "--depth", "1", "--branch", git_ref, git_url, pkg_dir, NULL };
+                    rc = pkg_run_argv(bargv, NULL);
+                    if (rc != 0) {
+                        /* Ref may be a commit SHA: clone and checkout explicitly. */
+                        const char *clargv[] = { "git", "clone", "--quiet", git_url, pkg_dir, NULL };
+                        rc = pkg_run_argv(clargv, NULL);
+                        if (rc == 0) {
+                            const char *coargv[] = { "git", "-C", pkg_dir, "checkout", "--quiet", git_ref, NULL };
+                            rc = pkg_run_argv(coargv, NULL);
+                        }
+                    }
+                } else {
+                    const char *clargv[] = { "git", "clone", "--depth", "1", git_url, pkg_dir, NULL };
+                    rc = pkg_run_argv(clargv, NULL);
+                }
+            }
+            if (rc != 0) {
+                fprintf(stderr, "error[CZ070]: git clone/fetch gagal untuk '%s' (%s)\n", name, git_url);
+                return 1;
+            }
+            char sha_file[360];
+            snprintf(sha_file, sizeof(sha_file), "%s/.cz_head", pkg_dir);
+            const char *rargv[] = { "git", "-C", pkg_dir, "rev-parse", "HEAD", NULL };
+            if (pkg_run_argv(rargv, sha_file) != 0) {
+                (void)remove(sha_file);
+                fprintf(stderr, "error[CZ070]: gagal membaca HEAD commit untuk '%s'\n", name);
+                return 1;
+            }
+            size_t slen = 0;
+            char *commit = pkg_read_file(sha_file, &slen);
+            (void)remove(sha_file);
+            if (!commit) {
+                fprintf(stderr, "error[CZ070]: gagal membaca hash commit '%s'\n", name);
+                return 1;
+            }
+            trim_ws(commit);
+            char meta_path[360], meta_val[640];
+            snprintf(meta_path, sizeof(meta_path), "%s/.cz_git", pkg_dir);
+            snprintf(meta_val, sizeof(meta_val), "%s@%s\n", git_url, commit);
+            (void)pkg_write_file(meta_path, meta_val, strlen(meta_val));
+            char hash[65];
+            if (!pkg_hash_entry(pkg_dir, hash)) {
+                fprintf(stderr, "error[CZ070]: repositori git '%s' tidak memiliki cz.toml atau main.cz\n", name);
+                free(commit);
+                return 1;
+            }
+            if (!pkg_upsert_dep(manifest, name, pkg_dir)) {
+                fprintf(stderr, "error[CZ070]: gagal memperbarui manifest: %s\n", manifest);
+                free(commit);
+                return 1;
+            }
+            printf("PKG_ADDED:%s=%s git=%s@%s sha256=%s\n", name, pkg_dir, git_url, commit, hash);
+            free(commit);
+            return 0;
+        }
+        if (argc < 3) {
+            fprintf(stderr, "error[CZ072]: pemakaian: cz pkg add <nama> (<path> | --git=<url> [--ref=<ref>])\n");
+            return 1;
+        }
+        const char *path = argv[2];
         char hash[65];
         if (!pkg_hash_entry(path, hash)) {
             fprintf(stderr, "error[CZ070]: paket lokal tidak ditemukan: %s\n", path);
@@ -651,7 +971,12 @@ int driver_pkg(int argc, const char *const *argv) {
                 strbuf_destroy(&sb);
                 return 1;
             }
-            strbuf_push_fmt(&sb, "%s|%s|%s\n", deps[i].name, deps[i].path, hash);
+            char gmeta[600];
+            if (pkg_read_git_meta(deps[i].path, gmeta)) {
+                strbuf_push_fmt(&sb, "%s|%s|%s|git:%s\n", deps[i].name, deps[i].path, hash, gmeta);
+            } else {
+                strbuf_push_fmt(&sb, "%s|%s|%s\n", deps[i].name, deps[i].path, hash);
+            }
         }
         bool ok = pkg_write_file(lock_path, sb.data ? sb.data : "", sb.len);
         strbuf_destroy(&sb);
@@ -684,6 +1009,8 @@ int driver_pkg(int argc, const char *const *argv) {
             char *b2 = strchr(b1 + 1, '|');
             if (!b2) continue;
             *b2 = '\0';
+            char *b3 = strchr(b2 + 1, '|');
+            if (b3) *b3 = '\0';
             const char *name = line, *path = b1 + 1, *want = b2 + 1;
             char got[65];
             if (!pkg_hash_entry(path, got) || strcmp(got, want) != 0) {

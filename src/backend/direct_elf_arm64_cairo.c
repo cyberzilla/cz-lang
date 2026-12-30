@@ -728,10 +728,15 @@ void a64_emit_lx_cairo_ui_stubs(
             a64_movz(c, 11, (uint16_t)segs, 0); a64_i(c, 0x9B0B7D4Au);
             a64c_mov_u32(c, 11, (uint32_t)lf->w); a64_i(c, 0x9ACB094Au);
             a64c_add_imm(c, 9, 14, i * 32u + 28u); a64_i(c, 0xB900012Au);
-        } else if (lf->kind == 11) {
+        } else if (lf->kind == 11 || lf->kind == 12) {
             uint32_t segs = 1u;
             for (size_t si = 0; lf->text[si]; si++) if (lf->text[si] == '|' || lf->text[si] == '\n') segs++;
-            a64c_mov_u32(c, 9, (uint32_t)lf->y); a64c_sub_reg(c, 10, 25, 9);
+            if (lf->kind == 12) {
+                segs = 1u;
+                for (size_t si = 0; lf->text[si]; si++) if (lf->text[si] == '\n') segs++;
+                if (segs > 1u) segs--;
+            }
+            a64c_mov_u32(c, 9, (uint32_t)(lf->y + (lf->kind == 12 ? 22 : 0))); a64c_sub_reg(c, 10, 25, 9);
             a64_movz(c, 11, 20, 0); a64_i(c, 0x9ACB094Au);
             a64_movz(c, 11, (uint16_t)segs, 0); a64_i(c, 0x6B0B015Fu); size_t lok = a64c_bcond_ph(c, 11u);
             a64_movz(c, 10, (uint16_t)(segs - 1u), 0); a64_patch_cb(c, lok, c->len);

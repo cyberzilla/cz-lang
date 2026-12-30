@@ -1063,6 +1063,7 @@ static void flatten_czi(
     else if (str_eq_cstr(n->kind, "textarea")) f.kind = 9;
     else if (str_eq_cstr(n->kind, "tab"))      f.kind = 10;
     else if (str_eq_cstr(n->kind, "list"))     f.kind = 11;
+    else if (str_eq_cstr(n->kind, "table"))    f.kind = 12;
     else                                       f.kind = 1;
 
     f.parent_idx = parent_idx;

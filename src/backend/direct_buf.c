@@ -1450,11 +1450,12 @@ static int32_t ui_layout_node(
     else if (str_eq_cstr(n->kind, "textarea")) lf.kind = 9;
     else if (str_eq_cstr(n->kind, "tab"))      lf.kind = 10;
     else if (str_eq_cstr(n->kind, "list"))     lf.kind = 11;
+    else if (str_eq_cstr(n->kind, "table"))    lf.kind = 12;
     else                                       lf.kind = 3;
 
     lf.widget_id = n->widget_id;
     lf.x = x; lf.y = y; lf.w = avail_w;
-    lf.h = (lf.kind == 3) ? (fsize + 10) : (lf.kind == 4 || lf.kind == 5) ? 32 : (lf.kind == 7) ? 22 : (lf.kind == 8 || lf.kind == 10) ? 28 : (lf.kind == 9) ? 68 : (lf.kind == 11) ? 64 : 24;
+    lf.h = (lf.kind == 3) ? (fsize + 10) : (lf.kind == 4 || lf.kind == 5) ? 32 : (lf.kind == 7) ? 22 : (lf.kind == 8 || lf.kind == 10) ? 28 : (lf.kind == 9) ? 68 : (lf.kind == 11) ? 64 : (lf.kind == 12) ? 108 : 24;
     if (lf.h < 22) lf.h = 22;
     lf.rgb = ul->dark ? 0xF8FAFCu : 0x0F172Au;
     lf.colorref = rgb_to_cref(lf.rgb);
@@ -1464,7 +1465,7 @@ static int32_t ui_layout_node(
     }
     if ((p = czi_find_prop(n->props, n->prop_count, "checked")) && p->kind == CZI_VAL_BOOL && p->bool_val) {
         lf.flags = 1;
-    } else if ((lf.kind == 7 || lf.kind == 8 || lf.kind == 10 || lf.kind == 11) && (p = czi_find_prop(n->props, n->prop_count, "value")) && p->kind == CZI_VAL_INT) {
+    } else if ((lf.kind == 7 || lf.kind == 8 || lf.kind == 10 || lf.kind == 11 || lf.kind == 12) && (p = czi_find_prop(n->props, n->prop_count, "value")) && p->kind == CZI_VAL_INT) {
         int32_t v = (int32_t)p->int_val;
         lf.flags = (lf.kind == 7 || lf.kind == 8) ? (v < 0 ? 0 : (v > 100 ? 100 : v)) : (v < 0 ? 0 : v);
     } else if (lf.kind == 7 || lf.kind == 8) {

@@ -175,7 +175,7 @@ static void vs_push_string(DirectBin *b, const char *key, const char *val) {
 
 /* Parse "a.b.c.d" version string into MS/LS DWORDs and normalized string. */
 static void rsrc_parse_version(const char *ver, char norm[32], uint32_t *out_ms, uint32_t *out_ls) {
-    unsigned parts[4] = { 7u, 2u, 0u, 0u };
+    unsigned parts[4] = { 7u, 3u, 0u, 0u };
     if (ver && ver[0] != '\0') {
         parts[0] = parts[1] = parts[2] = parts[3] = 0u;
         const char *p = ver;
@@ -238,6 +238,17 @@ static bool rsrc_load_custom_ico(const char *path, DirectBin *out_img, DirectBin
     db_u16(out_grp, 1u); /* nID = 1 */
     free(buf);
     return !out_img->oom && !out_grp->oom;
+}
+
+bool cz_ico_validate_file(const char *path) {
+    if (!path || path[0] == '\0') return false;
+    DirectBin img, grp;
+    memset(&img, 0, sizeof(img));
+    memset(&grp, 0, sizeof(grp));
+    bool ok = rsrc_load_custom_ico(path, &img, &grp);
+    direct_bin_destroy(&img);
+    direct_bin_destroy(&grp);
+    return ok;
 }
 
 /* Build RT_VERSION payload (VS_VERSIONINFO). */

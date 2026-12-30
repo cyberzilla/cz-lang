@@ -1,5 +1,24 @@
 # Changelog — Cz-lang
 
+## [7.3.0] - 2026-12-30
+
+Rilis **Cz-lang v7.3.0 — Daily-Driver Upgrade (`cz pkg` DNS/HTTPS/git, PE64 CodeView/PDB v7.0, `std/sched.cz`, Widget `table` & Paritas UI Inline)**:
+
+### Package Manager & Validasi Ikon (`src/driver/pkg.c`, `src/backend/direct_rsrc.{h,c}`, `src/driver/build.c`)
+- **Resolusi DNS (`getaddrinfo` IPv4/IPv6)** pada `cz pkg fetch http://...` (sebelumnya hanya literal IPv4 `inet_pton`).
+- **Dukungan `https://`** pada `cz pkg fetch` via subprocess `curl` tanpa shell (`CreateProcessA` / `fork+execvp`).
+- **Dependensi Git** (`cz pkg add <nama> --git=<url> [--ref=<branch|tag|sha>]`) dengan pin commit SHA di `cz.lock` (`git:<url>@<sha>`) serta validasi ketat `--icon=` korup (`error[CZ076]`).
+
+### Debug Info Windows Native (`src/backend/direct_pdb.{h,c}`, `src/backend/direct_pe64.c`)
+- Menambah flag **`-g` / `--debug`** yang menyisipkan direktori debug **`IMAGE_DEBUG_TYPE_CODEVIEW` (`RSDS`)** di PE64 dan menghasilkan file **PDB v7.0 (MSF 7.00)** ber-GUID cocok dengan simbol fungsi (`S_PUB32`), string table, file checksum, section header, dan mapping baris C13 (`DEBUG_S_LINES`).
+
+### Scheduler Kooperatif (`std/sched.cz` — 45 modul tertanam)
+- Menambah `std/sched.cz` zero-allocation (zero-overhead bila tidak di-import): `SchedLoop`, `SchedTask`, timer (`sched_spawn_after_ms`, `sched_spawn_interval_ms`, `sched_nearest_wait_ms`), readiness I/O (`sched_wait_fd`, `sched_wake_fd`), pembatalan (`sched_cancel`), serta ring channel `SchedChanI64`.
+
+### Widget `table` & Paritas UI Inline
+- Menambah widget **`table`** (data grid ber-header dengan baris zebra, seleksi klik/panah, dan scroll) di `pal/win/cz_ui_win.c`, `src/driver/preview.c`, `src/driver/preview_linux.c`, `src/driver/design.c`, `src/backend/direct_buf.c`, `emit_x64_win.c`, `direct_pe64.c`, `direct_pe32.c`, dan emitter Cairo Linux (`x64`/`x86`/`arm64`).
+- Paritas keyboard inline: `VK_UP`/`VK_DOWN` pada `list`/`table` terfokus dan `Ctrl+Backspace` (`0x7F`) clear di `direct_pe64.c` & `direct_pe32.c`, serta `table` ikut dalam siklus fokus `Tab`.
+
 ## [7.2.0] - 2026-12-30
 
 Rilis **Cz-lang v7.2.0 — Targeted Stdlib Audit Fix (`hex_nibble`), `warn[CZ105]` GUI Guard, Custom App Metadata/Icon (`.ico` & `cz.toml`) & `--no-rsrc`**: hasil audit terarah lintas 44 modul `std/*.cz` dan seluruh contoh `examples/`.

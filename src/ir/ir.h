@@ -165,10 +165,12 @@ typedef struct IrExtern {
 
 typedef struct CzAppMeta {
     bool no_rsrc;
+    bool debug_info;
     const char *app_name;
     const char *app_version;
     const char *company;
     const char *icon_path;
+    const char *pdb_name;
 } CzAppMeta;
 
 typedef struct IrModule {

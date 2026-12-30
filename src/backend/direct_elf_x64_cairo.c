@@ -512,8 +512,10 @@ static size_t emit_ca_paint(
     ca_movsd_ro(c, fl, 5u, CD_1_5);
     db_patch_here(c, nf);
     db_call_to(c, fn_rrect);
-    /* LIST (11) active row accent bar */
-    db_bytes(c, "\x41\x83\x3C\x24\x0B", 5); size_t nl = db_jcc_rel32(c, 0x85);
+    /* LIST (11) / TABLE (12) active row accent bar */
+    db_bytes(c, "\x41\x83\x3C\x24\x0B", 5); size_t isl11 = db_jcc_rel32(c, 0x84);
+    db_bytes(c, "\x41\x83\x3C\x24\x0C", 5); size_t nl = db_jcc_rel32(c, 0x85);
+    db_patch_here(c, isl11);
     db_bytes(c, "\x41\x8B\x44\x24\x1C\x85\xC0", 7); size_t lg = db_jcc_rel32(c, 0x89); db_bytes(c, "\x31\xC0", 2);
     db_patch_here(c, lg);
     db_bytes(c, "\x6B\xC0\x14\x41\x8B\x4C\x24\x14\x83\xE9\x14\x39\xC8", 13); size_t lo = db_jcc_rel32(c, 0x8E); db_bytes(c, "\x89\xC8", 2);
@@ -886,7 +888,7 @@ void emit_direct_lx_cairo_ui_stubs(
     for (uint32_t i = 0; i < ul->count; i++) {
         const DirectUiLeaf *lf = &ul->leaves[i];
         if (lf->kind != 4 && lf->kind != 5 && lf->kind != 6 &&
-            lf->kind != 8 && lf->kind != 9 && lf->kind != 10 && lf->kind != 11) continue;
+            lf->kind != 8 && lf->kind != 9 && lf->kind != 10 && lf->kind != 11 && lf->kind != 12) continue;
         db_bytes(c, "\x41\x81\xFC", 3); db_u32(c, (uint32_t)lf->x); size_t m1 = db_jcc_rel32(c, 0x8C);
         db_bytes(c, "\x41\x81\xFC", 3); db_u32(c, (uint32_t)(lf->x + lf->w)); size_t m2 = db_jcc_rel32(c, 0x8D);
         db_bytes(c, "\x41\x81\xFD", 3); db_u32(c, (uint32_t)lf->y); size_t m3 = db_jcc_rel32(c, 0x8C);
@@ -906,10 +908,15 @@ void emit_direct_lx_cairo_ui_stubs(
             db_bytes(c, "\x69\xC0", 2); db_u32(c, segs);
             db_bytes(c, "\x31\xD2\xB9", 3); db_u32(c, (uint32_t)lf->w);
             db_bytes(c, "\xF7\xF1\x41\x89\x86", 5); db_u32(c, i * 32u + 28u);
-        } else if (lf->kind == 11) {
+        } else if (lf->kind == 11 || lf->kind == 12) {
             uint32_t segs = 1u;
             for (size_t si = 0; lf->text[si]; si++) if (lf->text[si] == '|' || lf->text[si] == '\n') segs++;
-            db_bytes(c, "\x44\x89\xE8\x2D", 4); db_u32(c, (uint32_t)lf->y);
+            if (lf->kind == 12) {
+                segs = 1u;
+                for (size_t si = 0; lf->text[si]; si++) if (lf->text[si] == '\n') segs++;
+                if (segs > 1u) segs--;
+            }
+            db_bytes(c, "\x44\x89\xE8\x2D", 4); db_u32(c, (uint32_t)(lf->y + (lf->kind == 12 ? 22 : 0)));
             db_bytes(c, "\x31\xD2\xB9\x14\x00\x00\x00\xF7\xF1", 9);
             db_u8(c, 0x3D); db_u32(c, segs); size_t ok_l = db_jcc_rel32(c, 0x82);
             db_u8(c, 0xB8); db_u32(c, segs - 1u);
@@ -941,7 +948,7 @@ void emit_direct_lx_cairo_ui_stubs(
         uint32_t f_ids[64], nf = 0;
         for (uint32_t i = 0; i < ul->count && nf < 64u; i++) {
             int k = ul->leaves[i].kind;
-            if (k == 5 || k == 9 || k == 11) f_ids[nf++] = i;
+            if (k == 5 || k == 9 || k == 11 || k == 12) f_ids[nf++] = i;
         }
         if (nf > 0) {
             db_bytes(c, "\x45\x8B\x67\x28", 4); /* r12d = focus */

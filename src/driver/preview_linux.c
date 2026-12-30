@@ -46,6 +46,7 @@
 #define LP_TEXTAREA 9
 #define LP_TAB      10
 #define LP_LIST     11
+#define LP_TABLE    12
 #define LP_TEXT_CAP 512
 
 typedef struct LpRect { int32_t left, top, right, bottom; } LpRect;
@@ -225,6 +226,7 @@ static void lp_flatten_czi(LpProg *p, const CziNode *n, int32_t parent) {
     else if (str_eq_cstr(n->kind, "textarea")) nd->kind = LP_TEXTAREA;
     else if (str_eq_cstr(n->kind, "tab"))      nd->kind = LP_TAB;
     else if (str_eq_cstr(n->kind, "list"))     nd->kind = LP_LIST;
+    else if (str_eq_cstr(n->kind, "table"))    nd->kind = LP_TABLE;
     else                                       nd->kind = LP_LABEL;
     nd->parent_idx = parent; nd->widget_id = n->widget_id; nd->color_rgb = 0xFFFFFFFFu; nd->event_fn_idx = -1;
     if (n->id.len > 0) lp_copy(nd->id_name, sizeof(nd->id_name), n->id.data, n->id.len);
@@ -834,10 +836,46 @@ static void lp_cairo_paint(const CzCairoApi *ca, void *cr, LpCtx *c) {
             cz_cairo_round_rect(ca, cr, x + 7.0, cy - 3.0, tw, 6.0, 3.0, dark ? btnhv_rgb : btn_rgb, 1, 0u, 0.0);
             if (kx > x + 7.0) cz_cairo_round_rect(ca, cr, x + 7.0, cy - 3.0, kx - (x + 7.0), 6.0, 3.0, acc_rgb, 1, 0u, 0.0);
             cz_cairo_circle(ca, cr, kx, cy, 7.0, CZ_UI_ACCENT_TEXT, acc_rgb, 2.0);
-        } else if (n->kind == LP_TEXTAREA || n->kind == LP_LIST) {
+        } else if (n->kind == LP_TEXTAREA || n->kind == LP_LIST || n->kind == LP_TABLE) {
             int foc = (i == c->focus_idx);
             cz_cairo_round_rect(ca, cr, x, y, w, h, (double)CZ_UI_RADIUS_AREA, inp_rgb, 1, foc ? acc_rgb : border_rgb, foc ? 2.0 : 1.0);
-            if (n->kind == LP_LIST) {
+            if (n->kind == LP_TABLE) {
+                int32_t rcnt = 1;
+                for (size_t si = 0; n->text[si]; si++) if (n->text[si] == '\n') rcnt++;
+                int32_t body_cnt = rcnt > 1 ? rcnt - 1 : 0;
+                int32_t sel = lp_clamp(n->value, 0, body_cnt > 0 ? body_cnt - 1 : 0);
+                double rh = (double)CZ_UI_LIST_ROW_H;
+                const char *nl0 = strchr(n->text, '\n');
+                size_t hl = nl0 ? (size_t)(nl0 - n->text) : strlen(n->text);
+                char hbuf[LP_TEXT_CAP]; lp_copy(hbuf, sizeof(hbuf), n->text, hl);
+                int32_t cols = 1;
+                for (size_t ci = 0; hbuf[ci]; ci++) if (hbuf[ci] == '|') cols++;
+                double cw_col = (w - 4.0) / (double)cols;
+                cz_cairo_fill_rect(ca, cr, x + 2.0, y + 2.0, w - 4.0, rh, dark ? btnhv_rgb : btn_rgb);
+                for (int32_t ci = 0; ci < cols; ci++) {
+                    const char *cp = NULL; int32_t cl = lp_split_get(hbuf, ci, &cp);
+                    char cell[LP_TEXT_CAP]; lp_copy(cell, sizeof(cell), cp, (size_t)cl);
+                    cz_cairo_text(ca, cr, cell, x + 6.0 + (double)ci * cw_col, y + 2.0, cw_col - 8.0, rh, 11.5, 1, fg_rgb, 0);
+                    if (ci > 0) cz_cairo_fill_rect(ca, cr, x + 2.0 + (double)ci * cw_col, y + 2.0, 1.0, h - 4.0, border_rgb);
+                }
+                const char *rp = nl0 ? (nl0 + 1) : NULL;
+                for (int32_t ri = 0; rp && ri < body_cnt && y + 2.0 + rh * (double)(ri + 1) < y + h - 3.0; ri++) {
+                    const char *nln = strchr(rp, '\n');
+                    size_t rl = nln ? (size_t)(nln - rp) : strlen(rp);
+                    char rbuf[LP_TEXT_CAP]; lp_copy(rbuf, sizeof(rbuf), rp, rl);
+                    double ry = y + 2.0 + rh * (double)(ri + 1);
+                    double rlh = (ry + rh > y + h - 2.0) ? ((y + h - 2.0) - ry) : rh;
+                    uint32_t tc = fg_rgb;
+                    if (ri == sel) { cz_cairo_fill_rect(ca, cr, x + 2.0, ry, w - 4.0, rlh, acc_rgb); tc = CZ_UI_ACCENT_TEXT; }
+                    else if ((ri & 1) == 1) { cz_cairo_fill_rect(ca, cr, x + 2.0, ry, w - 4.0, rlh, dark ? 0x162033u : 0xF1F5F9u); }
+                    for (int32_t ci = 0; ci < cols; ci++) {
+                        const char *cp = NULL; int32_t cl = lp_split_get(rbuf, ci, &cp);
+                        char cell[LP_TEXT_CAP]; lp_copy(cell, sizeof(cell), cp, (size_t)cl);
+                        cz_cairo_text(ca, cr, cell, x + 6.0 + (double)ci * cw_col, ry, cw_col - 8.0, rlh, 11.5, 0, tc, 0);
+                    }
+                    rp = nln ? (nln + 1) : NULL;
+                }
+            } else if (n->kind == LP_LIST) {
                 int32_t cnt = lp_split_cnt(n->text), sel = lp_clamp(n->value, 0, cnt > 0 ? cnt - 1 : 0);
                 double rh = (double)CZ_UI_LIST_ROW_H;
                 for (int32_t li = 0; li < cnt && y + 3.0 + (double)li * rh < y + h - 3.0; li++) {
@@ -922,7 +960,7 @@ static int lp_run_cairo_gui(LpCtx *ctx) {
                 int32_t hv = -1;
                 for (int32_t i = 0; i < prog->node_count; i++) {
                     int32_t k = prog->nodes[i].kind; LpRect r = prog->nodes[i].rect;
-                    if ((k == LP_BUTTON || k == LP_CHECKBOX || k == LP_SLIDER || k == LP_TAB || k == LP_LIST) &&
+                    if ((k == LP_BUTTON || k == LP_CHECKBOX || k == LP_SLIDER || k == LP_TAB || k == LP_LIST || k == LP_TABLE) &&
                         mx >= r.left && mx < r.right && my >= r.top && my < r.bottom) { hv = i; break; }
                 }
                 if (hv != ctx->hover_idx) { ctx->hover_idx = hv; lp_cairo_paint(&ca, cr, ctx); ca.surface_flush(surf); }
@@ -933,7 +971,7 @@ static int lp_run_cairo_gui(LpCtx *ctx) {
             for (int32_t i = 0; i < prog->node_count; i++) {
                 int32_t k = prog->nodes[i].kind; LpRect r = prog->nodes[i].rect;
                 if ((k == LP_BUTTON || k == LP_INPUT || k == LP_CHECKBOX || k == LP_SLIDER ||
-                     k == LP_TEXTAREA || k == LP_TAB || k == LP_LIST) &&
+                     k == LP_TEXTAREA || k == LP_TAB || k == LP_LIST || k == LP_TABLE) &&
                     mx >= r.left && mx < r.right && my >= r.top && my < r.bottom) {
                     if (k == LP_SLIDER) {
                         ctx->drag_slider = i; int32_t tw = (r.right - r.left) - 14;
@@ -942,6 +980,14 @@ static int lp_run_cairo_gui(LpCtx *ctx) {
                         int32_t cnt = lp_split_cnt(prog->nodes[i].text), w = r.right - r.left;
                         if (w > 0 && cnt > 0) prog->nodes[i].value = lp_clamp(((mx - r.left) * cnt) / w, 0, cnt - 1);
                         if (prog->nodes[i].event_fn_idx >= 0) lvm_exec(ctx, (uint32_t)prog->nodes[i].event_fn_idx, NULL, 0, NULL, 0);
+                    } else if (k == LP_TABLE) {
+                        int32_t body_cnt = 0;
+                        for (size_t si = 0; prog->nodes[i].text[si]; si++) if (prog->nodes[i].text[si] == '\n') body_cnt++;
+                        if (my > r.top + 2 + CZ_UI_LIST_ROW_H && body_cnt > 0) {
+                            prog->nodes[i].value = lp_clamp((my - r.top - 2 - CZ_UI_LIST_ROW_H) / CZ_UI_LIST_ROW_H, 0, body_cnt - 1);
+                            ctx->focus_idx = i;
+                            if (prog->nodes[i].event_fn_idx >= 0) lvm_exec(ctx, (uint32_t)prog->nodes[i].event_fn_idx, NULL, 0, NULL, 0);
+                        }
                     } else if (k == LP_LIST) {
                         int32_t cnt = lp_split_cnt(prog->nodes[i].text);
                         prog->nodes[i].value = lp_clamp((my - r.top - 3) / CZ_UI_LIST_ROW_H, 0, cnt > 0 ? cnt - 1 : 0);
@@ -1029,7 +1075,7 @@ int driver_preview(const BuildOptions *opts, const char *input_path) {
             if (prog->nodes[i].id_name[0]) {
                 printf("PREVIEW_WIDGET:%s=%s\n", prog->nodes[i].id_name, prog->nodes[i].text);
                 int32_t k = prog->nodes[i].kind;
-                if (k == LP_PROGRESS || k == LP_SLIDER || k == LP_TAB || k == LP_LIST)
+                if (k == LP_PROGRESS || k == LP_SLIDER || k == LP_TAB || k == LP_LIST || k == LP_TABLE)
                     printf("PREVIEW_VAL:%s=%d\n", prog->nodes[i].id_name, prog->nodes[i].value);
             }
         }
@@ -1138,7 +1184,7 @@ int driver_preview(const BuildOptions *opts, const char *input_path) {
             for (int32_t i = 0; i < prog->node_count; i++) {
                 int32_t k = prog->nodes[i].kind; LpRect r = prog->nodes[i].rect;
                 if ((k == LP_BUTTON || k == LP_INPUT || k == LP_CHECKBOX || k == LP_SLIDER ||
-                     k == LP_TEXTAREA || k == LP_TAB || k == LP_LIST) &&
+                     k == LP_TEXTAREA || k == LP_TAB || k == LP_LIST || k == LP_TABLE) &&
                     mx >= r.left && mx < r.right && my >= r.top && my < r.bottom) {
                     if (k == LP_SLIDER) {
                         ctx.drag_slider = i;
@@ -1148,6 +1194,14 @@ int driver_preview(const BuildOptions *opts, const char *input_path) {
                         int32_t cnt = lp_split_cnt(prog->nodes[i].text), w = r.right - r.left;
                         if (w > 0 && cnt > 0) prog->nodes[i].value = lp_clamp(((mx - r.left) * cnt) / w, 0, cnt - 1);
                         if (prog->nodes[i].event_fn_idx >= 0) lvm_exec(&ctx, (uint32_t)prog->nodes[i].event_fn_idx, NULL, 0, NULL, 0);
+                    } else if (k == LP_TABLE) {
+                        int32_t body_cnt = 0;
+                        for (size_t si = 0; prog->nodes[i].text[si]; si++) if (prog->nodes[i].text[si] == '\n') body_cnt++;
+                        if (my > r.top + 2 + CZ_UI_LIST_ROW_H && body_cnt > 0) {
+                            prog->nodes[i].value = lp_clamp((my - r.top - 2 - CZ_UI_LIST_ROW_H) / CZ_UI_LIST_ROW_H, 0, body_cnt - 1);
+                            ctx.focus_idx = i;
+                            if (prog->nodes[i].event_fn_idx >= 0) lvm_exec(&ctx, (uint32_t)prog->nodes[i].event_fn_idx, NULL, 0, NULL, 0);
+                        }
                     } else if (k == LP_LIST) {
                         int32_t cnt = lp_split_cnt(prog->nodes[i].text);
                         prog->nodes[i].value = lp_clamp((my - r.top - 3) / 20, 0, cnt > 0 ? cnt - 1 : 0);

@@ -512,7 +512,7 @@ static void p32_emit_ui(DirectBin *c, X32FixList *fl, const DirectUiLayout *ul, 
     for (size_t k = 0; k < hdn; k++) db_patch_here(c, hdj[k]);
     db_bytes(c, "\x5F\x5E\x5B\x31\xC0\xC2\x10\x00", 8);
 
-    /* WM_CHAR (0x102) */
+    /* WM_CHAR (0x102): also clear focused field on Ctrl+Backspace (0x7F) */
     db_patch_here(c, nw_lbu);
     db_bytes(c, "\x3D\x02\x01\x00\x00", 5); size_t nw_ch = db_jcc_rel32(c, 0x85);
     db_bytes(c, "\x53\x56", 2);
@@ -522,7 +522,10 @@ static void p32_emit_ui(DirectBin *c, X32FixList *fl, const DirectUiLayout *ul, 
     size_t cll = c->len; db_bytes(c, "\x80\x3C\x06\x00", 4); size_t cle = db_jcc_rel32(c, 0x84);
     db_bytes(c, "\x40\x3D\xFF\x01\x00\x00", 6); size_t clm = db_jcc_rel32(c, 0x83); db_jmp_to(c, cll);
     db_patch_here(c, cle); db_patch_here(c, clm);
-    db_bytes(c, "\x8B\x4C\x24\x14\x83\xF9\x08", 7); size_t cnb = db_jcc_rel32(c, 0x85);
+    db_bytes(c, "\x8B\x4C\x24\x14\x83\xF9\x7F", 7); size_t cnd = db_jcc_rel32(c, 0x85);
+    db_bytes(c, "\xC6\x06\x00", 3); size_t crd0 = db_jmp_rel32(c);
+    db_patch_here(c, cnd);
+    db_bytes(c, "\x83\xF9\x08", 3); size_t cnb = db_jcc_rel32(c, 0x85);
     db_bytes(c, "\x85\xC0", 2); size_t cbs = db_jcc_rel32(c, 0x84);
     db_bytes(c, "\xC6\x44\x06\xFF\x00", 5); size_t crd = db_jmp_rel32(c);
     db_patch_here(c, cnb);
@@ -530,7 +533,7 @@ static void p32_emit_ui(DirectBin *c, X32FixList *fl, const DirectUiLayout *ul, 
     db_bytes(c, "\x83\xF9\x7E", 3); size_t csk2 = db_jcc_rel32(c, 0x87);
     db_bytes(c, "\x3D\xFF\x01\x00\x00", 5); size_t csk3 = db_jcc_rel32(c, 0x83);
     db_bytes(c, "\x88\x0C\x06\xC6\x44\x06\x01\x00", 8);
-    db_patch_here(c, crd);
+    db_patch_here(c, crd0); db_patch_here(c, crd);
     db_bytes(c, "\x6A\x01\x6A\x00\xFF\x74\x24\x14", 8); p32_call_siat(c, fl, P32I_INVALRC);
     db_patch_here(c, cd1); db_patch_here(c, cbs); db_patch_here(c, csk1); db_patch_here(c, csk2); db_patch_here(c, csk3);
     db_bytes(c, "\x5E\x5B\x31\xC0\xC2\x10\x00", 7);
@@ -543,7 +546,7 @@ static void p32_emit_ui(DirectBin *c, X32FixList *fl, const DirectUiLayout *ul, 
         uint32_t f_ids[64], nf = 0;
         for (uint32_t i = 0; i < ul->count && nf < 64u; i++) {
             int k = ul->leaves[i].kind;
-            if (k == 5 || k == 9 || k == 11) f_ids[nf++] = i;
+            if (k == 5 || k == 9 || k == 11 || k == 12) f_ids[nf++] = i;
         }
         if (nf > 0) {
             p32_mov_reg_sym(c, fl, 0, X32S_UI_FOCUS);

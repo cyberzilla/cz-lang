@@ -1,4 +1,5 @@
 #include "direct_internal.h"
+#include "direct_pdb.h"
 #include "direct_rsrc.h"
 #include "../common/ui_theme.h"
 
@@ -610,6 +611,7 @@ static void emit_direct_ui_stubs(DirectBin *c, FixList *fixes, const DirectUiLay
     db_bytes(c, "\x83\xF8\x05", 3); size_t k_inp = db_jcc_rel32(c, 0x84);
     db_bytes(c, "\x83\xF8\x09", 3); size_t k_ta  = db_jcc_rel32(c, 0x84);
     db_bytes(c, "\x83\xF8\x0B", 3); size_t k_lst = db_jcc_rel32(c, 0x84);
+    db_bytes(c, "\x83\xF8\x0C", 3); size_t k_tbl = db_jcc_rel32(c, 0x84);
     db_bytes(c, "\x83\xF8\x06", 3); size_t k_chk = db_jcc_rel32(c, 0x84);
     db_bytes(c, "\x83\xF8\x07", 3); size_t k_prg = db_jcc_rel32(c, 0x84);
     db_bytes(c, "\x83\xF8\x08", 3); size_t k_sld = db_jcc_rel32(c, 0x84);
@@ -667,8 +669,8 @@ static void emit_direct_ui_stubs(DirectBin *c, FixList *fixes, const DirectUiLay
     db_patch_here(c, bt_tx_done);
     size_t skip_bt = db_jmp_rel32(c);
 
-    /* INPUT (5) / TEXTAREA (9) / LIST (11) */
-    db_patch_here(c, k_inp); db_patch_here(c, k_ta); db_patch_here(c, k_lst);
+    /* INPUT (5) / TEXTAREA (9) / LIST (11) / TABLE (12) */
+    db_patch_here(c, k_inp); db_patch_here(c, k_ta); db_patch_here(c, k_lst); db_patch_here(c, k_tbl);
     db_bytes(c, "\x48\x8B\x8D", 3); db_u32(c, (uint32_t)-216);
     db_bytes(c, "\x48\x8D\x95", 3); db_u32(c, (uint32_t)-136);
     db_bytes(c, "\x41\xB8", 2); db_u32(c, (uint32_t)CZ_UI_RADIUS_INPUT);
@@ -676,8 +678,10 @@ static void emit_direct_ui_stubs(DirectBin *c, FixList *fixes, const DirectUiLay
     db_bytes(c, "\xC7\x44\x24\x20", 4); db_u32(c, CZ_UI_ARGB(brd_rgb));
     db_bytes(c, "\xC7\x44\x24\x28\x01\x00\x00\x00", 8);
     db_call_to(c, rr_off);
-    /* Active left accent bar for LIST (11) */
-    db_bytes(c, "\x41\x83\x3E\x0B", 4); size_t not_l = db_jcc_rel32(c, 0x85);
+    /* Active left accent bar for LIST (11) / TABLE (12) */
+    db_bytes(c, "\x41\x83\x3E\x0B", 4); size_t is_l11 = db_jcc_rel32(c, 0x84);
+    db_bytes(c, "\x41\x83\x3E\x0C", 4); size_t not_l = db_jcc_rel32(c, 0x85);
+    db_patch_here(c, is_l11);
     db_bytes(c, "\x41\x8B\x46\x1C\x85\xC0", 6); size_t lg0 = db_jcc_rel32(c, 0x89); db_bytes(c, "\x31\xC0", 2);
     db_patch_here(c, lg0);
     db_bytes(c, "\x6B\xC0", 2); db_u8(c, (uint8_t)CZ_UI_LIST_ROW_H);
@@ -872,7 +876,7 @@ static void emit_direct_ui_stubs(DirectBin *c, FixList *fixes, const DirectUiLay
     for (uint32_t i = 0; i < ul->count; i++) {
         const DirectUiLeaf *lf = &ul->leaves[i];
         if (lf->kind != 4 && lf->kind != 5 && lf->kind != 6 &&
-            lf->kind != 8 && lf->kind != 9 && lf->kind != 10 && lf->kind != 11) continue;
+            lf->kind != 8 && lf->kind != 9 && lf->kind != 10 && lf->kind != 11 && lf->kind != 12) continue;
         db_bytes(c, "\x41\x81\xFC", 3); db_u32(c, (uint32_t)lf->x);
         size_t m1 = db_jcc_rel32(c, 0x8C);
         db_bytes(c, "\x41\x81\xFC", 3); db_u32(c, (uint32_t)(lf->x + lf->w));
@@ -898,10 +902,15 @@ static void emit_direct_ui_stubs(DirectBin *c, FixList *fixes, const DirectUiLay
             db_bytes(c, "\x69\xC0", 2); db_u32(c, segs);
             db_bytes(c, "\x31\xD2\xB9", 3); db_u32(c, (uint32_t)lf->w);
             db_bytes(c, "\xF7\xF1\x41\x89\x86", 5); db_u32(c, i * 32u + 28u);
-        } else if (lf->kind == 11) {
+        } else if (lf->kind == 11 || lf->kind == 12) {
             uint32_t segs = 1u;
             for (size_t si = 0; lf->text[si]; si++) if (lf->text[si] == '|' || lf->text[si] == '\n') segs++;
-            db_bytes(c, "\x44\x89\xE8\x2D", 4); db_u32(c, (uint32_t)lf->y);
+            if (lf->kind == 12) {
+                segs = 1u;
+                for (size_t si = 0; lf->text[si]; si++) if (lf->text[si] == '\n') segs++;
+                if (segs > 1u) segs--;
+            }
+            db_bytes(c, "\x44\x89\xE8\x2D", 4); db_u32(c, (uint32_t)(lf->y + (lf->kind == 12 ? 22 : 0)));
             db_bytes(c, "\x31\xD2\xB9\x14\x00\x00\x00\xF7\xF1", 9); /* (my - y) / 20 */
             db_u8(c, 0x3D); db_u32(c, segs);
             size_t lo_ok = db_jcc_rel32(c, 0x82);
@@ -945,6 +954,12 @@ static void emit_direct_ui_stubs(DirectBin *c, FixList *fixes, const DirectUiLay
     db_jmp_to(c, ch_len);
     db_patch_here(c, ch_gotlen);
     db_patch_here(c, ch_lenend);
+    /* Also handle Shift+Backspace/Ctrl+Backspace (0x7F) clearing in WM_CHAR */
+    db_bytes(c, "\x41\x83\xF8\x7F", 4);
+    size_t ch_not_del = db_jcc_rel32(c, 0x85);
+    db_bytes(c, "\xC6\x02\x00", 3);
+    size_t ch_del_redraw = db_jmp_rel32(c);
+    db_patch_here(c, ch_not_del);
     db_bytes(c, "\x41\x83\xF8\x08", 4);             /* Backspace? */
     size_t ch_not_bs = db_jcc_rel32(c, 0x85);
     db_bytes(c, "\x85\xC0", 2);
@@ -968,6 +983,7 @@ static void emit_direct_ui_stubs(DirectBin *c, FixList *fixes, const DirectUiLay
     db_bytes(c, "\x44\x88\x04\x02", 4);             /* [rdx+rax] = r8b */
     db_bytes(c, "\xC6\x44\x02\x01\x00", 5);         /* [rdx+rax+1] = 0 */
     db_patch_here(c, ch_redraw);
+    db_patch_here(c, ch_del_redraw);
     db_patch_here(c, ch_cr_done);
     db_bytes(c, "\x31\xD2\x41\xB8\x01\x00\x00\x00", 8);
     db_call_iat_fix(c, fixes, SIAT_INVALIDATE_RECT);
@@ -980,7 +996,7 @@ static void emit_direct_ui_stubs(DirectBin *c, FixList *fixes, const DirectUiLay
     db_patch_here(c, ch_skip4);
     db_bytes(c, "\x31\xC0\x48\x83\xC4\x28\xC3", 7);
 
-    /* WM_KEYDOWN (0x0100): VK_TAB focus cycling across input/textarea/list */
+    /* WM_KEYDOWN (0x0100): VK_TAB focus cycling, VK_UP/VK_DOWN list/table nav, Ctrl+Back clear */
     db_patch_here(c, wp_not_char);
     db_bytes(c, "\x81\xFA\x00\x01\x00\x00", 6);
     size_t wp_not_kd = db_jcc_rel32(c, 0x85);
@@ -990,7 +1006,7 @@ static void emit_direct_ui_stubs(DirectBin *c, FixList *fixes, const DirectUiLay
         uint32_t f_ids[64], nf = 0;
         for (uint32_t i = 0; i < ul->count && nf < 64u; i++) {
             int k = ul->leaves[i].kind;
-            if (k == 5 || k == 9 || k == 11) f_ids[nf++] = i;
+            if (k == 5 || k == 9 || k == 11 || k == 12) f_ids[nf++] = i;
         }
         if (nf > 0) {
             db_bytes(c, "\x48\x83\xEC\x28", 4);
@@ -1014,6 +1030,36 @@ static void emit_direct_ui_stubs(DirectBin *c, FixList *fixes, const DirectUiLay
         }
     }
     db_patch_here(c, kd_not_tab);
+    /* VK_UP (0x26) / VK_DOWN (0x28): step active row of focused LIST/TABLE */
+    db_bytes(c, "\x41\x83\xF8\x26", 4); size_t kd_is_up = db_jcc_rel32(c, 0x84);
+    db_bytes(c, "\x41\x83\xF8\x28", 4); size_t kd_not_dn = db_jcc_rel32(c, 0x85);
+    db_bytes(c, "\x48\x83\xEC\x28", 4);
+    db_bytes(c, "\x48\x8D\x05", 3); fix_push(fixes, FIX_LEA_UI_FOCUS, c->len, c->len + 4u, 0, 0); db_u32(c, 0);
+    db_bytes(c, "\x8B\x10\x85\xD2", 4); size_t kd_nf = db_jcc_rel32(c, 0x88);
+    db_bytes(c, "\x48\x8D\x05", 3); fix_push(fixes, FIX_LEA_UI_NODES, c->len, c->len + 4u, 0, 0); db_u32(c, 0);
+    db_bytes(c, "\xC1\xE2\x05\x48\x01\xD0", 6); /* rax = nodes + focus*32 */
+    db_bytes(c, "\x83\x38\x0B", 3); size_t kd_okl = db_jcc_rel32(c, 0x84);
+    db_bytes(c, "\x83\x38\x0C", 3); size_t kd_notl = db_jcc_rel32(c, 0x85);
+    db_patch_here(c, kd_okl);
+    db_bytes(c, "\xFF\x40\x1C", 3); /* flags++ (down) */
+    size_t kd_rd = db_jmp_rel32(c);
+    db_patch_here(c, kd_is_up);
+    db_bytes(c, "\x48\x83\xEC\x28", 4);
+    db_bytes(c, "\x48\x8D\x05", 3); fix_push(fixes, FIX_LEA_UI_FOCUS, c->len, c->len + 4u, 0, 0); db_u32(c, 0);
+    db_bytes(c, "\x8B\x10\x85\xD2", 4); size_t kd_nf2 = db_jcc_rel32(c, 0x88);
+    db_bytes(c, "\x48\x8D\x05", 3); fix_push(fixes, FIX_LEA_UI_NODES, c->len, c->len + 4u, 0, 0); db_u32(c, 0);
+    db_bytes(c, "\xC1\xE2\x05\x48\x01\xD0", 6);
+    db_bytes(c, "\x83\x38\x0B", 3); size_t kd_oku = db_jcc_rel32(c, 0x84);
+    db_bytes(c, "\x83\x38\x0C", 3); size_t kd_notl2 = db_jcc_rel32(c, 0x85);
+    db_patch_here(c, kd_oku);
+    db_bytes(c, "\x83\x78\x1C\x00", 4); size_t kd_z = db_jcc_rel32(c, 0x8E);
+    db_bytes(c, "\xFF\x48\x1C", 3); /* flags-- (up) */
+    db_patch_here(c, kd_rd);
+    db_bytes(c, "\x31\xD2\x41\xB8\x01\x00\x00\x00", 8);
+    db_call_iat_fix(c, fixes, SIAT_INVALIDATE_RECT);
+    db_patch_here(c, kd_nf); db_patch_here(c, kd_notl); db_patch_here(c, kd_nf2); db_patch_here(c, kd_notl2); db_patch_here(c, kd_z);
+    db_bytes(c, "\x31\xC0\x48\x83\xC4\x28\xC3", 7);
+    db_patch_here(c, kd_not_dn);
     db_bytes(c, "\x31\xC0\xC3", 3);
 
     /* WM_TIMER (0x0113) */
@@ -1183,10 +1229,14 @@ static void emit_direct_ui_stubs(DirectBin *c, FixList *fixes, const DirectUiLay
 }
 
 bool direct_emit_pe64(const IrModule *mod, uint32_t opt_level, uint32_t subsystem, DirectBin *out, DiagList *diags) {
-    return direct_emit_pe64_map(mod, opt_level, subsystem, out, NULL, diags);
+    return direct_emit_pe64_pdb(mod, opt_level, subsystem, out, NULL, NULL, diags);
 }
 
 bool direct_emit_pe64_map(const IrModule *mod, uint32_t opt_level, uint32_t subsystem, DirectBin *out, StrBuf *map_out, DiagList *diags) {
+    return direct_emit_pe64_pdb(mod, opt_level, subsystem, out, map_out, NULL, diags);
+}
+
+bool direct_emit_pe64_pdb(const IrModule *mod, uint32_t opt_level, uint32_t subsystem, DirectBin *out, StrBuf *map_out, DirectBin *pdb_out, DiagList *diags) {
     memset(out, 0, sizeof(*out));
     if (!mod || (mod->main_func_index < 0 && mod->ui_doc == NULL)) return false;
 
@@ -1347,6 +1397,38 @@ bool direct_emit_pe64_map(const IrModule *mod, uint32_t opt_level, uint32_t subs
     }
     if (exit_ext_idx != UINT32_MAX) sys_iat_rva[SIAT_EXIT_PROCESS] = ext_iat_rva[exit_ext_idx];
 
+    /* Optional CodeView RSDS debug directory (only when -g / --debug is passed) */
+    uint8_t pdb_guid[16];
+    memset(pdb_guid, 0, sizeof(pdb_guid));
+    size_t dbg_dir_off = 0, cv_off = 0, cv_len = 0;
+    bool has_pdb = (pdb_out != NULL);
+    if (has_pdb) {
+        const char *sf = (mod->source_file.len > 0 && mod->source_file.data) ? mod->source_file.data : "main.cz";
+        char sf_buf[260];
+        size_t sfl = (mod->source_file.len > 0 && mod->source_file.data) ? mod->source_file.len : 7u;
+        if (sfl > 259u) sfl = 259u;
+        memcpy(sf_buf, sf, sfl);
+        sf_buf[sfl] = '\0';
+        cz_pdb_compute_guid(sf_buf, code.data, code.len, pdb_guid);
+        const char *pname = (mod->app_meta.pdb_name && mod->app_meta.pdb_name[0] != '\0') ? mod->app_meta.pdb_name : "app.pdb";
+        db_pad_to(&rdata, 4u);
+        cv_off = rdata.len;
+        db_bytes(&rdata, "RSDS", 4u);
+        db_bytes(&rdata, pdb_guid, 16u);
+        db_u32(&rdata, 1u); /* Age = 1 */
+        db_bytes(&rdata, pname, strlen(pname) + 1u);
+        cv_len = rdata.len - cv_off;
+        db_pad_to(&rdata, 4u);
+        dbg_dir_off = rdata.len;
+        db_u32(&rdata, 0u); /* Characteristics */
+        db_u32(&rdata, 0u); /* TimeDateStamp */
+        db_u16(&rdata, 0u); db_u16(&rdata, 0u); /* Major/MinorVersion */
+        db_u32(&rdata, 2u); /* IMAGE_DEBUG_TYPE_CODEVIEW */
+        db_u32(&rdata, (uint32_t)cv_len);
+        db_u32(&rdata, (uint32_t)(rdata_rva + cv_off));
+        db_u32(&rdata, (uint32_t)(0x200u + text_rsize + cv_off)); /* patched cleanly below if text_rsize unchanged */
+    }
+
     size_t rdata_vsize = rdata.len;
     size_t rdata_rsize = align_up(rdata_vsize, 0x200u);
     size_t bss_rva = rdata_rva + align_up(rdata_vsize, 0x1000u);
@@ -1442,6 +1524,7 @@ bool direct_emit_pe64_map(const IrModule *mod, uint32_t opt_level, uint32_t subs
     for (int d = 0; d < 16; d++) {
         if (d == 1)                  { db_u32(out, (uint32_t)idt_rva); db_u32(out, (uint32_t)idt_sz); }
         else if (d == 2 && has_rsrc) { db_u32(out, rsrc_rva); db_u32(out, (uint32_t)rsrc_vsize); }
+        else if (d == 6 && has_pdb)  { db_u32(out, (uint32_t)(rdata_rva + dbg_dir_off)); db_u32(out, 28u); }
         else if (d == 12)            { db_u32(out, (uint32_t)(rdata_rva + iat_start_off)); db_u32(out, (uint32_t)(iat_end_off - iat_start_off)); }
         else                         { db_u32(out, 0); db_u32(out, 0); }
     }
@@ -1478,6 +1561,42 @@ bool direct_emit_pe64_map(const IrModule *mod, uint32_t opt_level, uint32_t subs
     db_pad_to(out, 0x200u);
     if (code.oom || rdata.oom || rsrc.oom || fixes.oom || out->oom) ok = false;
     direct_bin_destroy(&rsrc);
+
+    if (ok && has_pdb) {
+        uint32_t *fn_u32 = (uint32_t *)calloc(mod->func_count ? mod->func_count : 1u, sizeof(uint32_t));
+        CzPdbLine *plines = lines.count ? (CzPdbLine *)calloc(lines.count, sizeof(CzPdbLine)) : NULL;
+        for (uint32_t fi = 0; fi < mod->func_count; fi++) fn_u32[fi] = (uint32_t)fn_offs[fi];
+        for (size_t li = 0; li < lines.count; li++) {
+            plines[li].text_off = (uint32_t)lines.items[li].off;
+            plines[li].line = lines.items[li].line;
+        }
+        CzPdbSectionHdr secs[4];
+        memset(secs, 0, sizeof(secs));
+        memcpy(secs[0].name, ".text", 5u);
+        secs[0].virtual_size = (uint32_t)text_vsize; secs[0].virtual_address = (uint32_t)text_rva;
+        secs[0].raw_size = (uint32_t)text_rsize; secs[0].raw_ptr = (uint32_t)hdr_size;
+        secs[0].characteristics = 0x60000020u;
+        memcpy(secs[1].name, ".rdata", 6u);
+        secs[1].virtual_size = (uint32_t)rdata_vsize; secs[1].virtual_address = (uint32_t)rdata_rva;
+        secs[1].raw_size = (uint32_t)rdata_rsize; secs[1].raw_ptr = (uint32_t)(hdr_size + text_rsize);
+        secs[1].characteristics = 0xC0000040u;
+        memcpy(secs[2].name, ".bss", 4u);
+        secs[2].virtual_size = (uint32_t)bss_vsize; secs[2].virtual_address = (uint32_t)bss_rva;
+        secs[2].characteristics = 0xC0000080u;
+        uint32_t scnt = 3u;
+        if (has_rsrc) {
+            memcpy(secs[3].name, ".rsrc", 5u);
+            secs[3].virtual_size = (uint32_t)rsrc_vsize; secs[3].virtual_address = rsrc_rva;
+            secs[3].raw_size = (uint32_t)rsrc_rsize; secs[3].raw_ptr = (uint32_t)(hdr_size + text_rsize + rdata_rsize);
+            secs[3].characteristics = 0x40000040u;
+            scnt = 4u;
+        }
+        if (!cz_pdb_build_msf70(mod, pdb_guid, 1u, fn_u32, plines, lines.count, secs, scnt, (uint32_t)text_vsize, pdb_out)) {
+            ok = false;
+        }
+        free(fn_u32);
+        free(plines);
+    }
 
     if (ok && map_out) {
         strbuf_clear(map_out);

@@ -36,6 +36,7 @@ static CzGdipApi g_dz_gdip;
 #define DZ_TEXTAREA 9
 #define DZ_TAB      10
 #define DZ_LIST     11
+#define DZ_TABLE    12
 
 #define DZ_TEXT_CAP  CZ_UI_TEXT_CAP
 #define DZ_MAX_NODES CZ_UI_MAX_NODES
@@ -181,6 +182,7 @@ static const char *dz_kind_name(int32_t kind) {
         case DZ_TEXTAREA: return "textarea";
         case DZ_TAB:      return "tab";
         case DZ_LIST:     return "list";
+        case DZ_TABLE:    return "table";
         default:          return "label";
     }
 }
@@ -201,6 +203,7 @@ static void dz_flatten(DzDoc *doc, const CziNode *n, int32_t parent_idx) {
     else if (str_eq_cstr(n->kind, "textarea")) dn->kind = DZ_TEXTAREA;
     else if (str_eq_cstr(n->kind, "tab"))      dn->kind = DZ_TAB;
     else if (str_eq_cstr(n->kind, "list"))     dn->kind = DZ_LIST;
+    else if (str_eq_cstr(n->kind, "table"))    dn->kind = DZ_TABLE;
     else                                       dn->kind = DZ_LABEL;
     dn->parent_idx = parent_idx;
     dn->color_rgb = 0xFFFFFFFFu;
@@ -764,10 +767,11 @@ static void dz_paint(DzCtx *ctx, HWND hwnd) {
                         if (kx > x + 7.0f) cz_gdip_round_rect(&g_dz_gdip, gr, x + 7.0f, cy - 3.0f, kx - (x + 7.0f), 6.0f, 3.0f, CZ_UI_ARGB(CZ_UI_ACCENT), 0u, 0.0f);
                         cz_gdip_circle(&g_dz_gdip, gr, kx, cy, 7.0f, CZ_UI_ARGB(CZ_UI_ACCENT_TEXT), CZ_UI_ARGB(CZ_UI_ACCENT), 2.0f);
                     }
-                } else if (n->kind == DZ_TEXTAREA || n->kind == DZ_LIST) {
+                } else if (n->kind == DZ_TEXTAREA || n->kind == DZ_LIST || n->kind == DZ_TABLE) {
                     cz_gdip_round_rect(&g_dz_gdip, gr, x + 0.5f, y + 0.5f, w - 1.0f, h - 1.0f,
                                        (float)CZ_UI_RADIUS_AREA, CZ_UI_ARGB(inp_bg), CZ_UI_ARGB(wbrd), 1.0f);
-                    if (n->kind == DZ_LIST) {
+                    if (n->kind == DZ_LIST || n->kind == DZ_TABLE) {
+                        if (n->kind == DZ_TABLE) cz_gdip_fill_rect(&g_dz_gdip, gr, x + 2.0f, y + 2.0f, w - 4.0f, (float)CZ_UI_LIST_ROW_H, CZ_UI_ARGB(dark ? CZ_UI_BTN_HV_DARK : btn_bg));
                         for (float ly = y + (float)CZ_UI_LIST_ROW_H; ly < y + h - 4.0f; ly += (float)CZ_UI_LIST_ROW_H)
                             cz_gdip_fill_rect(&g_dz_gdip, gr, x + 2.0f, ly, w - 4.0f, 1.0f, CZ_UI_ARGB(dark ? CZ_UI_BAR_DARK : CZ_UI_BTN_BG_LIGHT));
                     }
@@ -1040,6 +1044,7 @@ int driver_design(const BuildOptions *opts, const char *input_path) {
 #define LX_TEXTAREA 9
 #define LX_TAB      10
 #define LX_LIST     11
+#define LX_TABLE    12
 
 #define LX_TEXT_CAP  CZ_UI_TEXT_CAP
 #define LX_MAX_NODES CZ_UI_MAX_NODES
@@ -1111,7 +1116,7 @@ static const char *lx_kind_name(int32_t k) {
         case LX_COL: return "column"; case LX_ROW: return "row"; case LX_LABEL: return "label";
         case LX_BUTTON: return "button"; case LX_INPUT: return "input"; case LX_CHECKBOX: return "checkbox";
         case LX_PROGRESS: return "progress"; case LX_SLIDER: return "slider";
-        case LX_TEXTAREA: return "textarea"; case LX_TAB: return "tab"; case LX_LIST: return "list";
+        case LX_TEXTAREA: return "textarea"; case LX_TAB: return "tab"; case LX_LIST: return "list"; case LX_TABLE: return "table";
         default: return "label";
     }
 }
@@ -1149,6 +1154,7 @@ static void lx_import_node(LxDoc *doc, const CziNode *cn, int32_t parent) {
     else if (str_eq_cstr(cn->kind, "textarea")) ln->kind = LX_TEXTAREA;
     else if (str_eq_cstr(cn->kind, "tab"))      ln->kind = LX_TAB;
     else if (str_eq_cstr(cn->kind, "list"))     ln->kind = LX_LIST;
+    else if (str_eq_cstr(cn->kind, "table"))    ln->kind = LX_TABLE;
     else                                        ln->kind = LX_LABEL;
     ln->parent_idx = parent;
     ln->color_rgb = 0xFFFFFFFFu;

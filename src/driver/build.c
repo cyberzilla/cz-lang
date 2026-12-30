@@ -10,6 +10,7 @@
 #include "pkg.h"
 #include "preview.h"
 #include "../backend/direct_emit.h"
+#include "../backend/direct_rsrc.h"
 
 #include "../common/arena.h"
 #include "../common/diag.h"
@@ -807,6 +808,7 @@ static bool compile_internal(
     if (!sema_analyze_with_ui(&prog, ui_doc_ptr, src_view, diags_out, &sema)) goto cleanup;
     if (!ir_generate_with_ui(&prog, &sema, ui_doc_ptr, src_view, diags_out, &ir)) goto cleanup;
     ir.app_meta.no_rsrc = opts->no_rsrc;
+    ir.app_meta.debug_info = opts->debug_info;
     ir.app_meta.app_name = opts->app_name;
     ir.app_meta.app_version = opts->app_version;
     ir.app_meta.company = opts->app_company;
@@ -819,6 +821,11 @@ static bool compile_internal(
             goto cleanup;
         }
         fclose(icf);
+        if (!cz_ico_validate_file(opts->icon_path)) {
+            SourceSpan sp = { file_view, 1, 1, 0, 1 };
+            diag_error(diags_out, 76, sp, src_view, "file ikon .ico tidak valid atau rusak: %s", opts->icon_path);
+            goto cleanup;
+        }
     }
     if (opts->opt_level > 0) {
         ir_optimize(&ir);
@@ -869,8 +876,22 @@ static bool compile_internal(
             else derive_path(input_path, is_wasm ? ".wasm" : (is_linux ? ".elf" : ".exe"), out_exe_path);
 
             DirectBin dbin;
+            DirectBin pdb_bin;
+            memset(&pdb_bin, 0, sizeof(pdb_bin));
             StrBuf map_buf;
+            StrBuf pdb_name_buf;
             strbuf_init(&map_buf);
+            strbuf_init(&pdb_name_buf);
+            if (opts->debug_info && !is_linux && !is_wasm && !is_x86 && !is_win_arm64) {
+                const char *bn = out_exe_path->data;
+                for (const char *p = out_exe_path->data; *p; p++) {
+                    if (*p == '/' || *p == '\\') bn = p + 1;
+                }
+                size_t bl = strlen(bn);
+                if (bl > 4u && (strcmp(bn + bl - 4u, ".exe") == 0 || strcmp(bn + bl - 4u, ".EXE") == 0)) bl -= 4u;
+                strbuf_push_fmt(&pdb_name_buf, "%.*s.pdb", (int)bl, bn);
+                ir.app_meta.pdb_name = pdb_name_buf.data;
+            }
             bool dok = is_wasm  ? direct_emit_wasm32(&ir, &dbin, diags_out)
                      : is_win_arm64 ? direct_emit_pe_arm64(&ir, opts->opt_level,
                                                            opts->mode_explicit ? (opts->subsystem == SUBSYSTEM_WINDOWS ? 2u : 3u) : 0u,
@@ -881,16 +902,27 @@ static bool compile_internal(
                                                    opts->aslr, &dbin, &map_buf, diags_out)
                      : is_arm64 ? direct_emit_elf64_arm64_ui(&ir, opts->opt_level, (uint32_t)opts->ui_mode, &dbin, diags_out)
                      : is_linux ? direct_emit_elf64_x64_ui(&ir, opts->opt_level, (uint32_t)opts->ui_mode, &dbin, diags_out)
-                                : direct_emit_pe64_map(&ir, opts->opt_level,
+                                : direct_emit_pe64_pdb(&ir, opts->opt_level,
                                                        opts->mode_explicit ? (opts->subsystem == SUBSYSTEM_WINDOWS ? 2u : 3u) : 0u,
-                                                       &dbin, &map_buf, diags_out);
-            if (!dok) { strbuf_destroy(&map_buf); direct_bin_destroy(&dbin); goto win_cleanup; }
+                                                       &dbin, &map_buf, opts->debug_info ? &pdb_bin : NULL, diags_out);
+            if (!dok) { strbuf_destroy(&pdb_name_buf); strbuf_destroy(&map_buf); direct_bin_destroy(&pdb_bin); direct_bin_destroy(&dbin); goto win_cleanup; }
             if (!write_entire_file(out_exe_path->data, (const char *)dbin.data, dbin.len)) {
                 SourceSpan sp = { file_view, 1, 1, 0, 1 };
                 diag_error(diags_out, 76, sp, src_view, "gagal menulis binary langsung: %s", out_exe_path->data);
+                strbuf_destroy(&pdb_name_buf);
                 strbuf_destroy(&map_buf);
+                direct_bin_destroy(&pdb_bin);
                 direct_bin_destroy(&dbin);
                 goto win_cleanup;
+            }
+            if (!is_linux && !is_wasm && pdb_bin.len > 0) {
+                StrBuf pdb_path;
+                strbuf_init(&pdb_path);
+                size_t ol = strlen(out_exe_path->data);
+                if (ol > 4u && (strcmp(out_exe_path->data + ol - 4u, ".exe") == 0 || strcmp(out_exe_path->data + ol - 4u, ".EXE") == 0)) ol -= 4u;
+                strbuf_push_fmt(&pdb_path, "%.*s.pdb", (int)ol, out_exe_path->data);
+                (void)write_entire_file(pdb_path.data, (const char *)pdb_bin.data, pdb_bin.len);
+                strbuf_destroy(&pdb_path);
             }
             if (!is_linux && !is_wasm && map_buf.len > 0) {
                 StrBuf map_path;
@@ -901,7 +933,9 @@ static bool compile_internal(
             } else if (is_linux && ir.ui_doc != NULL) {
                 write_linux_app_metadata(out_exe_path->data, &ir);
             }
+            strbuf_destroy(&pdb_name_buf);
             strbuf_destroy(&map_buf);
+            direct_bin_destroy(&pdb_bin);
             direct_bin_destroy(&dbin);
             ok = true;
             goto win_cleanup;

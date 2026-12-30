@@ -42,6 +42,7 @@ static CzGdipApi g_pv_gdip;
 #define PV_NODE_TEXTAREA 9
 #define PV_NODE_TAB      10
 #define PV_NODE_LIST     11
+#define PV_NODE_TABLE    12
 
 #define PV_TEXT_CAP      CZ_UI_TEXT_CAP
 #define PV_TIMER_ID      1
@@ -390,6 +391,7 @@ static void pv_flatten_czi_node(PvProgram *p, const CziNode *cn, int32_t parent_
     else if (str_eq_cstr(cn->kind, "textarea")) n->kind = PV_NODE_TEXTAREA;
     else if (str_eq_cstr(cn->kind, "tab"))      n->kind = PV_NODE_TAB;
     else if (str_eq_cstr(cn->kind, "list"))     n->kind = PV_NODE_LIST;
+    else if (str_eq_cstr(cn->kind, "table"))    n->kind = PV_NODE_TABLE;
     else                                        n->kind = PV_NODE_COLUMN;
 
     if (cn->id.len > 0) pv_copy_cstr(n->id_name, sizeof(n->id_name), cn->id.data, cn->id.len);
@@ -1161,6 +1163,7 @@ static int32_t pv_measure_height(const PvProgram *p, int32_t idx) {
     if (n->kind == PV_NODE_TEXTAREA) return 68;
     if (n->kind == PV_NODE_TAB)      return 28;
     if (n->kind == PV_NODE_LIST)     return 64;
+    if (n->kind == PV_NODE_TABLE)    return 108;
     if (n->kind == PV_NODE_ROW) {
         int32_t max_h = 0;
         for (int32_t i = 0; i < p->node_count; i++) {
@@ -1250,7 +1253,7 @@ static int32_t pv_hit_interactive(const PvCtx *ctx, int x, int y) {
     for (int32_t i = 0; i < ctx->prog->node_count; i++) {
         int32_t k = ctx->prog->nodes[i].kind;
         if ((k == PV_NODE_BUTTON || k == PV_NODE_INPUT || k == PV_NODE_CHECKBOX ||
-             k == PV_NODE_SLIDER || k == PV_NODE_TEXTAREA || k == PV_NODE_TAB || k == PV_NODE_LIST) &&
+             k == PV_NODE_SLIDER || k == PV_NODE_TEXTAREA || k == PV_NODE_TAB || k == PV_NODE_LIST || k == PV_NODE_TABLE) &&
             PtInRect(&ctx->prog->nodes[i].rect, pt)) {
             return i;
         }
@@ -1406,12 +1409,56 @@ static void pv_paint(PvCtx *ctx, HWND hwnd) {
                                                CZ_UI_ARGB(acc_rgb), 0u, 0.0f);
                         }
                         cz_gdip_circle(&g_pv_gdip, gr, kx, cy, 7.0f, CZ_UI_ARGB(CZ_UI_ACCENT_TEXT), CZ_UI_ARGB(acc_rgb), 2.0f);
-                    } else if (n->kind == PV_NODE_TEXTAREA || n->kind == PV_NODE_LIST) {
+                    } else if (n->kind == PV_NODE_TEXTAREA || n->kind == PV_NODE_LIST || n->kind == PV_NODE_TABLE) {
                         int foc = (i == ctx->focus_idx);
                         uint32_t brd = foc ? acc_rgb : border_rgb;
                         cz_gdip_round_rect(&g_pv_gdip, gr, x + 0.5f, y + 0.5f, w - 1.0f, h - 1.0f, (float)CZ_UI_RADIUS_AREA,
                                            CZ_UI_ARGB(inp_rgb), CZ_UI_ARGB(brd), foc ? 2.0f : 1.0f);
-                        if (n->kind == PV_NODE_LIST) {
+                        if (n->kind == PV_NODE_TABLE) {
+                            int32_t rcnt = 1;
+                            for (size_t si = 0; n->text[si]; si++) if (n->text[si] == '\n') rcnt++;
+                            int32_t body_cnt = rcnt > 1 ? rcnt - 1 : 0;
+                            int32_t sel = pv_clamp(n->value, 0, body_cnt > 0 ? body_cnt - 1 : 0);
+                            float rh = (float)CZ_UI_LIST_ROW_H;
+                            const char *hp = n->text;
+                            const char *nl0 = strchr(hp, '\n');
+                            size_t hl = nl0 ? (size_t)(nl0 - hp) : strlen(hp);
+                            char hbuf[PV_TEXT_CAP]; pv_copy_cstr(hbuf, sizeof(hbuf), hp, hl);
+                            int32_t cols = 1;
+                            for (size_t ci = 0; hbuf[ci]; ci++) if (hbuf[ci] == '|') cols++;
+                            float inner_w = w - 4.0f;
+                            float cw_col = inner_w / (float)cols;
+                            cz_gdip_fill_rect(&g_pv_gdip, gr, x + 2.0f, y + 2.0f, inner_w, rh, CZ_UI_ARGB(dark ? btnhv_rgb : btn_rgb));
+                            for (int32_t ci = 0; ci < cols; ci++) {
+                                const char *cp = NULL; int32_t cl = pv_split_get(hbuf, ci, &cp);
+                                char cell[PV_TEXT_CAP]; pv_copy_cstr(cell, sizeof(cell), cp, (size_t)cl);
+                                int wl = pv_utf8_to_wide(cell, wbuf, PV_TEXT_CAP);
+                                cz_gdip_text(&g_pv_gdip, gr, wbuf, wl, x + 6.0f + (float)ci * cw_col, y + 2.0f, cw_col - 8.0f, rh, 11.5f * dscale, 1, CZ_UI_ARGB(fg_rgb), 0);
+                                if (ci > 0) cz_gdip_fill_rect(&g_pv_gdip, gr, x + 2.0f + (float)ci * cw_col, y + 2.0f, 1.0f, h - 4.0f, CZ_UI_ARGB(border_rgb));
+                            }
+                            const char *rp = nl0 ? (nl0 + 1) : NULL;
+                            for (int32_t ri = 0; rp && ri < body_cnt && y + 2.0f + rh * (float)(ri + 1) < y + h - 3.0f; ri++) {
+                                const char *nln = strchr(rp, '\n');
+                                size_t rl = nln ? (size_t)(nln - rp) : strlen(rp);
+                                char rbuf[PV_TEXT_CAP]; pv_copy_cstr(rbuf, sizeof(rbuf), rp, rl);
+                                float ry = y + 2.0f + rh * (float)(ri + 1);
+                                float rlh = (ry + rh > y + h - 2.0f) ? ((y + h - 2.0f) - ry) : rh;
+                                uint32_t tc = fg_rgb;
+                                if (ri == sel) {
+                                    cz_gdip_fill_rect(&g_pv_gdip, gr, x + 2.0f, ry, inner_w, rlh, CZ_UI_ARGB(acc_rgb));
+                                    tc = CZ_UI_ACCENT_TEXT;
+                                } else if ((ri & 1) == 1) {
+                                    cz_gdip_fill_rect(&g_pv_gdip, gr, x + 2.0f, ry, inner_w, rlh, CZ_UI_ARGB(dark ? 0x162033u : 0xF1F5F9u));
+                                }
+                                for (int32_t ci = 0; ci < cols; ci++) {
+                                    const char *cp = NULL; int32_t cl = pv_split_get(rbuf, ci, &cp);
+                                    char cell[PV_TEXT_CAP]; pv_copy_cstr(cell, sizeof(cell), cp, (size_t)cl);
+                                    int wl = pv_utf8_to_wide(cell, wbuf, PV_TEXT_CAP);
+                                    cz_gdip_text(&g_pv_gdip, gr, wbuf, wl, x + 6.0f + (float)ci * cw_col, ry, cw_col - 8.0f, rlh, 11.5f * dscale, 0, CZ_UI_ARGB(tc), 0);
+                                }
+                                rp = nln ? (nln + 1) : NULL;
+                            }
+                        } else if (n->kind == PV_NODE_LIST) {
                             int32_t cnt = pv_split_cnt(n->text);
                             int32_t sel = pv_clamp(n->value, 0, cnt > 0 ? cnt - 1 : 0);
                             float rh = (float)CZ_UI_LIST_ROW_H;
@@ -1494,7 +1541,7 @@ static LRESULT CALLBACK pv_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     if (idx < 0) idx += n;
                     int32_t k = ctx->prog->nodes[idx].kind;
                     if (k == PV_NODE_BUTTON || k == PV_NODE_INPUT || k == PV_NODE_CHECKBOX ||
-                        k == PV_NODE_SLIDER || k == PV_NODE_TEXTAREA || k == PV_NODE_TAB || k == PV_NODE_LIST) {
+                        k == PV_NODE_SLIDER || k == PV_NODE_TEXTAREA || k == PV_NODE_TAB || k == PV_NODE_LIST || k == PV_NODE_TABLE) {
                         int32_t old = ctx->focus_idx;
                         ctx->focus_idx = idx;
                         if (old >= 0) InvalidateRect(hwnd, &ctx->prog->nodes[old].rect, FALSE);
@@ -1561,8 +1608,11 @@ static LRESULT CALLBACK pv_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     ln->value = pv_clamp(ln->value + (wp == VK_RIGHT ? 1 : -1), 0, cnt > 0 ? cnt - 1 : 0);
                     InvalidateRect(hwnd, &ln->rect, FALSE);
                     if (ln->event_fn_idx >= 0) vm_exec_func(ctx, (uint32_t)ln->event_fn_idx, NULL, 0, NULL, 0);
-                } else if (ln->kind == PV_NODE_LIST) {
-                    int32_t cnt = pv_split_cnt(ln->text);
+                } else if (ln->kind == PV_NODE_LIST || ln->kind == PV_NODE_TABLE) {
+                    int32_t cnt = (ln->kind == PV_NODE_TABLE) ? 0 : pv_split_cnt(ln->text);
+                    if (ln->kind == PV_NODE_TABLE) {
+                        for (size_t si = 0; ln->text[si]; si++) if (ln->text[si] == '\n') cnt++;
+                    }
                     if (wp == VK_UP && ln->value > 0) ln->value--;
                     else if (wp == VK_DOWN && ln->value + 1 < cnt) ln->value++;
                     else return 0;
@@ -1617,7 +1667,8 @@ static LRESULT CALLBACK pv_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             int32_t old_f = ctx->focus_idx;
             ctx->focus_idx = (hit >= 0 && (ctx->prog->nodes[hit].kind == PV_NODE_INPUT ||
                                            ctx->prog->nodes[hit].kind == PV_NODE_TEXTAREA ||
-                                           ctx->prog->nodes[hit].kind == PV_NODE_LIST)) ? hit : -1;
+                                           ctx->prog->nodes[hit].kind == PV_NODE_LIST ||
+                                           ctx->prog->nodes[hit].kind == PV_NODE_TABLE)) ? hit : -1;
             if (old_f != ctx->focus_idx) {
                 if (old_f >= 0) InvalidateRect(hwnd, &ctx->prog->nodes[old_f].rect, FALSE);
                 if (ctx->focus_idx >= 0) InvalidateRect(hwnd, &ctx->prog->nodes[ctx->focus_idx].rect, FALSE);
@@ -1634,6 +1685,14 @@ static LRESULT CALLBACK pv_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     if (w > 0 && cnt > 0) hn->value = pv_clamp(((x - hn->rect.left) * cnt) / w, 0, cnt - 1);
                     InvalidateRect(hwnd, &hn->rect, FALSE);
                     if (hn->event_fn_idx >= 0) vm_exec_func(ctx, (uint32_t)hn->event_fn_idx, NULL, 0, NULL, 0);
+                } else if (hn->kind == PV_NODE_TABLE) {
+                    int32_t body_cnt = 0;
+                    for (size_t si = 0; hn->text[si]; si++) if (hn->text[si] == '\n') body_cnt++;
+                    if (y > hn->rect.top + 2 + CZ_UI_LIST_ROW_H && body_cnt > 0) {
+                        hn->value = pv_clamp((y - hn->rect.top - 2 - CZ_UI_LIST_ROW_H) / CZ_UI_LIST_ROW_H, 0, body_cnt - 1);
+                        InvalidateRect(hwnd, &hn->rect, FALSE);
+                        if (hn->event_fn_idx >= 0) vm_exec_func(ctx, (uint32_t)hn->event_fn_idx, NULL, 0, NULL, 0);
+                    }
                 } else if (hn->kind == PV_NODE_LIST) {
                     int32_t cnt = pv_split_cnt(hn->text);
                     hn->value = pv_clamp((y - hn->rect.top - 3) / CZ_UI_LIST_ROW_H, 0, cnt > 0 ? cnt - 1 : 0);
@@ -1755,7 +1814,7 @@ int driver_preview(const BuildOptions *opts, const char *input_path) {
             if (prog->nodes[i].id_name[0] != '\0') {
                 printf("PREVIEW_WIDGET:%s=%s\n", prog->nodes[i].id_name, prog->nodes[i].text);
                 int32_t k = prog->nodes[i].kind;
-                if (k == PV_NODE_PROGRESS || k == PV_NODE_SLIDER || k == PV_NODE_TAB || k == PV_NODE_LIST) {
+                if (k == PV_NODE_PROGRESS || k == PV_NODE_SLIDER || k == PV_NODE_TAB || k == PV_NODE_LIST || k == PV_NODE_TABLE) {
                     printf("PREVIEW_VAL:%s=%d\n", prog->nodes[i].id_name, prog->nodes[i].value);
                 }
             }
