@@ -1,10 +1,10 @@
-# Cz-lang (`v7.7.0`)
+# Cz-lang (`v8.5.0`)
 
-**Cz-lang** is a self-contained, *zero-CRT* native systems programming language with built-in declarative desktop UI, **46 embedded standard library modules**, and a single-binary compiler that emits native executables directly — no external linker, assembler, LLVM, JVM, or garbage collector required.
+**Cz-lang** is a self-contained, *zero-CRT* native systems programming language with built-in declarative desktop UI, **55 embedded standard library modules**, and a single-binary compiler that emits native executables directly — no external linker, assembler, LLVM, JVM, or garbage collector required.
 
-[![Release](https://img.shields.io/badge/release-v7.7.0-2563EB.svg)](https://github.com/cyberzilla/cz-lang/releases/tag/v7.7.0)
+[![Release](https://img.shields.io/badge/release-v8.5.0-2563EB.svg)](https://github.com/cyberzilla/cz-lang/releases/tag/v8.5.0)
 [![License: MIT](https://img.shields.io/badge/license-MIT-0F172A.svg)](LICENSE)
-[![Targets](https://img.shields.io/badge/targets-7_(PE64%20%7C%20PE32%20%7C%20ELF64%20%7C%20ELF32%20%7C%20Wasm32)-0D9488.svg)](#platform--target-matrix)
+[![Targets](https://img.shields.io/badge/targets-8_(PE64%20%7C%20PE32%20%7C%20ELF64%20%7C%20ELF32%20%7C%20Mach--O%20%7C%20Wasm32)-0D9488.svg)](#platform--target-matrix)
 
 Cz-lang enforces a clean **two-extension discipline** across every project:
 
@@ -20,7 +20,7 @@ Cz-lang enforces a clean **two-extension discipline** across every project:
 
 | Design Goal | How Cz-lang Delivers |
 | :--- | :--- |
-| **Single-binary toolchain** | One standalone `cz` / `cz.exe` binary embeds the parser, IR optimizer, direct binary emitters, all **46 `std/*.cz` modules**, live preview VM, two-way Form Designer, formatter, package manager, and LSP server. |
+| **Single-binary toolchain** | One standalone `cz` / `cz.exe` binary embeds the parser, IR optimizer (`--opt=0\|1\|2\|3\|s\|z`), direct binary emitters, all **55 `std/*.cz` modules** (comment-stripped), live preview VM, two-way Form Designer, formatter, `cz bench`, `cz doc`, `cz bindgen-c`, package manager, and LSP server. |
 | **Tiny zero-CRT binaries** | No mandatory libc, CRT, or GC. Whole-program tree-shaking (`ir_shake_unused()`) trims `hello.cz` down to **`<= 2,048 B`** (`--no-rsrc`), `net_diag.exe` from ~83 KB to ~22 KB, and `sci_calc.exe` from ~108 KB to ~79 KB. |
 | **Deterministic memory** | Stack-allocated fixed arrays, `std.arena`, caller-buffered collections (`std.vec`, `std.map`, `std.strbuf`, `std.sched`), `sys_alloc` / `sys_free_sized`, and LIFO `defer`. |
 | **Native cross-platform GUI** | 13 declarative widgets (including `table`), light/dark themes, native window styles (`normal`, `fixed_dialog`, `dialog`, `resize_dialog`, `tool`, `frameless`), min/max/close/topmost flags, and title bar / taskbar icons on Windows & Linux. |
@@ -32,7 +32,7 @@ Cz-lang enforces a clean **two-extension discipline** across every project:
 
 ## Platform & Target Matrix
 
-The production compiler is written in pure **C11 with zero external dependencies** and compiles directly (`--direct`, enabled by default) for **7 targets**:
+The production compiler is written in pure **C11 with zero external dependencies** and compiles directly (`--direct`, enabled by default) for **8 targets**:
 
 | Target | Format | Entry / Zero-CRT Exit | GUI (`*.czi`) | Debug Info |
 | :--- | :--- | :--- | :--- | :--- |
@@ -42,7 +42,8 @@ The production compiler is written in pure **C11 with zero external dependencies
 | `linux-x64` | ELF64 (`EM_X86_64`) | Raw `SYS_exit(60)` | Wire X11 / Cairo / Auto + `_NET_WM_ICON` | `.symtab` + DWARF v4 `.debug_line` |
 | `linux-x86` | ELF32 (`EM_386`) | `int 0x80` `SYS_exit(1)` | Wire X11 / Cairo / Auto + `_NET_WM_ICON` | `.symtab` + DWARF v4 `.debug_line` |
 | `linux-arm64` | ELF64 (`EM_AARCH64`) | Raw `SYS_exit(93)` | Wire X11 / Cairo / Auto + `_NET_WM_ICON` | `.symtab` + DWARF v4 `.debug_line` |
-| `wasm32` | WebAssembly | Exports / WASI imports | — | — |
+| `macos-x64` | Mach-O 64 (`0x01000007`) | BSD `SYS_exit(0x02000001)` *(experimental CLI; header & ad-hoc `LC_CODE_SIGNATURE` validated)* | Not yet (`CZ055`) | Ad-hoc `CodeDirectory` v0x20400 |
+| `wasm32` | WebAssembly | Exports / WASI / `--bindgen` (`.js` + `.d.ts`) | — | — |
 
 On Linux GUIs, `--ui=wire` (default) uses a pure zero-dependency X11 wire protocol (no `libX11.so.6` or `libcairo.so.2` required); `--ui=cairo` enables full Cairo anti-aliasing via `dlopen`; `--ui=auto` prefers Cairo and gracefully falls back to wire X11.
 

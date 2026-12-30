@@ -29,6 +29,7 @@ bool direct_emit_elf32_x86_ui(const IrModule *mod, uint32_t opt_level, uint32_t 
 bool direct_emit_elf64_arm64(const IrModule *mod, uint32_t opt_level, DirectBin *out, DiagList *diags);
 bool direct_emit_elf64_arm64_ui(const IrModule *mod, uint32_t opt_level, uint32_t ui_mode, DirectBin *out, DiagList *diags);
 bool direct_emit_pe_arm64(const IrModule *mod, uint32_t opt_level, uint32_t subsystem, DirectBin *out, DiagList *diags);
+bool direct_emit_macho_x64(const IrModule *mod, uint32_t opt_level, DirectBin *out, DiagList *diags);
 bool direct_emit_wasm32(const IrModule *mod, DirectBin *out, DiagList *diags);
 bool direct_emit_wasm32_bindgen(const IrModule *mod, const char *base_name, StrBuf *js_out, StrBuf *dts_out);
 

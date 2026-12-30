@@ -69,6 +69,32 @@ fn sys_free_sized(addr: ptr, size: usize) -> bool {
 fn sys_exit(code: u32) -> void {
     cz_linux_exit(code as i32)
 }
+#elif target.os == "macos"
+extern "linux" fn cz_linux_write(fd: i32, buf: ptr, len: usize) -> isize
+extern "linux" fn cz_linux_mmap(addr: ptr, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> ptr
+extern "linux" fn cz_linux_munmap(addr: ptr, len: usize) -> i32
+extern "linux" fn cz_linux_exit(code: i32) -> void
+
+fn print(msg: str) -> void {
+    cz_linux_write(1, msg.ptr as ptr, msg.len)
+}
+
+fn sys_alloc(size: usize) -> ptr {
+    let p = cz_linux_mmap(null, size, LINUX_PROT_RW, 0x1002, -1, 0)
+    let v = p as isize
+    if v < 0 && v >= -4095 {
+        return null
+    }
+    return p
+}
+
+fn sys_free_sized(addr: ptr, size: usize) -> bool {
+    return cz_linux_munmap(addr, size) == 0
+}
+
+fn sys_exit(code: u32) -> void {
+    cz_linux_exit(code as i32)
+}
 #endif
 
 fn println(msg: str) -> void {

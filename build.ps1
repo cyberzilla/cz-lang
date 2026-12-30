@@ -40,6 +40,7 @@ $coreSources = @(
     'src/backend/direct_elf_arm64.c',
     'src/backend/direct_elf_arm64_cairo.c',
     'src/backend/direct_pe_arm64.c',
+    'src/backend/direct_macho_x64.c',
     'src/backend/direct_wasm32.c',
     'src/backend/direct_wasm32_bindgen.c',
     'src/driver/build.c',

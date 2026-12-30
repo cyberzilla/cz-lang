@@ -8,7 +8,7 @@
 #include <string.h>
 
 static void print_usage(void) {
-    puts("Cz-lang compiler v7.7.0");
+    puts("Cz-lang compiler v8.5.0");
     puts("Pemakaian:");
     puts("  cz init [dir]");
     puts("  cz preview [file.czi|file.cz|cz.toml] [--headless-test]");
@@ -16,7 +16,7 @@ static void print_usage(void) {
     puts("  cz fmt [file.cz|file.czi|dir] [--check]");
     puts("  cz lsp [--self-test]");
     puts("  cz pkg <list|add <nama> <path>|add <nama> --git=<url> [--ref=<ref>]|fetch <nama> --registry=<url_atau_dir>|lock|verify> [--manifest=cz.toml]");
-    puts("  cz build [file.cz|file.czi|cz.toml] [--target=win-x64|win-x86|win-arm64|linux-x64|linux-x86|linux-arm64|wasm32] [--asm=auto|nasm|ml64|direct] [--direct] [--mode=cli|gui] [--ui=wire|cairo|auto] [--opt=0|1|2|3|s|z] [--borrow-check] [--aslr] [-g|--debug] [--strip] [--bindgen] [--no-rsrc] [--app-name=<nama>] [--app-version=<x.y.z.w>] [--company=<nama>] [--icon=<file.ico>] [-o <path>|--out=<path>]");
+    puts("  cz build [file.cz|file.czi|cz.toml] [--target=win-x64|win-x86|win-arm64|linux-x64|linux-x86|linux-arm64|macos-x64|wasm32] [--asm=auto|nasm|ml64|direct] [--direct] [--mode=cli|gui] [--ui=wire|cairo|auto] [--opt=0|1|2|3|s|z] [--borrow-check] [--aslr] [-g|--debug] [--strip] [--bindgen] [--no-rsrc] [--app-name=<nama>] [--app-version=<x.y.z.w>] [--company=<nama>] [--icon=<file.ico>] [-o <path>|--out=<path>]");
     puts("  cz run [file.cz|file.czi|cz.toml] [opsi build]");
     puts("  cz emit-asm [file.cz|file.czi|cz.toml] [--target=win-x64|win-x86|linux-x64|linux-x86|linux-arm64] [--asm=auto|nasm|ml64] [--opt=0|1] [--out=<path>]");
     puts("  cz test [dir] [--opt=0|1]");
@@ -53,7 +53,7 @@ int main(int argc, char **argv) {
         return 0;
     }
     if (strcmp(cmd, "--version") == 0 || strcmp(cmd, "-v") == 0) {
-        puts("cz 7.7.0");
+        puts("cz 8.5.0");
         return 0;
     }
     if (strcmp(cmd, "lsp") == 0) {
