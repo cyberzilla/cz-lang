@@ -1,5 +1,11 @@
 # Changelog — Cz-lang
 
+## [7.3.1] - 2026-12-30
+
+Rilis perbaikan **Cz-lang v7.3.1 — Ikon Title Bar & Taskbar (Windows & Linux)**:
+- **Windows (`direct_pe64.c`, `direct_pe32.c`, `pal/win/cz_ui_win.c`, `src/driver/preview.c`, `src/driver/design.c`)**: memasang `wc.hIcon` (32×32), `wc.hIconSm` (16×16), serta `WM_SETICON` (`ICON_BIG` & `ICON_SMALL`) langsung dari resource `RT_GROUP_ICON` id `1` (`LoadImageA`/`LoadImageW`), dengan fallback `CreateDIBSection` + `CreateIconIndirect` badge biru safir `"CZ"` untuk `cz_ui_win.c` (saat tanpa `.rsrc`), `cz preview`, dan `cz design`.
+- **Linux (`src/driver/ui_cairo_linux.h`, `src/driver/preview_linux.c`, `src/driver/design.c`)**: menambahkan `cz_cairo_set_window_icon()` (`XChangeProperty(_NET_WM_ICON, CARDINAL, 32)` dengan `unsigned long` ABI-safe LP64/ILP32) serta pengiriman raw X11 `ChangeProperty(_NET_WM_ICON)` pada `cz preview` (Cairo & wire) dan `cz design` (Cairo & wire).
+
 ## [7.3.0] - 2026-12-30
 
 Rilis **Cz-lang v7.3.0 — Daily-Driver Upgrade (`cz pkg` DNS/HTTPS/git, PE64 CodeView/PDB v7.0, `std/sched.cz`, Widget `table` & Paritas UI Inline)**:

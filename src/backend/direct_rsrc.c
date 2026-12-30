@@ -1,49 +1,12 @@
 #include "direct_rsrc.h"
 #include "direct_internal.h"
+#include "../common/ui_theme.h"
 
 #include <stdio.h>
 #include <string.h>
 
-/* 5x7 crisp bitmap glyphs for 'C' and 'Z' centered inside the 32x32 Cz-lang badge. */
-static const uint8_t GLYPH_C[7] = { 0x0E, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0E };
-static const uint8_t GLYPH_Z[7] = { 0x1F, 0x01, 0x02, 0x04, 0x08, 0x10, 0x1F };
-
 void cz_icon_fill_argb32(uint32_t out[32 * 32]) {
-    /* Row 0 = top, ARGB (0xAARRGGBB): sapphire-blue rounded square badge with white "CZ". */
-    for (int y = 0; y < 32; y++) {
-        for (int x = 0; x < 32; x++) {
-            int dx = 0, dy = 0;
-            if (x < 7) dx = 7 - x;
-            else if (x > 24) dx = x - 24;
-            if (y < 7) dy = 7 - y;
-            else if (y > 24) dy = y - 24;
-            int d2 = dx * dx + dy * dy;
-            if (d2 > 49) {
-                out[y * 32 + x] = 0x00000000u;
-                continue;
-            }
-            /* Vertical gradient from #2563EB (top) to #0F172A (bottom) with subtle cyan top rim. */
-            uint32_t r = (uint32_t)(37 + (15 - 37) * y / 31);
-            uint32_t g = (uint32_t)(99 + (23 - 99) * y / 31);
-            uint32_t b = (uint32_t)(235 + (42 - 235) * y / 31);
-            if (d2 >= 36) {
-                r = 96u; g = 165u; b = 250u;
-            }
-            uint32_t px = 0xFF000000u | (r << 16) | (g << 8) | b;
-            /* Scale 5x7 glyphs by 2x -> 10x14 each, placed side-by-side at x=5..14 and x=17..26, y=9..22. */
-            if (y >= 9 && y < 23) {
-                int gy = (y - 9) / 2;
-                if (x >= 5 && x < 15) {
-                    int gx = (x - 5) / 2;
-                    if ((GLYPH_C[gy] >> (4 - gx)) & 1u) px = 0xFFFFFFFFu;
-                } else if (x >= 17 && x < 27) {
-                    int gx = (x - 17) / 2;
-                    if ((GLYPH_Z[gy] >> (4 - gx)) & 1u) px = 0xFFFFFFFFu;
-                }
-            }
-            out[y * 32 + x] = px;
-        }
-    }
+    cz_ui_fill_default_icon32(out);
 }
 
 static void rsrc_align4(DirectBin *b) {
@@ -175,7 +138,7 @@ static void vs_push_string(DirectBin *b, const char *key, const char *val) {
 
 /* Parse "a.b.c.d" version string into MS/LS DWORDs and normalized string. */
 static void rsrc_parse_version(const char *ver, char norm[32], uint32_t *out_ms, uint32_t *out_ls) {
-    unsigned parts[4] = { 7u, 3u, 0u, 0u };
+    unsigned parts[4] = { 7u, 3u, 1u, 0u };
     if (ver && ver[0] != '\0') {
         parts[0] = parts[1] = parts[2] = parts[3] = 0u;
         const char *p = ver;

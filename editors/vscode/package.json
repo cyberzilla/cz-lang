@@ -2,7 +2,7 @@
   "name": "cz-lang",
   "displayName": "Cz-lang",
   "description": "Language support, syntax highlighting, formatter, and zero-dependency stdio LSP client for Cz-lang (*.cz & *.czi)",
-  "version": "7.3.0",
+  "version": "7.3.1",
   "publisher": "cz-lang",
   "engines": { "vscode": "^1.80.0" },
   "categories": ["Programming Languages"],

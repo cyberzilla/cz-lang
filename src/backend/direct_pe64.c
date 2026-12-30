@@ -14,6 +14,8 @@ enum SysIatId {
     SIAT_GET_MODULE_HANDLE_A,
     SIAT_MULTI_BYTE_TO_WIDE_CHAR,
     SIAT_LOAD_CURSOR_A,
+    SIAT_LOAD_IMAGE_A,
+    SIAT_SEND_MESSAGE_A,
     SIAT_REGISTER_CLASS_EX_A,
     SIAT_CREATE_WINDOW_EX_A,
     SIAT_SHOW_WINDOW,
@@ -79,7 +81,7 @@ static const char *const SIAT_DLL[SIAT_COUNT] = {
     "user32.dll", "user32.dll", "user32.dll", "user32.dll", "user32.dll",
     "user32.dll", "user32.dll", "user32.dll", "user32.dll", "user32.dll",
     "user32.dll", "user32.dll", "user32.dll", "user32.dll", "user32.dll",
-    "user32.dll", "user32.dll", "user32.dll",
+    "user32.dll", "user32.dll", "user32.dll", "user32.dll", "user32.dll",
     "gdi32.dll", "gdi32.dll", "gdi32.dll", "gdi32.dll",
     "gdi32.dll", "gdi32.dll", "gdi32.dll", "gdi32.dll", "gdi32.dll",
     "gdiplus.dll", "gdiplus.dll", "gdiplus.dll", "gdiplus.dll", "gdiplus.dll",
@@ -92,7 +94,7 @@ static const char *const SIAT_DLL[SIAT_COUNT] = {
 
 static const char *const SIAT_SYM[SIAT_COUNT] = {
     "ExitProcess", "GetModuleHandleA", "MultiByteToWideChar",
-    "LoadCursorA", "RegisterClassExA", "CreateWindowExA", "ShowWindow", "UpdateWindow",
+    "LoadCursorA", "LoadImageA", "SendMessageA", "RegisterClassExA", "CreateWindowExA", "ShowWindow", "UpdateWindow",
     "GetMessageA", "TranslateMessage", "DispatchMessageA", "DefWindowProcA", "PostQuitMessage",
     "BeginPaint", "EndPaint", "FillRect", "DrawTextA", "GetClientRect",
     "InvalidateRect", "SetTimer", "SetProcessDPIAware",
@@ -1149,6 +1151,20 @@ static void emit_direct_ui_stubs(DirectBin *c, FixList *fixes, const DirectUiLay
     db_bytes(c, "\x31\xC9\xBA\x00\x7F\x00\x00", 7); /* LoadCursorA(NULL, 32512) */
     db_call_iat_fix(c, fixes, SIAT_LOAD_CURSOR_A);
     db_bytes(c, "\x48\x89\x85", 3); db_u32(c, (uint32_t)-40);
+    /* LoadImageA(hInst, 1, IMAGE_ICON=1, 32, 32, 0) -> wc.hIcon ([rbp-48]) & [rbp-144] */
+    db_bytes(c, "\x48\x8B\x8D", 3); db_u32(c, (uint32_t)-136);
+    db_bytes(c, "\xBA\x01\x00\x00\x00\x41\xB8\x01\x00\x00\x00\x41\xB9\x20\x00\x00\x00", 17);
+    db_bytes(c, "\xC7\x44\x24\x20\x20\x00\x00\x00\xC7\x44\x24\x28\x00\x00\x00\x00", 16);
+    db_call_iat_fix(c, fixes, SIAT_LOAD_IMAGE_A);
+    db_bytes(c, "\x48\x89\x85", 3); db_u32(c, (uint32_t)-48);
+    db_bytes(c, "\x48\x89\x85", 3); db_u32(c, (uint32_t)-144);
+    /* LoadImageA(hInst, 1, IMAGE_ICON=1, 16, 16, 0) -> wc.hIconSm ([rbp-8]) & [rbp-152] */
+    db_bytes(c, "\x48\x8B\x8D", 3); db_u32(c, (uint32_t)-136);
+    db_bytes(c, "\xBA\x01\x00\x00\x00\x41\xB8\x01\x00\x00\x00\x41\xB9\x10\x00\x00\x00", 17);
+    db_bytes(c, "\xC7\x44\x24\x20\x10\x00\x00\x00\xC7\x44\x24\x28\x00\x00\x00\x00", 16);
+    db_call_iat_fix(c, fixes, SIAT_LOAD_IMAGE_A);
+    db_bytes(c, "\x48\x89\x85", 3); db_u32(c, (uint32_t)-8);
+    db_bytes(c, "\x48\x89\x85", 3); db_u32(c, (uint32_t)-152);
     db_bytes(c, "\x48\x8D\x05", 3); fix_push(fixes, FIX_LEA_UI_CLS, c->len, c->len + 4u, 0, 0); db_u32(c, 0);
     db_bytes(c, "\x48\x89\x85", 3); db_u32(c, (uint32_t)-16);
     db_bytes(c, "\x48\x8D\x8D", 3); db_u32(c, (uint32_t)-80);
@@ -1170,6 +1186,18 @@ static void emit_direct_ui_stubs(DirectBin *c, FixList *fixes, const DirectUiLay
     db_call_iat_fix(c, fixes, SIAT_CREATE_WINDOW_EX_A);
     db_bytes(c, "\x48\x8D\x0D", 3); fix_push(fixes, FIX_LEA_UI_HWND, c->len, c->len + 4u, 0, 0); db_u32(c, 0);
     db_bytes(c, "\x48\x89\x01", 3);
+    /* Explicitly push title-bar (ICON_SMALL=0) and taskbar/Alt+Tab (ICON_BIG=1) icons via WM_SETICON */
+    db_bytes(c, "\x4C\x8B\x8D", 3); db_u32(c, (uint32_t)-144);
+    db_bytes(c, "\x4D\x85\xC9", 3); size_t ic_sb = db_jcc_rel32(c, 0x84);
+    db_bytes(c, "\x48\x8B\x09\xBA\x80\x00\x00\x00\x41\xB8\x01\x00\x00\x00", 14);
+    db_call_iat_fix(c, fixes, SIAT_SEND_MESSAGE_A);
+    db_patch_here(c, ic_sb);
+    db_bytes(c, "\x4C\x8B\x8D", 3); db_u32(c, (uint32_t)-152);
+    db_bytes(c, "\x4D\x85\xC9", 3); size_t ic_ss = db_jcc_rel32(c, 0x84);
+    db_bytes(c, "\x48\x8D\x0D", 3); fix_push(fixes, FIX_LEA_UI_HWND, c->len, c->len + 4u, 0, 0); db_u32(c, 0);
+    db_bytes(c, "\x48\x8B\x09\xBA\x80\x00\x00\x00\x45\x31\xC0", 11);
+    db_call_iat_fix(c, fixes, SIAT_SEND_MESSAGE_A);
+    db_patch_here(c, ic_ss);
     db_bytes(c, "\x48\x8D\x0D", 3); fix_push(fixes, FIX_LEA_UI_FOCUS, c->len, c->len + 4u, 0, 0); db_u32(c, 0);
     db_bytes(c, "\xC7\x01\xFF\xFF\xFF\xFF", 6); /* focus_idx = -1 initially */
     /* Unpack compact NUL-terminated initial widget texts from .rdata -> .bss ui_texts[i * 512] */

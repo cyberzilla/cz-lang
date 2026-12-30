@@ -883,6 +883,69 @@ static LRESULT CALLBACK cz_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
 
+static const uint8_t CZ_ICON_C[7] = { 0x0E, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0E };
+static const uint8_t CZ_ICON_Z[7] = { 0x1F, 0x01, 0x02, 0x04, 0x08, 0x10, 0x1F };
+
+static HICON cz_make_default_icon(void) {
+    BITMAPINFO bi;
+    cz_zero_bytes(&bi, sizeof(bi));
+    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bi.bmiHeader.biWidth = 32;
+    bi.bmiHeader.biHeight = -32;
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    bi.bmiHeader.biCompression = BI_RGB;
+    uint32_t *bits = NULL;
+    HBITMAP hcol = CreateDIBSection(NULL, &bi, DIB_RGB_COLORS, (void **)&bits, NULL, 0);
+    if (!hcol || !bits) {
+        if (hcol) DeleteObject(hcol);
+        return NULL;
+    }
+    static uint8_t mask_bits[32 * 4];
+    for (int y = 0; y < 32; y++) {
+        uint32_t m = 0u;
+        for (int x = 0; x < 32; x++) {
+            int dx = (x < 7) ? (7 - x) : (x > 24 ? x - 24 : 0);
+            int dy = (y < 7) ? (7 - y) : (y > 24 ? y - 24 : 0);
+            int d2 = dx * dx + dy * dy;
+            if (d2 > 49) {
+                bits[y * 32 + x] = 0x00000000u;
+                m |= (1u << (31 - x));
+                continue;
+            }
+            uint32_t r = (uint32_t)(37 + (15 - 37) * y / 31);
+            uint32_t g = (uint32_t)(99 + (23 - 99) * y / 31);
+            uint32_t b = (uint32_t)(235 + (42 - 235) * y / 31);
+            if (d2 >= 36) { r = 96u; g = 165u; b = 250u; }
+            uint32_t px = 0xFF000000u | (r << 16) | (g << 8) | b;
+            if (y >= 9 && y < 23) {
+                int gy = (y - 9) / 2;
+                if (x >= 5 && x < 15 && ((CZ_ICON_C[gy] >> (4 - ((x - 5) / 2))) & 1u)) px = 0xFFFFFFFFu;
+                else if (x >= 17 && x < 27 && ((CZ_ICON_Z[gy] >> (4 - ((x - 17) / 2))) & 1u)) px = 0xFFFFFFFFu;
+            }
+            bits[y * 32 + x] = px;
+        }
+        mask_bits[y * 4 + 0] = (uint8_t)((m >> 24) & 0xFFu);
+        mask_bits[y * 4 + 1] = (uint8_t)((m >> 16) & 0xFFu);
+        mask_bits[y * 4 + 2] = (uint8_t)((m >> 8) & 0xFFu);
+        mask_bits[y * 4 + 3] = (uint8_t)(m & 0xFFu);
+    }
+    HBITMAP hmsk = CreateBitmap(32, 32, 1, 1, mask_bits);
+    ICONINFO ii;
+    ii.fIcon = TRUE; ii.xHotspot = 0; ii.yHotspot = 0;
+    ii.hbmMask = hmsk; ii.hbmColor = hcol;
+    HICON hi = hmsk ? CreateIconIndirect(&ii) : NULL;
+    if (hmsk) DeleteObject(hmsk);
+    DeleteObject(hcol);
+    return hi;
+}
+
+static HICON cz_load_app_icon(HINSTANCE hinst, int sz) {
+    HICON hi = (HICON)LoadImageW(hinst, MAKEINTRESOURCEW(1), IMAGE_ICON, sz, sz, LR_DEFAULTCOLOR);
+    if (hi) return hi;
+    return cz_make_default_icon();
+}
+
 int32_t cz_ui_run(const CzUiWindowDesc *desc) {
     if (!desc) return 1;
     g_win = desc;
@@ -903,12 +966,16 @@ int32_t cz_ui_run(const CzUiWindowDesc *desc) {
 
     cz_dpi_enable_win7();
     HINSTANCE hinst = GetModuleHandleW(NULL);
+    HICON icon_big = cz_load_app_icon(hinst, 32);
+    HICON icon_sm  = cz_load_app_icon(hinst, 16);
     WNDCLASSEXW wc;
     cz_zero_bytes(&wc, sizeof(wc));
     wc.cbSize = sizeof(wc);
     wc.style = CS_HREDRAW | CS_VREDRAW;
     wc.lpfnWndProc = cz_wnd_proc;
     wc.hInstance = hinst;
+    wc.hIcon = icon_big;
+    wc.hIconSm = icon_sm;
     wc.hCursor = LoadCursorW(NULL, (LPCWSTR)IDC_ARROW);
     wc.lpszClassName = L"CzLangNativeWindow";
     RegisterClassExW(&wc);
@@ -932,6 +999,8 @@ int32_t cz_ui_run(const CzUiWindowDesc *desc) {
         NULL, NULL, hinst, NULL
     );
     if (!g_hwnd) return 2;
+    if (icon_big) SendMessageW(g_hwnd, WM_SETICON, ICON_BIG, (LPARAM)icon_big);
+    if (icon_sm)  SendMessageW(g_hwnd, WM_SETICON, ICON_SMALL, (LPARAM)icon_sm);
 
     relayout(g_hwnd);
     if (desc->on_load) {

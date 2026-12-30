@@ -45,4 +45,29 @@
 #define CZ_UI_B(rgb)         ((rgb) & 0xFFu)
 #define CZ_UI_CREF(rgb)      (((rgb) & 0xFFu) << 16 | ((rgb) & 0xFF00u) | (((rgb) >> 16) & 0xFFu))
 
+/* Shared 32x32 ARGB Cz-lang rounded sapphire badge with crisp white "CZ" glyphs (zero link deps). */
+static inline void cz_ui_fill_default_icon32(unsigned int out[32 * 32]) {
+    static const unsigned char gc[7] = { 0x0E, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0E };
+    static const unsigned char gz[7] = { 0x1F, 0x01, 0x02, 0x04, 0x08, 0x10, 0x1F };
+    for (int y = 0; y < 32; y++) {
+        for (int x = 0; x < 32; x++) {
+            int dx = (x < 7) ? (7 - x) : (x > 24 ? x - 24 : 0);
+            int dy = (y < 7) ? (7 - y) : (y > 24 ? y - 24 : 0);
+            int d2 = dx * dx + dy * dy;
+            if (d2 > 49) { out[y * 32 + x] = 0x00000000u; continue; }
+            unsigned int r = (unsigned int)(37 + (15 - 37) * y / 31);
+            unsigned int g = (unsigned int)(99 + (23 - 99) * y / 31);
+            unsigned int b = (unsigned int)(235 + (42 - 235) * y / 31);
+            if (d2 >= 36) { r = 96u; g = 165u; b = 250u; }
+            unsigned int px = 0xFF000000u | (r << 16) | (g << 8) | b;
+            if (y >= 9 && y < 23) {
+                int gy = (y - 9) / 2;
+                if (x >= 5 && x < 15 && ((gc[gy] >> (4 - ((x - 5) / 2))) & 1u)) px = 0xFFFFFFFFu;
+                else if (x >= 17 && x < 27 && ((gz[gy] >> (4 - ((x - 17) / 2))) & 1u)) px = 0xFFFFFFFFu;
+            }
+            out[y * 32 + x] = px;
+        }
+    }
+}
+
 #endif /* CZ_COMMON_UI_THEME_H */

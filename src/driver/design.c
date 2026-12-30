@@ -994,12 +994,47 @@ int driver_design(const BuildOptions *opts, const char *input_path) {
 
     cz_dpi_enable_win7();
     HINSTANCE hinst = GetModuleHandleW(NULL);
+    HICON hicon = NULL;
+    {
+        uint32_t px[32 * 32];
+        cz_ui_fill_default_icon32(px);
+        BITMAPINFO bi;
+        memset(&bi, 0, sizeof(bi));
+        bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        bi.bmiHeader.biWidth = 32;
+        bi.bmiHeader.biHeight = -32;
+        bi.bmiHeader.biPlanes = 1;
+        bi.bmiHeader.biBitCount = 32;
+        bi.bmiHeader.biCompression = BI_RGB;
+        uint32_t *bits = NULL;
+        HBITMAP hcol = CreateDIBSection(NULL, &bi, DIB_RGB_COLORS, (void **)&bits, NULL, 0);
+        if (hcol && bits) {
+            uint8_t mb[32 * 4];
+            for (int y = 0; y < 32; y++) {
+                uint32_t m = 0u;
+                for (int x = 0; x < 32; x++) {
+                    bits[y * 32 + x] = px[y * 32 + x];
+                    if ((px[y * 32 + x] >> 24) == 0u) m |= (1u << (31 - x));
+                }
+                mb[y * 4 + 0] = (uint8_t)((m >> 24) & 0xFFu);
+                mb[y * 4 + 1] = (uint8_t)((m >> 16) & 0xFFu);
+                mb[y * 4 + 2] = (uint8_t)((m >> 8) & 0xFFu);
+                mb[y * 4 + 3] = (uint8_t)(m & 0xFFu);
+            }
+            HBITMAP hmsk = CreateBitmap(32, 32, 1, 1, mb);
+            ICONINFO ii = { TRUE, 0, 0, hmsk, hcol };
+            if (hmsk) { hicon = CreateIconIndirect(&ii); DeleteObject(hmsk); }
+        }
+        if (hcol) DeleteObject(hcol);
+    }
     WNDCLASSEXW wc;
     memset(&wc, 0, sizeof(wc));
     wc.cbSize = sizeof(wc);
     wc.style = CS_HREDRAW | CS_VREDRAW;
     wc.lpfnWndProc = dz_wnd_proc;
     wc.hInstance = hinst;
+    wc.hIcon = hicon;
+    wc.hIconSm = hicon;
     wc.hCursor = LoadCursorW(NULL, (LPCWSTR)IDC_ARROW);
     wc.lpszClassName = L"CzLangDesignerWindow";
     RegisterClassExW(&wc);
@@ -1009,7 +1044,11 @@ int driver_design(const BuildOptions *opts, const char *input_path) {
     ctx->hwnd = CreateWindowExW(0, L"CzLangDesignerWindow", L"Cz-lang Designer",
                                 WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT,
                                 wr.right - wr.left, wr.bottom - wr.top, NULL, NULL, hinst, ctx);
-    if (!ctx->hwnd) { free(ctx->undo_stack); free(ctx); return 2; }
+    if (!ctx->hwnd) { if (hicon) DestroyIcon(hicon); free(ctx->undo_stack); free(ctx); return 2; }
+    if (hicon) {
+        SendMessageW(ctx->hwnd, WM_SETICON, ICON_BIG, (LPARAM)hicon);
+        SendMessageW(ctx->hwnd, WM_SETICON, ICON_SMALL, (LPARAM)hicon);
+    }
     dz_layout_all(ctx);
     dz_update_title(ctx);
     ShowWindow(ctx->hwnd, SW_SHOW);
@@ -1728,6 +1767,11 @@ static int lx_run_cairo_gui(LxCtx *ctx) {
         (unsigned int)ctx->win_w, (unsigned int)ctx->win_h, 0, 0, CZ_UI_CANVAS_BG_DARK);
     ca.XSelectInput(dpy, win, CZ_X_EVENT_MASK);
     ca.XStoreName(dpy, win, "Cz-lang Designer");
+    {
+        uint32_t px[32 * 32];
+        cz_ui_fill_default_icon32(px);
+        cz_cairo_set_window_icon(&ca, dpy, win, px);
+    }
     unsigned long wm_del = ca.XInternAtom(dpy, "WM_DELETE_WINDOW", 0);
     ca.XSetWMProtocols(dpy, win, &wm_del, 1);
     void *surf = ca.xlib_surface_create(dpy, win, ca.XDefaultVisual(dpy, scr), ctx->win_w, ctx->win_h);
@@ -1862,6 +1906,21 @@ static int lx_run_x11_gui(LxCtx *ctx) {
         (void)lx_write_all(ctx->fd, cp, sizeof(cp));
     }
     lx_load_keymap(ctx); lx_layout_all(ctx); lx_set_title(ctx);
+    {
+        uint32_t ic_atom = lx_intern_atom(ctx, "_NET_WM_ICON");
+        if (ic_atom) {
+            uint32_t px[32 * 32];
+            cz_ui_fill_default_icon32(px);
+            uint8_t req[24u + (2u + 32u * 32u) * 4u];
+            memset(req, 0, 24u);
+            req[0] = 18; lx_put_u16(req + 2, (uint16_t)(sizeof(req) / 4u));
+            lx_put_u32(req + 4, ctx->win_id); lx_put_u32(req + 8, ic_atom); lx_put_u32(req + 12, 6u);
+            req[16] = 32; lx_put_u32(req + 20, 2u + 32u * 32u);
+            lx_put_u32(req + 24, 32u); lx_put_u32(req + 28, 32u);
+            for (int i = 0; i < 32 * 32; i++) lx_put_u32(req + 32u + (size_t)i * 4u, px[i]);
+            (void)lx_write_all(ctx->fd, req, sizeof(req));
+        }
+    }
     uint8_t mapw[8] = { 8, 0, 2, 0 }; lx_put_u32(mapw + 4, ctx->win_id);
     (void)lx_write_all(ctx->fd, mapw, sizeof(mapw));
 

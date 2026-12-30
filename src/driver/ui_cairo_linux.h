@@ -76,6 +76,7 @@ typedef struct CzCairoApi {
     int (*XConnectionNumber)(void *);
     unsigned long (*XInternAtom)(void *, const char *, int);
     int (*XSetWMProtocols)(void *, unsigned long, unsigned long *, int);
+    int (*XChangeProperty)(void *, unsigned long, unsigned long, unsigned long, int, int, const unsigned char *, int);
     int (*XLookupString)(void *, char *, int, unsigned long *, void *);
     int (*XFlush)(void *);
     /* libcairo.so.2 */
@@ -141,6 +142,7 @@ static inline int cz_cairo_load(CzCairoApi *c) {
     CZ_DL(xl, XConnectionNumber, "XConnectionNumber");
     CZ_DL(xl, XInternAtom, "XInternAtom");
     CZ_DL(xl, XSetWMProtocols, "XSetWMProtocols");
+    CZ_DL(xl, XChangeProperty, "XChangeProperty");
     CZ_DL(xl, XLookupString, "XLookupString");
     CZ_DL(xl, XFlush, "XFlush");
 
@@ -281,6 +283,20 @@ static inline void cz_cairo_text(const CzCairoApi *c, void *cr, const char *utf8
         c->show_text(cr, utf8);
     }
     c->restore(cr);
+}
+
+static inline void cz_cairo_set_window_icon(const CzCairoApi *c, void *dpy, unsigned long win, const uint32_t px32[32 * 32]) {
+    if (!c || !c->XChangeProperty || !c->XInternAtom || !dpy || !win || !px32) return;
+    unsigned long prop = c->XInternAtom(dpy, "_NET_WM_ICON", 0);
+    unsigned long card = c->XInternAtom(dpy, "CARDINAL", 0);
+    if (!prop || !card) return;
+    /* Xlib expects unsigned long per element when format=32 (64-bit on LP64, 32-bit on ILP32). */
+    unsigned long icon_data[2 + 32 * 32];
+    icon_data[0] = 32ul;
+    icon_data[1] = 32ul;
+    for (int i = 0; i < 32 * 32; i++) icon_data[2 + i] = (unsigned long)px32[i];
+    (void)c->XChangeProperty(dpy, win, prop, card, 32, 0 /* PropModeReplace */,
+                             (const unsigned char *)icon_data, 2 + 32 * 32);
 }
 
 #endif /* !_WIN32 */

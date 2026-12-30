@@ -16,7 +16,7 @@ typedef struct Pe32Dll {
 
 enum Pe32SysIat {
     P32I_EXIT = 0, P32I_GMHA, P32I_MB2W,
-    P32I_LOADCUR, P32I_REGCLS, P32I_CRWIN, P32I_SHOW, P32I_UPD,
+    P32I_LOADCUR, P32I_LOADIMG, P32I_SENDMSG, P32I_REGCLS, P32I_CRWIN, P32I_SHOW, P32I_UPD,
     P32I_GETMSG, P32I_TRANSMSG, P32I_DISPMSG, P32I_DEFWP, P32I_POSTQUIT,
     P32I_BGNPNT, P32I_ENDPNT, P32I_FILLRC, P32I_GETCLRC, P32I_INVALRC, P32I_SETTMR, P32I_DPIAWARE,
     P32I_CRBRUSH, P32I_DELOBJ, P32I_CRCDC, P32I_CRCBMP, P32I_SELOBJ, P32I_BITBLT, P32I_DELDC,
@@ -32,7 +32,7 @@ static const char *const P32I_DLL[P32I_COUNT] = {
     "kernel32.dll","kernel32.dll","kernel32.dll",
     "user32.dll","user32.dll","user32.dll","user32.dll","user32.dll",
     "user32.dll","user32.dll","user32.dll","user32.dll","user32.dll",
-    "user32.dll","user32.dll","user32.dll","user32.dll","user32.dll","user32.dll","user32.dll",
+    "user32.dll","user32.dll","user32.dll","user32.dll","user32.dll","user32.dll","user32.dll","user32.dll","user32.dll",
     "gdi32.dll","gdi32.dll","gdi32.dll","gdi32.dll","gdi32.dll","gdi32.dll","gdi32.dll",
     "gdiplus.dll","gdiplus.dll","gdiplus.dll","gdiplus.dll","gdiplus.dll","gdiplus.dll",
     "gdiplus.dll","gdiplus.dll","gdiplus.dll","gdiplus.dll","gdiplus.dll","gdiplus.dll","gdiplus.dll",
@@ -43,7 +43,7 @@ static const char *const P32I_DLL[P32I_COUNT] = {
 
 static const char *const P32I_SYM[P32I_COUNT] = {
     "ExitProcess","GetModuleHandleA","MultiByteToWideChar",
-    "LoadCursorA","RegisterClassExA","CreateWindowExA","ShowWindow","UpdateWindow",
+    "LoadCursorA","LoadImageA","SendMessageA","RegisterClassExA","CreateWindowExA","ShowWindow","UpdateWindow",
     "GetMessageA","TranslateMessage","DispatchMessageA","DefWindowProcA","PostQuitMessage",
     "BeginPaint","EndPaint","FillRect","GetClientRect","InvalidateRect","SetTimer","SetProcessDPIAware",
     "CreateSolidBrush","DeleteObject","CreateCompatibleDC","CreateCompatibleBitmap","SelectObject","BitBlt","DeleteDC",
@@ -611,6 +611,14 @@ static void p32_emit_ui(DirectBin *c, X32FixList *fl, const DirectUiLayout *ul, 
     db_bytes(c, "\x89\x45\xC8\x89\x85", 5); db_u32(c, (uint32_t)-148);
     db_bytes(c, "\x68\x00\x7F\x00\x00\x6A\x00", 7); p32_call_siat(c, fl, P32I_LOADCUR);
     db_bytes(c, "\x89\x45\xD0", 3);
+    /* LoadImageA(hInst, 1, IMAGE_ICON=1, 32, 32, 0) -> wc.hIcon ([ebp-52]=0xCC) & [ebp-152] */
+    db_bytes(c, "\x6A\x00\x6A\x20\x6A\x20\x6A\x01\x6A\x01\xFF\xB5", 12); db_u32(c, (uint32_t)-148);
+    p32_call_siat(c, fl, P32I_LOADIMG);
+    db_bytes(c, "\x89\x45\xCC\x89\x85", 5); db_u32(c, (uint32_t)-152);
+    /* LoadImageA(hInst, 1, IMAGE_ICON=1, 16, 16, 0) -> wc.hIconSm ([ebp-32]=0xE0) & [ebp-156] */
+    db_bytes(c, "\x6A\x00\x6A\x10\x6A\x10\x6A\x01\x6A\x01\xFF\xB5", 12); db_u32(c, (uint32_t)-148);
+    p32_call_siat(c, fl, P32I_LOADIMG);
+    db_bytes(c, "\x89\x45\xE0\x89\x85", 5); db_u32(c, (uint32_t)-156);
     p32_mov_reg_sym(c, fl, 0, X32S_UI_CLS); db_bytes(c, "\x89\x45\xDC", 3);
     db_bytes(c, "\x8D\x45\xB4\x50", 4); p32_call_siat(c, fl, P32I_REGCLS);
     /* Unpack compact initial strings BEFORE CreateWindowExA */
@@ -634,6 +642,12 @@ static void p32_emit_ui(DirectBin *c, X32FixList *fl, const DirectUiLayout *ul, 
     p32_push_sym(c, fl, X32S_UI_TITLE); p32_push_sym(c, fl, X32S_UI_CLS); db_bytes(c, "\x6A\x00", 2);
     p32_call_siat(c, fl, P32I_CRWIN);
     db_bytes(c, "\x89\x03", 2); /* hwnd=eax */
+    db_bytes(c, "\x8B\x85", 2); db_u32(c, (uint32_t)-152); db_bytes(c, "\x85\xC0", 2); size_t i32b = db_jcc_rel32(c, 0x84);
+    db_bytes(c, "\x50\x6A\x01\x68\x80\x00\x00\x00\xFF\x33", 10); p32_call_siat(c, fl, P32I_SENDMSG);
+    db_patch_here(c, i32b);
+    db_bytes(c, "\x8B\x85", 2); db_u32(c, (uint32_t)-156); db_bytes(c, "\x85\xC0", 2); size_t i32s = db_jcc_rel32(c, 0x84);
+    db_bytes(c, "\x50\x6A\x00\x68\x80\x00\x00\x00\xFF\x33", 10); p32_call_siat(c, fl, P32I_SENDMSG);
+    db_patch_here(c, i32s);
     if (ul->timer_fn_idx >= 0) {
         db_bytes(c, "\x6A\x00\x68", 3); db_u32(c, (uint32_t)ul->tick_ms);
         db_bytes(c, "\x6A\x2A\xFF\x33", 4); p32_call_siat(c, fl, P32I_SETTMR);

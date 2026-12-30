@@ -1828,12 +1828,47 @@ int driver_preview(const BuildOptions *opts, const char *input_path) {
 
     cz_dpi_enable_win7();
     HINSTANCE hinst = GetModuleHandleW(NULL);
+    HICON hicon = NULL;
+    {
+        uint32_t px[32 * 32];
+        cz_ui_fill_default_icon32(px);
+        BITMAPINFO bi;
+        memset(&bi, 0, sizeof(bi));
+        bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        bi.bmiHeader.biWidth = 32;
+        bi.bmiHeader.biHeight = -32;
+        bi.bmiHeader.biPlanes = 1;
+        bi.bmiHeader.biBitCount = 32;
+        bi.bmiHeader.biCompression = BI_RGB;
+        uint32_t *bits = NULL;
+        HBITMAP hcol = CreateDIBSection(NULL, &bi, DIB_RGB_COLORS, (void **)&bits, NULL, 0);
+        if (hcol && bits) {
+            uint8_t mb[32 * 4];
+            for (int y = 0; y < 32; y++) {
+                uint32_t m = 0u;
+                for (int x = 0; x < 32; x++) {
+                    bits[y * 32 + x] = px[y * 32 + x];
+                    if ((px[y * 32 + x] >> 24) == 0u) m |= (1u << (31 - x));
+                }
+                mb[y * 4 + 0] = (uint8_t)((m >> 24) & 0xFFu);
+                mb[y * 4 + 1] = (uint8_t)((m >> 16) & 0xFFu);
+                mb[y * 4 + 2] = (uint8_t)((m >> 8) & 0xFFu);
+                mb[y * 4 + 3] = (uint8_t)(m & 0xFFu);
+            }
+            HBITMAP hmsk = CreateBitmap(32, 32, 1, 1, mb);
+            ICONINFO ii = { TRUE, 0, 0, hmsk, hcol };
+            if (hmsk) { hicon = CreateIconIndirect(&ii); DeleteObject(hmsk); }
+        }
+        if (hcol) DeleteObject(hcol);
+    }
     WNDCLASSEXW wc;
     memset(&wc, 0, sizeof(wc));
     wc.cbSize = sizeof(wc);
     wc.style = CS_HREDRAW | CS_VREDRAW;
     wc.lpfnWndProc = pv_wnd_proc;
     wc.hInstance = hinst;
+    wc.hIcon = hicon;
+    wc.hIconSm = hicon;
     wc.hCursor = LoadCursorW(NULL, (LPCWSTR)IDC_ARROW);
     wc.lpszClassName = L"CzLangLivePreviewWindow";
     RegisterClassExW(&wc);
@@ -1846,9 +1881,14 @@ int driver_preview(const BuildOptions *opts, const char *input_path) {
         NULL, NULL, hinst, NULL
     );
     if (!ctx.hwnd) {
+        if (hicon) DestroyIcon(hicon);
         pv_program_destroy(prog);
         g_pv = NULL;
         return 2;
+    }
+    if (hicon) {
+        SendMessageW(ctx.hwnd, WM_SETICON, ICON_BIG, (LPARAM)hicon);
+        SendMessageW(ctx.hwnd, WM_SETICON, ICON_SMALL, (LPARAM)hicon);
     }
 
     pv_relayout(&ctx);

@@ -919,6 +919,11 @@ static int lp_run_cairo_gui(LpCtx *ctx) {
         (unsigned int)ctx->win_w, (unsigned int)ctx->win_h, 0, 0, prog->dark_theme ? CZ_UI_BG_DARK : CZ_UI_BG_LIGHT);
     ca.XSelectInput(dpy, win, CZ_X_EVENT_MASK);
     if (prog->title[0]) ca.XStoreName(dpy, win, prog->title);
+    {
+        uint32_t px[32 * 32];
+        cz_ui_fill_default_icon32(px);
+        cz_cairo_set_window_icon(&ca, dpy, win, px);
+    }
     unsigned long wm_del = ca.XInternAtom(dpy, "WM_DELETE_WINDOW", 0);
     ca.XSetWMProtocols(dpy, win, &wm_del, 1);
     void *surf = ca.xlib_surface_create(dpy, win, ca.XDefaultVisual(dpy, scr), ctx->win_w, ctx->win_h);
@@ -1139,6 +1144,21 @@ int driver_preview(const BuildOptions *opts, const char *input_path) {
         lpx_u32(tr + 4, ctx.win_id); lpx_u32(tr + 8, 39u); lpx_u32(tr + 12, 31u);
         tr[16] = 8; lpx_u32(tr + 20, (uint32_t)tl); memcpy(tr + 24, prog->title, tl);
         (void)lpx_wr(ctx.fd, tr, tot);
+    }
+    {
+        uint32_t ic_atom = lpx_atom(&ctx, "_NET_WM_ICON");
+        if (ic_atom) {
+            uint32_t px[32 * 32];
+            cz_ui_fill_default_icon32(px);
+            uint8_t req[24u + (2u + 32u * 32u) * 4u];
+            memset(req, 0, 24u);
+            req[0] = 18; lpx_u16(req + 2, (uint16_t)(sizeof(req) / 4u));
+            lpx_u32(req + 4, ctx.win_id); lpx_u32(req + 8, ic_atom); lpx_u32(req + 12, 6u /* CARDINAL */);
+            req[16] = 32; lpx_u32(req + 20, 2u + 32u * 32u);
+            lpx_u32(req + 24, 32u); lpx_u32(req + 28, 32u);
+            for (int i = 0; i < 32 * 32; i++) lpx_u32(req + 32u + (size_t)i * 4u, px[i]);
+            (void)lpx_wr(ctx.fd, req, sizeof(req));
+        }
     }
     if (ctx.max_kc > ctx.min_kc) {
         uint8_t km[8] = { 101, 0, 2, 0, ctx.min_kc, (uint8_t)(ctx.max_kc - ctx.min_kc + 1u), 0, 0 };

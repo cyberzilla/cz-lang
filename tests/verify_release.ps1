@@ -2978,7 +2978,7 @@ r3 = recv()
 send({'jsonrpc':'2.0','id':3,'method':'shutdown'})
 r4 = recv()
 p.wait(timeout=5)
-ok = (r1['result']['serverInfo']['version'] == '7.3.0' and r2['method'] == 'textDocument/publishDiagnostics' and 'calc' in json.dumps(r3) and r4['result'] is None)
+ok = (r1['result']['serverInfo']['version'] == '7.3.1' and r2['method'] == 'textDocument/publishDiagnostics' and 'calc' in json.dumps(r3) and r4['result'] is None)
 print('LSP_WIRE_OK' if ok else f'LSP_WIRE_FAIL:{r1},{r2},{r3},{r4}')
 " $cz | Out-String).Trim()
 Assert-True ($lspOut -eq 'LSP_WIRE_OK') "v6.2 live stdio JSON-RPC cz lsp round-trip ('$lspOut')"
@@ -3200,7 +3200,7 @@ def check_rsrc(p):
 print(';'.join(check_rsrc(p) for p in sys.argv[1:]))
 " $v71Win $v71X86 $v71A64 | Out-String).Trim()
 $vi71 = (Get-Item $v71Win).VersionInfo
-Assert-True ($rsrcChk -eq '3,14,16,24|xml=1;3,14,16,24|xml=1;3,14,16,24|xml=1' -and $vi71.CompanyName -eq 'Cz-lang' -and $vi71.FileVersion -eq '7.3.0.0' -and $vi71.ProductName -match 'Notes') "v7.1 PE .rsrc icon+group+version+manifest across win-x64/x86/arm64 ('$rsrcChk', prod='$($vi71.ProductName)')"
+Assert-True ($rsrcChk -eq '3,14,16,24|xml=1;3,14,16,24|xml=1;3,14,16,24|xml=1' -and $vi71.CompanyName -eq 'Cz-lang' -and $vi71.FileVersion -eq '7.3.1.0' -and $vi71.ProductName -match 'Notes') "v7.1 PE .rsrc icon+group+version+manifest across win-x64/x86/arm64 ('$rsrcChk', prod='$($vi71.ProductName)')"
 if ($wsl) {
     $v71Elf = Join-Path $tmpDir 'v71_meta_x64.elf'
     $v71Elf86 = Join-Path $tmpDir 'v71_meta_x86.elf'
@@ -3423,6 +3423,107 @@ $t32 = ($LASTEXITCODE -eq 0)
 & $cz build $v73TblCz --target=linux-x64 --ui=cairo "--out=$(Join-Path $tmpDir 'v73_tbl64.elf')"
 $tlx = ($LASTEXITCODE -eq 0)
 Assert-True ($v73Pv -match 'PREVIEW_VAL:grid=1' -and $t64 -and $t32 -and $tlx) "v7.3 table widget preview + PE64/PE32/Cairo build"
+
+# v7.3.1 live title-bar icon checks: Win64 & Win32 WM_GETICON / GCLP_HICONSM
+Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+public static class CzIconProbe {
+    [DllImport("user32.dll", CharSet=CharSet.Auto)] public static extern IntPtr SendMessage(IntPtr h, uint m, IntPtr w, IntPtr l);
+    [DllImport("user32.dll", EntryPoint="GetClassLongPtrW")] public static extern IntPtr GetClassLongPtr64(IntPtr h, int i);
+    [DllImport("user32.dll", EntryPoint="GetClassLongW")] public static extern uint GetClassLong32(IntPtr h, int i);
+    public static IntPtr GetClassIcon(IntPtr h, int i) {
+        return IntPtr.Size == 8 ? GetClassLongPtr64(h, i) : new IntPtr(GetClassLong32(h, i));
+    }
+}
+"@ -ErrorAction SilentlyContinue
+$ic64 = Join-Path $tmpDir 'v731_notes64.exe'
+$ic32 = Join-Path $tmpDir 'v731_notes32.exe'
+& $cz build 'examples/notes_app/main.cz' --target=win-x64 "--out=$ic64"
+& $cz build 'examples/notes_app/main.cz' --target=win-x86 "--out=$ic32"
+$icWinOk = $true
+$icLog = @()
+foreach ($exe in @($ic64, $ic32)) {
+    $pr = Start-Process -FilePath $exe -PassThru
+    $hwnd = [IntPtr]::Zero
+    for ($t = 0; $t -lt 25 -and $hwnd -eq [IntPtr]::Zero; $t++) {
+        Start-Sleep -Milliseconds 120
+        $pr.Refresh()
+        if ($pr.HasExited) { break }
+        $hwnd = $pr.MainWindowHandle
+    }
+    $okOne = $false
+    if ($hwnd -ne [IntPtr]::Zero) {
+        $ib = [CzIconProbe]::SendMessage($hwnd, 0x007F, [IntPtr]1, [IntPtr]::Zero)
+        $is = [CzIconProbe]::SendMessage($hwnd, 0x007F, [IntPtr]0, [IntPtr]::Zero)
+        $cb = [CzIconProbe]::GetClassIcon($hwnd, -14)
+        $cs = [CzIconProbe]::GetClassIcon($hwnd, -34)
+        $okOne = (($ib -ne [IntPtr]::Zero -or $cb -ne [IntPtr]::Zero) -and ($is -ne [IntPtr]::Zero -or $cs -ne [IntPtr]::Zero))
+        $icLog += "$(Split-Path $exe -Leaf):ib=$ib,is=$is,cb=$cb,cs=$cs"
+    } else {
+        $icLog += "$(Split-Path $exe -Leaf):no_hwnd"
+    }
+    if (-not $pr.HasExited) { Stop-Process -Id $pr.Id -Force -ErrorAction SilentlyContinue }
+    if (-not $okOne) { $icWinOk = $false }
+}
+Assert-True $icWinOk "v7.3.1 live Windows title-bar HICON (WM_GETICON + class icon) on win-x64 & win-x86 ($($icLog -join '; '))"
+
+if ($wsl) {
+    $pvIcoChk = Join-Path $tmpDir 'v731_pv_icon.py'
+    @'
+import os, subprocess, sys, time, ctypes
+x11 = ctypes.CDLL('libX11.so.6')
+x11.XOpenDisplay.argtypes = [ctypes.c_char_p]
+x11.XOpenDisplay.restype = ctypes.c_void_p
+x11.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
+x11.XDefaultRootWindow.restype = ctypes.c_ulong
+x11.XInternAtom.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int]
+x11.XInternAtom.restype = ctypes.c_ulong
+x11.XGetWindowProperty.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_long, ctypes.c_long, ctypes.c_int, ctypes.c_ulong, ctypes.POINTER(ctypes.c_ulong), ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_ulong), ctypes.POINTER(ctypes.c_ulong), ctypes.POINTER(ctypes.c_void_p)]
+x11.XGetWindowProperty.restype = ctypes.c_int
+x11.XQueryTree.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.POINTER(ctypes.c_ulong), ctypes.POINTER(ctypes.c_ulong), ctypes.POINTER(ctypes.POINTER(ctypes.c_ulong)), ctypes.POINTER(ctypes.c_uint)]
+x11.XQueryTree.restype = ctypes.c_int
+x11.XFree.argtypes = [ctypes.c_void_p]
+x11.XFree.restype = ctypes.c_int
+dpy = x11.XOpenDisplay(b':0')
+if not dpy:
+    sys.exit(2)
+root = x11.XDefaultRootWindow(dpy)
+ic_atom = x11.XInternAtom(dpy, b'_NET_WM_ICON', 0)
+env = dict(os.environ); env['DISPLAY'] = ':0'
+p = subprocess.Popen([sys.argv[1], 'preview', sys.argv[2]], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+ok = False
+def scan(win):
+    global ok
+    act = ctypes.c_ulong(0); fmt = ctypes.c_int(0); n = ctypes.c_ulong(0); after = ctypes.c_ulong(0); ptr = ctypes.c_void_p()
+    x11.XGetWindowProperty(dpy, win, ic_atom, 0, 2048, 0, 6, ctypes.byref(act), ctypes.byref(fmt), ctypes.byref(n), ctypes.byref(after), ctypes.byref(ptr))
+    if ptr.value:
+        if fmt.value == 32 and n.value == 1026:
+            ok = True
+        x11.XFree(ptr)
+    rr = ctypes.c_ulong(0); par = ctypes.c_ulong(0); ch = ctypes.POINTER(ctypes.c_ulong)(); nc = ctypes.c_uint(0)
+    if x11.XQueryTree(dpy, win, ctypes.byref(rr), ctypes.byref(par), ctypes.byref(ch), ctypes.byref(nc)):
+        for i in range(nc.value):
+            if not ok: scan(ch[i])
+        if ch: x11.XFree(ch)
+try:
+    for _ in range(30):
+        time.sleep(0.15)
+        if p.poll() is not None: break
+        scan(root)
+        if ok: break
+finally:
+    if p.poll() is None:
+        p.terminate()
+        try: p.wait(timeout=2)
+        except subprocess.TimeoutExpired: p.kill()
+sys.exit(0 if ok else 1)
+'@ | Set-Content -Path $pvIcoChk -Encoding utf8NoBOM
+    $wPvPy = Convert-ToWslPath $pvIcoChk
+    $wNotes = Convert-ToWslPath (Join-Path $root 'examples/notes_app/main.cz')
+    & $wsl.Source -e bash -c "python3 '$wPvPy' /tmp/cz_linux '$wNotes'"
+    Assert-True ($LASTEXITCODE -eq 0) 'v7.3.1 live WSLg X0 cz_linux preview _NET_WM_ICON (32x32, 1026 cardinals)'
+}
 
 Write-Host "release_e2e tests: $pass passed, $fail failed"
 if ($fail -ne 0) { exit 1 }
