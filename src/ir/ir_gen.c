@@ -750,10 +750,46 @@ static int32_t lower_expr(IrGenCtx *ctx, const Expr *e) {
             int32_t dst = new_slot(fn, at, false, 0);
             IrInstr *z = emit(fn, IR_ZERO_MEM);
             z->dst = dst; z->type = at; z->imm_u64 = (uint64_t)at->size;
-            if (e->as.array_lit.is_repeat && e->as.array_lit.elem_count == 1u &&
-                e->as.array_lit.elems[0]->kind == EXPR_INT &&
-                str_eq_cstr(e->as.array_lit.elems[0]->as.int_lit.raw, "0")) {
-                return dst; /* Already zero-initialized! */
+            if (e->as.array_lit.is_repeat && e->as.array_lit.elem_count == 1u) {
+                const Expr *elem0 = e->as.array_lit.elems[0];
+                bool is_zero = false;
+                if (elem0->kind == EXPR_BOOL && !elem0->as.bool_lit.value) {
+                    is_zero = true;
+                } else if (elem0->kind == EXPR_INT) {
+                    StrView r = elem0->as.int_lit.raw;
+                    size_t p = 0;
+                    if (r.len >= 2u && r.data[0] == '0' &&
+                        (r.data[1] == 'x' || r.data[1] == 'X' || r.data[1] == 'b' || r.data[1] == 'B' ||
+                         r.data[1] == 'o' || r.data[1] == 'O')) {
+                        p = 2u;
+                    }
+                    bool any_digit = false, all_zero = true;
+                    for (; p < r.len; p++) {
+                        char ch = r.data[p];
+                        if (ch == '_') continue;
+                        if (ch == 'i' || ch == 'I' || ch == 'u' || ch == 'U') break;
+                        any_digit = true;
+                        if (ch != '0') { all_zero = false; break; }
+                    }
+                    is_zero = any_digit && all_zero;
+                } else if (elem0->kind == EXPR_FLOAT) {
+                    StrView r = elem0->as.float_lit.raw;
+                    char fbuf[64];
+                    size_t fn_len = 0;
+                    for (size_t p = 0; p < r.len && fn_len + 1u < sizeof(fbuf); p++) {
+                        char ch = r.data[p];
+                        if (ch == '_') continue;
+                        if (ch == 'f' || ch == 'F') break;
+                        fbuf[fn_len++] = ch;
+                    }
+                    fbuf[fn_len] = '\0';
+                    if (fn_len > 0 && fbuf[0] != '-') {
+                        char *endp = NULL;
+                        double dv = strtod(fbuf, &endp);
+                        if (endp == fbuf + fn_len && dv == 0.0) is_zero = true;
+                    }
+                }
+                if (is_zero) return dst; /* Already zero-initialized! */
             }
             int32_t base = new_slot(fn, ctx->sema->ty_ptr, false, 0);
             IrInstr *ad = emit(fn, IR_ADDR_OF);
@@ -761,12 +797,43 @@ static int32_t lower_expr(IrGenCtx *ctx, const Expr *e) {
             uint64_t esz = (uint64_t)at->elem->size;
             if (e->as.array_lit.is_repeat) {
                 int32_t val = lower_expr(ctx, e->as.array_lit.elems[0]);
-                for (uint32_t i = 0; i < e->as.array_lit.repeat_count; i++) {
+                if (e->as.array_lit.repeat_count > 16u) {
+                    uint32_t lbl_cond = new_label(fn);
+                    uint32_t lbl_end  = new_label(fn);
+                    int32_t idx = new_slot(fn, ctx->sema->ty_usize, false, 0);
+                    int32_t lim = new_slot(fn, ctx->sema->ty_usize, false, 0);
+                    int32_t one = new_slot(fn, ctx->sema->ty_usize, false, 0);
+                    IrInstr *ci = emit(fn, IR_CONST_INT);
+                    ci->dst = idx; ci->type = ctx->sema->ty_usize; ci->imm_u64 = 0u;
+                    IrInstr *cl = emit(fn, IR_CONST_INT);
+                    cl->dst = lim; cl->type = ctx->sema->ty_usize; cl->imm_u64 = (uint64_t)e->as.array_lit.repeat_count;
+                    IrInstr *co = emit(fn, IR_CONST_INT);
+                    co->dst = one; co->type = ctx->sema->ty_usize; co->imm_u64 = 1u;
+                    IrInstr *lc = emit(fn, IR_LABEL); lc->label_id = lbl_cond;
+                    int32_t cond = new_slot(fn, ctx->sema->ty_bool, false, 0);
+                    IrInstr *cmp = emit(fn, IR_CMP_LT);
+                    cmp->dst = cond; cmp->a = idx; cmp->b = lim;
+                    cmp->type = ctx->sema->ty_bool; cmp->src_type = ctx->sema->ty_usize;
+                    IrInstr *br = emit(fn, IR_JMP_UNLESS); br->a = cond; br->label_id = lbl_end;
                     int32_t ep = new_slot(fn, ctx->sema->ty_ptr, false, 0);
-                    IrInstr *fp = emit(fn, IR_FIELD_PTR);
-                    fp->dst = ep; fp->a = base; fp->imm_u64 = (uint64_t)i * esz; fp->type = ctx->sema->ty_ptr;
+                    IrInstr *ip = emit(fn, IR_INDEX_PTR);
+                    ip->dst = ep; ip->a = base; ip->b = idx;
+                    ip->imm_u64 = esz; ip->type = ctx->sema->ty_ptr; ip->src_type = ctx->sema->ty_usize;
                     IrInstr *st = emit(fn, IR_STORE);
                     st->a = ep; st->b = val; st->src_type = at->elem;
+                    IrInstr *inc = emit(fn, IR_ADD);
+                    inc->dst = idx; inc->a = idx; inc->b = one;
+                    inc->type = ctx->sema->ty_usize; inc->src_type = ctx->sema->ty_usize;
+                    IrInstr *jb = emit(fn, IR_JMP); jb->label_id = lbl_cond;
+                    IrInstr *le = emit(fn, IR_LABEL); le->label_id = lbl_end;
+                } else {
+                    for (uint32_t i = 0; i < e->as.array_lit.repeat_count; i++) {
+                        int32_t ep = new_slot(fn, ctx->sema->ty_ptr, false, 0);
+                        IrInstr *fp = emit(fn, IR_FIELD_PTR);
+                        fp->dst = ep; fp->a = base; fp->imm_u64 = (uint64_t)i * esz; fp->type = ctx->sema->ty_ptr;
+                        IrInstr *st = emit(fn, IR_STORE);
+                        st->a = ep; st->b = val; st->src_type = at->elem;
+                    }
                 }
             } else {
                 for (size_t i = 0; i < e->as.array_lit.elem_count; i++) {
@@ -1033,6 +1100,13 @@ static void lower_stmt(IrGenCtx *ctx, const Stmt *s) {
             ctx->sym_to_slot[sym->id] = var_slot;
             int32_t init_slot = lower_expr(ctx, s->as.let_decl.init);
             if (init_slot >= 0) {
+                if (s->as.let_decl.init->kind == EXPR_ARRAY_LIT && fn->instr_count > 0u) {
+                    IrInstr *last = &fn->instrs[fn->instr_count - 1u];
+                    if (last->op == IR_ZERO_MEM && last->dst == init_slot && fn->slots[init_slot].type == sym->type) {
+                        last->dst = var_slot;
+                        break;
+                    }
+                }
                 IrInstr *cp = emit(fn, IR_COPY);
                 cp->dst = var_slot; cp->a = init_slot; cp->type = sym->type;
             }

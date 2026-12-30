@@ -670,6 +670,40 @@ static bool w_emit_func_body(
                     w_peep_reset(&ctx);
                     if (slot_mem[in->dst] != UINT32_MAX) {
                         uint32_t n = (uint32_t)in->imm_u64;
+                        if (n > 64u) {
+                            w_emit_slot_addr(&body, fp_local, slot_mem[in->dst]);
+                            w_local_set(&body, cpy_dst_local);
+                            uint32_t bulk = n & ~7u;
+                            if (bulk > 0u) {
+                                w_i32_const(&body, 0);
+                                w_local_set(&body, cpy_idx_local);
+                                db_u8(&body, 0x03u); db_u8(&body, 0x40u);
+                                w_local_get(&body, cpy_dst_local); w_local_get(&body, cpy_idx_local); db_u8(&body, 0x6Au);
+                                w_i64_const(&body, 0);
+                                db_u8(&body, 0x37u); w_uleb(&body, 0); w_uleb(&body, 0);
+                                w_local_get(&body, cpy_idx_local); w_i32_const(&body, 8); db_u8(&body, 0x6Au);
+                                db_u8(&body, 0x22u); w_uleb(&body, cpy_idx_local);
+                                w_i32_const(&body, (int32_t)bulk); db_u8(&body, 0x49u);
+                                db_u8(&body, 0x0Du); w_uleb(&body, 0);
+                                db_u8(&body, 0x0Bu);
+                            }
+                            uint32_t o = bulk;
+                            if (o + 4u <= n) {
+                                w_local_get(&body, cpy_dst_local);
+                                w_i32_const(&body, 0);
+                                db_u8(&body, 0x36u); w_uleb(&body, 2); w_uleb(&body, o);
+                                o += 4u;
+                            }
+                            while (o < n) {
+                                w_local_get(&body, cpy_dst_local);
+                                w_i32_const(&body, 0);
+                                db_u8(&body, 0x3Au); w_uleb(&body, 0); w_uleb(&body, o);
+                                o += 1u;
+                            }
+                            w_local_get(&body, cpy_dst_local);
+                            w_ctx_local_set(&ctx, (uint32_t)in->dst);
+                            break;
+                        }
                         uint32_t o = 0u;
                         while (o + 8u <= n) {
                             w_emit_slot_addr(&body, fp_local, slot_mem[in->dst] + o);

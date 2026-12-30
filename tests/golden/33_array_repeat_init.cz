@@ -1,0 +1,16 @@
+fn main() -> i32 {
+    var z: [200]i32 = [0; 200]
+    var f: [200]f64 = [0.0; 200]
+    var b: [128]bool = [false; 128]
+    var k: [100]i32 = [7; 100]
+    var s: i32 = 0
+    var i: usize = 0
+    while i < 100 {
+        s += z[i] + k[i]
+        if f[i] != 0.0 { return 1 }
+        if b[i] { return 2 }
+        i += 1
+    }
+    if s != 700 { return 3 }
+    return 0
+}

@@ -92,10 +92,12 @@ bool regalloc_linear_scan_ex(const IrFunc *fn, uint32_t max_regs, bool allow_64b
     bool *seen     = (bool *)calloc(fn->slot_count, sizeof(bool));
     uint32_t *first = (uint32_t *)calloc(fn->slot_count, sizeof(uint32_t));
     uint32_t *last  = (uint32_t *)calloc(fn->slot_count, sizeof(uint32_t));
+    uint32_t *refs  = (uint32_t *)calloc(fn->slot_count, sizeof(uint32_t));
+    bool *in_loop   = (bool *)calloc(fn->slot_count, sizeof(bool));
     uint32_t *label_pos = (uint32_t *)calloc(fn->label_count ? fn->label_count : 1u, sizeof(uint32_t));
     bool *label_known = (bool *)calloc(fn->label_count ? fn->label_count : 1u, sizeof(bool));
-    if (!eligible || !seen || !first || !last || !label_pos || !label_known) {
-        free(eligible); free(seen); free(first); free(last); free(label_pos); free(label_known);
+    if (!eligible || !seen || !first || !last || !refs || !in_loop || !label_pos || !label_known) {
+        free(eligible); free(seen); free(first); free(last); free(refs); free(in_loop); free(label_pos); free(label_known);
         return true; /* safe fallback: spill all to stack */
     }
 
@@ -122,15 +124,16 @@ bool regalloc_linear_scan_ex(const IrFunc *fn, uint32_t max_regs, bool allow_64b
         }
     }
 
-    /* Step 3: compute [first, last] instruction indices. */
+    /* Step 3: compute [first, last] instruction indices and reference counts. */
     for (uint32_t i = 0; i < fn->instr_count; i++) {
         const IrInstr *ins = &fn->instrs[i];
-        if (ins->dst >= 0) record_pos(eligible, seen, first, last, ins->dst, i);
-        if (ins->a >= 0)   record_pos(eligible, seen, first, last, ins->a, i);
-        if (ins->b >= 0)   record_pos(eligible, seen, first, last, ins->b, i);
+        if (ins->dst >= 0) { record_pos(eligible, seen, first, last, ins->dst, i); if (eligible[ins->dst]) refs[ins->dst]++; }
+        if (ins->a >= 0)   { record_pos(eligible, seen, first, last, ins->a, i);   if (eligible[ins->a])   refs[ins->a]++; }
+        if (ins->b >= 0)   { record_pos(eligible, seen, first, last, ins->b, i);   if (eligible[ins->b])   refs[ins->b]++; }
         if (ins->op == IR_CALL || ins->op == IR_EXTERN_CALL) {
             for (uint32_t k = 0; k < ins->arg_count; k++) {
-                record_pos(eligible, seen, first, last, ins->args[k], i);
+                int32_t ak = ins->args[k];
+                if (ak >= 0) { record_pos(eligible, seen, first, last, ak, i); if (eligible[ak]) refs[ak]++; }
             }
         }
     }
@@ -144,6 +147,9 @@ bool regalloc_linear_scan_ex(const IrFunc *fn, uint32_t max_regs, bool allow_64b
                 uint32_t lend = i;
                 for (uint32_t s = 0; s < fn->slot_count; s++) {
                     if (!seen[s]) continue;
+                    if (first[s] <= lend && last[s] >= lstart) {
+                        in_loop[s] = true;
+                    }
                     /* If live entering loop or crossing loop boundary, extend across entire loop. */
                     if (first[s] <= lstart && last[s] >= lstart) {
                         if (last[s] < lend) last[s] = lend;
@@ -155,12 +161,13 @@ bool regalloc_linear_scan_ex(const IrFunc *fn, uint32_t max_regs, bool allow_64b
         }
     }
 
-    /* Step 5: gather and sort live intervals by start position. */
+    /* Step 5: gather profitable live intervals (avoid callee-save push/pop for 1-def/1-use straight-line temps). */
     LiveInterval *ivs = (LiveInterval *)malloc(fn->slot_count * sizeof(LiveInterval));
     uint32_t iv_count = 0;
     if (ivs) {
         for (uint32_t s = 0; s < fn->slot_count; s++) {
             if (!seen[s]) continue;
+            if (!in_loop[s] && refs[s] <= 2u) continue;
             ivs[iv_count].slot = (int32_t)s;
             ivs[iv_count].start = first[s];
             ivs[iv_count].end = last[s];
@@ -227,6 +234,8 @@ bool regalloc_linear_scan_ex(const IrFunc *fn, uint32_t max_regs, bool allow_64b
     free(seen);
     free(first);
     free(last);
+    free(refs);
+    free(in_loop);
     free(label_pos);
     free(label_known);
     return true;

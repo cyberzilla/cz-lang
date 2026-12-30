@@ -183,6 +183,26 @@ static void a64_narrow_x9(DirectBin *c, const Type *t) {
     }
 }
 static void a64_copy_mem(DirectBin *c, uint32_t dst_r, uint32_t src_r, uint32_t sz) {
+    if (sz > 64u) {
+        uint32_t qw = sz / 8u;
+        uint32_t rem = sz & 7u;
+        a64_i(c, 0xAA0003EEu | (dst_r << 16)); /* mov x14, dst_r */
+        a64_i(c, 0xAA0003EFu | (src_r << 16)); /* mov x15, src_r */
+        if (qw > 0u) {
+            a64_mov_imm64(c, 13, (uint64_t)qw);
+            size_t lp = c->len;
+            a64_i(c, 0xF84085ECu); /* ldr x12, [x15], #8 */
+            a64_i(c, 0xF80085CCu); /* str x12, [x14], #8 */
+            a64_i(c, 0xF10005ADu); /* subs x13, x13, #1 */
+            size_t br = a64_bcond_ph(c, 1u);
+            a64_patch_cb(c, br, lp);
+        }
+        for (uint32_t r = 0; r < rem; r++) {
+            a64_i(c, 0x39400000u | (r << 10) | (15u << 5) | 12u);
+            a64_i(c, 0x39000000u | (r << 10) | (14u << 5) | 12u);
+        }
+        return;
+    }
     uint32_t off = 0;
     while (off + 8u <= sz) {
         a64_i(c, 0xF9400000u | ((off / 8u) << 10) | (src_r << 5) | 12u);
@@ -1411,6 +1431,22 @@ bool a64_emit_ir_funcs(
                 case IR_ZERO_MEM: {
                     uint32_t sz = (uint32_t)ins->imm_u64;
                     a64_sub_fp(&code, 10, offs[ins->dst]);
+                    if (sz > 64u) {
+                        uint32_t qw = sz / 8u;
+                        uint32_t rem = sz & 7u;
+                        if (qw > 0u) {
+                            a64_mov_imm64(&code, 11, (uint64_t)qw);
+                            size_t lp = code.len;
+                            a64_i(&code, 0xF800855Fu); /* str xzr, [x10], #8 */
+                            a64_i(&code, 0xF100056Bu); /* subs x11, x11, #1 */
+                            size_t br = a64_bcond_ph(&code, 1u); /* b.ne lp */
+                            a64_patch_cb(&code, br, lp);
+                        }
+                        for (uint32_t r = 0; r < rem; r++) {
+                            a64_i(&code, 0x39000000u | (r << 10) | (10u << 5) | 31u);
+                        }
+                        break;
+                    }
                     uint32_t o = 0;
                     while (o + 8u <= sz) { a64_i(&code, 0xF9000000u | ((o / 8u) << 10) | (10u << 5) | 31u); o += 8u; }
                     while (o < sz)       { a64_i(&code, 0x39000000u | (o << 10) | (10u << 5) | 31u); o++; }

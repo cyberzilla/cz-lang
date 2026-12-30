@@ -20,6 +20,9 @@ function Get-MedianMs([double[]]$samples) {
 }
 
 function Measure-Exe([string]$exe, [int]$n) {
+    # 1 warmup run avoids cold OS/AV scan noise on freshly emitted binaries.
+    & $exe
+    if ($LASTEXITCODE -ne 0) { throw "Benchmark warmup failed ($exe) rc=$LASTEXITCODE" }
     $times = @()
     for ($i = 0; $i -lt $n; $i++) {
         $sw = [System.Diagnostics.Stopwatch]::StartNew()
