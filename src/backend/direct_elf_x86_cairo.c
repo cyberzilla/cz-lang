@@ -733,16 +733,41 @@ void e32_emit_lx_cairo_ui_stubs(
     }
     db_jmp_to(c, evl);
 
-    /* KeyPress (2) */
+    /* KeyPress (2): XLookupString -> Tab focus cycling + edit focused widget text */
     db_patch_here(c, nbr);
     db_bytes(c, "\x83\xF8\x02", 3); size_t nkp = db_jcc_rel32(c, 0x85);
-    db_bytes(c, "\x8B\x7E\x18\x85\xFF", 5); size_t kpnf = db_jcc_rel32(c, 0x88);
     db_bytes(c, "\x8D\x85", 2); db_u32(c, (uint32_t)-108); db_bytes(c, "\x89\x04\x24", 3);
     db_bytes(c, "\x8D\x85", 2); db_u32(c, (uint32_t)-128); db_bytes(c, "\x89\x44\x24\x04", 4);
     db_bytes(c, "\xC7\x44\x24\x08\x10\x00\x00\x00", 8);
     db_bytes(c, "\x8D\x85", 2); db_u32(c, (uint32_t)-132); db_bytes(c, "\x89\x44\x24\x0C", 4);
     db_bytes(c, "\xC7\x44\x24\x10\x00\x00\x00\x00", 8);
     c32_call(c, fl, CX_LOOKUP_STRING); db_bytes(c, "\x89\x85", 2); db_u32(c, (uint32_t)-156);
+    db_bytes(c, "\x8B\x85", 2); db_u32(c, (uint32_t)-132);
+    db_bytes(c, "\x3D\x09\xFF\x00\x00", 5); size_t kp_ntab = db_jcc_rel32(c, 0x85);
+    {
+        uint32_t f_ids[64], nf = 0;
+        for (uint32_t i = 0; i < ul->count && nf < 64u; i++) {
+            int k = ul->leaves[i].kind;
+            if (k == 5 || k == 9 || k == 11) f_ids[nf++] = i;
+        }
+        if (nf > 0) {
+            db_bytes(c, "\x8B\x7E\x18", 3); /* edi = focus */
+            size_t tdone[64];
+            for (uint32_t fi = 0; fi < nf; fi++) {
+                db_bytes(c, "\x81\xFF", 2); db_u32(c, f_ids[fi]);
+                size_t neq = db_jcc_rel32(c, 0x85);
+                db_bytes(c, "\xC7\x46\x18", 3); db_u32(c, f_ids[(fi + 1u) % nf]);
+                tdone[fi] = db_jmp_rel32(c);
+                db_patch_here(c, neq);
+            }
+            db_bytes(c, "\xC7\x46\x18", 3); db_u32(c, f_ids[0]);
+            for (uint32_t fi = 0; fi < nf; fi++) db_patch_here(c, tdone[fi]);
+            db_call_to(c, fn_paint);
+        }
+    }
+    db_jmp_to(c, evl);
+    db_patch_here(c, kp_ntab);
+    db_bytes(c, "\x8B\x7E\x18\x85\xFF", 5); size_t kpnf = db_jcc_rel32(c, 0x88);
     c32_mov_reg_sym(c, fl, 2u, X32S_UI_TEXTS);
     db_bytes(c, "\xC1\xE7\x09\x01\xFA\x31\xC9", 7);
     size_t kll = c->len;

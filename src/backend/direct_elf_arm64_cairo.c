@@ -734,13 +734,38 @@ void a64_emit_lx_cairo_ui_stubs(
     }
     a64c_b_to(c, evl);
 
-    /* KeyPress (2) */
+    /* KeyPress (2): XLookupString -> Tab focus cycling + edit focused widget text */
     a64_patch_cb(c, nbr, c->len);
     a64_i(c, 0x7100093Fu); size_t nkp = a64c_bcond_ph(c, 1u);
-    a64_i(c, 0xB9802AF9u); a64_i(c, 0xF100033Fu); size_t kpnf = a64c_bcond_ph(c, 11u);
     a64c_add_imm(c, 0, 31, 0); a64c_add_imm(c, 1, 31, 192);
     a64_movz(c, 2, 16, 0); a64c_add_imm(c, 3, 31, 208); a64_movz(c, 4, 0, 0);
     a64c_call(c, fl, CX_LOOKUP_STRING); a64c_mov_reg(c, 24, 0);
+    a64_i(c, 0xF9406BEDu); /* keysym @ sp+208 */
+    a64c_mov_u32(c, 14, 0xFF09u); a64_i(c, 0xEB0E01BFu); size_t kp_ntab = a64c_bcond_ph(c, 1u);
+    {
+        uint32_t f_ids[64], nf = 0;
+        for (uint32_t i = 0; i < ul->count && nf < 64u; i++) {
+            int k = ul->leaves[i].kind;
+            if (k == 5 || k == 9 || k == 11) f_ids[nf++] = i;
+        }
+        if (nf > 0) {
+            a64_i(c, 0xB9402AF9u); /* w25 = focus */
+            size_t tdone[64];
+            for (uint32_t fi = 0; fi < nf; fi++) {
+                a64c_mov_u32(c, 14, f_ids[fi]); a64_i(c, 0x6B0E033Fu); /* cmp w25, w14 */
+                size_t neq = a64c_bcond_ph(c, 1u);
+                a64c_mov_u32(c, 14, f_ids[(fi + 1u) % nf]); a64_i(c, 0xB9002AEEu); /* str w14, [x23,#40] */
+                tdone[fi] = a64c_b_ph(c);
+                a64_patch_cb(c, neq, c->len);
+            }
+            a64c_mov_u32(c, 14, f_ids[0]); a64_i(c, 0xB9002AEEu);
+            for (uint32_t fi = 0; fi < nf; fi++) a64_patch_b(c, tdone[fi], c->len);
+            a64c_bl_to(c, fn_paint);
+        }
+    }
+    a64c_b_to(c, evl);
+    a64_patch_cb(c, kp_ntab, c->len);
+    a64_i(c, 0xB9802AF9u); a64_i(c, 0xF100033Fu); size_t kpnf = a64c_bcond_ph(c, 11u);
     a64c_adr_sym(c, fl, 11, A64S_UI_TEXTS);
     a64_i(c, 0xD377DB2Au); /* lsl x10, x25, #9 */
     a64c_add_reg(c, 11, 11, 10);

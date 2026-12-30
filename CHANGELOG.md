@@ -1,5 +1,18 @@
 # Changelog — Cz-lang
 
+## [6.3.0] - 2026-12-30
+
+Rilis **Cz-lang v6.3.0 — Desktop Keyboard Navigation, Clipboard & Linux Cairo `Tab` Focus**: meningkatkan kenyamanan interaksi keyboard harian di Windows (`cz_ui_win.c`, `cz preview`) dan Linux Cairo (`x64`/`x86`/`arm64`).
+
+### Windows Native UI & Live Preview (`pal/win/cz_ui_win.c`, `src/driver/preview.c`)
+- **`Tab` / `Shift+Tab` focus traversal** ke seluruh kontrol interaktif (`button`, `input`, `checkbox`, `slider`, `textarea`, `tab`, `list`) dengan **focus ring 2px warna aksen** GDI+ pada kontrol terfokus.
+- **Aktivasi keyboard**: `Enter`/`Space` menekan `button` atau toggle `checkbox`, `Left`/`Right` menggeser `slider` (`±5%`) atau berpindah `tab`, dan `Up`/`Down` memilih item `list`.
+- **Clipboard zero-CRT & clear field**: `Ctrl+C` (copy UTF-8→UTF-16), `Ctrl+X` (cut), `Ctrl+V` (paste UTF-16→UTF-8, newline dibersihkan otomatis pada single-line `input`), serta `Ctrl+Backspace` untuk mengosongkan input/textarea.
+
+### Linux Cairo Anti-Alias UI (`direct_elf_{x64,x86,arm64}_cairo.c`)
+- Memindahkan pembacaan `XLookupString` ke sebelum cek `focus < 0` dan menambahkan **`Tab` (`XK_Tab = 0xFF09`) focus cycling** melintasi seluruh kontrol `input`/`textarea`/`list` (wrap-around + repaint border aksen) di `linux-x64`, `linux-x86`, dan `linux-arm64`.
+- Terverifikasi live di WSLg `X0` dengan injeksi `KeyPress` `XK_Tab` pada `ui_form` (border aksen berpindah ke `input` dan redraw anti-alias terjadi di ketiga arsitektur `x64`, `x86`, `arm64`).
+
 ## [6.2.0] - 2026-12-30
 
 Rilis **Cz-lang v6.2.0 — Core Collections (`std/result`, `std/vec`, `std/map`), Real VS Code LSP Client & Developer Guide**: memperkuat ergonomi harian agar Cz-lang lebih siap digunakan untuk pengembangan aplikasi nyata.

@@ -303,14 +303,79 @@ static void relayout(HWND hwnd) {
     }
 }
 
+static int32_t is_focusable_kind(int32_t k) {
+    return (k == CZ_UI_BUTTON || k == CZ_UI_INPUT || k == CZ_UI_CHECKBOX ||
+            k == CZ_UI_SLIDER || k == CZ_UI_TEXTAREA || k == CZ_UI_TAB || k == CZ_UI_LIST);
+}
+
+static void move_focus(HWND hwnd, int32_t delta) {
+    if (!g_win || g_win->node_count <= 0) return;
+    int32_t n = g_win->node_count < CZ_UI_MAX_NODES ? g_win->node_count : CZ_UI_MAX_NODES;
+    int32_t start = g_focus_idx;
+    for (int32_t step = 1; step <= n; step++) {
+        int32_t idx = (start + delta * step) % n;
+        if (idx < 0) idx += n;
+        if (start < 0 && delta > 0) idx = (step - 1) % n;
+        if (start < 0 && delta < 0) idx = (n - step) % n;
+        if (is_focusable_kind(g_win->nodes[idx].kind)) {
+            int32_t old = g_focus_idx;
+            g_focus_idx = idx;
+            if (old >= 0 && old != idx) InvalidateRect(hwnd, &g_rects[old], FALSE);
+            InvalidateRect(hwnd, &g_rects[idx], FALSE);
+            return;
+        }
+    }
+}
+
+static void clip_copy_utf8(HWND hwnd, const char *utf8) {
+    if (!utf8 || !OpenClipboard(hwnd)) return;
+    EmptyClipboard();
+    wchar_t tmp[CZ_UI_TEXT_CAP + 2];
+    int wlen = cz_utf8_to_wide(utf8, tmp, CZ_UI_TEXT_CAP);
+    size_t bytes = ((size_t)wlen + 1u) * sizeof(wchar_t);
+    HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE, bytes);
+    if (mem) {
+        wchar_t *dst = (wchar_t *)GlobalLock(mem);
+        if (dst) {
+            for (int i = 0; i <= wlen; i++) dst[i] = tmp[i];
+            GlobalUnlock(mem);
+            SetClipboardData(CF_UNICODETEXT, mem);
+        } else {
+            GlobalFree(mem);
+        }
+    }
+    CloseClipboard();
+}
+
+static void clip_paste_utf8(HWND hwnd, char *dst, int allow_newline) {
+    if (!dst || !OpenClipboard(hwnd)) return;
+    HANDLE h = GetClipboardData(CF_UNICODETEXT);
+    if (h) {
+        const wchar_t *ws = (const wchar_t *)GlobalLock(h);
+        if (ws) {
+            char tmp[CZ_UI_TEXT_CAP];
+            int n = WideCharToMultiByte(CP_UTF8, 0, ws, -1, tmp, CZ_UI_TEXT_CAP, NULL, NULL);
+            GlobalUnlock(h);
+            if (n > 1) {
+                size_t len = cz_cstr_len(dst);
+                for (int i = 0; i < n - 1 && len + 1u < CZ_UI_TEXT_CAP; i++) {
+                    char c = tmp[i];
+                    if (c == '\r') continue;
+                    if (c == '\n' && !allow_newline) continue;
+                    dst[len++] = c;
+                }
+                dst[len] = '\0';
+            }
+        }
+    }
+    CloseClipboard();
+}
+
 static int32_t hit_test_interactive(int x, int y) {
     if (!g_win) return -1;
     POINT pt = { x, y };
     for (int32_t i = 0; i < g_win->node_count && i < CZ_UI_MAX_NODES; i++) {
-        int32_t k = g_win->nodes[i].kind;
-        if ((k == CZ_UI_BUTTON || k == CZ_UI_INPUT || k == CZ_UI_CHECKBOX ||
-             k == CZ_UI_SLIDER || k == CZ_UI_TEXTAREA || k == CZ_UI_TAB || k == CZ_UI_LIST) &&
-            PtInRect(&g_rects[i], pt)) {
+        if (is_focusable_kind(g_win->nodes[i].kind) && PtInRect(&g_rects[i], pt)) {
             return i;
         }
     }
@@ -367,9 +432,10 @@ static void paint_ui(HWND hwnd) {
                 } else if (n->kind == CZ_UI_BUTTON) {
                     uint32_t fill = (i == g_press_idx) ? acc_rgb : ((i == g_hover_idx) ? btnhv_rgb : btn_rgb);
                     uint32_t tc   = (i == g_press_idx) ? CZ_UI_ACCENT_TEXT : fg_rgb;
-                    uint32_t brd  = (i == g_press_idx) ? acc_rgb : border_rgb;
+                    uint32_t brd  = (i == g_press_idx || i == g_focus_idx) ? acc_rgb : border_rgb;
+                    float bw      = (i == g_focus_idx) ? 2.0f : 1.0f;
                     cz_gdip_round_rect(&g_gdip, gr, x + 0.5f, y + 0.5f, w - 1.0f, h - 1.0f, (float)CZ_UI_RADIUS_BTN,
-                                       CZ_UI_ARGB(fill), CZ_UI_ARGB(brd), 1.0f);
+                                       CZ_UI_ARGB(fill), CZ_UI_ARGB(brd), bw);
                     int wlen = cz_utf8_to_wide(g_texts[i], wbuf, CZ_UI_TEXT_CAP);
                     cz_gdip_text(&g_gdip, gr, wbuf, wlen, x + 4.0f, y, w - 8.0f, h, (float)CZ_UI_FONT_BASE * dscale, 1, CZ_UI_ARGB(tc), 1);
                 } else if (n->kind == CZ_UI_INPUT) {
@@ -383,9 +449,9 @@ static void paint_ui(HWND hwnd) {
                 } else if (n->kind == CZ_UI_CHECKBOX) {
                     float cy = y + h * 0.5f;
                     uint32_t cfill = g_checked[i] ? acc_rgb : (dark ? btn_rgb : CZ_UI_INP_BG_LIGHT);
-                    uint32_t cbrd  = g_checked[i] ? acc_rgb : border_rgb;
+                    uint32_t cbrd  = (g_checked[i] || i == g_focus_idx) ? acc_rgb : border_rgb;
                     cz_gdip_round_rect(&g_gdip, gr, x + 2.0f, cy - 9.0f, 18.0f, 18.0f, (float)CZ_UI_RADIUS_CHECK,
-                                       CZ_UI_ARGB(cfill), CZ_UI_ARGB(cbrd), 1.0f);
+                                       CZ_UI_ARGB(cfill), CZ_UI_ARGB(cbrd), (i == g_focus_idx) ? 2.0f : 1.0f);
                     if (g_checked[i]) cz_gdip_checkmark(&g_gdip, gr, x + 2.0f, cy - 9.0f, CZ_UI_ARGB(CZ_UI_ACCENT_TEXT));
                     int wlen = cz_utf8_to_wide(g_texts[i], wbuf, CZ_UI_TEXT_CAP);
                     cz_gdip_text(&g_gdip, gr, wbuf, wlen, x + 28.0f, y, w - 28.0f, h, (float)CZ_UI_FONT_BASE * dscale, 0, CZ_UI_ARGB(fg_rgb), 0);
@@ -409,7 +475,7 @@ static void paint_ui(HWND hwnd) {
                         cz_gdip_round_rect(&g_gdip, gr, x + 7.0f, cy - 3.0f, kx - (x + 7.0f), 6.0f, 3.0f,
                                            CZ_UI_ARGB(acc_rgb), 0u, 0.0f);
                     }
-                    cz_gdip_circle(&g_gdip, gr, kx, cy, 7.0f, CZ_UI_ARGB(CZ_UI_ACCENT_TEXT), CZ_UI_ARGB(acc_rgb), 2.0f);
+                    cz_gdip_circle(&g_gdip, gr, kx, cy, 7.0f, CZ_UI_ARGB(CZ_UI_ACCENT_TEXT), CZ_UI_ARGB(acc_rgb), (i == g_focus_idx) ? 3.0f : 2.0f);
                 } else if (n->kind == CZ_UI_TEXTAREA || n->kind == CZ_UI_LIST) {
                     uint32_t brd = (i == g_focus_idx) ? acc_rgb : border_rgb;
                     cz_gdip_round_rect(&g_gdip, gr, x + 0.5f, y + 0.5f, w - 1.0f, h - 1.0f, (float)CZ_UI_RADIUS_AREA,
@@ -601,7 +667,51 @@ static LRESULT CALLBACK cz_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
 
         case WM_KEYDOWN: {
-            if (g_focus_idx >= 0 && g_win && g_win->nodes[g_focus_idx].kind == CZ_UI_LIST) {
+            if (!g_win) return 0;
+            int ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+            int shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+            if (wp == VK_TAB) {
+                move_focus(hwnd, shift ? -1 : 1);
+                return 0;
+            }
+            if (g_focus_idx < 0) return 0;
+            int32_t fk = g_win->nodes[g_focus_idx].kind;
+            if ((fk == CZ_UI_INPUT || fk == CZ_UI_TEXTAREA) && ctrl) {
+                if (wp == 'C') { clip_copy_utf8(hwnd, g_texts[g_focus_idx]); return 0; }
+                if (wp == 'X') {
+                    clip_copy_utf8(hwnd, g_texts[g_focus_idx]);
+                    g_texts[g_focus_idx][0] = '\0';
+                    InvalidateRect(hwnd, &g_rects[g_focus_idx], FALSE);
+                    return 0;
+                }
+                if (wp == 'V') {
+                    clip_paste_utf8(hwnd, g_texts[g_focus_idx], fk == CZ_UI_TEXTAREA);
+                    InvalidateRect(hwnd, &g_rects[g_focus_idx], FALSE);
+                    return 0;
+                }
+                if (wp == VK_BACK) {
+                    g_texts[g_focus_idx][0] = '\0';
+                    InvalidateRect(hwnd, &g_rects[g_focus_idx], FALSE);
+                    return 0;
+                }
+            } else if (fk == CZ_UI_BUTTON && (wp == VK_RETURN || wp == VK_SPACE)) {
+                if (g_win->nodes[g_focus_idx].on_click) g_win->nodes[g_focus_idx].on_click();
+            } else if (fk == CZ_UI_CHECKBOX && (wp == VK_RETURN || wp == VK_SPACE)) {
+                g_checked[g_focus_idx] = g_checked[g_focus_idx] ? 0 : 1;
+                InvalidateRect(hwnd, &g_rects[g_focus_idx], FALSE);
+                if (g_win->nodes[g_focus_idx].on_click) g_win->nodes[g_focus_idx].on_click();
+            } else if (fk == CZ_UI_SLIDER && (wp == VK_LEFT || wp == VK_RIGHT)) {
+                int32_t nv = g_values[g_focus_idx] + (wp == VK_RIGHT ? 5 : -5);
+                g_values[g_focus_idx] = cz_clamp_i32(nv, 0, 100);
+                InvalidateRect(hwnd, &g_rects[g_focus_idx], FALSE);
+                if (g_win->nodes[g_focus_idx].on_click) g_win->nodes[g_focus_idx].on_click();
+            } else if (fk == CZ_UI_TAB && (wp == VK_LEFT || wp == VK_RIGHT)) {
+                int32_t cnt = cz_split_count(g_texts[g_focus_idx], '|');
+                int32_t nv = g_values[g_focus_idx] + (wp == VK_RIGHT ? 1 : -1);
+                g_values[g_focus_idx] = cz_clamp_i32(nv, 0, cnt > 0 ? cnt - 1 : 0);
+                InvalidateRect(hwnd, &g_rects[g_focus_idx], FALSE);
+                if (g_win->nodes[g_focus_idx].on_click) g_win->nodes[g_focus_idx].on_click();
+            } else if (fk == CZ_UI_LIST) {
                 int32_t cnt = cz_split_count(g_texts[g_focus_idx], '|');
                 if (wp == VK_UP && g_values[g_focus_idx] > 0) g_values[g_focus_idx]--;
                 else if (wp == VK_DOWN && g_values[g_focus_idx] + 1 < cnt) g_values[g_focus_idx]++;
@@ -618,6 +728,7 @@ static LRESULT CALLBACK cz_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 char *buf = g_texts[g_focus_idx];
                 size_t len = cz_cstr_len(buf);
                 unsigned int ch = (unsigned int)wp;
+                if (ch == 1u || ch == 3u || ch == 22u || ch == 24u || ch == 9u || ch == 127u) return 0;
                 if (ch == 8u) {
                     while (len > 0 && (((unsigned char)buf[len - 1u]) & 0xC0u) == 0x80u) len--;
                     if (len > 0) len--;

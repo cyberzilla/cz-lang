@@ -1483,15 +1483,92 @@ static LRESULT CALLBACK pv_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             return 0;
         case WM_KEYDOWN:
-            if (wp == VK_F5) pv_try_reload(ctx);
-            else if (ctx->focus_idx >= 0 && ctx->prog && ctx->prog->nodes[ctx->focus_idx].kind == PV_NODE_LIST) {
+            if (wp == VK_F5) { pv_try_reload(ctx); return 0; }
+            if (wp == VK_TAB && ctx->prog && ctx->prog->node_count > 0) {
+                int32_t n = (int32_t)ctx->prog->node_count;
+                int32_t delta = (GetKeyState(VK_SHIFT) & 0x8000) ? -1 : 1;
+                for (int32_t step = 1; step <= n; step++) {
+                    int32_t idx = ctx->focus_idx < 0
+                        ? (delta > 0 ? (step - 1) : (n - step))
+                        : (ctx->focus_idx + delta * step) % n;
+                    if (idx < 0) idx += n;
+                    int32_t k = ctx->prog->nodes[idx].kind;
+                    if (k == PV_NODE_BUTTON || k == PV_NODE_INPUT || k == PV_NODE_CHECKBOX ||
+                        k == PV_NODE_SLIDER || k == PV_NODE_TEXTAREA || k == PV_NODE_TAB || k == PV_NODE_LIST) {
+                        int32_t old = ctx->focus_idx;
+                        ctx->focus_idx = idx;
+                        if (old >= 0) InvalidateRect(hwnd, &ctx->prog->nodes[old].rect, FALSE);
+                        InvalidateRect(hwnd, &ctx->prog->nodes[idx].rect, FALSE);
+                        break;
+                    }
+                }
+                return 0;
+            }
+            if (ctx->focus_idx >= 0 && ctx->prog) {
                 PvNode *ln = &ctx->prog->nodes[ctx->focus_idx];
-                int32_t cnt = pv_split_cnt(ln->text);
-                if (wp == VK_UP && ln->value > 0) ln->value--;
-                else if (wp == VK_DOWN && ln->value + 1 < cnt) ln->value++;
-                else return 0;
-                InvalidateRect(hwnd, &ln->rect, FALSE);
-                if (ln->event_fn_idx >= 0) vm_exec_func(ctx, (uint32_t)ln->event_fn_idx, NULL, 0, NULL, 0);
+                int ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+                if ((ln->kind == PV_NODE_INPUT || ln->kind == PV_NODE_TEXTAREA) && ctrl) {
+                    if ((wp == 'C' || wp == 'X') && OpenClipboard(hwnd)) {
+                        EmptyClipboard();
+                        wchar_t wt[PV_TEXT_CAP + 2];
+                        int wl = MultiByteToWideChar(CP_UTF8, 0, ln->text, -1, wt, PV_TEXT_CAP);
+                        if (wl > 0) {
+                            HGLOBAL gm = GlobalAlloc(GMEM_MOVEABLE, (size_t)wl * sizeof(wchar_t));
+                            if (gm) {
+                                void *dst = GlobalLock(gm);
+                                if (dst) { memcpy(dst, wt, (size_t)wl * sizeof(wchar_t)); GlobalUnlock(gm); SetClipboardData(CF_UNICODETEXT, gm); }
+                                else GlobalFree(gm);
+                            }
+                        }
+                        CloseClipboard();
+                        if (wp == 'X') { ln->text[0] = '\0'; InvalidateRect(hwnd, &ln->rect, FALSE); }
+                    } else if (wp == 'V' && OpenClipboard(hwnd)) {
+                        HANDLE h = GetClipboardData(CF_UNICODETEXT);
+                        if (h) {
+                            const wchar_t *ws = (const wchar_t *)GlobalLock(h);
+                            if (ws) {
+                                char tmp[PV_TEXT_CAP];
+                                int nb = WideCharToMultiByte(CP_UTF8, 0, ws, -1, tmp, PV_TEXT_CAP, NULL, NULL);
+                                GlobalUnlock(h);
+                                size_t bl = strlen(ln->text);
+                                for (int i = 0; i < nb - 1 && bl + 1u < PV_TEXT_CAP; i++) {
+                                    if (tmp[i] == '\r' || (tmp[i] == '\n' && ln->kind == PV_NODE_INPUT)) continue;
+                                    ln->text[bl++] = tmp[i];
+                                }
+                                ln->text[bl] = '\0';
+                                InvalidateRect(hwnd, &ln->rect, FALSE);
+                            }
+                        }
+                        CloseClipboard();
+                    } else if (wp == VK_BACK) {
+                        ln->text[0] = '\0';
+                        InvalidateRect(hwnd, &ln->rect, FALSE);
+                    }
+                    return 0;
+                }
+                if (ln->kind == PV_NODE_BUTTON && (wp == VK_RETURN || wp == VK_SPACE)) {
+                    if (ln->event_fn_idx >= 0) vm_exec_func(ctx, (uint32_t)ln->event_fn_idx, NULL, 0, NULL, 0);
+                } else if (ln->kind == PV_NODE_CHECKBOX && (wp == VK_RETURN || wp == VK_SPACE)) {
+                    ln->checked = ln->checked ? 0 : 1;
+                    InvalidateRect(hwnd, &ln->rect, FALSE);
+                    if (ln->event_fn_idx >= 0) vm_exec_func(ctx, (uint32_t)ln->event_fn_idx, NULL, 0, NULL, 0);
+                } else if (ln->kind == PV_NODE_SLIDER && (wp == VK_LEFT || wp == VK_RIGHT)) {
+                    ln->value = pv_clamp(ln->value + (wp == VK_RIGHT ? 5 : -5), 0, 100);
+                    InvalidateRect(hwnd, &ln->rect, FALSE);
+                    if (ln->event_fn_idx >= 0) vm_exec_func(ctx, (uint32_t)ln->event_fn_idx, NULL, 0, NULL, 0);
+                } else if (ln->kind == PV_NODE_TAB && (wp == VK_LEFT || wp == VK_RIGHT)) {
+                    int32_t cnt = pv_split_cnt(ln->text);
+                    ln->value = pv_clamp(ln->value + (wp == VK_RIGHT ? 1 : -1), 0, cnt > 0 ? cnt - 1 : 0);
+                    InvalidateRect(hwnd, &ln->rect, FALSE);
+                    if (ln->event_fn_idx >= 0) vm_exec_func(ctx, (uint32_t)ln->event_fn_idx, NULL, 0, NULL, 0);
+                } else if (ln->kind == PV_NODE_LIST) {
+                    int32_t cnt = pv_split_cnt(ln->text);
+                    if (wp == VK_UP && ln->value > 0) ln->value--;
+                    else if (wp == VK_DOWN && ln->value + 1 < cnt) ln->value++;
+                    else return 0;
+                    InvalidateRect(hwnd, &ln->rect, FALSE);
+                    if (ln->event_fn_idx >= 0) vm_exec_func(ctx, (uint32_t)ln->event_fn_idx, NULL, 0, NULL, 0);
+                }
             }
             return 0;
         case WM_SIZE:

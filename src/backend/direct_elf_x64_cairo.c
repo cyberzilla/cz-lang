@@ -889,10 +889,9 @@ void emit_direct_lx_cairo_ui_stubs(
     }
     db_jmp_to(c, ev_loop);
 
-    /* KeyPress (2): XLookupString -> edit focused widget text */
+    /* KeyPress (2): XLookupString -> Tab focus cycling + edit focused widget text */
     db_patch_here(c, n_br);
     db_bytes(c, "\x83\xF8\x02", 3); size_t n_kp = db_jcc_rel32(c, 0x85);
-    db_bytes(c, "\x45\x8B\x67\x28\x45\x85\xE4", 7); size_t kp_nf = db_jcc_rel32(c, 0x88);
     db_bytes(c, "\x48\x8D\xBD", 3); db_u32(c, (uint32_t)-240);
     db_bytes(c, "\x48\x8D\xB5", 3); db_u32(c, (uint32_t)-264); /* buf[16] */
     db_bytes(c, "\xBA\x10\x00\x00\x00", 5);
@@ -900,6 +899,33 @@ void emit_direct_lx_cairo_ui_stubs(
     db_bytes(c, "\x45\x31\xC0", 3);
     ca_call(c, fl, CX_LOOKUP_STRING);
     db_bytes(c, "\x41\x89\xC5", 3); /* r13d = n */
+    db_bytes(c, "\x48\x8B\x85", 3); db_u32(c, (uint32_t)-280); /* keysym */
+    /* XK_Tab (0xFF09): cycle focus across INPUT(5)/TEXTAREA(9)/LIST(11) */
+    db_bytes(c, "\x48\x3D\x09\xFF\x00\x00", 6); size_t kp_ntab = db_jcc_rel32(c, 0x85);
+    {
+        uint32_t f_ids[64], nf = 0;
+        for (uint32_t i = 0; i < ul->count && nf < 64u; i++) {
+            int k = ul->leaves[i].kind;
+            if (k == 5 || k == 9 || k == 11) f_ids[nf++] = i;
+        }
+        if (nf > 0) {
+            db_bytes(c, "\x45\x8B\x67\x28", 4); /* r12d = focus */
+            size_t tdone[64];
+            for (uint32_t fi = 0; fi < nf; fi++) {
+                db_bytes(c, "\x41\x81\xFC", 3); db_u32(c, f_ids[fi]);
+                size_t neq = db_jcc_rel32(c, 0x85);
+                db_bytes(c, "\x41\xC7\x47\x28", 4); db_u32(c, f_ids[(fi + 1u) % nf]);
+                tdone[fi] = db_jmp_rel32(c);
+                db_patch_here(c, neq);
+            }
+            db_bytes(c, "\x41\xC7\x47\x28", 4); db_u32(c, f_ids[0]);
+            for (uint32_t fi = 0; fi < nf; fi++) db_patch_here(c, tdone[fi]);
+            db_call_to(c, fn_paint);
+        }
+    }
+    db_jmp_to(c, ev_loop);
+    db_patch_here(c, kp_ntab);
+    db_bytes(c, "\x45\x8B\x67\x28\x45\x85\xE4", 7); size_t kp_nf = db_jcc_rel32(c, 0x88);
     db_bytes(c, "\x4C\x8D\x0D", 3); fix_push(fl, FIX_LEA_UI_TEXTS, c->len, c->len + 4u, 0, 0); db_u32(c, 0);
     db_bytes(c, "\x45\x89\xE2\x41\xC1\xE2\x09\x4D\x01\xD1", 10); /* r9 = texts + focus*512 */
     db_bytes(c, "\x31\xC9", 2);

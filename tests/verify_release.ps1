@@ -2985,6 +2985,89 @@ if ($nodeCmd) {
     Assert-True ($LASTEXITCODE -eq 0) 'v6.2 editors/vscode/extension.js passes node --check'
 }
 
+# v6.3 live WSLg X0 KeyPress XK_Tab focus cycling + typing test across linux-x64 / x86 / arm64 Cairo UI
+if ($wsl) {
+    $tabChk = Join-Path $tmpDir 'v63_tab_chk.py'
+    @'
+import os, socket, struct, subprocess, sys, time
+def find_win(s, ra, parent, ww, wh, depth=0):
+    s.sendall(struct.pack("<BBHI", 15, 0, 2, parent)); rep = ra(32)
+    if rep[0] != 1: return None
+    nch = struct.unpack_from("<H", rep, 16)[0]
+    ch = struct.unpack(f"<{nch}I", ra(nch * 4)) if nch else ()
+    for wid in ch:
+        s.sendall(struct.pack("<BBHI", 14, 0, 2, wid)); gr = ra(32)
+        if gr[0] == 1 and struct.unpack_from("<HH", gr, 16) == (ww, wh): return wid
+    if depth < 3:
+        for wid in ch:
+            sub = find_win(s, ra, wid, ww, wh, depth + 1)
+            if sub: return sub
+    return None
+def snap(s, ra, win, ww, wh):
+    s.sendall(struct.pack("<BBHIhhHHI", 73, 2, 5, win, 0, 0, ww, wh, 0xFFFFFFFF))
+    ir = ra(32)
+    return ra(struct.unpack_from("<I", ir, 4)[0] * 4) if ir[0] == 1 else b""
+def send_key(s, root, win, keycode):
+    ev = struct.pack("<BBHIIIIhhhhHBx", 2, keycode, 0, 0, root, win, 0, 10, 10, 10, 10, 0, 1)
+    s.sendall(struct.pack("<BBHII", 25, 0, 11, win, 1) + ev)
+def test_one(runner, path):
+    os.chmod(path, 0o755)
+    env = os.environ.copy(); env.setdefault("DISPLAY", ":0")
+    p = subprocess.Popen(([runner, path] if runner else [path]), env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    ok = False
+    try:
+        for _ in range(20):
+            time.sleep(0.25)
+            if p.poll() is not None: return False
+            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); s.settimeout(2.0)
+            s.connect("/tmp/.X11-unix/X0")
+            s.sendall(struct.pack("<BBHHHHH", 0x6c, 0, 11, 0, 0, 0, 0))
+            def ra(n):
+                b = b""
+                while len(b) < n:
+                    c = s.recv(n - len(b))
+                    if not c: break
+                    b += c
+                return b
+            hdr = ra(8); body = ra(struct.unpack_from("<H", hdr, 6)[0] * 4)
+            vlen = struct.unpack_from("<H", body, 16)[0]; nfmt = body[21]
+            root = struct.unpack_from("<I", body, 32 + ((vlen + 3) & ~3) + nfmt * 8)[0]
+            win = find_win(s, ra, root, 400, 290)
+            if win:
+                time.sleep(0.5)
+                before = snap(s, ra, win, 400, 290)
+                # Keycode 23 = Tab (evdev 15 + 8); focuses first input box and redraws accent border
+                send_key(s, root, win, 23)
+                time.sleep(0.35)
+                after = snap(s, ra, win, 400, 290)
+                ok = (len(before) > 0 and len(after) == len(before) and before != after)
+                s.close()
+                break
+            s.close()
+    finally:
+        if p.poll() is None:
+            p.terminate()
+            try: p.wait(timeout=2)
+            except subprocess.TimeoutExpired: p.kill()
+    return ok
+all_ok = True
+for arch, rn, path in [('x64','',sys.argv[1]),('x86','qemu-i386',sys.argv[2]),('arm64','qemu-aarch64',sys.argv[3])]:
+    r = test_one(rn, path)
+    if not r: all_ok = False
+    print(f"{arch}:{'OK' if r else 'FAIL'}")
+sys.exit(0 if all_ok else 1)
+'@ | Set-Content -Path $tabChk -Encoding utf8NoBOM
+    $wt = Convert-ToWslPath $tabChk
+    $tPaths = @()
+    foreach ($a in @('x64','x86','arm64')) {
+        $tp = Join-Path $tmpDir "v63_tab_$a.elf"
+        & $cz build 'examples/ui_form/main.cz' "--target=linux-$a" --ui=cairo "--out=$tp"
+        $tPaths += (Convert-ToWslPath $tp)
+    }
+    $tabOut = (& $wsl.Source -e bash -c "python3 '$wt' '$($tPaths[0])' '$($tPaths[1])' '$($tPaths[2])'" | Out-String).Trim()
+    Assert-True ($LASTEXITCODE -eq 0) "v6.3 live WSLg X0 Tab focus redraw across x64/x86/arm64 ('$tabOut')"
+}
+
 Write-Host "release_e2e tests: $pass passed, $fail failed"
 if ($fail -ne 0) { exit 1 }
 exit 0
