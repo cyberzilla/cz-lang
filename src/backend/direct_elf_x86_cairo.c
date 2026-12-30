@@ -611,6 +611,19 @@ void e32_emit_lx_cairo_ui_stubs(
     db_bytes(c, "\x89\x1C\x24\x8B\x46\x04\x89\x44\x24\x04", 10); c32_mov_reg_ro(c, fl, 0u, lay->off_title);
     db_bytes(c, "\x89\x44\x24\x08", 4); c32_call(c, fl, CX_STORE_NAME);
 
+    /* _NET_WM_ICON (32x32 ARGB CARDINAL[], 32-bit longs on ILP32) */
+    db_bytes(c, "\x89\x1C\x24", 3); c32_mov_reg_ro(c, fl, 0u, lay->off_net_wm_icon);
+    db_bytes(c, "\x89\x44\x24\x04\xC7\x44\x24\x08\x00\x00\x00\x00", 12);
+    c32_call(c, fl, CX_INTERN_ATOM); db_bytes(c, "\x89\x45\xE0", 3);
+    db_bytes(c, "\x89\x1C\x24", 3); c32_mov_reg_ro(c, fl, 0u, lay->off_cardinal);
+    db_bytes(c, "\x89\x44\x24\x04\xC7\x44\x24\x08\x00\x00\x00\x00", 12);
+    c32_call(c, fl, CX_INTERN_ATOM);
+    db_bytes(c, "\x89\x1C\x24\x8B\x4E\x04\x89\x4C\x24\x04\x8B\x4D\xE0\x89\x4C\x24\x08\x89\x44\x24\x0C", 21);
+    db_bytes(c, "\xC7\x44\x24\x10\x20\x00\x00\x00\xC7\x44\x24\x14\x00\x00\x00\x00", 16);
+    c32_mov_reg_ro(c, fl, 0u, lay->off_icon_data32);
+    db_bytes(c, "\x89\x44\x24\x18\xC7\x44\x24\x1C", 8); db_u32(c, 2u + 32u * 32u);
+    c32_call(c, fl, CX_CHANGE_PROPERTY);
+
     /* Unpack ui_init_strs -> ui_texts[i * 512] */
     c32_mov_reg_sym(c, fl, 0u, X32S_UI_INIT_STRS);
     c32_mov_reg_sym(c, fl, 7u, X32S_UI_TEXTS);

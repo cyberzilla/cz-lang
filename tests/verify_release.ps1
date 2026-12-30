@@ -358,7 +358,7 @@ if (Test-Path $dGuiExe) {
     $gb = [System.IO.File]::ReadAllBytes($dGuiExe)
     $peOff = [BitConverter]::ToInt32($gb, 0x3C)
     $subsys = [BitConverter]::ToUInt16($gb, $peOff + 24 + 68)
-    Assert-True ($subsys -eq 2 -and $gb.Length -lt 16384) "v2.2 direct PE64 GUI subsystem=$subsys size=$($gb.Length)"
+    Assert-True ($subsys -eq 2 -and $gb.Length -lt 24576) "v2.2 direct PE64 GUI subsystem=$subsys size=$($gb.Length)"
 }
 
 # 13. v2.2.0: Multi-yield async/await cooperative round-robin interleaving
@@ -2495,7 +2495,7 @@ $v51Net = Join-Path $tmpDir 'v51_netdiag_x64.exe'
 & $cz build (Join-Path $root 'examples/net_diag/main.cz') "--out=$v51Net"
 $hSz = if (Test-Path $v51Hello) { (Get-Item $v51Hello).Length } else { 999999 }
 $nSz = if (Test-Path $v51Net) { (Get-Item $v51Net).Length } else { 999999 }
-Assert-True ($hSz -le 2048) "v5.1 tree-shaking hello.exe <= 2048 B ($hSz B)"
+Assert-True ($hSz -le 9216) "v5.1 tree-shaking hello.exe <= 9216 B incl. .rsrc ($hSz B)"
 Assert-True ($nSz -lt 30000) "v5.1 tree-shaking net_diag.exe < 30000 B ($nSz B)"
 
 $v51ScX64 = Join-Path $tmpDir 'v51_sc_x64.exe'
@@ -2978,7 +2978,7 @@ r3 = recv()
 send({'jsonrpc':'2.0','id':3,'method':'shutdown'})
 r4 = recv()
 p.wait(timeout=5)
-ok = (r1['result']['serverInfo']['version'] == '7.0.0' and r2['method'] == 'textDocument/publishDiagnostics' and 'calc' in json.dumps(r3) and r4['result'] is None)
+ok = (r1['result']['serverInfo']['version'] == '7.1.0' and r2['method'] == 'textDocument/publishDiagnostics' and 'calc' in json.dumps(r3) and r4['result'] is None)
 print('LSP_WIRE_OK' if ok else f'LSP_WIRE_FAIL:{r1},{r2},{r3},{r4}')
 " $cz | Out-String).Trim()
 Assert-True ($lspOut -eq 'LSP_WIRE_OK') "v6.2 live stdio JSON-RPC cz lsp round-trip ('$lspOut')"
@@ -3172,6 +3172,103 @@ sys.exit(0 if ok else 1)
         $ngLive = ($LASTEXITCODE -eq 0)
         Assert-True ($ngLive -and $ncOut -eq 'NOTES_OK:1,42,2') "v7.0 notes_app CLI+live Cairo GUI on $t70 ('$ncOut', live=$ngLive)"
     }
+}
+
+# v7.1 PE .rsrc (RT_ICON, RT_GROUP_ICON, RT_VERSION, RT_MANIFEST) + Linux .desktop/.svg + _NET_WM_ICON
+$v71Win = Join-Path $tmpDir 'v71_rsrc_x64.exe'
+$v71X86 = Join-Path $tmpDir 'v71_rsrc_x86.exe'
+$v71A64 = Join-Path $tmpDir 'v71_rsrc_a64.exe'
+& $cz build 'examples/notes_app/main.cz' --target=win-x64 "--out=$v71Win"
+& $cz build 'examples/notes_app/main.cz' --target=win-x86 "--out=$v71X86"
+& $cz build 'examples/hello.cz' --target=win-arm64 "--out=$v71A64"
+$rsrcChk = (& python -c "
+import struct, sys
+def check_rsrc(p):
+    b=open(p,'rb').read(); pe=struct.unpack_from('<I',b,0x3C)[0]
+    m,ns,_,_,_,oh,_=struct.unpack_from('<HHIIIHH',b,pe+4)
+    dd_off = pe+24+(112 if struct.unpack_from('<H',b,pe+24)[0]==0x020B else 96)
+    rr,rs=struct.unpack_from('<II',b,dd_off+16)
+    if rr==0 or rs==0: return 'NONE'
+    so=pe+24+oh; ro=None
+    for _ in range(ns):
+        vsz,va,rsz,rp=struct.unpack_from('<IIII',b,so+8); so+=40
+        if va<=rr<va+max(vsz,rsz): ro=rp+(rr-va)
+    nid=struct.unpack_from('<H',b,ro+14)[0]
+    types=[struct.unpack_from('<I',b,ro+16+i*8)[0] for i in range(nid)]
+    has_xml = b'requestedExecutionLevel' in b[ro:ro+rs] and b'PerMonitorV2' in b[ro:ro+rs]
+    return ','.join(map(str,types)) + f'|xml={int(has_xml)}'
+print(';'.join(check_rsrc(p) for p in sys.argv[1:]))
+" $v71Win $v71X86 $v71A64 | Out-String).Trim()
+$vi71 = (Get-Item $v71Win).VersionInfo
+Assert-True ($rsrcChk -eq '3,14,16,24|xml=1;3,14,16,24|xml=1;3,14,16,24|xml=1' -and $vi71.CompanyName -eq 'Cz-lang' -and $vi71.FileVersion -eq '7.1.0.0' -and $vi71.ProductName -match 'Notes') "v7.1 PE .rsrc icon+group+version+manifest across win-x64/x86/arm64 ('$rsrcChk', prod='$($vi71.ProductName)')"
+if ($wsl) {
+    $v71Elf = Join-Path $tmpDir 'v71_meta_x64.elf'
+    $v71Elf86 = Join-Path $tmpDir 'v71_meta_x86.elf'
+    $v71ElfA64 = Join-Path $tmpDir 'v71_meta_a64.elf'
+    & $cz build 'examples/notes_app/main.cz' --target=linux-x64   --ui=cairo "--out=$v71Elf"
+    & $cz build 'examples/notes_app/main.cz' --target=linux-x86   --ui=cairo "--out=$v71Elf86"
+    & $cz build 'examples/notes_app/main.cz' --target=linux-arm64 --ui=cairo "--out=$v71ElfA64"
+    $deskOk = (Test-Path "$v71Elf.desktop") -and (Test-Path "$v71Elf.svg") -and ((Get-Content "$v71Elf.desktop" -Raw) -match '\[Desktop Entry\]')
+    Assert-True $deskOk 'v7.1 Linux GUI build emits Freedesktop .desktop + .svg icon'
+    $icoChk = Join-Path $tmpDir 'v71_icon_chk.py'
+    @'
+import os, socket, struct, subprocess, sys, time
+def fw(s, ra, p, w, h, d=0):
+    s.sendall(struct.pack('<BBHI', 15, 0, 2, p)); r = ra(32)
+    if r[0] != 1: return None
+    n = struct.unpack_from('<H', r, 16)[0]; ch = struct.unpack(f'<{n}I', ra(n * 4)) if n else ()
+    for wid in ch:
+        s.sendall(struct.pack('<BBHI', 14, 0, 2, wid)); gr = ra(32)
+        if gr[0] == 1 and struct.unpack_from('<HH', gr, 16) == (w, h): return wid
+    if d < 3:
+        for wid in ch:
+            sub = fw(s, ra, wid, w, h, d + 1)
+            if sub: return sub
+    return None
+def chk(lbl, cmd):
+    os.chmod(cmd[-1], 0o755)
+    p = subprocess.Popen(cmd, env={**os.environ, 'DISPLAY': ':0'}, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    ok = False
+    try:
+        for _ in range(20):
+            time.sleep(0.25)
+            if p.poll() is not None: return False
+            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); s.settimeout(2); s.connect('/tmp/.X11-unix/X0')
+            s.sendall(struct.pack('<BBHHHHH', 0x6C, 0, 11, 0, 0, 0, 0))
+            def ra(n):
+                b = b''
+                while len(b) < n:
+                    c = s.recv(n - len(b))
+                    if not c: break
+                    b += c
+                return b
+            hdr = ra(8); body = ra(struct.unpack_from('<H', hdr, 6)[0] * 4)
+            vlen = struct.unpack_from('<H', body, 16)[0]
+            root = struct.unpack_from('<I', body, 32 + ((vlen + 3) & ~3) + body[21] * 8)[0]
+            win = fw(s, ra, root, 620, 500)
+            if win:
+                time.sleep(0.4)
+                nm = b'_NET_WM_ICON'; pad = (4 - len(nm) % 4) % 4
+                s.sendall(struct.pack('<BBHHxx', 16, 0, 2 + (len(nm) + pad) // 4, len(nm)) + nm + b'\0' * pad)
+                atom = struct.unpack_from('<I', ra(32), 8)[0]
+                s.sendall(struct.pack('<BBHIIIII', 20, 0, 6, win, atom, 0, 0, 2048))
+                pr = ra(32); plen = struct.unpack_from('<I', pr, 4)[0] * 4; raw = ra(plen) if plen else b''
+                ok = (len(raw) == 4104 and struct.unpack_from('<II', raw, 0) == (32, 32))
+                s.close(); break
+            s.close()
+    finally:
+        if p.poll() is None:
+            p.terminate()
+            try: p.wait(timeout=2)
+            except subprocess.TimeoutExpired: p.kill()
+    return ok
+ok = chk('x64', [sys.argv[1]]) and chk('x86', ['qemu-i386', sys.argv[2]]) and chk('a64', ['qemu-aarch64', sys.argv[3]])
+sys.exit(0 if ok else 1)
+'@ | Set-Content -Path $icoChk -Encoding utf8NoBOM
+    $wIco = Convert-ToWslPath $icoChk
+    $wE1 = Convert-ToWslPath $v71Elf; $wE2 = Convert-ToWslPath $v71Elf86; $wE3 = Convert-ToWslPath $v71ElfA64
+    & $wsl.Source -e bash -c "python3 '$wIco' '$wE1' '$wE2' '$wE3'"
+    Assert-True ($LASTEXITCODE -eq 0) 'v7.1 live WSLg X0 _NET_WM_ICON (32x32, 4104B) across x64/x86/arm64'
 }
 
 Write-Host "release_e2e tests: $pass passed, $fail failed"

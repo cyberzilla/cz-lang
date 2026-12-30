@@ -1,4 +1,5 @@
 #include "direct_x86_int.h"
+#include "direct_rsrc.h"
 #include "../common/ui_theme.h"
 
 /*
@@ -831,18 +832,25 @@ bool direct_emit_pe32(const IrModule *mod, uint32_t opt_level, uint32_t subsyste
     bool emit_reloc = (aslr && reloc.len > 0);
     size_t reloc_vsize = reloc.len;
     size_t reloc_rsize = emit_reloc ? align_up(reloc_vsize, 0x200u) : 0u;
-    uint32_t size_of_image = emit_reloc ? (reloc_rva + (uint32_t)align_up(reloc_vsize, 0x1000u)) : reloc_rva;
+    uint16_t eff_sub = (uint16_t)((subsystem == 2u || subsystem == 3u) ? subsystem : (has_ui ? 2u : 3u));
+    uint32_t rsrc_rva = emit_reloc ? (reloc_rva + (uint32_t)align_up(reloc_vsize, 0x1000u)) : reloc_rva;
+    DirectBin rsrc; memset(&rsrc, 0, sizeof(rsrc));
+    bool has_rsrc = cz_pe_build_rsrc(mod, eff_sub == 2u, rsrc_rva, &rsrc);
+    size_t rsrc_vsize = has_rsrc ? rsrc.len : 0u;
+    size_t rsrc_rsize = has_rsrc ? align_up(rsrc_vsize, 0x200u) : 0u;
+    uint32_t size_of_image = has_rsrc ? (rsrc_rva + (uint32_t)align_up(rsrc_vsize, 0x1000u)) : rsrc_rva;
+    uint16_t nsec = (uint16_t)(3u + (emit_reloc ? 1u : 0u) + (has_rsrc ? 1u : 0u));
     db_u8(out, 'M'); db_u8(out, 'Z'); db_zeros(out, 58); db_u32(out, 0x40u);
     db_bytes(out, "PE\0\0", 4);
     db_u16(out, 0x014Cu);          /* Machine: I386 */
-    db_u16(out, emit_reloc ? 4u : 3u);
+    db_u16(out, nsec);
     db_u32(out, 0u); db_u32(out, 0u); db_u32(out, 0u);
     db_u16(out, 224u);             /* SizeOfOptionalHeader (PE32) */
-    db_u16(out, emit_reloc ? 0x0102u : 0x0102u); /* EXECUTABLE_IMAGE | 32BIT_MACHINE */
+    db_u16(out, 0x0102u);          /* EXECUTABLE_IMAGE | 32BIT_MACHINE */
     db_u16(out, 0x010Bu);          /* PE32 */
     db_u8(out, 1); db_u8(out, 0);
     db_u32(out, (uint32_t)text_rsize);
-    db_u32(out, (uint32_t)(rdata_rsize + reloc_rsize));
+    db_u32(out, (uint32_t)(rdata_rsize + reloc_rsize + rsrc_rsize));
     db_u32(out, (uint32_t)align_up(bss_vsize, 0x200u));
     db_u32(out, text_rva);
     db_u32(out, text_rva);
@@ -851,12 +859,13 @@ bool direct_emit_pe32(const IrModule *mod, uint32_t opt_level, uint32_t subsyste
     db_u32(out, 0x1000u); db_u32(out, 0x200u);
     db_u16(out, 6); db_u16(out, 0); db_u16(out, 0); db_u16(out, 0); db_u16(out, 6); db_u16(out, 0);
     db_u32(out, 0); db_u32(out, size_of_image); db_u32(out, 0x200u); db_u32(out, 0);
-    db_u16(out, (uint16_t)((subsystem == 2u || subsystem == 3u) ? subsystem : (has_ui ? 2u : 3u)));
+    db_u16(out, eff_sub);
     db_u16(out, emit_reloc ? 0x0140u : 0x0000u); /* DYNAMIC_BASE | NX_COMPAT when --aslr */
     db_u32(out, 0x400000u); db_u32(out, 0x1000u); db_u32(out, 0x100000u); db_u32(out, 0x1000u);
     db_u32(out, 0); db_u32(out, 16u);
     for (int d = 0; d < 16; d++) {
         if (d == 1)                  { db_u32(out, (uint32_t)idt_rva); db_u32(out, (uint32_t)idt_sz); }
+        else if (d == 2 && has_rsrc) { db_u32(out, rsrc_rva); db_u32(out, (uint32_t)rsrc_vsize); }
         else if (d == 5 && emit_reloc){ db_u32(out, reloc_rva); db_u32(out, (uint32_t)reloc_vsize); }
         else if (d == 12)            { db_u32(out, (uint32_t)(rdata_rva + iat_s)); db_u32(out, (uint32_t)(iat_e - iat_s)); }
         else                         { db_u32(out, 0); db_u32(out, 0); }
@@ -876,11 +885,19 @@ bool direct_emit_pe32(const IrModule *mod, uint32_t opt_level, uint32_t subsyste
         db_u32(out, (uint32_t)(0x200u + text_rsize + rdata_rsize));
         db_zeros(out, 12); db_u32(out, 0x42000040u);
     }
+    if (has_rsrc) {
+        db_bytes(out, ".rsrc\0\0\0", 8);
+        db_u32(out, (uint32_t)rsrc_vsize); db_u32(out, rsrc_rva); db_u32(out, (uint32_t)rsrc_rsize);
+        db_u32(out, (uint32_t)(0x200u + text_rsize + rdata_rsize + reloc_rsize));
+        db_zeros(out, 12); db_u32(out, 0x40000040u);
+    }
     db_pad_to(out, 0x200u); db_bytes(out, code.data, code.len);
     db_pad_to(out, 0x200u); db_bytes(out, rdata.data, rdata.len);
     if (emit_reloc) { db_pad_to(out, 0x200u); db_bytes(out, reloc.data, reloc.len); }
+    if (has_rsrc) { db_pad_to(out, 0x200u); db_bytes(out, rsrc.data, rsrc.len); }
     db_pad_to(out, 0x200u);
-    if (code.oom || rdata.oom || reloc.oom || fl.oom || out->oom) ok = false;
+    if (code.oom || rdata.oom || reloc.oom || rsrc.oom || fl.oom || out->oom) ok = false;
+    direct_bin_destroy(&rsrc);
     if (ok && map_out) {
         strbuf_clear(map_out);
         const char *sf = (mod->source_file.len > 0 && mod->source_file.data) ? mod->source_file.data : "<unknown>";

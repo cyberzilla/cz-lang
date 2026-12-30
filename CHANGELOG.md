@@ -1,5 +1,19 @@
 # Changelog — Cz-lang
 
+## [7.1.0] - 2026-12-30
+
+Rilis **Cz-lang v7.1.0 — Default App Icon, Manifest & Version Info (Windows `.rsrc` + Linux `_NET_WM_ICON` / `.desktop` / `.svg`)**: setiap aplikasi hasil kompilasi `--direct` kini otomatis menyertakan identitas aplikasi, manifest modern, dan ikon default **Cz-lang** biru safir `"CZ"` tanpa tool eksternal (`rc.exe`).
+
+### Windows PE `.rsrc` Otomatis ([`src/backend/direct_rsrc.{h,c}`](src/backend/direct_rsrc.h))
+- Terpasang di ketiga emitter PE: `direct_pe64.c` (`win-x64`), `direct_pe32.c` (`win-x86`), dan `direct_pe_arm64.c` (`win-arm64`).
+- **`RT_ICON` (3) + `RT_GROUP_ICON` (14)**: ikon 32×32 32-bpp ARGB rounded-badge gradien `#2563EB → #0F172A` dengan glyph `"CZ"` putih tajam.
+- **`RT_VERSION` (16)**: `VS_VERSIONINFO` (`CompanyName=Cz-lang`, `ProductName`/`FileDescription` otomatis dari `window(title: ...)` atau basename file sumber, `FileVersion=7.1.0.0`, `Comments`).
+- **`RT_MANIFEST` (24)**: `requestedExecutionLevel=asInvoker`, Common Controls v6, `dpiAware=true/PM` + `dpiAwareness=PerMonitorV2`, dan kompatibilitas OS Windows 7–11 (XML-escaped aman untuk judul bertanda `&`, `<`, `>`, `"`).
+
+### Linux X11 `_NET_WM_ICON` & Freedesktop Metadata
+- **`_NET_WM_ICON` (`CARDINAL` 32×32 ARGB)**: dikirim via `XChangeProperty` pada ketiga emitter Cairo (`linux-x64`, `linux-x86`, `linux-arm64`) memakai generator piksel `cz_icon_fill_argb32()` yang sama dengan Windows.
+- **Metadata Freedesktop otomatis** ([`src/driver/build.c`](src/driver/build.c)): setiap build GUI Linux (`ir.ui_doc != NULL`) otomatis menghasilkan `<out>.desktop` dan `<out>.svg` di samping biner ELF untuk launcher/panel desktop Linux.
+
 ## [7.0.0] - 2026-12-30
 
 Rilis **Cz-lang v7.0.0 — Scroll, Native OS Dialogs (`std/dialog.cz`), PE `--direct` `Tab` Focus, ELF32 DWARF v4 `.debug_line`, Real `notes_app` Dogfood & Bundled VS Code Extension**: menuntaskan seluruh item lokal dalam roadmap `v6.4 → v7.0`.

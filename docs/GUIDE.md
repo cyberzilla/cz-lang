@@ -1,4 +1,4 @@
-# Panduan Praktis Cz-lang (`v7.0.0`)
+# Panduan Praktis Cz-lang (`v7.1.0`)
 
 Panduan ringkas untuk mulai menulis, menguji, dan mendistribusikan aplikasi **Cz-lang** (`*.cz` untuk logika, `*.czi` untuk antarmuka deklaratif).
 

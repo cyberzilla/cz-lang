@@ -184,6 +184,10 @@ typedef struct CairoRoLayout {
     uint32_t off_sans;
     uint32_t off_wm_del;
     uint32_t off_title;
+    uint32_t off_net_wm_icon;
+    uint32_t off_cardinal;
+    uint32_t off_icon_data32;
+    uint32_t off_icon_data64;
     uint32_t off_x11_syms;
     uint32_t off_cairo_syms;
     uint32_t x11_sym_count;

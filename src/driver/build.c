@@ -538,6 +538,58 @@ static bool target_is_arm64(const BuildOptions *opts) {
     return opts->target && strcmp(opts->target, "linux-arm64") == 0;
 }
 
+static void write_linux_app_metadata(const char *exe_path, const IrModule *ir) {
+    if (!exe_path || !ir || !ir->ui_doc || ir->ui_doc->decl_count == 0) return;
+    const char *title = "Cz-lang App";
+    size_t tlen = 11u;
+    for (size_t di = 0; di < ir->ui_doc->decl_count; di++) {
+        const CziDecl *d = ir->ui_doc->decls[di];
+        if (d && !d->is_component) {
+            const CziProp *tp = czi_find_prop(d->props, d->prop_count, "title");
+            if (tp && tp->kind == CZI_VAL_STRING && tp->str_val.len > 0) {
+                title = tp->str_val.data;
+                tlen = tp->str_val.len;
+                break;
+            }
+        }
+    }
+    const char *base = exe_path;
+    for (size_t i = strlen(exe_path); i > 0; i--) {
+        if (exe_path[i - 1u] == '/' || exe_path[i - 1u] == '\\') { base = exe_path + i; break; }
+    }
+    StrBuf desk, dpath;
+    strbuf_init(&desk); strbuf_init(&dpath);
+    strbuf_push_fmt(&desk,
+        "[Desktop Entry]\n"
+        "Type=Application\n"
+        "Version=1.0\n"
+        "Name=%.*s\n"
+        "Comment=Built with Cz-lang v7.1.0\n"
+        "Exec=./%s\n"
+        "Icon=%s.svg\n"
+        "Terminal=false\n"
+        "Categories=Utility;\n",
+        (int)tlen, title, base, base);
+    strbuf_push_fmt(&dpath, "%s.desktop", exe_path);
+    (void)write_entire_file(dpath.data, desk.data, desk.len);
+    strbuf_destroy(&desk); strbuf_destroy(&dpath);
+
+    static const char SVG_ICON[] =
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 64 64\">"
+        "<defs><linearGradient id=\"g\" x1=\"0\" y1=\"0\" x2=\"0\" y2=\"1\">"
+        "<stop offset=\"0%\" stop-color=\"#2563EB\"/>"
+        "<stop offset=\"100%\" stop-color=\"#0F172A\"/>"
+        "</linearGradient></defs>"
+        "<rect x=\"2\" y=\"2\" width=\"60\" height=\"60\" rx=\"14\" fill=\"url(#g)\" stroke=\"#60A5FA\" stroke-width=\"3\"/>"
+        "<text x=\"32\" y=\"42\" text-anchor=\"middle\" font-family=\"sans-serif\" font-weight=\"bold\" font-size=\"28\" fill=\"#FFFFFF\">CZ</text>"
+        "</svg>\n";
+    StrBuf ipath;
+    strbuf_init(&ipath);
+    strbuf_push_fmt(&ipath, "%s.svg", exe_path);
+    (void)write_entire_file(ipath.data, SVG_ICON, sizeof(SVG_ICON) - 1u);
+    strbuf_destroy(&ipath);
+}
+
 static bool target_is_win_arm64(const BuildOptions *opts) {
     return opts->target && strcmp(opts->target, "win-arm64") == 0;
 }
@@ -817,6 +869,8 @@ static bool compile_internal(
                 strbuf_push_fmt(&map_path, "%s.cz.map", out_exe_path->data);
                 (void)write_entire_file(map_path.data, map_buf.data, map_buf.len);
                 strbuf_destroy(&map_path);
+            } else if (is_linux && ir.ui_doc != NULL) {
+                write_linux_app_metadata(out_exe_path->data, &ir);
             }
             strbuf_destroy(&map_buf);
             direct_bin_destroy(&dbin);

@@ -614,6 +614,18 @@ void a64_emit_lx_cairo_ui_stubs(
     a64c_mov_reg(c, 0, 19); a64_i(c, 0xF94006E1u); a64c_adr_ro(c, fl, 2, lay->off_title);
     a64c_call(c, fl, CX_STORE_NAME);
 
+    /* _NET_WM_ICON (32x32 ARGB CARDINAL[], 64-bit longs on LP64): XChangeProperty(dpy,win,prop,type,fmt,mode,data,nelem) */
+    a64c_mov_reg(c, 0, 19); a64c_adr_ro(c, fl, 1, lay->off_net_wm_icon); a64_movz(c, 2, 0, 0);
+    a64c_call(c, fl, CX_INTERN_ATOM); a64c_mov_reg(c, 24, 0);
+    a64c_mov_reg(c, 0, 19); a64c_adr_ro(c, fl, 1, lay->off_cardinal); a64_movz(c, 2, 0, 0);
+    a64c_call(c, fl, CX_INTERN_ATOM); a64c_mov_reg(c, 25, 0);
+    a64c_mov_reg(c, 0, 19); a64_i(c, 0xF94006E1u);
+    a64c_mov_reg(c, 2, 24); a64c_mov_reg(c, 3, 25);
+    a64_movz(c, 4, 32, 0); a64_movz(c, 5, 0, 0);
+    a64c_adr_ro(c, fl, 6, lay->off_icon_data64);
+    a64_movz(c, 7, 2u + 32u * 32u, 0);
+    a64c_call(c, fl, CX_CHANGE_PROPERTY);
+
     /* Unpack ui_init_strs -> ui_texts[i * 512] */
     a64c_adr_sym(c, fl, 9, A64S_UI_INIT_STRS);
     a64c_adr_sym(c, fl, 10, A64S_UI_TEXTS);

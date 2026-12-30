@@ -1,4 +1,5 @@
 #include "direct_a64_int.h"
+#include "direct_rsrc.h"
 
 /*
  * Direct PE32+ AArch64 (win-arm64) emitter (Machine = 0xAA64, ImageBase = 0x140000000).
@@ -257,12 +258,20 @@ bool direct_emit_pe_arm64(
 
         /* DOS Header (64 B) */
         db_bytes(out, "MZ", 2u);
+        uint32_t rsrc_rva = data_rva + (uint32_t)align_up(data_vsz, 0x1000u);
+        DirectBin rsrc; memset(&rsrc, 0, sizeof(rsrc));
+        bool has_rsrc = cz_pe_build_rsrc(mod, subsystem == 2u, rsrc_rva, &rsrc);
+        uint32_t rsrc_vsz = has_rsrc ? (uint32_t)rsrc.len : 0u;
+        uint32_t rsrc_raw_sz = has_rsrc ? (uint32_t)align_up(rsrc_vsz, 0x200u) : 0u;
+        uint32_t rsrc_file_off = data_file_off + data_raw_sz;
+        size_of_image = has_rsrc ? (rsrc_rva + (uint32_t)align_up(rsrc_vsz, 0x1000u)) : rsrc_rva;
+
         db_zeros(out, 58u);
         db_u32(out, 0x40u); /* e_lfanew */
         /* PE Signature + COFF File Header (24 B) */
         db_bytes(out, "PE\0\0", 4u);
         db_u16(out, 0xAA64u); /* IMAGE_FILE_MACHINE_ARM64 */
-        db_u16(out, 3u);      /* NumberOfSections */
+        db_u16(out, has_rsrc ? 4u : 3u); /* NumberOfSections */
         db_u32(out, 0u);      /* TimeDateStamp */
         db_u32(out, 0u);      /* PointerToSymbolTable */
         db_u32(out, 0u);      /* NumberOfSymbols */
@@ -272,7 +281,7 @@ bool direct_emit_pe_arm64(
         db_u16(out, 0x020Bu); /* Magic PE32+ */
         db_u8(out, 14u); db_u8(out, 0u);
         db_u32(out, text_raw_sz);
-        db_u32(out, rdata_raw_sz + data_raw_sz);
+        db_u32(out, rdata_raw_sz + data_raw_sz + rsrc_raw_sz);
         db_u32(out, 0u);
         db_u32(out, text_rva); /* AddressOfEntryPoint */
         db_u32(out, text_rva); /* BaseOfCode */
@@ -296,11 +305,12 @@ bool direct_emit_pe_arm64(
         db_u32(out, 16u);
         /* DataDirectory[0..15] */
         for (int d = 0; d < 16; d++) {
-            if (d == 1)       { db_u32(out, rdata_rva + idt_off); db_u32(out, idt_sz); }
-            else if (d == 12) { db_u32(out, rdata_rva + iat_off); db_u32(out, iat_sz); }
-            else              { db_u32(out, 0u); db_u32(out, 0u); }
+            if (d == 1)                  { db_u32(out, rdata_rva + idt_off); db_u32(out, idt_sz); }
+            else if (d == 2 && has_rsrc) { db_u32(out, rsrc_rva); db_u32(out, rsrc_vsz); }
+            else if (d == 12)            { db_u32(out, rdata_rva + iat_off); db_u32(out, iat_sz); }
+            else                         { db_u32(out, 0u); db_u32(out, 0u); }
         }
-        /* Section Headers (3 x 40 B) */
+        /* Section Headers (3 or 4 x 40 B) */
         db_bytes(out, ".text\0\0\0", 8u);
         db_u32(out, (uint32_t)code.len); db_u32(out, text_rva);
         db_u32(out, text_raw_sz); db_u32(out, text_file_off);
@@ -316,14 +326,28 @@ bool direct_emit_pe_arm64(
         db_u32(out, data_raw_sz); db_u32(out, data_file_off);
         db_zeros(out, 12u); db_u32(out, 0xC0000040u);
 
+        if (has_rsrc) {
+            db_bytes(out, ".rsrc\0\0\0", 8u);
+            db_u32(out, rsrc_vsz); db_u32(out, rsrc_rva);
+            db_u32(out, rsrc_raw_sz); db_u32(out, rsrc_file_off);
+            db_zeros(out, 12u); db_u32(out, 0x40000040u);
+        }
+
         db_pad_to(out, text_file_off);
         db_bytes(out, code.data, code.len);
         db_pad_to(out, rdata_file_off);
         db_bytes(out, rdata.data, rdata.len);
         db_pad_to(out, data_file_off);
         db_bytes(out, data.data, data.len);
-        db_pad_to(out, data_file_off + data_raw_sz);
-        if (code.oom || rdata.oom || data.oom || fl.oom || out->oom) ok = false;
+        if (has_rsrc) {
+            db_pad_to(out, rsrc_file_off);
+            db_bytes(out, rsrc.data, rsrc.len);
+            db_pad_to(out, rsrc_file_off + rsrc_raw_sz);
+        } else {
+            db_pad_to(out, data_file_off + data_raw_sz);
+        }
+        if (code.oom || rdata.oom || data.oom || rsrc.oom || fl.oom || out->oom) ok = false;
+        direct_bin_destroy(&rsrc);
     }
 
     direct_bin_destroy(&data);

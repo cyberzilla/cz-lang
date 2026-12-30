@@ -27,6 +27,7 @@ $coreSources = @(
     'src/backend/emit_x64_linux.c',
     'src/backend/emit_arm64.c',
     'src/backend/direct_buf.c',
+    'src/backend/direct_rsrc.c',
     'src/backend/direct_elf_dyn.c',
     'src/backend/direct_pe64.c',
     'src/backend/direct_x86.c',

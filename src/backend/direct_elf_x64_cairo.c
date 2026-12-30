@@ -1,4 +1,5 @@
 #include "direct_cairo_int.h"
+#include "direct_rsrc.h"
 #include "../common/ui_theme.h"
 
 /*
@@ -12,7 +13,7 @@ static const char *const CA_X11_SYMS[] = {
     "XOpenDisplay", "XCloseDisplay", "XDefaultScreen", "XRootWindow",
     "XDefaultVisual", "XCreateSimpleWindow", "XSelectInput", "XStoreName",
     "XMapWindow", "XNextEvent", "XPending", "XConnectionNumber",
-    "XInternAtom", "XSetWMProtocols", "XLookupString", "XFlush"
+    "XInternAtom", "XSetWMProtocols", "XChangeProperty", "XLookupString", "XFlush"
 };
 
 static const char *const CA_CAIRO_SYMS[] = {
@@ -58,6 +59,22 @@ void build_cairo_rodata(const DirectUiLayout *ul, DirectBin *ro_seg, CairoRoLayo
         if (tl > 127u) tl = 127u;
         if (tl > 0) db_bytes(ro_seg, ul->title, tl);
         db_u8(ro_seg, 0u);
+    }
+    lay->off_net_wm_icon = (uint32_t)ro_seg->len;
+    db_bytes(ro_seg, "_NET_WM_ICON", 13u);
+    lay->off_cardinal = (uint32_t)ro_seg->len;
+    db_bytes(ro_seg, "CARDINAL", 9u);
+    {
+        uint32_t px[32 * 32];
+        cz_icon_fill_argb32(px);
+        db_pad_to(ro_seg, 8u);
+        lay->off_icon_data32 = (uint32_t)ro_seg->len;
+        db_u32(ro_seg, 32u); db_u32(ro_seg, 32u);
+        for (int i = 0; i < 32 * 32; i++) db_u32(ro_seg, px[i]);
+        db_pad_to(ro_seg, 8u);
+        lay->off_icon_data64 = (uint32_t)ro_seg->len;
+        db_u64(ro_seg, 32u); db_u64(ro_seg, 32u);
+        for (int i = 0; i < 32 * 32; i++) db_u64(ro_seg, (uint64_t)px[i]);
     }
     lay->x11_sym_count = (uint32_t)(sizeof(CA_X11_SYMS) / sizeof(CA_X11_SYMS[0]));
     lay->off_x11_syms = (uint32_t)ro_seg->len;
@@ -742,7 +759,7 @@ void emit_direct_lx_cairo_ui_stubs(
     db_bytes(c, "\x48\x89\xDF\x48\x89\xC6\xBA\x4D\x80\x02\x00", 11);
     ca_call(c, fl, CX_SELECT_INPUT);
 
-    /* wm_del = XInternAtom(dpy, "WM_DELETE_WINDOW", 0); XSetWMProtocols */
+    /* state.wm_del @ +48, state.dpy @ +0, state.win @ +8, state.surf @ +16, state.cr @ +24, width @ +32, height @ +36, focus @ +40, active @ +44 */
     db_bytes(c, "\x48\x89\xDF", 3);
     ca_lea_ro(c, fl, 6u, lay->off_wm_del);
     db_bytes(c, "\x31\xD2", 2);
@@ -751,10 +768,28 @@ void emit_direct_lx_cairo_ui_stubs(
     db_bytes(c, "\x48\x89\xDF\x49\x8B\x77\x08\x49\x8D\x57\x30\xB9\x01\x00\x00\x00", 16);
     ca_call(c, fl, CX_SET_WM_PROTOCOLS);
 
-    /* XStoreName(dpy, win, title) */
+    /* XStoreName + _NET_WM_ICON complete (r14 preserved) */
     db_bytes(c, "\x48\x89\xDF\x49\x8B\x77\x08", 7);
     ca_lea_ro(c, fl, 2u, lay->off_title);
     ca_call(c, fl, CX_STORE_NAME);
+
+    /* _NET_WM_ICON (32x32 ARGB CARDINAL[], 64-bit longs on LP64) — r14 (vis) is preserved across calls */
+    db_bytes(c, "\x48\x89\xDF", 3);
+    ca_lea_ro(c, fl, 6u, lay->off_net_wm_icon);
+    db_bytes(c, "\x31\xD2", 2);
+    ca_call(c, fl, CX_INTERN_ATOM);
+    db_bytes(c, "\x49\x89\xC4", 3); /* r12 = atom _NET_WM_ICON */
+    db_bytes(c, "\x48\x89\xDF", 3);
+    ca_lea_ro(c, fl, 6u, lay->off_cardinal);
+    db_bytes(c, "\x31\xD2", 2);
+    ca_call(c, fl, CX_INTERN_ATOM);
+    db_bytes(c, "\x49\x89\xC5", 3); /* r13 = atom CARDINAL */
+    db_bytes(c, "\x48\x89\xDF\x49\x8B\x77\x08\x4C\x89\xE2\x4C\x89\xE9", 13);
+    db_bytes(c, "\x41\xB8\x20\x00\x00\x00\x41\xB9\x00\x00\x00\x00", 12); /* format=32, mode=PropModeReplace(0) */
+    ca_lea_ro(c, fl, 0u, lay->off_icon_data64);
+    db_bytes(c, "\x48\x89\x04\x24", 4);
+    db_bytes(c, "\x48\xC7\x44\x24\x08", 5); db_u32(c, 2u + 32u * 32u);
+    ca_call(c, fl, CX_CHANGE_PROPERTY);
 
     /* Unpack ui_init_strs -> ui_texts[i * 512] */
     db_bytes(c, "\x4C\x8D\x0D", 3); fix_push(fl, FIX_LEA_UI_INIT_STRS, c->len, c->len + 4u, 0, 0); db_u32(c, 0);

@@ -1,4 +1,5 @@
 #include "direct_internal.h"
+#include "direct_rsrc.h"
 #include "../common/ui_theme.h"
 
 typedef struct DllGroup {
@@ -1395,7 +1396,14 @@ bool direct_emit_pe64_map(const IrModule *mod, uint32_t opt_level, uint32_t subs
         patch_i32(&code, fx->patch_off, (int32_t)(target_rva - (int64_t)(text_rva + fx->next_ip)));
     }
 
-    size_t size_of_image = bss_rva + align_up(bss_vsize, 0x1000u);
+    uint16_t eff_sub = (uint16_t)((subsystem == 2u || subsystem == 3u) ? subsystem : (has_ui ? 2u : 3u));
+    bool is_gui = (eff_sub == 2u);
+    uint32_t rsrc_rva = (uint32_t)(bss_rva + align_up(bss_vsize, 0x1000u));
+    DirectBin rsrc; memset(&rsrc, 0, sizeof(rsrc));
+    bool has_rsrc = cz_pe_build_rsrc(mod, is_gui, rsrc_rva, &rsrc);
+    size_t rsrc_vsize = has_rsrc ? rsrc.len : 0u;
+    size_t rsrc_rsize = has_rsrc ? align_up(rsrc_vsize, 0x200u) : 0u;
+    size_t size_of_image = has_rsrc ? (size_t)rsrc_rva + align_up(rsrc_vsize, 0x1000u) : (size_t)rsrc_rva;
     size_t hdr_size = 0x200u;
 
     /* DOS header */
@@ -1403,7 +1411,7 @@ bool direct_emit_pe64_map(const IrModule *mod, uint32_t opt_level, uint32_t subs
     /* PE signature + COFF header */
     db_bytes(out, "PE\0\0", 4);
     db_u16(out, 0x8664u);          /* Machine: AMD64 */
-    db_u16(out, 3u);               /* NumberOfSections (.text, .rdata, .bss) */
+    db_u16(out, has_rsrc ? 4u : 3u); /* NumberOfSections (.text, .rdata, .bss[, .rsrc]) */
     db_u32(out, 0u);               /* TimeDateStamp */
     db_u32(out, 0u); db_u32(out, 0u);
     db_u16(out, 240u);             /* SizeOfOptionalHeader */
@@ -1412,7 +1420,7 @@ bool direct_emit_pe64_map(const IrModule *mod, uint32_t opt_level, uint32_t subs
     db_u16(out, 0x020Bu);          /* PE32+ */
     db_u8(out, 1); db_u8(out, 0);
     db_u32(out, (uint32_t)text_rsize);
-    db_u32(out, (uint32_t)rdata_rsize);
+    db_u32(out, (uint32_t)(rdata_rsize + rsrc_rsize));
     db_u32(out, (uint32_t)align_up(bss_vsize, 0x200u));
     db_u32(out, (uint32_t)text_rva);
     db_u32(out, (uint32_t)text_rva);
@@ -1426,15 +1434,16 @@ bool direct_emit_pe64_map(const IrModule *mod, uint32_t opt_level, uint32_t subs
     db_u32(out, (uint32_t)size_of_image);
     db_u32(out, (uint32_t)hdr_size);
     db_u32(out, 0);
-    db_u16(out, (uint16_t)((subsystem == 2u || subsystem == 3u) ? subsystem : (has_ui ? 2u : 3u))); /* 2 = WINDOWS_GUI, 3 = WINDOWS_CUI */
+    db_u16(out, eff_sub);          /* 2 = WINDOWS_GUI, 3 = WINDOWS_CUI */
     db_u16(out, 0x0160u);          /* HIGH_ENTROPY_VA | DYNAMIC_BASE | NX_COMPAT (RIP-relative, 0 relocs needed) */
     db_u64(out, 0x100000ULL); db_u64(out, 0x1000ULL);
     db_u64(out, 0x100000ULL); db_u64(out, 0x1000ULL);
     db_u32(out, 0); db_u32(out, 16u);
     for (int d = 0; d < 16; d++) {
-        if (d == 1)       { db_u32(out, (uint32_t)idt_rva); db_u32(out, (uint32_t)idt_sz); }
-        else if (d == 12) { db_u32(out, (uint32_t)(rdata_rva + iat_start_off)); db_u32(out, (uint32_t)(iat_end_off - iat_start_off)); }
-        else              { db_u32(out, 0); db_u32(out, 0); }
+        if (d == 1)                  { db_u32(out, (uint32_t)idt_rva); db_u32(out, (uint32_t)idt_sz); }
+        else if (d == 2 && has_rsrc) { db_u32(out, rsrc_rva); db_u32(out, (uint32_t)rsrc_vsize); }
+        else if (d == 12)            { db_u32(out, (uint32_t)(rdata_rva + iat_start_off)); db_u32(out, (uint32_t)(iat_end_off - iat_start_off)); }
+        else                         { db_u32(out, 0); db_u32(out, 0); }
     }
     /* Section 1: .text */
     db_bytes(out, ".text\0\0\0", 8);
@@ -1451,12 +1460,24 @@ bool direct_emit_pe64_map(const IrModule *mod, uint32_t opt_level, uint32_t subs
     db_u32(out, (uint32_t)bss_vsize); db_u32(out, (uint32_t)bss_rva);
     db_u32(out, 0u); db_u32(out, 0u);
     db_zeros(out, 12); db_u32(out, 0xC0000080u);
+    if (has_rsrc) {
+        /* Section 4: .rsrc (RO: icon, version info, UAC/DPI/Win7-11 manifest) */
+        db_bytes(out, ".rsrc\0\0\0", 8);
+        db_u32(out, (uint32_t)rsrc_vsize); db_u32(out, rsrc_rva);
+        db_u32(out, (uint32_t)rsrc_rsize); db_u32(out, (uint32_t)(hdr_size + text_rsize + rdata_rsize));
+        db_zeros(out, 12); db_u32(out, 0x40000040u);
+    }
     db_pad_to(out, 0x200u);
     db_bytes(out, code.data, code.len);
     db_pad_to(out, 0x200u);
     db_bytes(out, rdata.data, rdata.len);
+    if (has_rsrc) {
+        db_pad_to(out, 0x200u);
+        db_bytes(out, rsrc.data, rsrc.len);
+    }
     db_pad_to(out, 0x200u);
-    if (code.oom || rdata.oom || fixes.oom || out->oom) ok = false;
+    if (code.oom || rdata.oom || rsrc.oom || fixes.oom || out->oom) ok = false;
+    direct_bin_destroy(&rsrc);
 
     if (ok && map_out) {
         strbuf_clear(map_out);
