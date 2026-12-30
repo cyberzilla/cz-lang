@@ -7,7 +7,7 @@
 #include <string.h>
 
 static void print_usage(void) {
-    puts("Cz-lang compiler v7.1.0");
+    puts("Cz-lang compiler v7.2.0");
     puts("Pemakaian:");
     puts("  cz init [dir]");
     puts("  cz preview [file.czi|file.cz|cz.toml] [--headless-test]");
@@ -15,7 +15,7 @@ static void print_usage(void) {
     puts("  cz fmt [file.cz|file.czi|dir] [--check]");
     puts("  cz lsp [--self-test]");
     puts("  cz pkg <list|add <nama> <path>|lock|verify> [--manifest=cz.toml]");
-    puts("  cz build [file.cz|file.czi|cz.toml] [--target=win-x64|win-x86|win-arm64|linux-x64|linux-x86|linux-arm64|wasm32] [--asm=auto|nasm|ml64|direct] [--direct] [--mode=cli|gui] [--ui=wire|cairo|auto] [--opt=0|1] [--aslr] [--out=<path>]");
+    puts("  cz build [file.cz|file.czi|cz.toml] [--target=win-x64|win-x86|win-arm64|linux-x64|linux-x86|linux-arm64|wasm32] [--asm=auto|nasm|ml64|direct] [--direct] [--mode=cli|gui] [--ui=wire|cairo|auto] [--opt=0|1] [--aslr] [--no-rsrc] [--app-name=<nama>] [--app-version=<x.y.z.w>] [--company=<nama>] [--icon=<file.ico>] [--out=<path>]");
     puts("  cz run [file.cz|file.czi|cz.toml] [opsi build]");
     puts("  cz emit-asm [file.cz|file.czi|cz.toml] [--target=win-x64|win-x86|linux-x64|linux-x86|linux-arm64] [--asm=auto|nasm|ml64] [--opt=0|1] [--out=<path>]");
     puts("  cz test [dir] [--opt=0|1]");
@@ -45,7 +45,7 @@ int main(int argc, char **argv) {
         return 0;
     }
     if (strcmp(cmd, "--version") == 0 || strcmp(cmd, "-v") == 0) {
-        puts("cz 7.1.0");
+        puts("cz 7.2.0");
         return 0;
     }
     if (strcmp(cmd, "lsp") == 0) {
@@ -94,6 +94,11 @@ int main(int argc, char **argv) {
         else if (strcmp(arg, "--opt=0") == 0)    { opts.opt_level = 0; opts.opt_explicit = true; }
         else if (strcmp(arg, "--opt=1") == 0)    { opts.opt_level = 1; opts.opt_explicit = true; }
         else if (strcmp(arg, "--aslr") == 0)     opts.aslr = true;
+        else if (strcmp(arg, "--no-rsrc") == 0)  { opts.no_rsrc = true; opts.rsrc_explicit = true; }
+        else if (starts_with(arg, "--app-name="))    opts.app_name = arg + strlen("--app-name=");
+        else if (starts_with(arg, "--app-version=")) opts.app_version = arg + strlen("--app-version=");
+        else if (starts_with(arg, "--company="))     opts.app_company = arg + strlen("--company=");
+        else if (starts_with(arg, "--icon="))        opts.icon_path = arg + strlen("--icon=");
         else if (strcmp(arg, "--headless-test") == 0) opts.headless_test = true;
         else if (arg[0] == '-') {
             fprintf(stderr, "error[CZ072]: flag tidak dikenal: %s\n", arg);

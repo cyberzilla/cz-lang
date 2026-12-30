@@ -1,5 +1,23 @@
 # Changelog — Cz-lang
 
+## [7.2.0] - 2026-12-30
+
+Rilis **Cz-lang v7.2.0 — Targeted Stdlib Audit Fix (`hex_nibble`), `warn[CZ105]` GUI Guard, Custom App Metadata/Icon (`.ico` & `cz.toml`) & `--no-rsrc`**: hasil audit terarah lintas 44 modul `std/*.cz` dan seluruh contoh `examples/`.
+
+### Temuan & Perbaikan Audit Terarah
+- **Tabrakan simbol lintas modul (`std/encoding.cz` vs `std/fmt.cz`)**: `hex_nibble` sebelumnya didefinisikan di kedua modul sehingga mengimpor semua 44 `std/*.cz` sekaligus gagal dengan `error[CZ022]`. Helper huruf besar di [`std/fmt.cz`](std/fmt.cz) diganti namanya menjadi `fmt_hex_nibble`. Setelah diperbaiki, **seluruh 44 modul `std/*.cz` yang diimpor bersama lulus kompilasi (`rc=0`) di keenam target native** (`win-x64`, `win-x86`, `win-arm64`, `linux-x64`, `linux-x86`, `linux-arm64`), 14/14 contoh `win-x64`, dan 2/2 contoh `wasm32`.
+- **`warn[CZ105]` di [`src/driver/build.c`](src/driver/build.c)**: compiler kini memperingatkan secara eksplisit jika file GUI (`use ui`) mendefinisikan `fn main()` yang akan melewati `cz_ui_run()` pada mode `--direct`.
+
+### Metadata, Ikon Kustom & `--no-rsrc` (`direct_rsrc.c`, `build.{h,c}`, `main.c`, `ir.h`)
+- Menambah flag CLI & key `cz.toml`:
+  - **`--no-rsrc`** (`rsrc = false`): melewati seksi `.rsrc` (Win) & `.desktop`/`.svg` (Linux) sehingga biner CLI minimal kembali ke **`2,048 B`**.
+  - **`--app-name=<nama>`** (`name = "..."`), **`--app-version=<x.y.z.w>`** (`version = "..."`), **`--company=<nama>`** (`company = "..."`): mengisi `VS_VERSIONINFO` (`dwFileVersionMS/LS` + string), `RT_MANIFEST`, dan `.desktop` Linux.
+  - **`--icon=<path.ico>`** (`icon = "..."`): membaca file `.ico` Windows asli (single/multi-image, memilih entri terbesar) langsung ke `RT_ICON`/`RT_GROUP_ICON` tanpa `rc.exe`; mengembalikan `error[CZ076]` jika file tidak ditemukan.
+- Menambahkan uji otomatis `v7.2` di `tests/verify_release.ps1` untuk `all_std` (44 modul sekaligus), `warn[CZ105]`, `--no-rsrc` (`2,048 B`), dan metadata/ikon kustom `VS_VERSIONINFO` + `cz.toml`.
+
+### Kebersihan Disk
+- Memangkas arsip & folder build rilis lama di `dist/` (menyimpan rilis terbaru `v7.2.0` saja, menghemat ~120 MB).
+
 ## [7.1.0] - 2026-12-30
 
 Rilis **Cz-lang v7.1.0 — Default App Icon, Manifest & Version Info (Windows `.rsrc` + Linux `_NET_WM_ICON` / `.desktop` / `.svg`)**: setiap aplikasi hasil kompilasi `--direct` kini otomatis menyertakan identitas aplikasi, manifest modern, dan ikon default **Cz-lang** biru safir `"CZ"` tanpa tool eksternal (`rc.exe`).

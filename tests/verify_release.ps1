@@ -2978,7 +2978,7 @@ r3 = recv()
 send({'jsonrpc':'2.0','id':3,'method':'shutdown'})
 r4 = recv()
 p.wait(timeout=5)
-ok = (r1['result']['serverInfo']['version'] == '7.1.0' and r2['method'] == 'textDocument/publishDiagnostics' and 'calc' in json.dumps(r3) and r4['result'] is None)
+ok = (r1['result']['serverInfo']['version'] == '7.2.0' and r2['method'] == 'textDocument/publishDiagnostics' and 'calc' in json.dumps(r3) and r4['result'] is None)
 print('LSP_WIRE_OK' if ok else f'LSP_WIRE_FAIL:{r1},{r2},{r3},{r4}')
 " $cz | Out-String).Trim()
 Assert-True ($lspOut -eq 'LSP_WIRE_OK') "v6.2 live stdio JSON-RPC cz lsp round-trip ('$lspOut')"
@@ -3200,7 +3200,7 @@ def check_rsrc(p):
 print(';'.join(check_rsrc(p) for p in sys.argv[1:]))
 " $v71Win $v71X86 $v71A64 | Out-String).Trim()
 $vi71 = (Get-Item $v71Win).VersionInfo
-Assert-True ($rsrcChk -eq '3,14,16,24|xml=1;3,14,16,24|xml=1;3,14,16,24|xml=1' -and $vi71.CompanyName -eq 'Cz-lang' -and $vi71.FileVersion -eq '7.1.0.0' -and $vi71.ProductName -match 'Notes') "v7.1 PE .rsrc icon+group+version+manifest across win-x64/x86/arm64 ('$rsrcChk', prod='$($vi71.ProductName)')"
+Assert-True ($rsrcChk -eq '3,14,16,24|xml=1;3,14,16,24|xml=1;3,14,16,24|xml=1' -and $vi71.CompanyName -eq 'Cz-lang' -and $vi71.FileVersion -eq '7.2.0.0' -and $vi71.ProductName -match 'Notes') "v7.1 PE .rsrc icon+group+version+manifest across win-x64/x86/arm64 ('$rsrcChk', prod='$($vi71.ProductName)')"
 if ($wsl) {
     $v71Elf = Join-Path $tmpDir 'v71_meta_x64.elf'
     $v71Elf86 = Join-Path $tmpDir 'v71_meta_x86.elf'
@@ -3270,6 +3270,46 @@ sys.exit(0 if ok else 1)
     & $wsl.Source -e bash -c "python3 '$wIco' '$wE1' '$wE2' '$wE3'"
     Assert-True ($LASTEXITCODE -eq 0) 'v7.1 live WSLg X0 _NET_WM_ICON (32x32, 4104B) across x64/x86/arm64'
 }
+
+# v7.2 targeted audit fixes: all 44 std/*.cz together, warn[CZ105], --no-rsrc (2 KB), custom metadata + .ico
+$v72Mods = Get-ChildItem (Join-Path $root 'std') -Filter '*.cz' | Sort-Object BaseName | ForEach-Object { "use std.$($_.BaseName)" }
+$v72All = Join-Path $tmpDir 'v72_all_std.cz'
+(($v72Mods -join "`n") + "`nfn main() -> i32 { return 0 }`n") | Set-Content -Path $v72All -Encoding utf8NoBOM
+$v72AllOk = $true
+foreach ($ta in @('win-x64','win-x86','win-arm64','linux-x64','linux-x86','linux-arm64')) {
+    $extA = if ($ta.StartsWith('win-')) { '.exe' } else { '.elf' }
+    & $cz build $v72All "--target=$ta" "--out=$(Join-Path $tmpDir "v72_all_$ta$extA")" 2>&1 | Out-Null
+    if ($LASTEXITCODE -ne 0) { $v72AllOk = $false }
+}
+Assert-True $v72AllOk 'v7.2 all 44 std/*.cz imported together compile cleanly on all 6 native targets'
+
+$v72Czi = Join-Path $tmpDir 'v72_g.czi'
+$v72Cz  = Join-Path $tmpDir 'v72_g.cz'
+'window G(title: "G", width: 200, height: 120) { column(padding: 8, gap: 4) { label(id: l, text: "hi") } }' | Set-Content -Path $v72Czi -Encoding utf8NoBOM
+"use ui `"v72_g.czi`"`nfn main() -> i32 { return 0 }`n" | Set-Content -Path $v72Cz -Encoding utf8NoBOM
+$v72W105 = (& $cz build $v72Cz --target=win-x64 "--out=$(Join-Path $tmpDir 'v72_g.exe')" 2>&1 | Out-String)
+Assert-True ($v72W105 -match 'warn\[CZ105\]') 'v7.2 GUI file with fn main() emits warn[CZ105]'
+
+$v72Tiny = Join-Path $tmpDir 'v72_tiny.exe'
+& $cz build 'examples/hello.cz' --target=win-x64 --no-rsrc "--out=$v72Tiny"
+Assert-True ($LASTEXITCODE -eq 0 -and (Get-Item $v72Tiny).Length -le 2048) "v7.2 --no-rsrc restores 2 KB CLI ($((Get-Item $v72Tiny).Length) B)"
+
+$v72Ico = Join-Path $tmpDir 'v72_custom.ico'
+& python -c "
+import struct, sys
+hdr = struct.pack('<HHH', 0, 1, 1)
+dib = struct.pack('<IIIHHIIIIII', 40, 16, 32, 1, 32, 0, 16*16*4 + 16*4, 0, 0, 0, 0)
+xor_px = struct.pack('<I', 0xFF11AA55) * (16*16)
+and_m = b'\x00' * (16*4)
+img = dib + xor_px + and_m
+ent = struct.pack('<BBBBHHII', 16, 16, 0, 0, 1, 32, len(img), 22)
+open(sys.argv[1], 'wb').write(hdr + ent + img)
+" $v72Ico
+$v72Cust = Join-Path $tmpDir 'v72_custom.exe'
+& $cz build 'examples/hello.cz' --target=win-x64 '--app-name=Demo & Tool' '--app-version=2.3.4.5' '--company=Acme Labs' "--icon=$v72Ico" "--out=$v72Cust"
+$vi72 = (Get-Item $v72Cust).VersionInfo
+$missIcoErr = (& $cz build 'examples/hello.cz' --target=win-x64 "--icon=$(Join-Path $tmpDir 'nope_missing.ico')" "--out=$(Join-Path $tmpDir 'v72_noico.exe')" 2>&1 | Out-String)
+Assert-True ($vi72.ProductName -eq 'Demo & Tool' -and $vi72.FileVersion -eq '2.3.4.5' -and $vi72.CompanyName -eq 'Acme Labs' -and $missIcoErr -match 'CZ076') "v7.2 custom .ico + metadata ('$($vi72.ProductName)', '$($vi72.FileVersion)', '$($vi72.CompanyName)')"
 
 Write-Host "release_e2e tests: $pass passed, $fail failed"
 if ($fail -ne 0) { exit 1 }

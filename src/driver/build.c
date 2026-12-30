@@ -540,19 +540,29 @@ static bool target_is_arm64(const BuildOptions *opts) {
 
 static void write_linux_app_metadata(const char *exe_path, const IrModule *ir) {
     if (!exe_path || !ir || !ir->ui_doc || ir->ui_doc->decl_count == 0) return;
+    if (ir->app_meta.no_rsrc) return;
     const char *title = "Cz-lang App";
     size_t tlen = 11u;
-    for (size_t di = 0; di < ir->ui_doc->decl_count; di++) {
-        const CziDecl *d = ir->ui_doc->decls[di];
-        if (d && !d->is_component) {
-            const CziProp *tp = czi_find_prop(d->props, d->prop_count, "title");
-            if (tp && tp->kind == CZI_VAL_STRING && tp->str_val.len > 0) {
-                title = tp->str_val.data;
-                tlen = tp->str_val.len;
-                break;
+    if (ir->app_meta.app_name && ir->app_meta.app_name[0] != '\0') {
+        title = ir->app_meta.app_name;
+        tlen = strlen(title);
+    } else {
+        for (size_t di = 0; di < ir->ui_doc->decl_count; di++) {
+            const CziDecl *d = ir->ui_doc->decls[di];
+            if (d && !d->is_component) {
+                const CziProp *tp = czi_find_prop(d->props, d->prop_count, "title");
+                if (tp && tp->kind == CZI_VAL_STRING && tp->str_val.len > 0) {
+                    title = tp->str_val.data;
+                    tlen = tp->str_val.len;
+                    break;
+                }
             }
         }
     }
+    const char *ver = (ir->app_meta.app_version && ir->app_meta.app_version[0] != '\0')
+        ? ir->app_meta.app_version : "1.0";
+    const char *company = (ir->app_meta.company && ir->app_meta.company[0] != '\0')
+        ? ir->app_meta.company : "Cz-lang";
     const char *base = exe_path;
     for (size_t i = strlen(exe_path); i > 0; i--) {
         if (exe_path[i - 1u] == '/' || exe_path[i - 1u] == '\\') { base = exe_path + i; break; }
@@ -564,12 +574,12 @@ static void write_linux_app_metadata(const char *exe_path, const IrModule *ir) {
         "Type=Application\n"
         "Version=1.0\n"
         "Name=%.*s\n"
-        "Comment=Built with Cz-lang v7.1.0\n"
+        "Comment=%s (%s)\n"
         "Exec=./%s\n"
         "Icon=%s.svg\n"
         "Terminal=false\n"
         "Categories=Utility;\n",
-        (int)tlen, title, base, base);
+        (int)tlen, title, company, ver, base, base);
     strbuf_push_fmt(&dpath, "%s.desktop", exe_path);
     (void)write_entire_file(dpath.data, desk.data, desk.len);
     strbuf_destroy(&desk); strbuf_destroy(&dpath);
@@ -796,9 +806,28 @@ static bool compile_internal(
     sema.target_arch = tinfo.arch;
     if (!sema_analyze_with_ui(&prog, ui_doc_ptr, src_view, diags_out, &sema)) goto cleanup;
     if (!ir_generate_with_ui(&prog, &sema, ui_doc_ptr, src_view, diags_out, &ir)) goto cleanup;
+    ir.app_meta.no_rsrc = opts->no_rsrc;
+    ir.app_meta.app_name = opts->app_name;
+    ir.app_meta.app_version = opts->app_version;
+    ir.app_meta.company = opts->app_company;
+    ir.app_meta.icon_path = opts->icon_path;
+    if (opts->icon_path && opts->icon_path[0] != '\0' && !opts->no_rsrc) {
+        FILE *icf = fopen(opts->icon_path, "rb");
+        if (!icf) {
+            SourceSpan sp = { file_view, 1, 1, 0, 1 };
+            diag_error(diags_out, 76, sp, src_view, "file ikon tidak ditemukan: %s", opts->icon_path);
+            goto cleanup;
+        }
+        fclose(icf);
+    }
     if (opts->opt_level > 0) {
         ir_optimize(&ir);
         if (!is_wasm) ir_shake_unused(&ir);
+    }
+    if (opts->cmd != CMD_EMIT_ASM && ir.main_func_index >= 0 && ui_doc_ptr != NULL) {
+        SourceSpan sp = { file_view, 1, 1, 0, 1 };
+        diag_warn(diags_out, 105, sp, src_view,
+                  "file GUI ('use ui') mendefinisikan 'fn main()'; pada mode --direct ini akan melewati cz_ui_run() dan jendela tidak muncul (hapus fn main())");
     }
     if (opts->cmd != CMD_EMIT_ASM && ir.main_func_index < 0 && !ui_doc_ptr) {
         SourceSpan sp = { file_view, 1, 1, 0, 1 };
@@ -1272,7 +1301,11 @@ static bool load_manifest_opts(
     BuildOptions *eff,
     StrBuf *entry_buf,
     StrBuf *target_buf,
-    StrBuf *out_buf
+    StrBuf *out_buf,
+    StrBuf *name_buf,
+    StrBuf *ver_buf,
+    StrBuf *comp_buf,
+    StrBuf *icon_buf
 ) {
     size_t len = 0;
     char *raw = read_entire_file(manifest_path, &len);
@@ -1336,6 +1369,26 @@ static bool load_manifest_opts(
                 strbuf_push_fmt(out_buf, "%s/%s", dir.data, val.data);
             }
             eff->out_path = out_buf->data;
+        } else if (klen == 4u && strncmp(k, "name", 4) == 0 && !eff->app_name) {
+            strbuf_clear(name_buf); strbuf_push_view(name_buf, strbuf_view(&val));
+            eff->app_name = name_buf->data;
+        } else if (klen == 7u && strncmp(k, "version", 7) == 0 && !eff->app_version) {
+            strbuf_clear(ver_buf); strbuf_push_view(ver_buf, strbuf_view(&val));
+            eff->app_version = ver_buf->data;
+        } else if (klen == 7u && strncmp(k, "company", 7) == 0 && !eff->app_company) {
+            strbuf_clear(comp_buf); strbuf_push_view(comp_buf, strbuf_view(&val));
+            eff->app_company = comp_buf->data;
+        } else if (klen == 4u && strncmp(k, "icon", 4) == 0 && !eff->icon_path) {
+            strbuf_clear(icon_buf);
+            if (strcmp(dir.data, ".") == 0 || strchr(val.data, ':') != NULL || val.data[0] == '/' || val.data[0] == '\\') {
+                strbuf_push_view(icon_buf, strbuf_view(&val));
+            } else {
+                strbuf_push_fmt(icon_buf, "%s/%s", dir.data, val.data);
+            }
+            eff->icon_path = icon_buf->data;
+        } else if (klen == 4u && strncmp(k, "rsrc", 4) == 0 && !eff->rsrc_explicit) {
+            if (strcmp(val.data, "false") == 0 || strcmp(val.data, "0") == 0) eff->no_rsrc = true;
+            else if (strcmp(val.data, "true") == 0 || strcmp(val.data, "1") == 0) eff->no_rsrc = false;
         }
     }
 
@@ -1413,8 +1466,9 @@ int driver_execute(const BuildOptions *opts) {
     }
 
     BuildOptions eff = *opts;
-    StrBuf m_entry, m_target, m_out;
+    StrBuf m_entry, m_target, m_out, m_name, m_ver, m_comp, m_icon;
     strbuf_init(&m_entry); strbuf_init(&m_target); strbuf_init(&m_out);
+    strbuf_init(&m_name); strbuf_init(&m_ver); strbuf_init(&m_comp); strbuf_init(&m_icon);
 
     const char *manifest_path = NULL;
     if (!eff.input_path) {
@@ -1428,9 +1482,10 @@ int driver_execute(const BuildOptions *opts) {
     }
 
     if (manifest_path) {
-        if (!load_manifest_opts(manifest_path, &eff, &m_entry, &m_target, &m_out)) {
+        if (!load_manifest_opts(manifest_path, &eff, &m_entry, &m_target, &m_out, &m_name, &m_ver, &m_comp, &m_icon)) {
             fprintf(stderr, "error[CZ070]: gagal membaca manifest proyek atau field 'entry' kosong: %s\n", manifest_path);
             strbuf_destroy(&m_entry); strbuf_destroy(&m_target); strbuf_destroy(&m_out);
+            strbuf_destroy(&m_name); strbuf_destroy(&m_ver); strbuf_destroy(&m_comp); strbuf_destroy(&m_icon);
             return 1;
         }
     }
@@ -1438,11 +1493,13 @@ int driver_execute(const BuildOptions *opts) {
     if (!eff.input_path) {
         fprintf(stderr, "error[CZ072]: path file sumber belum diberikan (dan cz.toml tidak ditemukan)\n");
         strbuf_destroy(&m_entry); strbuf_destroy(&m_target); strbuf_destroy(&m_out);
+        strbuf_destroy(&m_name); strbuf_destroy(&m_ver); strbuf_destroy(&m_comp); strbuf_destroy(&m_icon);
         return 1;
     }
     if (!has_ext(eff.input_path, ".cz") && !has_ext(eff.input_path, ".czi")) {
         fprintf(stderr, "error[CZ071]: ekstensi file tidak valid (hanya *.cz dan *.czi): %s\n", eff.input_path);
         strbuf_destroy(&m_entry); strbuf_destroy(&m_target); strbuf_destroy(&m_out);
+        strbuf_destroy(&m_name); strbuf_destroy(&m_ver); strbuf_destroy(&m_comp); strbuf_destroy(&m_icon);
         return 1;
     }
 
@@ -1450,11 +1507,13 @@ int driver_execute(const BuildOptions *opts) {
     if (eff.cmd == CMD_PREVIEW) {
         int prc = driver_preview(&eff, eff.input_path);
         strbuf_destroy(&m_entry); strbuf_destroy(&m_target); strbuf_destroy(&m_out);
+        strbuf_destroy(&m_name); strbuf_destroy(&m_ver); strbuf_destroy(&m_comp); strbuf_destroy(&m_icon);
         return prc;
     }
     if (eff.cmd == CMD_DESIGN) {
         int drc = driver_design(&eff, eff.input_path);
         strbuf_destroy(&m_entry); strbuf_destroy(&m_target); strbuf_destroy(&m_out);
+        strbuf_destroy(&m_name); strbuf_destroy(&m_ver); strbuf_destroy(&m_comp); strbuf_destroy(&m_icon);
         return drc;
     }
 
@@ -1480,5 +1539,6 @@ int driver_execute(const BuildOptions *opts) {
     strbuf_destroy(&out_exe);
     diag_destroy(&diags);
     strbuf_destroy(&m_entry); strbuf_destroy(&m_target); strbuf_destroy(&m_out);
+    strbuf_destroy(&m_name); strbuf_destroy(&m_ver); strbuf_destroy(&m_comp); strbuf_destroy(&m_icon);
     return rc;
 }

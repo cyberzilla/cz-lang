@@ -60,7 +60,10 @@ static void rsrc_push_wstr(DirectBin *b, const char *ascii) {
 static void rsrc_derive_app_name(const IrModule *mod, char out[96]) {
     const char *src = NULL;
     size_t len = 0;
-    if (mod && mod->ui_doc && mod->ui_doc->decl_count > 0) {
+    if (mod && mod->app_meta.app_name && mod->app_meta.app_name[0] != '\0') {
+        src = mod->app_meta.app_name;
+        len = strlen(src);
+    } else if (mod && mod->ui_doc && mod->ui_doc->decl_count > 0) {
         for (size_t di = 0; di < mod->ui_doc->decl_count; di++) {
             const CziDecl *d = mod->ui_doc->decls[di];
             if (d && !d->is_component) {
@@ -170,16 +173,83 @@ static void vs_push_string(DirectBin *b, const char *key, const char *val) {
     vs_end(b, st, (uint16_t)vchars);
 }
 
+/* Parse "a.b.c.d" version string into MS/LS DWORDs and normalized string. */
+static void rsrc_parse_version(const char *ver, char norm[32], uint32_t *out_ms, uint32_t *out_ls) {
+    unsigned parts[4] = { 7u, 2u, 0u, 0u };
+    if (ver && ver[0] != '\0') {
+        parts[0] = parts[1] = parts[2] = parts[3] = 0u;
+        const char *p = ver;
+        for (int i = 0; i < 4 && *p; i++) {
+            unsigned v = 0u;
+            while (*p >= '0' && *p <= '9') {
+                v = v * 10u + (unsigned)(*p - '0');
+                if (v > 65535u) v = 65535u;
+                p++;
+            }
+            parts[i] = v;
+            if (*p == '.') p++;
+            else break;
+        }
+    }
+    *out_ms = ((parts[0] & 0xFFFFu) << 16) | (parts[1] & 0xFFFFu);
+    *out_ls = ((parts[2] & 0xFFFFu) << 16) | (parts[3] & 0xFFFFu);
+    (void)snprintf(norm, 32u, "%u.%u.%u.%u", parts[0], parts[1], parts[2], parts[3]);
+}
+
+/* Load custom single- or multi-image .ico file; picks largest entry (or first). */
+static bool rsrc_load_custom_ico(const char *path, DirectBin *out_img, DirectBin *out_grp) {
+    FILE *fp = fopen(path, "rb");
+    if (!fp) return false;
+    if (fseek(fp, 0, SEEK_END) != 0) { fclose(fp); return false; }
+    long sz = ftell(fp);
+    if (sz < 22 || sz > 2 * 1024 * 1024) { fclose(fp); return false; }
+    if (fseek(fp, 0, SEEK_SET) != 0) { fclose(fp); return false; }
+    uint8_t *buf = (uint8_t *)malloc((size_t)sz);
+    if (!buf) { fclose(fp); return false; }
+    size_t nr = fread(buf, 1, (size_t)sz, fp);
+    fclose(fp);
+    if (nr != (size_t)sz) { free(buf); return false; }
+    uint16_t res = (uint16_t)(buf[0] | (buf[1] << 8));
+    uint16_t typ = (uint16_t)(buf[2] | (buf[3] << 8));
+    uint16_t cnt = (uint16_t)(buf[4] | (buf[5] << 8));
+    if (res != 0u || typ != 1u || cnt == 0u || (size_t)6u + (size_t)cnt * 16u > nr) {
+        free(buf);
+        return false;
+    }
+    /* Pick the entry with the largest bytes-in-res inside valid file bounds. */
+    size_t best_off = 0, best_sz = 0;
+    uint8_t best_hdr[12];
+    memset(best_hdr, 0, sizeof(best_hdr));
+    for (uint16_t i = 0; i < cnt; i++) {
+        const uint8_t *e = buf + 6u + (size_t)i * 16u;
+        uint32_t bytes_in_res = (uint32_t)e[8] | ((uint32_t)e[9] << 8) | ((uint32_t)e[10] << 16) | ((uint32_t)e[11] << 24);
+        uint32_t img_off = (uint32_t)e[12] | ((uint32_t)e[13] << 8) | ((uint32_t)e[14] << 16) | ((uint32_t)e[15] << 24);
+        if (bytes_in_res == 0u || (size_t)img_off + (size_t)bytes_in_res > nr) continue;
+        if (bytes_in_res >= best_sz) {
+            best_sz = bytes_in_res;
+            best_off = img_off;
+            memcpy(best_hdr, e, 12u);
+        }
+    }
+    if (best_sz == 0u) { free(buf); return false; }
+    db_bytes(out_img, buf + best_off, best_sz);
+    db_u16(out_grp, 0u); db_u16(out_grp, 1u); db_u16(out_grp, 1u);
+    db_bytes(out_grp, best_hdr, 12u);
+    db_u16(out_grp, 1u); /* nID = 1 */
+    free(buf);
+    return !out_img->oom && !out_grp->oom;
+}
+
 /* Build RT_VERSION payload (VS_VERSIONINFO). */
-static void build_version_info(DirectBin *b, const char *app_name, bool is_gui) {
+static void build_version_info(DirectBin *b, const char *app_name, const char *company, const char *ver_str, uint32_t vms, uint32_t vls, bool is_gui) {
     size_t root = vs_begin(b, "VS_VERSION_INFO", 0u);
     size_t ffi_start = b->len;
     db_u32(b, 0xFEEF04BDu); /* dwSignature */
     db_u32(b, 0x00010000u); /* dwStrucVersion */
-    db_u32(b, 0x00070001u); /* dwFileVersionMS = 7.1 */
-    db_u32(b, 0x00000000u); /* dwFileVersionLS = 0.0 */
-    db_u32(b, 0x00070001u); /* dwProductVersionMS = 7.1 */
-    db_u32(b, 0x00000000u); /* dwProductVersionLS = 0.0 */
+    db_u32(b, vms);         /* dwFileVersionMS */
+    db_u32(b, vls);         /* dwFileVersionLS */
+    db_u32(b, vms);         /* dwProductVersionMS */
+    db_u32(b, vls);         /* dwProductVersionLS */
     db_u32(b, 0x0000003Fu); /* dwFileFlagsMask */
     db_u32(b, 0u);          /* dwFileFlags */
     db_u32(b, 0x00040004u); /* VOS_NT_WINDOWS32 */
@@ -189,13 +259,13 @@ static void build_version_info(DirectBin *b, const char *app_name, bool is_gui) 
 
     size_t sfi = vs_begin(b, "StringFileInfo", 1u);
     size_t stbl = vs_begin(b, "040904B0", 1u);
-    vs_push_string(b, "CompanyName", "Cz-lang");
+    vs_push_string(b, "CompanyName", company);
     vs_push_string(b, "FileDescription", app_name);
-    vs_push_string(b, "FileVersion", "7.1.0.0");
+    vs_push_string(b, "FileVersion", ver_str);
     vs_push_string(b, "InternalName", app_name);
     vs_push_string(b, "OriginalFilename", is_gui ? "app.exe" : "cli.exe");
     vs_push_string(b, "ProductName", app_name);
-    vs_push_string(b, "ProductVersion", "7.1.0.0");
+    vs_push_string(b, "ProductVersion", ver_str);
     vs_push_string(b, "Comments", "Built with Cz-lang zero-CRT native compiler");
     vs_end(b, stbl, 0u);
     vs_end(b, sfi, 0u);
@@ -209,7 +279,7 @@ static void build_version_info(DirectBin *b, const char *app_name, bool is_gui) 
     vs_end(b, root, ffi_len);
 }
 
-static void build_manifest(DirectBin *b, const char *app_name) {
+static void build_manifest(DirectBin *b, const char *app_name, const char *ver_str) {
     char xml_name[256];
     rsrc_xml_escape(app_name, xml_name);
     char xml[2048];
@@ -217,7 +287,7 @@ static void build_manifest(DirectBin *b, const char *app_name) {
         xml, sizeof(xml),
         "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\r\n"
         "<assembly xmlns=\"urn:schemas-microsoft-com:asm.v1\" manifestVersion=\"1.0\">\r\n"
-        "  <assemblyIdentity version=\"7.1.0.0\" processorArchitecture=\"*\" name=\"CzLang.%s\" type=\"win32\"/>\r\n"
+        "  <assemblyIdentity version=\"%s\" processorArchitecture=\"*\" name=\"CzLang.%s\" type=\"win32\"/>\r\n"
         "  <description>%s</description>\r\n"
         "  <dependency><dependentAssembly><assemblyIdentity type=\"win32\" name=\"Microsoft.Windows.Common-Controls\" "
         "version=\"6.0.0.0\" processorArchitecture=\"*\" publicKeyToken=\"6595b64144ccf1df\" language=\"*\"/></dependentAssembly></dependency>\r\n"
@@ -234,7 +304,7 @@ static void build_manifest(DirectBin *b, const char *app_name) {
         "<supportedOS Id=\"{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}\"/>"
         "</application></compatibility>\r\n"
         "</assembly>\r\n",
-        "App", xml_name
+        ver_str, "App", xml_name
     );
     if (n > 0) db_bytes(b, xml, (size_t)n);
 }
@@ -246,16 +316,30 @@ static void rsrc_dir_hdr(DirectBin *b, uint16_t id_entries) {
 
 bool cz_pe_build_rsrc(const IrModule *mod, bool is_gui, uint32_t rsrc_rva, DirectBin *out_rsrc) {
     memset(out_rsrc, 0, sizeof(*out_rsrc));
+    if (mod && mod->app_meta.no_rsrc) return false;
     char app_name[96];
+    char ver_str[32];
+    uint32_t vms = 0, vls = 0;
     rsrc_derive_app_name(mod, app_name);
+    rsrc_parse_version(mod ? mod->app_meta.app_version : NULL, ver_str, &vms, &vls);
+    const char *company = (mod && mod->app_meta.company && mod->app_meta.company[0] != '\0')
+        ? mod->app_meta.company : "Cz-lang";
 
     DirectBin p_icon, p_grp, p_ver, p_man;
     memset(&p_icon, 0, sizeof(p_icon)); memset(&p_grp, 0, sizeof(p_grp));
     memset(&p_ver, 0, sizeof(p_ver));   memset(&p_man, 0, sizeof(p_man));
-    build_icon_dib(&p_icon);
-    build_group_icon(&p_grp, (uint32_t)p_icon.len);
-    build_version_info(&p_ver, app_name, is_gui);
-    build_manifest(&p_man, app_name);
+    if (mod && mod->app_meta.icon_path && mod->app_meta.icon_path[0] != '\0') {
+        if (!rsrc_load_custom_ico(mod->app_meta.icon_path, &p_icon, &p_grp)) {
+            direct_bin_destroy(&p_icon); direct_bin_destroy(&p_grp);
+            build_icon_dib(&p_icon);
+            build_group_icon(&p_grp, (uint32_t)p_icon.len);
+        }
+    } else {
+        build_icon_dib(&p_icon);
+        build_group_icon(&p_grp, (uint32_t)p_icon.len);
+    }
+    build_version_info(&p_ver, app_name, company, ver_str, vms, vls, is_gui);
+    build_manifest(&p_man, app_name, ver_str);
 
     /*
      * 3-level resource directory tree (4 types, strictly sorted by ID: 3, 14, 16, 24):

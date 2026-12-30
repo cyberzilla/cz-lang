@@ -46,6 +46,12 @@ typedef struct BuildOptions {
     bool opt_explicit;
     bool aslr;
     bool headless_test;
+    bool no_rsrc;
+    bool rsrc_explicit;
+    const char *app_name;
+    const char *app_version;
+    const char *app_company;
+    const char *icon_path;
 } BuildOptions;
 
 int driver_execute(const BuildOptions *opts);

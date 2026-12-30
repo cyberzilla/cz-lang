@@ -163,6 +163,14 @@ typedef struct IrExtern {
     uint32_t param_count;
 } IrExtern;
 
+typedef struct CzAppMeta {
+    bool no_rsrc;
+    const char *app_name;
+    const char *app_version;
+    const char *company;
+    const char *icon_path;
+} CzAppMeta;
+
 typedef struct IrModule {
     Arena *arena;
     IrFunc *funcs;
@@ -179,6 +187,7 @@ typedef struct IrModule {
     const CziDoc *ui_doc;
     StrView source_file;
     bool needs_fmt_rt;
+    CzAppMeta app_meta;
 } IrModule;
 
 const char *ir_op_name(IrOp op);

@@ -52,7 +52,7 @@ fn parse_i64(s: str) -> i64 {
     return acc
 }
 
-fn hex_nibble(n: u8) -> u8 {
+fn fmt_hex_nibble(n: u8) -> u8 {
     let v = n & 0x0F
     if v < 10 { return (48 + v) as u8 }
     return (55 + v) as u8
@@ -64,7 +64,7 @@ fn fmt_u32_hex(val: u32, out: *u8) -> usize {
         let shift = ((7 - i) * 4) as u32
         let nib = ((val >> shift) & 0x0F) as u8
         let p = ((out as usize) + (i as usize)) as *u8
-        *p = hex_nibble(nib)
+        *p = fmt_hex_nibble(nib)
         i += 1
     }
     return 8
