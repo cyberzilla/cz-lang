@@ -1,0 +1,13 @@
+use std.crypto
+use std.encoding
+
+fn main() -> i32 {
+    let msg = "abc"
+    var digest: [32]u8 = [0; 32]
+    sha256_hash(msg.ptr as *u8, msg.len, &digest[0])
+    var hx: [65]u8 = [0; 65]
+    if hex_encode(&digest[0], 4, &hx[0], 64) != 8 { return 1 }
+    if hx[0] != 98 || hx[1] != 97 || hx[2] != 55 || hx[3] != 56 { return 2 } // "ba78"
+    if crc32_ieee("123456789".ptr as *u8, 9) != 0xCBF43926 { return 3 }
+    return 0
+}

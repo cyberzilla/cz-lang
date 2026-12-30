@@ -1,0 +1,20 @@
+use std.vec
+use std.map
+
+fn main() -> i32 {
+    var vbuf: [8]i64 = [0; 8]
+    var v = vec_i64_init(&vbuf[0], 8)
+    let _p1 = vec_i64_push(&v, 10)
+    let _p2 = vec_i64_push(&v, 20)
+    let _p3 = vec_i64_push(&v, 30)
+    if vec_i64_get_or(&v, 1, -1) != 20 { return 1 }
+
+    var empty_e = MapU64Entry{ key: 0, val: 0, tag: 0 }
+    var entries: [16]MapU64Entry = [empty_e; 16]
+    var m = map_u64_init(&entries[0], 16)
+    let _s1 = map_u64_set(&m, 101, 40)
+    let _s2 = map_u64_set(&m, 202, 2)
+    let _d1 = map_u64_del(&m, 101)
+    if map_u64_has(&m, 101) { return 2 }
+    return (map_u64_get_or(&m, 202, 0) + vec_i64_get_or(&v, 2, 0)) as i32
+}

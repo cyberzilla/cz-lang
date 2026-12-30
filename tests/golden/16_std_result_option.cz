@@ -1,0 +1,16 @@
+use std.result
+
+fn divide(a: i64, b: i64) -> ResultI64 {
+    if b == 0 { return res_err_i64(-1) }
+    return res_ok_i64(a / b)
+}
+
+fn main() -> i32 {
+    let r1 = divide(84, 2)
+    let r2 = divide(10, 0)
+    let o1 = opt_some_i64(5)
+    let o2 = opt_none_i64()
+    if !res_is_ok_i64(r1) || !res_is_err_i64(r2) { return 1 }
+    let v = res_unwrap_or_i64(r1, 0) + res_unwrap_or_i64(r2, 7) + opt_unwrap_or_i64(o1, 0) + opt_unwrap_or_i64(o2, 3)
+    return v as i32
+}

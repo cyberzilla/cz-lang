@@ -1,0 +1,14 @@
+use std.ed25519
+
+fn main() -> i32 {
+    var seed: [32]u8 = [0x42; 32]
+    var pubk: [32]u8 = [0; 32]
+    ed25519_pubkey(&seed[0], &pubk[0])
+    let msg = "cz-lang golden ed25519"
+    var sig: [64]u8 = [0; 64]
+    ed25519_sign(&seed[0], msg.ptr as *u8, msg.len, &sig[0])
+    if !ed25519_verify(&pubk[0], msg.ptr as *u8, msg.len, &sig[0]) { return 1 }
+    sig[0] = (sig[0] ^ 1) as u8
+    if ed25519_verify(&pubk[0], msg.ptr as *u8, msg.len, &sig[0]) { return 2 }
+    return 0
+}

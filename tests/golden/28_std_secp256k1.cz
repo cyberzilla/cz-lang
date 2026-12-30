@@ -1,0 +1,24 @@
+use std.secp256k1
+use std.crypto
+
+fn main() -> i32 {
+    var privk: [32]u8 = [0; 32]
+    privk[31] = 7
+    privk[20] = 0x5A
+    var pub_pt = SecpPoint{}
+    if !secp_pubkey_from_priv(&privk[0], &pub_pt) { return 1 }
+    var digest: [32]u8 = [0; 32]
+    let msg = "cz-lang golden secp256k1"
+    sha256_hash(msg.ptr as *u8, msg.len, &digest[0])
+    var r: [32]u8 = [0; 32]
+    var s: [32]u8 = [0; 32]
+    var recid: u8 = 0
+    if !secp_sign(&privk[0], &digest[0], &r[0], &s[0], &recid) { return 2 }
+    if !secp_verify(&pub_pt, &digest[0], &r[0], &s[0]) { return 3 }
+    var rec = SecpPoint{}
+    if !secp_recover(&digest[0], &r[0], &s[0], recid, &rec) { return 4 }
+    if !u256_eq(&rec.x, &pub_pt.x) || !u256_eq(&rec.y, &pub_pt.y) { return 5 }
+    r[0] = (r[0] ^ 1) as u8
+    if secp_verify(&pub_pt, &digest[0], &r[0], &s[0]) { return 6 }
+    return 0
+}

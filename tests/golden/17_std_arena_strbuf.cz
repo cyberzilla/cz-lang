@@ -1,0 +1,18 @@
+use std.arena
+use std.strbuf
+use std.fmt
+
+fn main() -> i32 {
+    var mem: [256]u8 = [0; 256]
+    var ar = arena_init(&mem[0], 256)
+    let p = arena_alloc(&ar, 64, 8)
+    if p == null { return 1 }
+    var sb = strbuf_init(p as *u8, 64)
+    let _a = strbuf_push_str(&sb, "cz=")
+    let _b = strbuf_push_i64(&sb, -42)
+    let _c = strbuf_push_str(&sb, ",0x")
+    let _d = strbuf_push_hex_u8(&sb, 0xAB)
+    let s = str{ ptr: p as ptr, len: sb.len }
+    if str_eq(s, "cz=-42,0xAB") { return 0 }
+    return 2
+}

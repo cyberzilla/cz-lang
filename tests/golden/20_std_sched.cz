@@ -1,0 +1,20 @@
+use std.sched
+
+fn main() -> i32 {
+    var empty = SchedTask{ id: 0, kind: 0, status: 0, step: 0, wake_ms: 0, interval_ms: 0, wait_fd: -1, arg0: 0, arg1: 0, result: 0 }
+    var pool: [4]SchedTask = [empty, empty, empty, empty]
+    var lp = sched_loop_init(&pool[0], 4)
+    var qbuf: [4]i64 = [0; 4]
+    var ch = sched_chan_init(&qbuf[0], 4)
+    let t1 = sched_spawn(&lp, 1, 10, 0)
+    var cur = empty
+    if sched_next_ready(&lp, 0, &cur) != t1 { return 1 }
+    if !sched_chan_push(&ch, 42) { return 2 }
+    var out: i64 = 0
+    if !sched_chan_pop(&ch, &out) || out != 42 { return 3 }
+    let _c = sched_complete(&lp, t1, 7)
+    if sched_active_count(&lp) != 0 { return 4 }
+    var res: i64 = 0
+    if !sched_task_result(&lp, t1, &res) { return 5 }
+    return res as i32
+}

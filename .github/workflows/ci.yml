@@ -9,23 +9,91 @@ on:
 
 jobs:
   linux:
+    name: Linux GCC -Werror, ASan/UBSan, Examples & ELF Hardening
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Build & verify native Linux compiler (-Werror)
+      - name: Install QEMU and runtime tools
         run: |
-          gcc -std=c11 -Wall -Wextra -Wpedantic -Werror -O2 -Isrc \
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends gcc binutils qemu-user libcairo2 libsqlite3-0 libssl3 python3 openssl
+      - name: Unsafe-C, atoi & LOC hygiene gate
+        run: |
+          if grep -rnE '\b(strcpy|strcat|sprintf|gets|strtok)\s*\(' src/main.c src/*/*.c; then
+            echo "Unsafe C call detected"; exit 1
+          fi
+          if grep -rnE '\batoi\s*\(' src/main.c src/*/*.c; then
+            echo "Unchecked atoi() detected"; exit 1
+          fi
+          bad=0
+          for f in $(find src -name '*.c'); do
+            n=$(wc -l < "$f")
+            if [ "$n" -gt 2200 ]; then echo "Oversize (>2200 LOC): $f ($n)"; bad=1; fi
+          done
+          test "$bad" -eq 0
+      - name: Build & verify native Linux compiler (-Werror + ASan/LSan/UBSan)
+        run: |
+          gcc -std=c11 -Wall -Wextra -Wpedantic -Werror -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -Isrc \
             src/common/*.c src/frontend/*.c src/ir/*.c src/backend/*.c \
             src/driver/*.c src/main.c -lm -o build_cz_linux
-          ./build_cz_linux --version
-          ./build_cz_linux test tests/golden
-          ./build_cz_linux preview tests/golden/01_hello.cz
-          ./build_cz_linux preview examples/ui_counter/main.cz --headless-test
-      - name: Run C11 fuzz suite
+          ASAN_OPTIONS=detect_leaks=1 ./build_cz_linux --version
+          ASAN_OPTIONS=detect_leaks=1 ./build_cz_linux test tests/golden
+          ASAN_OPTIONS=detect_leaks=1 ./build_cz_linux lsp --self-test
+          ASAN_OPTIONS=detect_leaks=1 ./build_cz_linux fmt tests/golden --check
+          ASAN_OPTIONS=detect_leaks=1 ./build_cz_linux preview tests/golden/01_hello.cz
+          ASAN_OPTIONS=detect_leaks=1 ./build_cz_linux preview examples/ui_counter/main.cz --headless-test
+      - name: Compile & smoke-test examples across x64/x86/arm64/wasm32 + ELF hardening
         run: |
-          gcc -std=c11 -Wall -Wextra -Wpedantic -Werror -O2 -Isrc \
+          mkdir -p /tmp/cz_ex
+          for ex in \
+            examples/hello.cz \
+            examples/serial_reader.cz \
+            examples/http_client.cz \
+            examples/http_server.cz \
+            examples/iot_gateway.cz \
+            examples/crypto_barcode_demo.cz \
+            examples/web3_demo.cz \
+            examples/webview_demo.cz \
+            examples/sci_calc/test_cli.cz \
+            examples/notes_app/test_cli.cz; do
+            name=$(echo "$ex" | tr '/.' '__')
+            ./build_cz_linux build "$ex" --target=linux-x64 -o "/tmp/cz_ex/${name}_x64"
+            ./build_cz_linux build "$ex" --target=linux-x86 -o "/tmp/cz_ex/${name}_x86"
+            ./build_cz_linux build "$ex" --target=linux-arm64 -o "/tmp/cz_ex/${name}_a64"
+            test -x "/tmp/cz_ex/${name}_x64"
+            readelf -lW "/tmp/cz_ex/${name}_x64" | grep -q 'GNU_STACK.*RW '
+            readelf -lW "/tmp/cz_ex/${name}_x86" | grep -q 'GNU_STACK.*RW '
+            readelf -lW "/tmp/cz_ex/${name}_a64" | grep -q 'GNU_STACK.*RW '
+          done
+          ./build_cz_linux build examples/hello.cz --target=linux-x64 -o /tmp/cz_ex/h_rel
+          test "$(readelf -S /tmp/cz_ex/h_rel | grep -c '\.symtab' || true)" -eq 0
+          ./build_cz_linux build examples/hello.cz --target=linux-x64 -g -o /tmp/cz_ex/h_dbg
+          test "$(readelf -S /tmp/cz_ex/h_dbg | grep -c '\.symtab' || true)" -eq 1
+          ./build_cz_linux build examples/hello.cz --target=linux-x64 -g --strip -o /tmp/cz_ex/h_str
+          test "$(readelf -S /tmp/cz_ex/h_str | grep -c '\.symtab' || true)" -eq 0
+          test "$(/tmp/cz_ex/examples_hello_cz_x64)" = "Halo dari Cz-lang!"
+          test "$(qemu-i386 /tmp/cz_ex/examples_hello_cz_x86)" = "Halo dari Cz-lang!"
+          test "$(qemu-aarch64 /tmp/cz_ex/examples_hello_cz_a64)" = "Halo dari Cz-lang!"
+          /tmp/cz_ex/examples_crypto_barcode_demo_cz_x64 | grep -q 'CRYPTO_BARCODE_ALL_OK'
+          /tmp/cz_ex/examples_web3_demo_cz_x64 | grep -q 'WEB3_ALL_OK'
+          /tmp/cz_ex/examples_iot_gateway_cz_x64 | grep -q 'IOT_GW_OK'
+          /tmp/cz_ex/examples_sci_calc_test_cli_cz_x64 | grep -q 'SCI_CALC_TEST_OK'
+          /tmp/cz_ex/examples_notes_app_test_cli_cz_x64 | grep -q 'NOTES_OK:1,42,2'
+          ./build_cz_linux build examples/wasm_contract.cz --target=wasm32 -o /tmp/cz_ex/c.wasm
+          ./build_cz_linux build examples/wasm_wasi.cz --target=wasm32 -o /tmp/cz_ex/w.wasm
+          ./build_cz_linux build examples/wasm_bindgen_demo.cz --target=wasm32 --bindgen -o /tmp/cz_ex/b.wasm
+          ./build_cz_linux build examples/wasm_rle_svg_demo.cz --target=wasm32 --bindgen -o /tmp/cz_ex/r.wasm
+          ./build_cz_linux build examples/ui_counter/main.cz --target=linux-x64 --ui=wire -o /tmp/cz_ex/ui_w
+          ./build_cz_linux build examples/ui_counter/main.cz --target=linux-x64 --ui=cairo -o /tmp/cz_ex/ui_c
+          ./build_cz_linux build examples/ui_form/main.cz --target=linux-x64 --ui=cairo -o /tmp/cz_ex/form_c
+          ./build_cz_linux build examples/notes_app/main.cz --target=linux-x64 --ui=cairo -o /tmp/cz_ex/notes_c
+          ./build_cz_linux build examples/sci_calc/main.cz --target=linux-x64 --ui=cairo -o /tmp/cz_ex/calc_c
+          rm -rf /tmp/cz_ex
+      - name: Run C11 fuzz suite (ASan/LSan/UBSan)
+        run: |
+          gcc -std=c11 -Wall -Wextra -Wpedantic -Werror -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -Isrc \
             src/common/*.c src/frontend/*.c tests/test_fuzz.c -o build_fuzz
-          ./build_fuzz
+          ASAN_OPTIONS=detect_leaks=1 ./build_fuzz
 
   windows:
     runs-on: windows-latest
@@ -35,6 +103,8 @@ jobs:
         shell: pwsh
         run: |
           .\build.ps1 -Compiler msvc -Test
+          .\build\cz.exe test tests\golden
+          .\build\cz.exe lsp --self-test
           .\scripts\package_release.ps1 -Compiler msvc
       - uses: actions/upload-artifact@v4
         with:

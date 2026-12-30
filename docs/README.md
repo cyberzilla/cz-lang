@@ -23,6 +23,7 @@ Every page below reflects the actual implementation of compiler **`v7.7.0`** (`s
 | [STDLIB.md](STDLIB.md) | Full catalog of all 46 embedded `std/*.cz` modules with exported function listings and usage examples. |
 | [CLI_AND_TOOLING.md](CLI_AND_TOOLING.md) | CLI subcommands, build flags, `cz.toml`, `cz pkg`, PDB/`.cz.map`/DWARF debugging, VS Code/LSP, 7-target matrix, and `CZxxx` diagnostic codes. |
 | [ARCHITECTURE_AND_FFI.md](ARCHITECTURE_AND_FFI.md) | Compiler pipeline, zero-CRT runtime, cross-OS ABI, Windows/Linux FFI, `wasm32`/WASI, optimizations, 3-stage bootstrap, and known limitations. |
+| [BENCHMARKS.md](BENCHMARKS.md) | Reproducible `v7.8.0` baseline benchmarks (`win-x64`, `linux-x64`, `wasm32`), compiler footprint savings, and Phase 1 optimization targets. |
 | [SPEC_v0.1.md](SPEC_v0.1.md) | Initial formal EBNF grammar specification, operator precedence, and Architecture Decision Records (ADRs). |
 | [RELEASE_PLAN_v1.0.md](RELEASE_PLAN_v1.0.md) | Historical `v1.0.0` release-readiness checklist. |
 

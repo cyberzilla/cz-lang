@@ -1,0 +1,17 @@
+enum Msg {
+    Ping,
+    Add(i32),
+    Pair(i32, i32)
+}
+
+fn eval_msg(m: Msg) -> i32 {
+    match m {
+        Msg.Ping => { return 1 }
+        Msg.Add(v) => { return v + 10 }
+        Msg.Pair(a, b) => { return a * b }
+    }
+}
+
+fn main() -> i32 {
+    return eval_msg(Msg.Ping) + eval_msg(Msg.Add(5)) + eval_msg(Msg.Pair(3, 4))
+}

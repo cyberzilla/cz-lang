@@ -1,0 +1,20 @@
+use std.u256
+
+fn main() -> i32 {
+    var a = u256_from_u64(0xFFFFFFFFFFFFFFFF)
+    var b = u256_from_u64(2)
+    var s = U256{}
+    let c = u256_add(&a, &b, &s)
+    if c != 0 || s.w0 != 1 || s.w1 != 1 { return 1 }
+    var d = U256{}
+    let br = u256_sub(&s, &b, &d)
+    if br != 0 || !u256_eq(&d, &a) { return 2 }
+    var m = u256_from_u64(1000000007)
+    var x = u256_from_u64(123456789)
+    var inv = U256{}
+    u256_mod_inv_prime(&x, &m, &inv)
+    var prod = U256{}
+    u256_mod_mul(&x, &inv, &m, &prod)
+    if prod.w0 != 1 || prod.w1 != 0 { return 3 }
+    return 0
+}

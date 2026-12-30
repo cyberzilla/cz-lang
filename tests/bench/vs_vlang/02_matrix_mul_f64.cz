@@ -1,0 +1,33 @@
+fn main() -> i32 {
+    var a: [4096]f64 = [0.0; 4096]
+    var b: [4096]f64 = [0.0; 4096]
+    var c: [4096]f64 = [0.0; 4096]
+    var i: usize = 0
+    while i < 4096 {
+        a[i] = ((i % 17) as f64) * 0.25 + 1.0
+        b[i] = ((i % 13) as f64) * 0.5 + 0.5
+        i += 1
+    }
+    var rep: i32 = 0
+    var trace: f64 = 0.0
+    while rep < 20 {
+        var r: usize = 0
+        while r < 64 {
+            var k: usize = 0
+            while k < 64 {
+                let aik = a[r * 64 + k]
+                var col: usize = 0
+                while col < 64 {
+                    c[r * 64 + col] += aik * b[k * 64 + col]
+                    col += 1
+                }
+                k += 1
+            }
+            r += 1
+        }
+        trace += c[0] + c[4095]
+        rep += 1
+    }
+    if trace <= 0.0 { return 1 }
+    return 0
+}

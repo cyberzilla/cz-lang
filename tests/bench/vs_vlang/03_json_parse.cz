@@ -1,0 +1,15 @@
+use std.json
+
+fn main() -> i32 {
+    let doc = "{{\"meta\":{{\"port\":9999,\"name\":\"cz\"}},\"arr\":[{{\"port\":8888}}],\"port\":4545,\"ok\":true,\"flag\":false}}"
+    var sum: i64 = 0
+    var i: i32 = 0
+    while i < 50000 {
+        sum += json_get_i64(doc, "port", -1)
+        if json_get_bool(doc, "ok", false) { sum += 1 }
+        if !json_get_bool(doc, "flag", true) { sum += 2 }
+        i += 1
+    }
+    if sum != 227400000 { return 1 }
+    return 0
+}

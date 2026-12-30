@@ -10,19 +10,123 @@ $sb = New-Object System.Text.StringBuilder
 [void]$sb.AppendLine('#define CZ_DRIVER_EMBEDDED_STD_H')
 [void]$sb.AppendLine('')
 [void]$sb.AppendLine('#include <stddef.h>')
+[void]$sb.AppendLine('#include <stdlib.h>')
 [void]$sb.AppendLine('#include <string.h>')
 [void]$sb.AppendLine('')
 
+function Strip-CzCommentsAndIndent([string]$text) {
+    $n = $text.Length
+    $i = 0
+    $buf = New-Object System.Text.StringBuilder($n)
+    while ($i -lt $n) {
+        $c = $text[$i]
+        if ($c -eq '"' -or $c -eq "'") {
+            $q = $c
+            [void]$buf.Append($c)
+            $i++
+            while ($i -lt $n) {
+                $ch = $text[$i]
+                [void]$buf.Append($ch)
+                if ($ch -eq '\' -and ($i + 1) -lt $n) {
+                    $i++
+                    [void]$buf.Append($text[$i])
+                } elseif ($ch -eq $q) {
+                    $i++
+                    break
+                }
+                $i++
+            }
+        } elseif ($c -eq '/' -and ($i + 1) -lt $n -and $text[$i + 1] -eq '/') {
+            $i += 2
+            while ($i -lt $n -and $text[$i] -ne "`n") { $i++ }
+        } elseif ($c -eq '/' -and ($i + 1) -lt $n -and $text[$i + 1] -eq '*') {
+            $i += 2
+            while (($i + 1) -lt $n -and -not ($text[$i] -eq '*' -and $text[$i + 1] -eq '/')) {
+                if ($text[$i] -eq "`n") { [void]$buf.Append("`n") }
+                $i++
+            }
+            $i = [Math]::Min($n, $i + 2)
+        } else {
+            if ($c -ne "`r") { [void]$buf.Append($c) }
+            $i++
+        }
+    }
+    # Preserve line count (\n) so diagnostic/DWARF line numbers stay exact while stripping comments & indentation.
+    $lines = $buf.ToString() -split "`n"
+    for ($k = 0; $k -lt $lines.Length; $k++) {
+        $lines[$k] = $lines[$k].Trim()
+    }
+    return ($lines -join "`n")
+}
+
+function Split-CChunks([byte[]]$bytes) {
+    # Split into <=2048-byte C string-literal chunks (ISO C99/C11 5.2.4.1 max 4095 B per string literal under -Wpedantic).
+    $chunks = New-Object System.Collections.Generic.List[string]
+    $text = [System.Text.Encoding]::UTF8.GetString($bytes)
+    $lines = $text -split "`n"
+    $cur = New-Object System.Text.StringBuilder(2048)
+    $curLen = 0
+    for ($k = 0; $k -lt $lines.Length; $k++) {
+        $ln = $lines[$k]
+        $lineText = $ln + $(if ($k + 1 -lt $lines.Length) { "`n" } else { '' })
+        if ($curLen -gt 0 -and $curLen + $lineText.Length -gt 2000) {
+            $chunks.Add($cur.ToString())
+            [void]$cur.Clear()
+            $curLen = 0
+        }
+        [void]$cur.Append($lineText)
+        $curLen += $lineText.Length
+    }
+    if ($curLen -gt 0 -or $chunks.Count -eq 0) { $chunks.Add($cur.ToString()) }
+    return ,$chunks
+}
+
+function Format-CLiteral([string]$s) {
+    $out = New-Object System.Text.StringBuilder($s.Length + 64)
+    $prevHex = $false
+    for ($j = 0; $j -lt $s.Length; $j++) {
+        $ch = $s[$j]
+        $code = [int][char]$ch
+        $isHexDigit = ($code -ge 48 -and $code -le 57) -or ($code -ge 65 -and $code -le 70) -or ($code -ge 97 -and $code -le 102)
+        if ($prevHex -and $isHexDigit) { [void]$out.Append('""') }
+        $prevHex = $false
+        if ($ch -eq '\') { [void]$out.Append('\\') }
+        elseif ($ch -eq '"') { [void]$out.Append('\"') }
+        elseif ($ch -eq "`n") { [void]$out.Append('\n') }
+        elseif ($ch -eq "`t") { [void]$out.Append('\t') }
+        elseif ($code -ge 32 -and $code -le 126) { [void]$out.Append($ch) }
+        else {
+            $ub = [System.Text.Encoding]::UTF8.GetBytes([string]$ch)
+            foreach ($b in $ub) {
+                [void]$out.Append('\x')
+                [void]$out.Append($b.ToString('X2'))
+            }
+            $prevHex = $true
+        }
+    }
+    return $out.ToString()
+}
+
+$rawTotal = 0
+$strippedTotal = 0
 foreach ($f in $files) {
     $sym = 'CZ_EMB_STD_' + ($f.BaseName.ToUpperInvariant() -replace '[^A-Z0-9]', '_')
-    $bytes = [System.IO.File]::ReadAllBytes($f.FullName)
-    [void]$sb.AppendLine("static const unsigned char ${sym}[] = {")
-    for ($i = 0; $i -lt $bytes.Length; $i += 16) {
-        $end = [Math]::Min($i + 16, $bytes.Length)
-        $line = '    ' + (($bytes[$i..($end - 1)] | ForEach-Object { '0x{0:X2}' -f $_ }) -join ', ')
-        if ($end -lt $bytes.Length) { $line += ',' }
-        [void]$sb.AppendLine($line)
+    $rawText = [System.IO.File]::ReadAllText($f.FullName, [System.Text.Encoding]::UTF8)
+    $rawTotal += [System.Text.Encoding]::UTF8.GetByteCount($rawText)
+    $cleanText = Strip-CzCommentsAndIndent $rawText
+    $bytes = [System.Text.Encoding]::UTF8.GetBytes($cleanText)
+    $strippedTotal += $bytes.Length
+    $chunks = Split-CChunks $bytes
+    [void]$sb.AppendLine("static const char *const ${sym}_PARTS[] = {")
+    for ($ci = 0; $ci -lt $chunks.Count; $ci++) {
+        $lit = Format-CLiteral $chunks[$ci]
+        $comma = if ($ci + 1 -lt $chunks.Count) { ',' } else { '' }
+        [void]$sb.AppendLine("    `"$lit`"$comma")
     }
+    [void]$sb.AppendLine('};')
+    [void]$sb.AppendLine("static const size_t ${sym}_LENS[] = {")
+    $lensList = ($chunks | ForEach-Object { [System.Text.Encoding]::UTF8.GetByteCount($_).ToString() }) -join ', '
+    [void]$sb.AppendLine("    $lensList")
     [void]$sb.AppendLine('};')
     [void]$sb.AppendLine('')
 }
@@ -30,8 +134,10 @@ foreach ($f in $files) {
 [void]$sb.AppendLine('typedef struct EmbeddedStdMod {')
 [void]$sb.AppendLine('    const char *mod_name;')
 [void]$sb.AppendLine('    const char *virt_path;')
-[void]$sb.AppendLine('    const unsigned char *data;')
-[void]$sb.AppendLine('    size_t len;')
+[void]$sb.AppendLine('    const char *const *parts;')
+[void]$sb.AppendLine('    const size_t *part_lens;')
+[void]$sb.AppendLine('    size_t part_count;')
+[void]$sb.AppendLine('    size_t total_len;')
 [void]$sb.AppendLine('} EmbeddedStdMod;')
 [void]$sb.AppendLine('')
 [void]$sb.AppendLine('static const EmbeddedStdMod CZ_EMBEDDED_STD[] = {')
@@ -39,9 +145,25 @@ foreach ($f in $files) {
     $sym = 'CZ_EMB_STD_' + ($f.BaseName.ToUpperInvariant() -replace '[^A-Z0-9]', '_')
     $mn = 'std.' + $f.BaseName
     $vp = 'embedded://std/' + $f.Name
-    [void]$sb.AppendLine("    { `"$mn`", `"$vp`", $sym, sizeof($sym) },")
+    $rawText = [System.IO.File]::ReadAllText($f.FullName, [System.Text.Encoding]::UTF8)
+    $cleanBytes = [System.Text.Encoding]::UTF8.GetBytes((Strip-CzCommentsAndIndent $rawText))
+    [void]$sb.AppendLine("    { `"$mn`", `"$vp`", ${sym}_PARTS, ${sym}_LENS, sizeof(${sym}_PARTS) / sizeof(${sym}_PARTS[0]), $($cleanBytes.Length)u },")
 }
 [void]$sb.AppendLine('};')
+[void]$sb.AppendLine('')
+[void]$sb.AppendLine('static inline char *embedded_std_materialize(const EmbeddedStdMod *mod, size_t *out_len) {')
+[void]$sb.AppendLine('    if (!mod) return NULL;')
+[void]$sb.AppendLine('    char *buf = (char *)malloc(mod->total_len + 1u);')
+[void]$sb.AppendLine('    if (!buf) return NULL;')
+[void]$sb.AppendLine('    size_t off = 0;')
+[void]$sb.AppendLine('    for (size_t i = 0; i < mod->part_count; i++) {')
+[void]$sb.AppendLine('        memcpy(buf + off, mod->parts[i], mod->part_lens[i]);')
+[void]$sb.AppendLine('        off += mod->part_lens[i];')
+[void]$sb.AppendLine('    }')
+[void]$sb.AppendLine('    buf[off] = ''\0'';')
+[void]$sb.AppendLine('    if (out_len) *out_len = off;')
+[void]$sb.AppendLine('    return buf;')
+[void]$sb.AppendLine('}')
 [void]$sb.AppendLine('')
 [void]$sb.AppendLine('static const EmbeddedStdMod *embedded_std_find(const char *path_or_mod, size_t len) {')
 [void]$sb.AppendLine('    size_t count = sizeof(CZ_EMBEDDED_STD) / sizeof(CZ_EMBEDDED_STD[0]);')
@@ -59,4 +181,4 @@ foreach ($f in $files) {
 [void]$sb.AppendLine('#endif /* CZ_DRIVER_EMBEDDED_STD_H */')
 
 [System.IO.File]::WriteAllText($outPath, $sb.ToString(), (New-Object System.Text.UTF8Encoding($false)))
-Write-Host "[std-embed] Generated $outPath ($($files.Count) modules, $((Get-Item $outPath).Length) bytes)"
+Write-Host "[std-embed] Generated $outPath ($($files.Count) modules, raw=$rawTotal B -> stripped=$strippedTotal B, header=$((Get-Item $outPath).Length) B)"

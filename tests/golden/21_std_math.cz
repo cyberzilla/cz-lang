@@ -1,0 +1,10 @@
+use std.math
+
+fn main() -> i32 {
+    let g = gcd_i64(48, 18)
+    let p = pow_i64(2, 5)
+    let c = clamp_i64(150, 0, 100)
+    let s = sqrt_f64(81.0)
+    if s < 8.99 || s > 9.01 { return 1 }
+    return (g + p + (c / 10) + (s as i64)) as i32
+}

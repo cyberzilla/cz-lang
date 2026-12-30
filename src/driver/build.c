@@ -480,8 +480,7 @@ static bool load_program_recursive(
     char *raw = NULL;
     const EmbeddedStdMod *emb = embedded_std_find(path, strlen(path));
     if (emb) {
-        raw = (char *)malloc(emb->len + 1u);
-        if (raw) { memcpy(raw, emb->data, emb->len); raw[emb->len] = '\0'; len = emb->len; }
+        raw = embedded_std_materialize(emb, &len);
     } else {
         raw = read_entire_file(path, &len);
     }

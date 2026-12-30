@@ -1,0 +1,30 @@
+use std.x25519
+use std.crypto
+
+fn main() -> i32 {
+    var a_priv: [32]u8 = [0x11; 32]
+    var b_priv: [32]u8 = [0x22; 32]
+    var a_pub: [32]u8 = [0; 32]
+    var b_pub: [32]u8 = [0; 32]
+    x25519_pubkey(&a_priv[0], &a_pub[0])
+    x25519_pubkey(&b_priv[0], &b_pub[0])
+    var s1: [32]u8 = [0; 32]
+    var s2: [32]u8 = [0; 32]
+    x25519_scalarmult(&a_priv[0], &b_pub[0], &s1[0])
+    x25519_scalarmult(&b_priv[0], &a_pub[0], &s2[0])
+    var i: usize = 0
+    while i < 32 {
+        if s1[i] != s2[i] { return 1 }
+        i += 1
+    }
+    var spk: [32]u8 = [0; 32]
+    if !bip340_pubkey_x(&a_priv[0], &spk[0]) { return 2 }
+    var digest: [32]u8 = [0; 32]
+    let msg = "bip340 golden"
+    sha256_hash(msg.ptr as *u8, msg.len, &digest[0])
+    var aux: [32]u8 = [0x03; 32]
+    var sig: [64]u8 = [0; 64]
+    if !bip340_schnorr_sign(&a_priv[0], &digest[0], &aux[0], &sig[0]) { return 3 }
+    if !bip340_schnorr_verify(&spk[0], &digest[0], &sig[0]) { return 4 }
+    return 0
+}

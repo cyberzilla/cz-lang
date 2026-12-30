@@ -1,0 +1,21 @@
+use std.barcode
+use std.matrix2d
+
+fn main() -> i32 {
+    var b = Barcode1D{}
+    if !barcode_code128b("CZ123", &b) || b.width == 0 { return 1 }
+    var m = Matrix2D{}
+    if !qr_encode_m("https://cz-lang.dev", &m) || m.size < 21 { return 2 }
+    var dec: [64]u8 = [0; 64]
+    let dn = qr_decode_m(&m, &dec[0], 64)
+    if dn != 19 { return 3 }
+    var dm = Matrix2D{}
+    if !datamatrix_encode("CZ123", &dm) { return 4 }
+    let dmn = datamatrix_decode(&dm, &dec[0], 64)
+    if dmn != 5 { return 5 }
+    var az = Matrix2D{}
+    if !aztec_compact_encode("CZ123", &az) { return 6 }
+    let azn = aztec_compact_decode(&az, &dec[0], 64)
+    if azn != 5 { return 7 }
+    return 0
+}

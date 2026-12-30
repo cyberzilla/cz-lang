@@ -1,0 +1,17 @@
+state g_acc: i32 = 0
+
+fn add_one(v: i32) -> void {
+    g_acc = g_acc * 10 + v
+}
+
+fn run_defer() -> i32 {
+    defer add_one(3)
+    defer add_one(2)
+    add_one(1)
+    return g_acc
+}
+
+fn main() -> i32 {
+    let _r = run_defer()
+    return g_acc - 100
+}

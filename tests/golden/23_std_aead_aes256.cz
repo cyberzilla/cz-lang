@@ -1,0 +1,11 @@
+use std.aead
+
+fn main() -> i32 {
+    var key: [32]u8 = [0; 32]
+    var pt: [16]u8 = [0; 16]
+    var ct: [16]u8 = [0; 16]
+    aes256_encrypt_block(&key[0], &pt[0], &ct[0])
+    // FIPS 197: AES-256(0^32, 0^16) starts with dc 95 c0 78
+    if ct[0] == 0xDC && ct[1] == 0x95 && ct[2] == 0xC0 && ct[3] == 0x78 { return 0 }
+    return 1
+}

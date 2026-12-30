@@ -1,0 +1,9 @@
+use std.json
+
+fn main() -> i32 {
+    let doc = "{{\"meta\":{{\"port\":9999}},\"arr\":[{{\"port\":8888}}],\"port\":4545,\"ok\":true,\"flag\":false}}"
+    if json_get_i64(doc, "port", -1) != 4545 { return 1 }
+    if !json_get_bool(doc, "ok", false) { return 2 }
+    if json_get_bool(doc, "flag", true) { return 3 }
+    return 0
+}

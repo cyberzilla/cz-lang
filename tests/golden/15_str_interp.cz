@@ -1,0 +1,8 @@
+use std.sys
+
+fn main() -> i32 {
+    let v: i32 = 42
+    let ok = true
+    sys.println("v={v},ok={ok}")
+    return 0
+}

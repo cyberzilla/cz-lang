@@ -167,8 +167,7 @@ static bool lp_load_rec(const char *path, LpProg *p, DiagList *diags, LpDeclVec 
     char *raw = NULL;
     const EmbeddedStdMod *emb = embedded_std_find(path, strlen(path));
     if (emb) {
-        raw = (char *)malloc(emb->len + 1u);
-        if (raw) { memcpy(raw, emb->data, emb->len); raw[emb->len] = '\0'; len = emb->len; }
+        raw = embedded_std_materialize(emb, &len);
     } else {
         raw = lp_read_file(path, &len);
     }

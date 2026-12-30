@@ -1,0 +1,21 @@
+use std.encoding
+
+fn main() -> i32 {
+    let raw = "hello"
+    var b64: [32]u8 = [0; 32]
+    let n64 = base64_encode(raw.ptr as *u8, raw.len, &b64[0], 32)
+    if n64 != 8 { return 1 }
+    var out: [32]u8 = [0; 32]
+    let d64 = base64_decode(&b64[0], n64 as usize, &out[0], 32)
+    if d64 != 5 || out[0] != 104 || out[4] != 111 { return 2 }
+    var b58: [64]u8 = [0; 64]
+    let n58 = base58check_encode(raw.ptr as *u8, raw.len, &b58[0], 64)
+    if n58 <= 0 { return 3 }
+    let d58 = base58check_decode(&b58[0], n58 as usize, &out[0], 32)
+    if d58 != 5 || out[1] != 101 { return 4 }
+    var prog: [20]u8 = [0x01; 20]
+    var b32: [96]u8 = [0; 96]
+    let n32 = bech32_encode_segwit("bc", 0, &prog[0], 20, &b32[0], 96)
+    if n32 != 42 || b32[0] != 98 || b32[1] != 99 || b32[2] != 49 { return 5 }
+    return 0
+}
