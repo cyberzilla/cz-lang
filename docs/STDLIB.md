@@ -1,16 +1,16 @@
-# Standard Library Reference (`std/*.cz` — 55 Embedded Modules)
+# Standard Library Reference (`std/*.cz` — 56 Embedded Modules)
 
-All **55 `std/*.cz` modules** are embedded directly inside the compiler binary (`src/driver/embedded_std.h`). No external stdlib files need to be shipped alongside the compiler, and whole-program *tree-shaking* (`ir_shake_unused()` under `--opt=1`) eliminates unreachable functions, globals, externs, and strings so `hello.cz` stays `<= 2 KB` (`--no-rsrc`).
+All **56 `std/*.cz` modules** are embedded directly inside the compiler binary (`src/driver/embedded_std.h`). No external stdlib files need to be shipped alongside the compiler, and whole-program *tree-shaking* (`ir_shake_unused()` under `--opt=1`) eliminates unreachable functions, globals, externs, and strings so `hello.cz` stays `<= 2 KB` (`--no-rsrc`).
 
-All `55/55` modules are verified to import simultaneously in a single program and compile cleanly across all six native targets (`win-x64`, `win-x86`, `win-arm64`, `linux-x64`, `linux-x86`, `linux-arm64`).
+All `56/56` modules are verified to import simultaneously in a single program and compile cleanly across all native targets (`win-x64`, `win-x86`, `win-arm64`, `linux-x64`, `linux-x86`, `linux-arm64`).
 
 ---
 
-## Category Summary (Total: `55` Modules)
+## Category Summary (Total: `56` Modules)
 
 | Category | Count | Modules |
 | :--- | ---: | :--- |
-| 1. Core, Collections, Sync & Scheduler | 15 | `arena`, `encoding`, `fmt`, `fs`, `map`, `math`, `mem`, `result`, `sched`, `simd`, `strbuf`, `sync`, `sys`, `time`, `vec` |
+| 1. Core, Collections, Threads & Scheduler | 16 | `arena`, `encoding`, `fmt`, `fs`, `map`, `math`, `mem`, `result`, `sched`, `simd`, `strbuf`, `sync`, `sys`, `thread`, `time`, `vec` |
 | 2. UI, Dialog, WebView, Image & Data | 12 | `barcode`, `compress`, `csv`, `dialog`, `image`, `json`, `matrix2d`, `regex`, `sqlite`, `toml`, `ui`, `webview` |
 | 3. Networking, Web & ORM | 7 | `http`, `mqtt`, `net`, `orm`, `tls`, `web`, `ws` |
 | 4. Cryptography, PQC & Web3 | 10 | `aead`, `crypto`, `csprng`, `ed25519`, `pqc`, `secp256k1`, `u256`, `wallet`, `web3`, `x25519` |
@@ -24,7 +24,7 @@ All `55/55` modules are verified to import simultaneously in a single program an
 
 ---
 
-## 1. Core, Collections, Sync & Scheduler (`15` Modules)
+## 1. Core, Collections, Threads & Scheduler (`16` Modules)
 
 | Module | Status | Key Functions / Purpose |
 | :--- | :--- | :--- |
@@ -43,6 +43,7 @@ All `55/55` modules are verified to import simultaneously in a single program an
 | `std.sched` | `[stable: pure-Cz]` | Zero-allocation cooperative event loop & task scheduler across OSes + `wasm32` (`SchedLoop`, `SchedTask`, `SchedChanI64`): `sched_loop_init`, `sched_spawn`, `sched_spawn_after_ms`, `sched_spawn_interval_ms`, `sched_yield_step`, `sched_sleep_task`, `sched_wait_fd`, `sched_wake_fd`, `sched_complete`, `sched_cancel`, `sched_next_ready`, `sched_active_count`, `sched_nearest_wait_ms`, `sched_task_result`, `sched_chan_init`, `sched_chan_push`, `sched_chan_pop`, `sched_chan_is_empty`, `sched_chan_len`. |
 | `std.simd` | `[stable: pure-Cz]` | Portable 128-bit vector lanes (`F32x4`, `F64x2`, `I32x4`): `f32x4_*`, `f64x2_*`, `i32x4_*`, `simd_dot_f64`, `simd_dot_f32`, `simd_find_byte3`. |
 | `std.sync` | `[stable: pure-Cz]` | Hardware-atomic spinlock & bounded ring channel primitives (`SpinLock`, `ChanI64` backed by `atomic_cas_i32`/`atomic_store_i32` -> `lock cmpxchg`/`xchg`/`ldaxr`+`stlxr`): `spinlock_init`, `spinlock_try_lock`, `spinlock_lock`, `spinlock_unlock`, `chan_i64_init`, `chan_i64_send`, `chan_i64_recv`, `chan_i64_close`, `chan_i64_len`, `chan_i64_is_closed`. |
+| `std.thread` | `[stable: OS-native FFI]` | Real OS threads (`CreateThread` / `WaitForSingleObject` on Windows; `pthread_create` / `pthread_join` / `sched_yield` via `libc.so.6` on Linux) + atomic `Once` guard, paired with builtin `fn_addr(fn_name)`. |
 
 ### Example: Cooperative Scheduler (`std.sched`)
 ```cz

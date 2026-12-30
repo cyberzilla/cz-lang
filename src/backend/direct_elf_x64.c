@@ -1030,6 +1030,7 @@ bool direct_emit_elf64_x64_ui(const IrModule *mod, uint32_t opt_level, uint32_t 
         else if (fx->kind == FIX_CALL_FN)      target_va = (int64_t)(text_va + fn_offs[fx->target_id]);
         else if (fx->kind == FIX_LEA_STR)      target_va = (int64_t)str_vas[fx->target_id];
         else if (fx->kind == FIX_LEA_GLOBAL)   target_va = (int64_t)glob_vas[fx->target_id];
+        else if (fx->kind == FIX_LEA_FN)       target_va = (int64_t)(text_va + fn_offs[fx->target_id]);
         else if (fx->kind == FIX_LEA_FMT_POS)  target_va = (int64_t)fmt_pos_va;
         else if (fx->kind == FIX_LEA_FMT_BUF)  target_va = (int64_t)fmt_buf_va;
         else if (fx->kind == FIX_LEA_RT_TRUE)  target_va = (int64_t)rt_true_va;

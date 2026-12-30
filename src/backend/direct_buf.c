@@ -1791,6 +1791,12 @@ bool emit_direct_code(
                     db_u32(code, 0);
                     em_store_rax_rbp(code, NULL, offs[ins->dst]);
                     break;
+                case IR_ADDR_FN:
+                    db_bytes(code, "\x48\x8D\x05", 3); /* lea rax, [rip + fn] */
+                    fix_push(fixes, FIX_LEA_FN, code->len, code->len + 4u, fi, ins->sym_index);
+                    db_u32(code, 0);
+                    em_store_rax_rbp(code, NULL, offs[ins->dst]);
+                    break;
                 case IR_FMT_BEGIN:
                     db_u8(code, 0xE8);
                     fix_push(fixes, FIX_CALL_FMT_BEGIN, code->len, code->len + 4u, fi, 0);

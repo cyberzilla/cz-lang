@@ -744,7 +744,7 @@ static bool can_inline_leaf(const IrFunc *cal, uint32_t max_instrs) {
             op == IR_UI_SET_TEXT || op == IR_UI_GET_TEXT || op == IR_UI_SET_VALUE ||
             op == IR_UI_GET_VALUE || op == IR_UI_MARK_DIRTY ||
             op == IR_ATOMIC_LOAD || op == IR_ATOMIC_STORE ||
-            op == IR_ATOMIC_CAS || op == IR_ATOMIC_FAA || op == IR_FENCE) {
+            op == IR_ATOMIC_CAS || op == IR_ATOMIC_FAA || op == IR_FENCE || op == IR_ADDR_FN) {
             return false;
         }
         if (op == IR_RET && i + 1u != cal->instr_count) return false;
@@ -1007,11 +1007,19 @@ bool ir_borrow_check(const IrModule *mod, StrView source_text, DiagList *diags) 
             }
         }
         bool *freed = (bool *)calloc(fn->slot_count, sizeof(bool));
-        if (freed) {
+        int32_t *orig = (int32_t *)malloc(fn->slot_count * sizeof(int32_t));
+        if (freed && orig) {
+            for (uint32_t s = 0; s < fn->slot_count; s++) orig[s] = (int32_t)s;
             for (uint32_t i = 0; i < fn->instr_count; i++) {
                 const IrInstr *in = &fn->instrs[i];
                 if (in->op == IR_LABEL || in->op == IR_JMP || in->op == IR_JMP_IF || in->op == IR_JMP_UNLESS) {
                     memset(freed, 0, fn->slot_count * sizeof(bool));
+                    continue;
+                }
+                if ((in->op == IR_COPY || in->op == IR_CAST) &&
+                    in->dst >= 0 && in->a >= 0 &&
+                    (uint32_t)in->dst < fn->slot_count && (uint32_t)in->a < fn->slot_count) {
+                    orig[in->dst] = orig[in->a];
                     continue;
                 }
                 bool is_free_call = false;
@@ -1023,7 +1031,7 @@ bool ir_borrow_check(const IrModule *mod, StrView source_text, DiagList *diags) 
                 }
                 if (is_free_call && in->arg_count >= 1u && in->args && in->args[0] >= 0 &&
                     (uint32_t)in->args[0] < fn->slot_count) {
-                    int32_t p = in->args[0];
+                    int32_t p = orig[in->args[0]];
                     if (freed[p]) {
                         SourceSpan sp = { mod->source_file, in->line ? in->line : 1u, 1u, 0u, 1u };
                         if (diags) {
@@ -1035,12 +1043,27 @@ bool ir_borrow_check(const IrModule *mod, StrView source_text, DiagList *diags) 
                     } else {
                         freed[p] = true;
                     }
-                } else if (in->dst >= 0 && (uint32_t)in->dst < fn->slot_count && in->op != IR_STORE) {
-                    freed[in->dst] = false;
+                } else {
+                    if ((in->op == IR_LOAD || in->op == IR_STORE || in->op == IR_ATOMIC_LOAD ||
+                         in->op == IR_ATOMIC_STORE || in->op == IR_ATOMIC_FAA || in->op == IR_ATOMIC_CAS) &&
+                        in->a >= 0 && (uint32_t)in->a < fn->slot_count && freed[orig[in->a]]) {
+                        SourceSpan sp = { mod->source_file, in->line ? in->line : 1u, 1u, 0u, 1u };
+                        if (diags) {
+                            diag_error(diags, 39, sp, source_text,
+                                       "borrow-check: use-after-free terdeteksi pada pointer di fungsi '%.*s'",
+                                       (int)fn->name.len, fn->name.data);
+                        }
+                        ok = false;
+                    }
+                    if (in->dst >= 0 && (uint32_t)in->dst < fn->slot_count && in->op != IR_STORE) {
+                        orig[in->dst] = in->dst;
+                        freed[in->dst] = false;
+                    }
                 }
             }
-            free(freed);
         }
+        free(orig);
+        free(freed);
         free(is_local_ptr);
     }
     return ok;
@@ -1089,7 +1112,7 @@ void ir_shake_unused(IrModule *mod) {
         const IrFunc *fn = &mod->funcs[fi];
         for (uint32_t k = 0; k < fn->instr_count; k++) {
             const IrInstr *ins = &fn->instrs[k];
-            if (ins->op == IR_CALL && ins->sym_index < fn_n && !fn_live[ins->sym_index]) {
+            if ((ins->op == IR_CALL || ins->op == IR_ADDR_FN) && ins->sym_index < fn_n && !fn_live[ins->sym_index]) {
                 fn_live[ins->sym_index] = true;
                 q[tail++] = ins->sym_index;
             }
@@ -1144,7 +1167,7 @@ void ir_shake_unused(IrModule *mod) {
         IrFunc *fn = &mod->funcs[fi];
         for (uint32_t k = 0; k < fn->instr_count; k++) {
             IrInstr *ins = &fn->instrs[k];
-            if (ins->op == IR_CALL && ins->sym_index < fn_n) {
+            if ((ins->op == IR_CALL || ins->op == IR_ADDR_FN) && ins->sym_index < fn_n) {
                 ins->sym_index = (uint32_t)fn_map[ins->sym_index];
             } else if ((ins->op == IR_LOAD_GLOBAL || ins->op == IR_STORE_GLOBAL || ins->op == IR_ADDR_GLOBAL) &&
                        ins->sym_index < gl_n) {

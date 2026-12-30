@@ -1,0 +1,90 @@
+// std/thread.cz — [stable: OS-native FFI] Real OS threads, yield & Once (zero-CRT Windows / libc.so.6 Linux)
+// Entry signature: Windows uses fn(arg: ptr) -> u32 (LPTHREAD_START_ROUTINE); Linux uses fn(arg: ptr) -> ptr (pthread).
+// Pass entry pointer via builtin `fn_addr(worker)`. On win-x86, LPTHREAD_START_ROUTINE expects stdcall callee cleanup.
+
+struct Thread {
+    handle: ptr,
+    id: u64,
+    ok: bool
+}
+
+#if target.os == "windows"
+extern "kernel32.dll" fn CreateThread(attr: ptr, stack_size: usize, entry: ptr, param: ptr, flags: u32, out_id: *u32) -> ptr
+extern "kernel32.dll" fn WaitForSingleObject(handle: ptr, timeout_ms: u32) -> u32
+extern "kernel32.dll" fn CloseHandle(handle: ptr) -> bool
+extern "kernel32.dll" fn SwitchToThread() -> bool
+
+fn thread_spawn(entry: ptr, arg: ptr) -> Thread {
+    var tid: u32 = 0
+    let h = CreateThread(null, 0, entry, arg, 0, &tid)
+    if h == null {
+        return Thread { handle: null, id: 0, ok: false }
+    }
+    return Thread { handle: h, id: tid as u64, ok: true }
+}
+
+fn thread_join(t: Thread) -> bool {
+    if !t.ok || t.handle == null { return false }
+    let r = WaitForSingleObject(t.handle, 0xFFFFFFFF)
+    CloseHandle(t.handle)
+    return r == 0
+}
+
+fn thread_yield() -> void {
+    SwitchToThread()
+}
+#elif target.os == "linux"
+extern "libc.so.6" fn pthread_create(out_tid: *u64, attr: ptr, entry: ptr, arg: ptr) -> i32
+extern "libc.so.6" fn pthread_join(tid: u64, retval: *ptr) -> i32
+extern "libc.so.6" fn sched_yield() -> i32
+
+fn thread_spawn(entry: ptr, arg: ptr) -> Thread {
+    var tid: u64 = 0
+    let rc = pthread_create(&tid, null, entry, arg)
+    if rc != 0 {
+        return Thread { handle: null, id: 0, ok: false }
+    }
+    return Thread { handle: null, id: tid, ok: true }
+}
+
+fn thread_join(t: Thread) -> bool {
+    if !t.ok { return false }
+    var rv: ptr = null
+    return pthread_join(t.id, &rv) == 0
+}
+
+fn thread_yield() -> void {
+    sched_yield()
+}
+#else
+fn thread_spawn(entry: ptr, arg: ptr) -> Thread {
+    return Thread { handle: null, id: 0, ok: false }
+}
+
+fn thread_join(t: Thread) -> bool {
+    return false
+}
+
+fn thread_yield() -> void {
+}
+#endif
+
+struct Once {
+    flag: i32
+}
+
+fn once_init() -> Once {
+    return Once { flag: 0 }
+}
+
+// Returns true for exactly one winning caller; waiters spin until once_finish().
+fn once_try_enter(o: *Once) -> bool {
+    let prev = atomic_cas_i32(&o.flag, 0, 1)
+    if prev == 0 { return true }
+    while atomic_load_i32(&o.flag) == 1 { thread_yield() }
+    return false
+}
+
+fn once_finish(o: *Once) -> void {
+    atomic_store_i32(&o.flag, 2)
+}

@@ -782,6 +782,7 @@ bool direct_emit_elf32_x86_ui(const IrModule *mod, uint32_t opt_level, uint32_t 
             patch_i32(&code, fx->off, (int32_t)((int64_t)t - (int64_t)(fx->off + 4u)));
         } else if (fx->kind == X32F_ABS_STR) patch_u32(&code, fx->off, str_vas[fx->target]);
         else if (fx->kind == X32F_ABS_GLOBAL) patch_u32(&code, fx->off, glob_vas[fx->target]);
+        else if (fx->kind == X32F_ABS_FN) patch_u32(&code, fx->off, text_va + (uint32_t)fn_offs[fx->target]);
         else if (fx->kind == X32F_ABS_SYM) patch_u32(&code, fx->off, sym_vas[fx->target]);
         else if (fx->kind == X32F_ABS_CA_RO) patch_u32(&code, fx->off, sym_vas[X32S_CA_RO] + fx->target);
         else if (fx->kind == X32F_CALL_DLOPEN) patch_i32(&code, fx->off, (int32_t)((int64_t)dlopen_stub_off - (int64_t)(fx->off + 4u)));

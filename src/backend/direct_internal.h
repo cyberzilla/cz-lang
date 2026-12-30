@@ -16,6 +16,7 @@ typedef enum FixKind {
     FIX_CALL_SYSCALL,
     FIX_LEA_STR,
     FIX_LEA_GLOBAL,
+    FIX_LEA_FN,
     FIX_LEA_FMT_BUF,
     FIX_LEA_FMT_POS,
     FIX_LEA_RT_TRUE,

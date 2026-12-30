@@ -102,6 +102,7 @@ typedef enum IrOp {
     IR_ATOMIC_CAS,     /* dst = atomic_cas(*a, expected=b, desired=args[0]) -> old value */
     IR_ATOMIC_FAA,     /* dst = atomic_fetch_add(*a, delta=b) -> old value */
     IR_FENCE,          /* full seq_cst memory fence */
+    IR_ADDR_FN,        /* dst = &func[sym_index] (native code pointer) */
 
     /* Minimal string interpolation runtime (emitted only when used) */
     IR_FMT_BEGIN,      /* dst: str */

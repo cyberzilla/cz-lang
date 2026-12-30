@@ -990,6 +990,13 @@ static bool emit_function(
                 else            strbuf_push_fmt(out, "    lea rax, [rel cz_state_%u]\n", ins->sym_index);
                 emit_store_slot_rax(out, d, fn, offsets, ra, ins->dst);
                 break;
+            case IR_ADDR_FN: {
+                const IrFunc *tf = &mod->funcs[ins->sym_index];
+                if (d->is_masm) strbuf_push_fmt(out, "    lea rax, cz_fn_%.*s\n", (int)tf->name.len, tf->name.data);
+                else            strbuf_push_fmt(out, "    lea rax, [rel cz_fn_%.*s]\n", (int)tf->name.len, tf->name.data);
+                emit_store_slot_rax(out, d, fn, offsets, ra, ins->dst);
+                break;
+            }
 
             case IR_UI_SET_TEXT: {
                 size_t s_off = offsets[ins->a];

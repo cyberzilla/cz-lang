@@ -16,6 +16,7 @@ typedef enum X32FixKind {
     X32F_CALL_EXT,
     X32F_ABS_STR,
     X32F_ABS_GLOBAL,
+    X32F_ABS_FN,
     X32F_ABS_SYM,
     X32F_ABS_CA_RO,
     X32F_CALL_DLOPEN,

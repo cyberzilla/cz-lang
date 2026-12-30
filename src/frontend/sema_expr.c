@@ -168,6 +168,26 @@ static Type *check_call(SemaCtx *ctx, Expr *e, Type *expected) {
                       str_eq_cstr(bn, "atomic_cas_i32") || str_eq_cstr(bn, "atomic_faa_i32");
         bool is_i64 = str_eq_cstr(bn, "atomic_load_i64") || str_eq_cstr(bn, "atomic_store_i64") ||
                       str_eq_cstr(bn, "atomic_cas_i64") || str_eq_cstr(bn, "atomic_faa_i64");
+        if (str_eq_cstr(bn, "fn_addr")) {
+            if (e->as.call.arg_count != 1u || !e->as.call.args[0].value ||
+                e->as.call.args[0].value->kind != EXPR_IDENT) {
+                diag_error(ctx->diags, 24, e->span, ctx->source_text,
+                           "fn_addr() membutuhkan tepat 1 argumen nama fungsi");
+                return ctx->res->ty_error;
+            }
+            Expr *arg = e->as.call.args[0].value;
+            int32_t fsym = sema_scope_lookup(ctx, arg->as.ident.name);
+            if (fsym < 0 || ctx->res->symbols[fsym].kind != SYM_FN) {
+                diag_error(ctx->diags, 20, arg->span, ctx->source_text,
+                           "fungsi '%.*s' tidak ditemukan untuk fn_addr()",
+                           (int)arg->as.ident.name.len, arg->as.ident.name.data);
+                return ctx->res->ty_error;
+            }
+            ctx->res->symbols[fsym].is_used = true;
+            arg->sym_id = fsym;
+            e->sym_id = -1;
+            return ctx->res->ty_ptr;
+        }
         if (str_eq_cstr(bn, "atomic_fence")) {
             if (e->as.call.arg_count != 0u) {
                 diag_error(ctx->diags, 24, e->span, ctx->source_text, "atomic_fence() tidak menerima argumen");

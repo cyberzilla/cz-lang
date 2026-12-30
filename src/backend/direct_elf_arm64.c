@@ -1632,6 +1632,10 @@ bool a64_emit_ir_funcs(
                     a64_fix(&fl, A64F_ADR_GLOB, code.len, fi, ins->sym_index, 9);
                     a64_i(&code, 0x90000009u); a64_i(&code, 0x91000129u);
                     a64_st_slot(&code, 9, NULL, offs[ins->dst]); break;
+                case IR_ADDR_FN:
+                    a64_fix(&fl, A64F_ADR_FN, code.len, fi, ins->sym_index, 9);
+                    a64_i(&code, 0x90000009u); a64_i(&code, 0x91000129u);
+                    a64_st_slot(&code, 9, NULL, offs[ins->dst]); break;
                 case IR_FMT_BEGIN:
                     a64_bl_to(&code, fmt_offs.begin_off);
                     a64_st_slot(&code, 0, NULL, offs[ins->dst]);
@@ -1911,6 +1915,7 @@ static bool a64_elf64_emit_finish(
         else if (fx->kind == A64F_BL_OFF) a64_patch_b(&code, fx->off, ui_offs.run_off);
         else if (fx->kind == A64F_ADR_STR) a64_patch_adrp_add(&code, fx->off, text_va + fx->off, str_vas[fx->target], fx->reg);
         else if (fx->kind == A64F_ADR_GLOB) a64_patch_adrp_add(&code, fx->off, text_va + fx->off, glob_vas[fx->target], fx->reg);
+        else if (fx->kind == A64F_ADR_FN) a64_patch_adrp_add(&code, fx->off, text_va + fx->off, text_va + fn_offs[fx->target], fx->reg);
         else if (fx->kind == A64F_ADR_SYM) a64_patch_adrp_add(&code, fx->off, text_va + fx->off, sym_vas[fx->target], fx->reg);
         else if (fx->kind == A64F_ADR_CA_RO) a64_patch_adrp_add(&code, fx->off, text_va + fx->off, sym_vas[A64S_CA_RO] + fx->target, fx->reg);
         else if (fx->kind == A64F_BL_DLOPEN) a64_patch_b(&code, fx->off, dlopen_stub_off);

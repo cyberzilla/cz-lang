@@ -1,0 +1,101 @@
+use std.sync
+use std.thread
+
+struct SharedCtx {
+    counter: i64,
+    once: Once,
+    once_hits: i32,
+    ch: ChanI64
+}
+
+fn worker_body(arg: ptr) -> void {
+    let ctx = arg as *SharedCtx
+    if once_try_enter(&ctx.once) {
+        atomic_faa_i32(&ctx.once_hits, 1)
+        once_finish(&ctx.once)
+    }
+    var i: i32 = 0
+    while i < 5000 {
+        atomic_faa_i64(&ctx.counter, 1)
+        i += 1
+    }
+    var k: i64 = 1
+    while k <= 50 {
+        while !chan_i64_send(&ctx.ch, k) {
+            thread_yield()
+        }
+        k += 1
+    }
+}
+
+#if target.os == "windows"
+fn thread_entry(arg: ptr) -> u32 {
+    worker_body(arg)
+    return 0
+}
+#else
+fn thread_entry(arg: ptr) -> ptr {
+    worker_body(arg)
+    return null
+}
+#endif
+
+#if target.os == "wasm"
+fn run_stress(ctx: *SharedCtx) -> i32 {
+    if once_try_enter(&ctx.once) {
+        atomic_faa_i32(&ctx.once_hits, 1)
+        once_finish(&ctx.once)
+    }
+    var i: i32 = 0
+    while i < 5000 { atomic_faa_i64(&ctx.counter, 1); i += 1 }
+    var sum: i64 = 0
+    var v: i64 = 0
+    var k: i64 = 1
+    while k <= 50 {
+        if !chan_i64_send(&ctx.ch, k) { return 1 }
+        if !chan_i64_recv(&ctx.ch, &v) { return 2 }
+        sum += v
+        k += 1
+    }
+    if ctx.counter != 5000 || ctx.once_hits != 1 || sum != 1275 { return 3 }
+    return 0
+}
+#else
+fn run_stress(ctx: *SharedCtx) -> i32 {
+    let e = fn_addr(thread_entry)
+    let p = ctx as ptr
+    let t0 = thread_spawn(e, p)
+    let t1 = thread_spawn(e, p)
+    let t2 = thread_spawn(e, p)
+    let t3 = thread_spawn(e, p)
+    if !t0.ok || !t1.ok || !t2.ok || !t3.ok { return 1 }
+
+    var received: i64 = 0
+    var sum: i64 = 0
+    var v: i64 = 0
+    while received < 200 {
+        if chan_i64_recv(&ctx.ch, &v) {
+            sum += v
+            received += 1
+        } else {
+            thread_yield()
+        }
+    }
+    if !thread_join(t0) || !thread_join(t1) || !thread_join(t2) || !thread_join(t3) { return 2 }
+    if ctx.counter != 20000 { return 3 }
+    if ctx.once_hits != 1 { return 4 }
+    if sum != 5100 { return 5 } // 4 * (50 * 51 / 2) = 5100
+    return 0
+}
+#endif
+
+fn main() -> i32 {
+    var ring: [16]i64 = [0; 16]
+    var ctx = SharedCtx {
+        counter: 0,
+        once: once_init(),
+        once_hits: 0,
+        ch: chan_i64_init(&ring[0], 16)
+    }
+    return run_stress(&ctx)
+}

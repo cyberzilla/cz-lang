@@ -37,7 +37,7 @@ bool *elf_compute_reachable(const IrModule *mod) {
         const IrFunc *fn = &mod->funcs[fi];
         for (uint32_t k = 0; k < fn->instr_count; k++) {
             const IrInstr *ins = &fn->instrs[k];
-            if (ins->op == IR_CALL && ins->sym_index < n && !reach[ins->sym_index]) {
+            if ((ins->op == IR_CALL || ins->op == IR_ADDR_FN) && ins->sym_index < n && !reach[ins->sym_index]) {
                 reach[ins->sym_index] = true;
                 q[tail++] = ins->sym_index;
             }

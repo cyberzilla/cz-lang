@@ -133,6 +133,7 @@ bool direct_emit_macho_x64(const IrModule *mod, uint32_t opt_level, DirectBin *o
             else if (fx->kind == FIX_CALL_FN)        target_va = (int64_t)(text_va + code_file_off + fn_offs[fx->target_id]);
             else if (fx->kind == FIX_LEA_STR)        target_va = (int64_t)str_vas[fx->target_id];
             else if (fx->kind == FIX_LEA_GLOBAL)     target_va = (int64_t)glob_vas[fx->target_id];
+            else if (fx->kind == FIX_LEA_FN)         target_va = (int64_t)(text_va + code_file_off + fn_offs[fx->target_id]);
             else if (fx->kind == FIX_LEA_FMT_POS)    target_va = (int64_t)fmt_pos_va;
             else if (fx->kind == FIX_LEA_FMT_BUF)    target_va = (int64_t)fmt_buf_va;
             else if (fx->kind == FIX_LEA_RT_TRUE)    target_va = (int64_t)rt_true_va;

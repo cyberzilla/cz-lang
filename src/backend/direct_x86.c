@@ -796,6 +796,10 @@ bool x32_emit_module(
                     db_u8(code, 0xB8u); x32_fix_push(fl, X32F_ABS_GLOBAL, code->len, fi, in->sym_index); db_u32(code, 0);
                     x32_st32(code, &ra, in->dst, sd);
                     break;
+                case IR_ADDR_FN:
+                    db_u8(code, 0xB8u); x32_fix_push(fl, X32F_ABS_FN, code->len, fi, in->sym_index); db_u32(code, 0);
+                    x32_st32(code, &ra, in->dst, sd);
+                    break;
                 case IR_CALL: {
                     const IrFunc *callee = &mod->funcs[in->sym_index];
                     bool csret = x32_is_agg(callee->ret_type);

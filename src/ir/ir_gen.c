@@ -105,6 +105,7 @@ const char *ir_op_name(IrOp op) {
         case IR_ATOMIC_CAS:     return "ATOMIC_CAS";
         case IR_ATOMIC_FAA:     return "ATOMIC_FAA";
         case IR_FENCE:          return "FENCE";
+        case IR_ADDR_FN:        return "ADDR_FN";
         case IR_FMT_BEGIN:      return "FMT_BEGIN";
         case IR_FMT_APPEND_STR: return "FMT_APPEND_STR";
         case IR_FMT_APPEND_INT: return "FMT_APPEND_INT";
@@ -973,6 +974,15 @@ static int32_t lower_expr(IrGenCtx *ctx, const Expr *e) {
             return dst;
         }
         case EXPR_CALL: {
+            if (e->sym_id < 0 && e->as.call.callee && e->as.call.callee->kind == EXPR_IDENT &&
+                str_eq_cstr(e->as.call.callee->as.ident.name, "fn_addr")) {
+                int32_t fsym = e->as.call.args[0].value->sym_id;
+                int32_t dst = new_slot(fn, ctx->sema->ty_ptr, false, 0);
+                IrInstr *ins = emit(fn, IR_ADDR_FN);
+                ins->dst = dst; ins->type = ctx->sema->ty_ptr;
+                ins->sym_index = ctx->sym_to_fn[fsym];
+                return dst;
+            }
             uint32_t argc = (uint32_t)e->as.call.arg_count;
             int32_t *arg_slots = NULL;
             if (argc > 0) {

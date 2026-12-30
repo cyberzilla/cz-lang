@@ -706,7 +706,11 @@ static bool target_is_wasm(const BuildOptions *opts) {
 }
 
 static bool target_is_macos(const BuildOptions *opts) {
-    return opts->target && strcmp(opts->target, "macos-x64") == 0;
+    return opts->target && (strcmp(opts->target, "macos-x64") == 0 || strcmp(opts->target, "macos-arm64") == 0);
+}
+
+static bool target_is_macos_arm64(const BuildOptions *opts) {
+    return opts->target && strcmp(opts->target, "macos-arm64") == 0;
 }
 
 static bool compile_internal(
@@ -749,9 +753,10 @@ static bool compile_internal(
 
     bool is_linux = target_is_linux(opts);
     bool is_arm64 = target_is_arm64(opts);
+    bool is_macos_arm64 = target_is_macos_arm64(opts);
     TargetInfo tinfo = {
         is_wasm ? "wasm" : (is_macos ? "macos" : (is_linux ? "linux" : "windows")),
-        is_wasm ? "wasm32" : (is_x86 ? "x86" : ((is_arm64 || is_win_arm64) ? "aarch64" : "x86_64"))
+        is_wasm ? "wasm32" : (is_x86 ? "x86" : ((is_arm64 || is_win_arm64 || is_macos_arm64) ? "aarch64" : "x86_64"))
     };
     StrView file_view = str_from_cstr(input_path);
     StrView src_view = str_view("", 0);
@@ -902,6 +907,7 @@ static bool compile_internal(
                 ir.app_meta.pdb_name = pdb_name_buf.data;
             }
             bool dok = is_wasm  ? direct_emit_wasm32(&ir, &dbin, diags_out)
+                     : is_macos_arm64 ? direct_emit_macho_arm64(&ir, opts->opt_level, &dbin, diags_out)
                      : is_macos ? direct_emit_macho_x64(&ir, opts->opt_level, &dbin, diags_out)
                      : is_win_arm64 ? direct_emit_pe_arm64(&ir, opts->opt_level,
                                                            opts->mode_explicit ? (opts->subsystem == SUBSYSTEM_WINDOWS ? 2u : 3u) : 0u,

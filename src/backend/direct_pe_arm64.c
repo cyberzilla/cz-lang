@@ -233,6 +233,7 @@ bool direct_emit_pe_arm64(
         else if (fx->kind == A64F_BL_FN) a64_patch_b(&code, fx->off, fn_offs[fx->target]);
         else if (fx->kind == A64F_ADR_STR) a64_patch_adrp_add(&code, fx->off, pc_va, str_vas[fx->target], fx->reg);
         else if (fx->kind == A64F_ADR_GLOB) a64_patch_adrp_add(&code, fx->off, pc_va, glob_vas[fx->target], fx->reg);
+        else if (fx->kind == A64F_ADR_FN) a64_patch_adrp_add(&code, fx->off, pc_va, image_base + text_rva + fn_offs[fx->target], fx->reg);
         else if (fx->kind == A64F_ADR_SYM) a64_patch_adrp_add(&code, fx->off, pc_va, sym_vas[fx->target], fx->reg);
         else if (fx->kind == A64F_BL_SYS) {
             if (fx->target < mod->extern_count && ext_stub_idx[fx->target] >= 0) {

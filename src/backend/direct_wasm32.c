@@ -1119,6 +1119,11 @@ static bool w_emit_func_body(
                     w_i32_const(&body, (int32_t)glob_offs[in->sym_index]);
                     w_write_slot(&ctx, (uint32_t)in->dst, 0x7Fu);
                     break;
+                case IR_ADDR_FN:
+                    w_peep_reset(&ctx);
+                    w_i32_const(&body, 0);
+                    w_write_slot(&ctx, (uint32_t)in->dst, 0x7Fu);
+                    break;
                 case IR_CALL: {
                     const IrFunc *callee = &mod->funcs[in->sym_index];
                     for (uint32_t a = 0; a < in->arg_count; a++) {

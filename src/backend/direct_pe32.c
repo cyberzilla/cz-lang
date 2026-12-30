@@ -824,6 +824,9 @@ bool direct_emit_pe32(const IrModule *mod, uint32_t opt_level, uint32_t subsyste
         } else if (fx->kind == X32F_ABS_GLOBAL) {
             patch_u32(&code, fx->off, glob_vas[fx->target]);
             if (reloc_rvas) reloc_rvas[reloc_count++] = text_rva + (uint32_t)fx->off;
+        } else if (fx->kind == X32F_ABS_FN) {
+            patch_u32(&code, fx->off, img_base + text_rva + (uint32_t)fn_offs[fx->target]);
+            if (reloc_rvas) reloc_rvas[reloc_count++] = text_rva + (uint32_t)fx->off;
         } else if (fx->kind == X32F_ABS_SYM) {
             patch_u32(&code, fx->off, sym_vas[fx->target]);
             if (reloc_rvas) reloc_rvas[reloc_count++] = text_rva + (uint32_t)fx->off;

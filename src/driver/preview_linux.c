@@ -528,6 +528,7 @@ static uint64_t lvm_exec(LpCtx *ctx, uint32_t fn_idx, const uint8_t **args, uint
             case IR_LOAD_GLOBAL: if (p->global_mem && ins->sym_index < p->ir.global_count) memcpy(mem + offs[ins->dst], p->global_mem + p->global_offs[ins->sym_index], lvm_sz(ins->type)); break;
             case IR_STORE_GLOBAL: if (p->global_mem && ins->sym_index < p->ir.global_count) memcpy(p->global_mem + p->global_offs[ins->sym_index], mem + offs[ins->a], lvm_sz(ins->src_type)); break;
             case IR_ADDR_GLOBAL: if (p->global_mem && ins->sym_index < p->ir.global_count) { uint64_t a = (uint64_t)(uintptr_t)(p->global_mem + p->global_offs[ins->sym_index]); memcpy(mem + offs[ins->dst], &a, 8); } break;
+            case IR_ADDR_FN: { uint64_t z = 0; memcpy(mem + offs[ins->dst], &z, 8); break; }
             case IR_FMT_BEGIN: {
                 if (p->fmt_pos > p->fmt_cap / 2u) p->fmt_pos = 0;
                 uint64_t base = (uint64_t)(uintptr_t)(p->fmt_buf + p->fmt_pos), z = 0;

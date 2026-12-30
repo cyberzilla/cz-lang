@@ -1487,6 +1487,7 @@ bool direct_emit_pe64_pdb(const IrModule *mod, uint32_t opt_level, uint32_t subs
             case FIX_CALL_SYS_IAT:    target_rva = (int64_t)sys_iat_rva[fx->target_id]; break;
             case FIX_LEA_STR:         target_rva = (int64_t)str_rvas[fx->target_id]; break;
             case FIX_LEA_GLOBAL:      target_rva = (int64_t)glob_rvas[fx->target_id]; break;
+            case FIX_LEA_FN:          target_rva = (int64_t)(text_rva + fn_offs[fx->target_id]); break;
             case FIX_LEA_FMT_POS:     target_rva = (int64_t)fmt_pos_rva; break;
             case FIX_LEA_FMT_BUF:     target_rva = (int64_t)fmt_buf_rva; break;
             case FIX_LEA_RT_TRUE:     target_rva = (int64_t)rt_true_rva; break;

@@ -13,6 +13,7 @@ enum A64FixKind {
     A64F_CBNZ,
     A64F_ADR_STR,
     A64F_ADR_GLOB,
+    A64F_ADR_FN,
     A64F_ADR_SYM,
     A64F_ADR_CA_RO,
     A64F_BL_DLOPEN,

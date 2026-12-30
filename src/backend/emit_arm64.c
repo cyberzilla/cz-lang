@@ -771,6 +771,13 @@ static bool emit_arm64_function(StrBuf *out, const IrModule *mod, uint32_t fn_id
                                 ins->sym_index, ins->sym_index);
                 emit_store_slot_ra(out, &ra, offsets, ins->dst, NULL, "x9", "w9");
                 break;
+            case IR_ADDR_FN: {
+                const IrFunc *tf = &mod->funcs[ins->sym_index];
+                strbuf_push_fmt(out, "    adrp x9, cz_fn_%.*s\n    add x9, x9, :lo12:cz_fn_%.*s\n",
+                                (int)tf->name.len, tf->name.data, (int)tf->name.len, tf->name.data);
+                emit_store_slot_ra(out, &ra, offsets, ins->dst, NULL, "x9", "w9");
+                break;
+            }
             case IR_UI_SET_TEXT: {
                 size_t s_off = offsets[ins->a];
                 emit_mov_imm64(out, "x0", ins->imm_u64);
