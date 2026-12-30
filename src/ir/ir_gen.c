@@ -1204,6 +1204,15 @@ bool ir_generate_with_ui(
         ctx.sym_to_global[i] = -1;
     }
 
+    StrView entry_file = str_view("", 0);
+    for (size_t i = 0; i < program->decl_count; i++) {
+        const Decl *d = program->decls[i];
+        if (d->kind == DECL_FN && d->sym_id == sema->main_sym_id && d->span.file.len > 0) {
+            entry_file = d->span.file;
+            break;
+        }
+    }
+
     uint32_t fn_idx = 0;
     uint32_t gl_idx = 0;
     for (size_t i = 0; i < program->decl_count; i++) {
@@ -1213,6 +1222,7 @@ bool ir_generate_with_ui(
             fn->name = d->name;
             fn->ret_type = sema->ty_void;
             fn->is_event = true;
+            fn->is_exported = true;
             fn->event_widget_id = d->as.event_decl.resolved_widget_id;
             continue;
         }
@@ -1247,6 +1257,8 @@ bool ir_generate_with_ui(
             fn->ret_type = sym->type;
             fn->param_count = (uint32_t)d->as.fn_decl.param_count;
             fn->is_main = (sym->id == sema->main_sym_id);
+            fn->is_exported = fn->is_main || (entry_file.len == 0) ||
+                              (d->span.file.len > 0 && str_eq(d->span.file, entry_file));
             if (fn->is_main) {
                 out_mod->main_func_index = (int32_t)fn_idx;
                 if (d->span.file.len > 0) out_mod->source_file = d->span.file;

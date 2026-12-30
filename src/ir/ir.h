@@ -138,6 +138,7 @@ typedef struct IrFunc {
     Type *ret_type;
     bool is_main;
     bool is_event;
+    bool is_exported;
     int32_t event_widget_id; /* -1 for window.load, -2 for window.timer, >= 0 for widget click/change */
     uint32_t param_count;
     IrSlot *slots;
@@ -189,6 +190,7 @@ typedef struct IrModule {
     const CziDoc *ui_doc;
     StrView source_file;
     bool needs_fmt_rt;
+    bool export_roots_only;
     CzAppMeta app_meta;
 } IrModule;
 

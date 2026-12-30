@@ -336,7 +336,7 @@ void ir_shake_unused(IrModule *mod) {
         q[tail++] = (uint32_t)mod->main_func_index;
     }
     for (uint32_t i = 0; i < fn_n; i++) {
-        if (mod->funcs[i].is_event && !fn_live[i]) {
+        if ((mod->funcs[i].is_event || (mod->export_roots_only && mod->funcs[i].is_exported)) && !fn_live[i]) {
             fn_live[i] = true;
             q[tail++] = i;
         }

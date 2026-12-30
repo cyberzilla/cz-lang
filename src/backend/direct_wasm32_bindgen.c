@@ -55,6 +55,7 @@ static const char *wbg_ts_type(const Type *t, bool is_param) {
 }
 
 static bool wbg_is_used_extern(const IrModule *mod, uint32_t ei) {
+    if (ei < mod->extern_count && str_eq_cstr(mod->externs[ei].lib_name, "cz.wasm")) return false;
     for (uint32_t fi = 0; fi < mod->func_count; fi++) {
         const IrFunc *fn = &mod->funcs[fi];
         for (uint32_t ii = 0; ii < fn->instr_count; ii++) {
@@ -247,6 +248,7 @@ bool direct_emit_wasm32_bindgen(const IrModule *mod, const char *base_name, StrB
     for (uint32_t fi = 0; fi < mod->func_count; fi++) {
         const IrFunc *fn = &mod->funcs[fi];
         if (fn->name.len == 0) continue;
+        if (mod->export_roots_only && !fn->is_exported) continue;
         bool ret_bool = wbg_is_bool(fn->ret_type);
         bool ret_str  = wbg_is_str(fn->ret_type);
 
