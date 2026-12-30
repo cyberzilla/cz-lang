@@ -4,9 +4,9 @@
 - `*.cz` — logika, modul, struct/packed struct, enum/match, `defer`, akses hardware/FFI, event handler, serta `trait`/`impl`/`async`/`await`/generic `<T>`.
 - `*.czi` (*Cz Interface*) — tata letak UI deklaratif murni (*design-first*, bebas logika imperatif, mendukung native anti-aliased **GDI+** di Windows 7–11 dan **Cairo/X11** di Linux).
 
-Panduan pemakaian lengkap tersedia di [docs/GUIDE.md](docs/GUIDE.md). Ekstensi VS Code dengan klien LSP stdio *zero-`npm`-dependency* tersedia di [editors/vscode/](editors/vscode/).
+Dokumentasi & wiki lengkap tersedia di [docs/README.md](docs/README.md) (mulai cepat: [docs/GUIDE.md](docs/GUIDE.md)). Ekstensi VS Code dengan klien LSP stdio *zero-`npm`-dependency* tersedia di [editors/vscode/](editors/vscode/).
 
-Seluruh compiler bootstrap (`build/cz.exe`) ditulis dalam **C11 murni tanpa dependensi eksternal**. File `compiler/cz_bootstrap.cz` dipertahankan sebagai *reproducible Win64 MASM bootstrap subset* (`SHA256(stage2) == SHA256(stage3)`), sementara compiler C11 menjadi jalur produksi penuh lintas **6 target native** (`win-x64`, `win-x86`, `win-arm64`, `linux-x64`, `linux-x86`, `linux-arm64`) plus `wasm32` (termasuk 43 modul `std/*.cz` ter-embed, UI native GDI+ di `win-x64`/`win-x86`, serta protokol wire X11 murni zero-dep default `--ui=wire` + Cairo anti-alias opt-in `--ui=cairo|auto` di ketiga target Linux: `linux-x64`, `linux-x86`, `linux-arm64`).
+Seluruh compiler bootstrap (`build/cz.exe`) ditulis dalam **C11 murni tanpa dependensi eksternal**. File `compiler/cz_bootstrap.cz` dipertahankan sebagai *reproducible Win64 MASM bootstrap subset* (`SHA256(stage2) == SHA256(stage3)`), sementara compiler C11 menjadi jalur produksi penuh lintas **6 target native** (`win-x64`, `win-x86`, `win-arm64`, `linux-x64`, `linux-x86`, `linux-arm64`) plus `wasm32` (termasuk **45 modul `std/*.cz`** ter-embed, UI native GDI+ dengan gaya title bar & ikon di `win-x64`/`win-x86`, serta protokol wire X11 murni zero-dep default `--ui=wire` + Cairo anti-alias opt-in `--ui=cairo|auto` di ketiga target Linux: `linux-x64`, `linux-x86`, `linux-arm64`).
 
 ## Persyaratan Toolchain
 - **Compiler host C11** (salah satu): [Zig](https://ziglang.org/) atau MSVC BuildTools (`cl.exe` / `ml64.exe` / `link.exe` + Windows SDK).
@@ -78,17 +78,17 @@ cd my_app
 .\build\cz.exe test tests/golden
 ```
 
-Opsi utama: `--target=win-x64|win-x86|win-arm64|linux-x64|linux-x86|linux-arm64|wasm32`, `--asm=auto|nasm|ml64|direct`, `--mode=cli|gui`, `--ui=wire|cairo|auto`, `--opt=0|1`, `--aslr`, `--out=<path>`. Subperintah tooling: `cz fmt [path] [--check]`, `cz lsp [--self-test]`, `cz pkg <list|add|lock|verify>`.
+Opsi utama: `--target=win-x64|win-x86|win-arm64|linux-x64|linux-x86|linux-arm64|wasm32`, `--asm=auto|nasm|ml64|direct`, `--mode=cli|gui`, `--ui=wire|cairo|auto`, `--opt=0|1`, `--aslr`, `-g`/`--debug`, `--no-rsrc`, `--app-name`, `--app-version`, `--company`, `--icon`, `--out=<path>`. Subperintah tooling: `cz fmt [path] [--check]`, `cz lsp [--self-test]`, `cz pkg <list|add|fetch|lock|verify>`.
 
 ## Struktur Direktori
-- `docs/SPEC_v0.1.md` — spesifikasi formal grammar EBNF, keyword, presedensi operator, kode diagnostik `CZxxx`, dan ADR.
+- `docs/` — **wiki dokumentasi lengkap**: [README.md](docs/README.md), [GUIDE.md](docs/GUIDE.md), [LANGUAGE.md](docs/LANGUAGE.md), [UI_AND_CZI.md](docs/UI_AND_CZI.md), [STDLIB.md](docs/STDLIB.md), [CLI_AND_TOOLING.md](docs/CLI_AND_TOOLING.md), [ARCHITECTURE_AND_FFI.md](docs/ARCHITECTURE_AND_FFI.md), dan [SPEC_v0.1.md](docs/SPEC_v0.1.md).
 - `src/` — compiler bootstrap C11 (`common/`, `frontend/`, `ir/`, `backend/`, `driver/`).
   - Backend terisolasi penuh di `src/backend/`: `regalloc.c`, `emit_x64_win.c`, `emit_x64_linux.c`, `emit_arm64.c`, `direct_internal.h`, `direct_buf.c`, `direct_elf_dyn.c`, `direct_pe64.c`, `direct_elf_x64.c`, `direct_elf_arm64.c`, `direct_x86.c`, `direct_pe32.c`, `direct_elf_x86.c`, `direct_wasm32.c`.
 - `compiler/` — implementasi compiler self-hosted dalam Cz-lang (`cz_tokens.cz`, `cz_ast.cz`, `cz_parser.cz`, `cz_czi_parser.cz`, `cz_sema.cz`, `cz_ir.cz`, `cz_emit_x64.cz`, `czc_v1.cz`, `cz_bootstrap.cz`).
 - `pal/` — Platform Abstraction Layer (`pal/win/cz_ui_win.c`, `pal/linux/cz_sys_linux.S`, `pal/linux/cz_sys_arm64.S`).
-- `std/` — 40 modul standard library embedded dalam Cz-lang: core (`mem`, `sys`, `fs`, `device`, `ui`, `arena`, `strbuf`, `json`, `math`, `fmt`, `time`), jaringan dual-stack IPv4/IPv6 (`net`, `http`, `tls`, `ws` `ws://`/`wss://`, `sqlite`), kriptografi modern & PQC (`crypto`, `csprng`, `aead`, `x25519`, `pqc`, `secp256k1`, `ed25519`), hardware/IoT & barcode/printer (`serial`, `gpio`, `i2c`, `spi`, `mqtt`, `printer` ESC/POS+ESC/P+ZPL+TSPL, `barcode`, `matrix2d` QR/DataMatrix/Aztec, `usb`, `wifi`, `bt`, `camera`, `biometric`), serta Web3 (`u256`, `encoding`, `wallet`, `web3`).
+- `std/` — **45 modul** standard library embedded dalam Cz-lang: inti, koleksi & scheduler (`mem`, `sys`, `fs`, `arena`, `strbuf`, `encoding`, `math`, `fmt`, `time`, `result`, `vec`, `map`, `sched`), UI/dialog/data (`ui`, `dialog`, `json`, `sqlite`, `barcode`, `matrix2d` QR/DataMatrix/Aztec), jaringan dual-stack IPv4/IPv6 (`net`, `http`, `tls`, `ws` `ws://`/`wss://`, `mqtt`), kriptografi modern, PQC & Web3 (`csprng`, `crypto`, `aead`, `x25519`, `pqc`, `secp256k1`, `ed25519`, `u256`, `wallet`, `web3`), serta hardware/IoT (`device`, `serial`, `gpio`, `i2c`, `spi`, `printer` ESC/POS+ESC/P+ZPL+TSPL, `usb`, `wifi`, `bt`, `camera`, `biometric`).
 - `scripts/` — otomasi packaging rilis (`package_release.ps1`).
-- `examples/` — contoh referensi (`hello.cz`, `serial_reader.cz`, `ui_counter/`, `ui_form/`, `net_diag/`, `serial_monitor/`, `sci_calc/`, `web3_demo.cz`, `wasm_contract.cz`, `wasm_wasi.cz`, `crypto_barcode_demo.cz`).
+- `examples/` — contoh referensi (`hello.cz`, `serial_reader.cz`, `http_client.cz`, `http_server.cz`, `iot_gateway.cz`, `ui_counter/`, `ui_form/`, `net_diag/`, `serial_monitor/`, `sci_calc/`, `notes_app/`, `web3_demo.cz`, `wasm_contract.cz`, `wasm_wasi.cz`, `crypto_barcode_demo.cz`).
 - `tests/` — unit test C, skrip E2E per fase, bootstrap 3-stage, ARM64, rilis, dan `tests/golden/`.
 - `docs/RELEASE_PLAN_v1.0.md` — checklist kesiapan rilis v1.0.0.
 - `rencana_blueprint_cz_lang.md` — blueprint arsitektur dan checklist fase proyek.
