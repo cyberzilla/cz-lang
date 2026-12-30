@@ -31,6 +31,7 @@ typedef struct IrGenCtx {
     uint32_t defer_count;
     uint32_t defer_cap;
     uint32_t scope_depth;
+    bool safe_mode;
     bool failed;
 } IrGenCtx;
 
@@ -106,6 +107,7 @@ const char *ir_op_name(IrOp op) {
         case IR_ATOMIC_FAA:     return "ATOMIC_FAA";
         case IR_FENCE:          return "FENCE";
         case IR_ADDR_FN:        return "ADDR_FN";
+        case IR_TRAP:           return "TRAP";
         case IR_FMT_BEGIN:      return "FMT_BEGIN";
         case IR_FMT_APPEND_STR: return "FMT_APPEND_STR";
         case IR_FMT_APPEND_INT: return "FMT_APPEND_INT";
@@ -483,6 +485,25 @@ static int32_t lower_addr_of_lvalue(IrGenCtx *ctx, const Expr *target) {
             gp->dst = base; gp->a = sl; gp->type = ctx->sema->ty_ptr;
         }
         int32_t idx = lower_expr(ctx, target->as.index.index);
+        if (ctx->safe_mode && obj_t->kind == TY_ARRAY && obj_t->array_len > 0u) {
+            Type *it = target->as.index.index->resolved_type;
+            int32_t idx_u = new_slot(ctx->cur_fn, ctx->sema->ty_usize, false, 0);
+            IrInstr *cv = emit(ctx->cur_fn, IR_CAST);
+            cv->dst = idx_u; cv->a = idx; cv->type = ctx->sema->ty_usize; cv->src_type = it ? it : ctx->sema->ty_usize;
+            int32_t lim = new_slot(ctx->cur_fn, ctx->sema->ty_usize, false, 0);
+            IrInstr *lc = emit(ctx->cur_fn, IR_CONST_INT);
+            lc->dst = lim; lc->type = ctx->sema->ty_usize; lc->imm_u64 = (uint64_t)obj_t->array_len;
+            int32_t oob = new_slot(ctx->cur_fn, ctx->sema->ty_bool, false, 0);
+            IrInstr *cmp = emit(ctx->cur_fn, IR_CMP_GE);
+            cmp->dst = oob; cmp->a = idx_u; cmp->b = lim;
+            cmp->type = ctx->sema->ty_bool; cmp->src_type = ctx->sema->ty_usize;
+            uint32_t lbl_ok = new_label(ctx->cur_fn);
+            IrInstr *br = emit(ctx->cur_fn, IR_JMP_UNLESS);
+            br->a = oob; br->label_id = lbl_ok;
+            (void)emit(ctx->cur_fn, IR_TRAP);
+            IrInstr *lok = emit(ctx->cur_fn, IR_LABEL);
+            lok->label_id = lbl_ok;
+        }
         int32_t dst = new_slot(ctx->cur_fn, ctx->sema->ty_ptr, false, 0);
         IrInstr *ins = emit(ctx->cur_fn, IR_INDEX_PTR);
         ins->dst = dst; ins->a = base; ins->b = idx;
@@ -1398,10 +1419,11 @@ static void lower_stmt(IrGenCtx *ctx, const Stmt *s) {
     }
 }
 
-bool ir_generate_with_ui(
+bool ir_generate_with_ui_ex(
     const Program *program,
     const SemaResult *sema,
     const CziDoc *ui_doc,
+    bool safe_mode,
     StrView source_text,
     DiagList *diags,
     IrModule *out_mod
@@ -1432,6 +1454,7 @@ bool ir_generate_with_ui(
     ctx.sema = sema;
     ctx.source_text = source_text;
     ctx.diags = diags;
+    ctx.safe_mode = safe_mode;
     ctx.sym_to_slot = (int32_t *)calloc(sema->symbol_count ? sema->symbol_count : 1u, sizeof(int32_t));
     ctx.sym_to_global = (int32_t *)calloc(sema->symbol_count ? sema->symbol_count : 1u, sizeof(int32_t));
     ctx.sym_to_fn = (uint32_t *)calloc(sema->symbol_count ? sema->symbol_count : 1u, sizeof(uint32_t));
@@ -1561,6 +1584,17 @@ bool ir_generate_with_ui(
         return false;
     }
     return true;
+}
+
+bool ir_generate_with_ui(
+    const Program *program,
+    const SemaResult *sema,
+    const CziDoc *ui_doc,
+    StrView source_text,
+    DiagList *diags,
+    IrModule *out_mod
+) {
+    return ir_generate_with_ui_ex(program, sema, ui_doc, false, source_text, diags, out_mod);
 }
 
 bool ir_generate(

@@ -1,0 +1,37 @@
+use std.sched
+use std.thread
+
+fn main() -> i32 {
+    var mu = mutex_init()
+    if !mutex_try_lock(&mu) { return 1 }
+    if mutex_try_lock(&mu) { return 2 }
+    mutex_unlock(&mu)
+    mutex_lock(&mu)
+    mutex_unlock(&mu)
+
+    var rw = rwlock_init()
+    rwlock_read_lock(&rw)
+    rwlock_read_lock(&rw)
+    if rw.count != 2 { return 3 }
+    rwlock_read_unlock(&rw)
+    rwlock_read_unlock(&rw)
+    rwlock_write_lock(&rw)
+    if rw.count != -1 { return 4 }
+    rwlock_write_unlock(&rw)
+
+    var b0: [4]i64 = [0; 4]
+    var b1: [4]i64 = [0; 4]
+    var b2: [4]i64 = [0; 4]
+    var c0 = sched_chan_init(&b0[0], 4)
+    var c1 = sched_chan_init(&b1[0], 4)
+    var c2 = sched_chan_init(&b2[0], 4)
+    var v: i64 = 0
+    if sched_chan_select2(&c0, &c1, 0, &v) != -1 { return 5 }
+    sched_chan_push(&c0, 10)
+    sched_chan_push(&c1, 20)
+    sched_chan_push(&c2, 30)
+    if sched_chan_select2(&c0, &c1, 1, &v) != 1 || v != 20 { return 6 }
+    if sched_chan_select3(&c0, &c1, &c2, 2, &v) != 2 || v != 30 { return 7 }
+    if sched_chan_select3(&c0, &c1, &c2, 2, &v) != 0 || v != 10 { return 8 }
+    return 0
+}

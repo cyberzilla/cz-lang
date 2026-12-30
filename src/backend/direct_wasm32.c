@@ -790,6 +790,9 @@ static bool w_emit_func_body(
                 }
                 case IR_FENCE:
                     break;
+                case IR_TRAP:
+                    db_u8(&body, 0x00u); /* unreachable */
+                    break;
                 case IR_ATOMIC_LOAD: {
                     const Type *lt = in->src_type ? in->src_type : dt;
                     w_read_slot(&ctx, (uint32_t)in->a, 0x7Fu);

@@ -8,6 +8,16 @@
 
 #include <stdbool.h>
 
+bool ir_generate_with_ui_ex(
+    const Program *program,
+    const SemaResult *sema,
+    const CziDoc *ui_doc,
+    bool safe_mode,
+    StrView source_text,
+    DiagList *diags,
+    IrModule *out_mod
+);
+
 bool ir_generate_with_ui(
     const Program *program,
     const SemaResult *sema,

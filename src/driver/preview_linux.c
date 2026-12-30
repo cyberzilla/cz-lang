@@ -425,6 +425,7 @@ static uint64_t lvm_exec(LpCtx *ctx, uint32_t fn_idx, const uint8_t **args, uint
         const IrInstr *ins = &fn->instrs[pc];
         switch (ins->op) {
             case IR_NOP: case IR_LABEL: case IR_ASM: case IR_FENCE: break;
+            case IR_TRAP: free(offs); free(mem); return false;
             case IR_ATOMIC_LOAD: memcpy(mem + offs[ins->dst], (const void *)(uintptr_t)lvm_rd(mem + offs[ins->a], NULL), lvm_sz(ins->type)); break;
             case IR_ATOMIC_STORE: memcpy((void *)(uintptr_t)lvm_rd(mem + offs[ins->a], NULL), mem + offs[ins->b], lvm_sz(ins->src_type)); break;
             case IR_ATOMIC_FAA: {

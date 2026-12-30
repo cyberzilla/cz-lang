@@ -46,6 +46,7 @@ typedef struct BuildOptions {
     bool opt_explicit;
     bool aslr;
     bool borrow_check;
+    bool safe_mode;
     bool headless_test;
     bool no_rsrc;
     bool rsrc_explicit;

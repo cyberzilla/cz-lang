@@ -88,3 +88,61 @@ fn once_try_enter(o: *Once) -> bool {
 fn once_finish(o: *Once) -> void {
     atomic_store_i32(&o.flag, 2)
 }
+
+// Yielding atomic Mutex (zero-CRT across Windows, Linux, and WASM32).
+struct Mutex {
+    flag: i32
+}
+
+fn mutex_init() -> Mutex {
+    return Mutex { flag: 0 }
+}
+
+fn mutex_try_lock(m: *Mutex) -> bool {
+    return atomic_cas_i32(&m.flag, 0, 1) == 0
+}
+
+fn mutex_lock(m: *Mutex) -> void {
+    var spins: i32 = 0
+    while atomic_cas_i32(&m.flag, 0, 1) != 0 {
+        spins += 1
+        if spins >= 16 { thread_yield(); spins = 0 }
+    }
+}
+
+fn mutex_unlock(m: *Mutex) -> void {
+    atomic_store_i32(&m.flag, 0)
+}
+
+// Multiple-reader / single-writer lock (readers >= 0, writer = -1).
+struct RwLock {
+    count: i32
+}
+
+fn rwlock_init() -> RwLock {
+    return RwLock { count: 0 }
+}
+
+fn rwlock_read_lock(rw: *RwLock) -> void {
+    while true {
+        let cur = atomic_load_i32(&rw.count)
+        if cur >= 0 && atomic_cas_i32(&rw.count, cur, cur + 1) == cur {
+            return
+        }
+        thread_yield()
+    }
+}
+
+fn rwlock_read_unlock(rw: *RwLock) -> void {
+    atomic_faa_i32(&rw.count, -1)
+}
+
+fn rwlock_write_lock(rw: *RwLock) -> void {
+    while atomic_cas_i32(&rw.count, 0, -1) != 0 {
+        thread_yield()
+    }
+}
+
+fn rwlock_write_unlock(rw: *RwLock) -> void {
+    atomic_store_i32(&rw.count, 0)
+}

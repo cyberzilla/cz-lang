@@ -815,7 +815,7 @@ static bool compile_internal(
 
     sema.target_arch = tinfo.arch;
     if (!sema_analyze_with_ui(&prog, ui_doc_ptr, src_view, diags_out, &sema)) goto cleanup;
-    if (!ir_generate_with_ui(&prog, &sema, ui_doc_ptr, src_view, diags_out, &ir)) goto cleanup;
+    if (!ir_generate_with_ui_ex(&prog, &sema, ui_doc_ptr, opts->safe_mode, src_view, diags_out, &ir)) goto cleanup;
     ir.app_meta.no_rsrc = opts->no_rsrc;
     ir.app_meta.debug_info = opts->debug_info;
     ir.app_meta.strip_symbols = opts->strip_symbols;

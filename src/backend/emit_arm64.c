@@ -475,6 +475,9 @@ static bool emit_arm64_function(StrBuf *out, const IrModule *mod, uint32_t fn_id
             case IR_FENCE:
                 strbuf_push_cstr(out, "    dmb ish\n");
                 break;
+            case IR_TRAP:
+                strbuf_push_cstr(out, "    brk #1\n");
+                break;
             case IR_ATOMIC_LOAD:
                 emit_load_slot_ra(out, &ra, offsets, ins->a, NULL, "x10", "w10");
                 strbuf_push_fmt(out, "    ldar %s, [x10]\n",

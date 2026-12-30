@@ -1282,6 +1282,9 @@ bool emit_direct_code(
                 case IR_FENCE:
                     db_bytes(code, "\x0F\xAE\xF0", 3); /* mfence */
                     break;
+                case IR_TRAP:
+                    db_bytes(code, "\x0F\x0B", 2); /* ud2 */
+                    break;
                 case IR_ATOMIC_LOAD:
                     em_load_rcx_keep_rax(code, offs[ins->a]);
                     em_load_rax_from_rcx(code, ins->type);

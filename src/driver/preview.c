@@ -1151,6 +1151,9 @@ static uint64_t vm_exec_func(
             case IR_ASM:
             case IR_FENCE:
                 break;
+            case IR_TRAP:
+                free(offs); free(mem);
+                return false;
             case IR_ATOMIC_LOAD: {
                 const uint8_t *src = (const uint8_t *)(uintptr_t)vm_read_scalar(mem + offs[ins->a], NULL);
                 if (src) memcpy(mem + offs[ins->dst], src, vm_slot_sz(ins->type));

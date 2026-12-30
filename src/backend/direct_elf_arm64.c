@@ -1479,6 +1479,9 @@ bool a64_emit_ir_funcs(
                 case IR_FENCE:
                     a64_i(&code, 0xD5033BBFu); /* dmb ish */
                     break;
+                case IR_TRAP:
+                    a64_i(&code, 0xD4200020u); /* brk #1 */
+                    break;
                 case IR_ATOMIC_LOAD: {
                     bool is64 = (ins->type && ins->type->size == 8u);
                     a64_ld_slot(&code, 10, NULL, offs[ins->a]);

@@ -729,9 +729,60 @@ static char *pkg_reg_read(const char *reg, const char *rel, size_t *out_len) {
     return pkg_read_file(url, out_len);
 }
 
+static bool pkg_semver_parse(const char *s, int *maj, int *min, int *pat) {
+    char *e = NULL;
+    long a = strtol(s, &e, 10);
+    if (!e || e == s || a < 0 || a > 999999) return false;
+    long b = 0, c = 0;
+    if (*e == '.') {
+        const char *p2 = e + 1;
+        b = strtol(p2, &e, 10);
+        if (!e || e == p2 || b < 0 || b > 999999) return false;
+        if (*e == '.') {
+            const char *p3 = e + 1;
+            c = strtol(p3, &e, 10);
+            if (!e || e == p3 || c < 0 || c > 999999) return false;
+        }
+    }
+    *maj = (int)a; *min = (int)b; *pat = (int)c;
+    return true;
+}
+
+static int pkg_semver_cmp(int a0, int a1, int a2, int b0, int b1, int b2) {
+    if (a0 != b0) return (a0 < b0) ? -1 : 1;
+    if (a1 != b1) return (a1 < b1) ? -1 : 1;
+    if (a2 != b2) return (a2 < b2) ? -1 : 1;
+    return 0;
+}
+
+static bool pkg_semver_match(const char *ver, const char *constraint) {
+    if (!constraint || constraint[0] == '\0' || strcmp(constraint, "*") == 0) return true;
+    int v0 = 0, v1 = 0, v2 = 0, c0 = 0, c1 = 0, c2 = 0;
+    if (!pkg_semver_parse(ver, &v0, &v1, &v2)) return false;
+    if (constraint[0] == '^') {
+        if (!pkg_semver_parse(constraint + 1, &c0, &c1, &c2)) return false;
+        if (c0 > 0) return v0 == c0 && pkg_semver_cmp(v0, v1, v2, c0, c1, c2) >= 0;
+        return v0 == 0 && v1 == c1 && v2 >= c2;
+    }
+    if (constraint[0] == '~') {
+        if (!pkg_semver_parse(constraint + 1, &c0, &c1, &c2)) return false;
+        return v0 == c0 && v1 == c1 && v2 >= c2;
+    }
+    if (strncmp(constraint, ">=", 2) == 0) {
+        if (!pkg_semver_parse(constraint + 2, &c0, &c1, &c2)) return false;
+        return pkg_semver_cmp(v0, v1, v2, c0, c1, c2) >= 0;
+    }
+    if (constraint[0] == '=') {
+        if (!pkg_semver_parse(constraint + 1, &c0, &c1, &c2)) return false;
+        return pkg_semver_cmp(v0, v1, v2, c0, c1, c2) == 0;
+    }
+    if (!pkg_semver_parse(constraint, &c0, &c1, &c2)) return false;
+    return pkg_semver_cmp(v0, v1, v2, c0, c1, c2) == 0;
+}
+
 int driver_pkg(int argc, const char *const *argv) {
     if (argc < 1) {
-        puts("Pemakaian: cz pkg <list|add <nama> <path>|add <nama> --git=<url> [--ref=<ref>]|fetch <nama> --registry=<url_atau_dir>|lock|verify> [--manifest=cz.toml]");
+        puts("Pemakaian: cz pkg <list|add <nama> <path>|add <nama> --git=<url> [--ref=<ref>]|fetch <nama> --registry=<url_atau_dir> [--version=<semver>]|publish <nama> <ver> <file.cz> --registry=<dir>|lock|verify> [--manifest=cz.toml]");
         return 1;
     }
     const char *sub = argv[0];
@@ -740,6 +791,7 @@ int driver_pkg(int argc, const char *const *argv) {
     const char *registry = NULL;
     const char *git_url = NULL;
     const char *git_ref = NULL;
+    const char *ver_req = NULL;
     const char *cache_dir = ".cz_cache";
     for (int i = 1; i < argc; i++) {
         if (strncmp(argv[i], "--manifest=", 11) == 0) manifest = argv[i] + 11;
@@ -747,12 +799,62 @@ int driver_pkg(int argc, const char *const *argv) {
         else if (strncmp(argv[i], "--registry=", 11) == 0) registry = argv[i] + 11;
         else if (strncmp(argv[i], "--git=", 6) == 0) git_url = argv[i] + 6;
         else if (strncmp(argv[i], "--ref=", 6) == 0) git_ref = argv[i] + 6;
+        else if (strncmp(argv[i], "--version=", 10) == 0) ver_req = argv[i] + 10;
         else if (strncmp(argv[i], "--cache=", 8) == 0) cache_dir = argv[i] + 8;
+    }
+
+    if (strcmp(sub, "publish") == 0) {
+        if (argc < 4 || !registry) {
+            fprintf(stderr, "error[CZ072]: pemakaian: cz pkg publish <nama> <ver> <file.cz> --registry=<dir>\n");
+            return 1;
+        }
+        const char *name = argv[1], *ver = argv[2], *src_file = argv[3];
+        int vm0 = 0, vm1 = 0, vm2 = 0;
+        if (!pkg_is_safe_name(name) || !pkg_semver_parse(ver, &vm0, &vm1, &vm2)) {
+            fprintf(stderr, "error[CZ070]: nama/versi paket tidak valid: %s@%s\n", name, ver);
+            return 1;
+        }
+        size_t slen = 0;
+        char *payload = pkg_read_file(src_file, &slen);
+        if (!payload) {
+            fprintf(stderr, "error[CZ070]: gagal membaca file sumber: %s\n", src_file);
+            return 1;
+        }
+        char sha[65];
+        cz_sha256_hex((const uint8_t *)payload, slen, sha);
+        char pkgs_dir[320], rel_path[192], dst_path[384], idx_path[384];
+        snprintf(pkgs_dir, sizeof(pkgs_dir), "%s/packages", registry);
+        snprintf(rel_path, sizeof(rel_path), "packages/%s-%s.cz", name, ver);
+        snprintf(dst_path, sizeof(dst_path), "%s/%s", registry, rel_path);
+        snprintf(idx_path, sizeof(idx_path), "%s/index.txt", registry);
+        if (!pkg_mkdir_p(pkgs_dir) || !pkg_write_file(dst_path, payload, slen)) {
+            free(payload);
+            fprintf(stderr, "error[CZ070]: gagal menulis paket ke registry: %s\n", dst_path);
+            return 1;
+        }
+        free(payload);
+        size_t ilen = 0;
+        char *old_idx = pkg_read_file(idx_path, &ilen);
+        StrBuf sb; strbuf_init(&sb);
+        if (old_idx) {
+            strbuf_push_bytes(&sb, old_idx, ilen);
+            if (ilen > 0 && old_idx[ilen - 1u] != '\n') strbuf_push_char(&sb, '\n');
+            free(old_idx);
+        }
+        strbuf_push_fmt(&sb, "%s|%s|%s|%s\n", name, ver, sha, rel_path);
+        bool ok = pkg_write_file(idx_path, sb.data, sb.len);
+        strbuf_destroy(&sb);
+        if (!ok) {
+            fprintf(stderr, "error[CZ070]: gagal memperbarui index.txt registry\n");
+            return 1;
+        }
+        printf("PKG_PUBLISHED:%s@%s sha256=%s path=%s\n", name, ver, sha, rel_path);
+        return 0;
     }
 
     if (strcmp(sub, "fetch") == 0) {
         if (argc < 2 || !registry) {
-            fprintf(stderr, "error[CZ072]: pemakaian: cz pkg fetch <nama> --registry=<url_atau_dir> [--cache=.cz_cache]\n");
+            fprintf(stderr, "error[CZ072]: pemakaian: cz pkg fetch <nama> --registry=<url_atau_dir> [--version=<semver>] [--cache=.cz_cache]\n");
             return 1;
         }
         const char *want_name = argv[1];
@@ -767,9 +869,10 @@ int driver_pkg(int argc, const char *const *argv) {
             return 1;
         }
         char want_ver[32] = "", want_sha[65] = "", rel_path[260] = "";
+        int bv0 = -1, bv1 = -1, bv2 = -1;
         bool found = false;
         char *p = idx;
-        while (*p && !found) {
+        while (*p) {
             char line[512];
             size_t li = 0;
             while (*p && *p != '\n' && li + 1u < sizeof(line)) line[li++] = *p++;
@@ -787,11 +890,16 @@ int driver_pkg(int argc, const char *const *argv) {
             char *b3 = strchr(b2 + 1, '|');
             if (!b3) continue;
             *b3 = '\0';
-            if (strcmp(line, want_name) == 0) {
-                snprintf(want_ver, sizeof(want_ver), "%s", b1 + 1);
-                snprintf(want_sha, sizeof(want_sha), "%s", b2 + 1);
-                snprintf(rel_path, sizeof(rel_path), "%s", b3 + 1);
-                found = true;
+            if (strcmp(line, want_name) == 0 && pkg_semver_match(b1 + 1, ver_req)) {
+                int cv0 = 0, cv1 = 0, cv2 = 0;
+                bool okv = pkg_semver_parse(b1 + 1, &cv0, &cv1, &cv2);
+                if (!found || (okv && pkg_semver_cmp(cv0, cv1, cv2, bv0, bv1, bv2) > 0)) {
+                    snprintf(want_ver, sizeof(want_ver), "%s", b1 + 1);
+                    snprintf(want_sha, sizeof(want_sha), "%s", b2 + 1);
+                    snprintf(rel_path, sizeof(rel_path), "%s", b3 + 1);
+                    bv0 = cv0; bv1 = cv1; bv2 = cv2;
+                    found = true;
+                }
             }
         }
         free(idx);

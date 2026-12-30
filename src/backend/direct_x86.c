@@ -444,6 +444,9 @@ bool x32_emit_module(
                 case IR_FENCE:
                     db_bytes(code, "\x0F\xAE\xF0", 3); /* mfence */
                     break;
+                case IR_TRAP:
+                    db_bytes(code, "\x0F\x0B", 2); /* ud2 */
+                    break;
                 case IR_ATOMIC_LOAD: {
                     const Type *lt = in->src_type ? in->src_type : dt;
                     x32_ld32(code, &ra, in->a, sa);

@@ -34,6 +34,7 @@ cz --version | -v
 | `--mode=cli\|gui` | auto | Automatically `gui` when `use ui` is present, otherwise `cli`. |
 | `--ui=wire\|cairo\|auto` | `wire` | Linux GUI renderer: zero-dep X11 wire protocol, anti-aliased Cairo, or auto-fallback. |
 | `--opt=0\|1\|2\|3\|s\|z` | `1` | `1` enables const-folding, copy-prop, BB-CSE, LICM, leaf inline, TCO, Mem2Reg, *tree-shaking*, and full linear-scan regalloc (`r8/r9/r11`, `xmm8–xmm15`). |
+| `--safe` | off | Emit deterministic hardware bounds-check traps (`IR_TRAP`: `ud2`/`brk #1`/`unreachable`) on static array indexing (`[N]T`). |
 | `--borrow-check` | off | Static escape/dangling-pointer (`CZ037`), basic-block double-free (`CZ038`), and use-after-free (`CZ039`) verification. |
 | `--aslr` | off | Enable ASLR relocations on `win-x86` (`PE32`). |
 | `--debug` / `-g` | off | On `win-x64`: emit CodeView `RSDS` debug directory and write a matching-GUID **PDB v7.0 (MSF 7.00)** file. |
@@ -85,7 +86,8 @@ utils = "./vendor/utils"
   ```
 - **HTTP/HTTPS registry** (supports IPv4/IPv6 DNS resolution via `getaddrinfo`, *chunked* HTTP, and `https://` via `curl` without spawning a shell):
   ```powershell
-  cz pkg fetch greet --registry=https://registry.example.local/cz
+  cz pkg fetch greet --registry=https://registry.example.local/cz --version=^1.2.0
+  cz pkg publish greet 1.2.3 ./greet/main.cz --registry=./local_registry
   cz pkg lock
   cz pkg verify
   ```
