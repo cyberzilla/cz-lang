@@ -294,6 +294,22 @@ fn net_tcp_listen(port: u16, backlog: i32) -> isize {
     return s
 }
 
+fn net_tcp_listen_loopback(port: u16, backlog: i32) -> isize {
+    let s = net_tcp_open()
+    if s < 0 { return -1 }
+    var one: i32 = 1
+    let _re = setsockopt(s, 0xFFFF, 4, &one as ptr, 4)
+    var sa = SockAddrIn{
+        sin_family: AF_INET as u16,
+        sin_port: net_htons(port),
+        sin_addr: net_ipv4(127, 0, 0, 1),
+        sin_zero: 0
+    }
+    if bind(s, &sa as ptr, 16) != 0 { closesocket(s); return -1 }
+    if listen(s, backlog) != 0 { closesocket(s); return -1 }
+    return s
+}
+
 fn net_tcp_accept(srv: isize) -> isize {
     return accept(srv, null, null)
 }
@@ -427,6 +443,22 @@ fn net_tcp_listen(port: u16, backlog: i32) -> isize {
         sin_family: AF_INET as u16,
         sin_port: net_htons(port),
         sin_addr: 0,
+        sin_zero: 0
+    }
+    if cz_linux_bind(s as i32, &sa as ptr, 16) != 0 { cz_linux_close(s as i32); return -1 }
+    if cz_linux_listen(s as i32, backlog) != 0 { cz_linux_close(s as i32); return -1 }
+    return s
+}
+
+fn net_tcp_listen_loopback(port: u16, backlog: i32) -> isize {
+    let s = net_tcp_open()
+    if s < 0 { return -1 }
+    var one: i32 = 1
+    let _re = cz_linux_setsockopt(s as i32, 1, 2, &one as ptr, 4)
+    var sa = SockAddrIn{
+        sin_family: AF_INET as u16,
+        sin_port: net_htons(port),
+        sin_addr: net_ipv4(127, 0, 0, 1),
         sin_zero: 0
     }
     if cz_linux_bind(s as i32, &sa as ptr, 16) != 0 { cz_linux_close(s as i32); return -1 }

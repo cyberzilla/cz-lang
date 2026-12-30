@@ -1,17 +1,17 @@
-# Standard Library Reference (`std/*.cz` — 45 Embedded Modules)
+# Standard Library Reference (`std/*.cz` — 46 Embedded Modules)
 
-All **45 `std/*.cz` modules** are embedded directly inside the compiler binary (`src/driver/embedded_std.h`). No external stdlib files need to be shipped alongside the compiler, and whole-program *tree-shaking* (`ir_shake_unused()` under `--opt=1`) eliminates unreachable functions, globals, externs, and strings so `hello.cz` stays `<= 2 KB` (`--no-rsrc`).
+All **46 `std/*.cz` modules** are embedded directly inside the compiler binary (`src/driver/embedded_std.h`). No external stdlib files need to be shipped alongside the compiler, and whole-program *tree-shaking* (`ir_shake_unused()` under `--opt=1`) eliminates unreachable functions, globals, externs, and strings so `hello.cz` stays `<= 2 KB` (`--no-rsrc`).
 
-All `45/45` modules are verified to import simultaneously in a single program and compile cleanly across all six native targets (`win-x64`, `win-x86`, `win-arm64`, `linux-x64`, `linux-x86`, `linux-arm64`).
+All `46/46` modules are verified to import simultaneously in a single program and compile cleanly across all six native targets (`win-x64`, `win-x86`, `win-arm64`, `linux-x64`, `linux-x86`, `linux-arm64`).
 
 ---
 
-## Category Summary (Total: `45` Modules)
+## Category Summary (Total: `46` Modules)
 
 | Category | Count | Modules |
 | :--- | ---: | :--- |
 | 1. Core, Collections & Scheduler | 13 | `arena`, `encoding`, `fmt`, `fs`, `map`, `math`, `mem`, `result`, `sched`, `strbuf`, `sys`, `time`, `vec` |
-| 2. UI, Dialog & Data | 6 | `barcode`, `dialog`, `json`, `matrix2d`, `sqlite`, `ui` |
+| 2. UI, Dialog, WebView & Data | 7 | `barcode`, `dialog`, `json`, `matrix2d`, `sqlite`, `ui`, `webview` |
 | 3. Networking & Web | 5 | `http`, `mqtt`, `net`, `tls`, `ws` |
 | 4. Cryptography, PQC & Web3 | 10 | `aead`, `crypto`, `csprng`, `ed25519`, `pqc`, `secp256k1`, `u256`, `wallet`, `web3`, `x25519` |
 | 5. Hardware & IoT | 11 | `biometric`, `bt`, `camera`, `device`, `gpio`, `i2c`, `printer`, `serial`, `spi`, `usb`, `wifi` |
@@ -63,12 +63,13 @@ fn main() -> i32 {
 
 ---
 
-## 2. UI, Dialog & Data (`6` Modules)
+## 2. UI, Dialog, WebView & Data (`7` Modules)
 
 | Module | Key Functions / Purpose |
 | :--- | :--- |
 | `std.ui` | Theme constants, layout nodes, and dimension helpers (`ui_default_window_size`, `ui_default_padding`, `ui_clamp_dim`). |
 | `std.dialog` | Native OS dialogs (Windows `MessageBoxW` + `comdlg32.dll` `OPENFILENAMEW`, safe Linux fallback): `dlg_msgbox`, `dlg_info`, `dlg_confirm`, `dlg_open_file`, `dlg_save_file`. |
+| `std.webview` | Cross-platform zero-CRT WebView runtime discovery (Windows Edge WebView2 Registry + `EmbeddedBrowserWebView.dll` / `WebView2Loader.dll` matching `czwebview.c`; Linux multiarch `libwebkit2gtk-4.1`/`4.0` zero-libc via `openat`; `wasm32` stub), app-window launcher, and two-way JS ↔ Cz-lang loopback HTTP IPC (`127.0.0.1`): `wv_backend_kind`, `wv_is_available`, `wv_runtime_version`, `wv_runtime_path`, `wv_write_temp_html`, `wv_open_url`, `wv_open_html`, `wv_bridge_start`, `wv_bridge_stop`, `wv_bridge_poll`, `wv_bridge_send_html`, `wv_bridge_reply_text`, `wv_bridge_reply_json`, `wv_bridge_js_helper`. |
 | `std.json` | Zero-allocation depth-aware JSON reader (prevents nested key shadowing): `json_byte`, `json_is_ws`, `json_skip_string`, `json_key_matches`, `json_find_key_val_pos`, `json_get_i64`, `json_get_bool`, `json_copy_str`. |
 | `std.sqlite` | Cross-OS native SQLite3 wrapper with parameterized binding: `sql_open`, `sql_close`, `sql_exec`, `sql_prepare`, `sql_bind_i64`, `sql_bind_text`, `sql_step`, `sql_reset`, `sql_col_i64`, `sql_col_text`, `sql_col_str`, `sql_errmsg`, `sql_finalize`. |
 | `std.barcode` | Pure 1D barcode encoder & decoder (Code 128 Set B, Code 39, EAN-13, UPC-A, EAN-8, ITF-14, Codabar) + SVG export: `barcode_code128b`, `barcode_code39`, `barcode_ean13`, `barcode_upca`, `barcode_ean8`, `barcode_itf14`, `barcode_codabar`, `barcode1d_to_svg`, `barcode_decode_code128b`, `barcode_decode_ean13`. |

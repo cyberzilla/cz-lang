@@ -35,7 +35,7 @@ cz --version | -v
 | `-g` / `--debug` | off | On `win-x64`: emit CodeView `RSDS` debug directory and write a matching-GUID **PDB v7.0 (MSF 7.00)** file. |
 | `--no-rsrc` | off | Skip `.rsrc` (Windows) and `.desktop`/`.svg` (Linux); restores minimal CLI size (`<= 2,048 B`). |
 | `--app-name=<name>` | title/`cz.toml` | Sets `ProductName`/`FileDescription` (`VS_VERSIONINFO`), manifest, and `.desktop`. |
-| `--app-version=<x.y.z.w>` | `7.4.0.0` | Sets `VS_FIXEDFILEINFO` and `FileVersion`/`ProductVersion` strings. |
+| `--app-version=<x.y.z.w>` | `7.5.0.0` | Sets `VS_FIXEDFILEINFO` and `FileVersion`/`ProductVersion` strings. |
 | `--company=<name>` | `Cz-lang` | Sets `CompanyName` in `VS_VERSIONINFO`. |
 | `--icon=<file.ico>` | `"CZ"` badge | Embeds a custom Windows `.ico` (single/multi-image, largest entry selected). Missing/corrupt files fail with `error[CZ076]`. |
 | `--out=<path>` | derived | Output path for the binary / `.wasm` / `.asm` file. |

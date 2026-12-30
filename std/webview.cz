@@ -1,0 +1,813 @@
+// std/webview.cz — Cross-platform zero-CRT WebView runtime discovery, app window launcher,
+// and two-way JS <-> Cz-lang loopback IPC bridge (all 7 targets: win-x64/x86/arm64,
+// linux-x64/x86/arm64, wasm32).
+//
+// Windows discovery mirrors FindWebView2Runtime() / LocateRuntimeDll() from czwebview.c:
+// checks WebView2Loader.dll beside the executable first, then EdgeUpdate registry keys
+// (HKLM/HKCU, WOW64_32/64) for EmbeddedBrowserWebView.dll (arch x64/x86/arm64).
+// Linux discovery checks multiarch libwebkit2gtk-4.1/4.0 paths (zero-libc via openat) and
+// Chromium/Chrome/Edge/Firefox app-mode executables.
+// WvBridge provides shell-free, zero-allocation loopback HTTP (127.0.0.1) JS <-> Cz IPC.
+
+const WV_BACKEND_NONE: i32 = 0
+const WV_BACKEND_WEBVIEW2: i32 = 1
+const WV_BACKEND_WEBKITGTK: i32 = 2
+const WV_BACKEND_BROWSER_APP: i32 = 3
+
+const WV_EV_NONE: i32 = 0
+const WV_EV_ASSET: i32 = 1
+const WV_EV_MESSAGE: i32 = 2
+const WV_EV_CLOSE: i32 = 3
+
+struct WvBridge {
+    sock: isize,
+    port: u16,
+    active: bool
+}
+
+fn wv_copy_bytes(dst: *u8, dst_cap: usize, src: *u8, src_len: usize) -> usize {
+    if dst_cap == 0 { return 0 }
+    var n = src_len
+    if n >= dst_cap { n = dst_cap - 1 }
+    var i: usize = 0
+    while i < n {
+        dst[i] = src[i]
+        i += 1
+    }
+    dst[n] = 0
+    return n
+}
+
+fn wv_copy_str(dst: *u8, dst_cap: usize, s: str) -> isize {
+    return wv_copy_bytes(dst, dst_cap, s.ptr as *u8, s.len) as isize
+}
+
+fn wv_str_eq_bytes(buf: *u8, len: usize, target: str) -> bool {
+    if len != target.len { return false }
+    let tp = target.ptr as *u8
+    var i: usize = 0
+    while i < len {
+        if buf[i] != tp[i] { return false }
+        i += 1
+    }
+    return true
+}
+
+fn wv_url_is_safe(url: str) -> bool {
+    if url.len == 0 || url.len > 1020 { return false }
+    let up = url.ptr as *u8
+    var i: usize = 0
+    while i < url.len {
+        let ch = up[i]
+        if ch < 32 || ch == 34 { return false }
+        i += 1
+    }
+    return true
+}
+
+fn wv_bridge_js_helper() -> str {
+    return "<script>window.cz={{send:function(m){{return fetch('/__cz_msg',{{method:'POST',headers:{{'Content-Type':'text/plain;charset=utf-8'}},body:String(m)}}).then(function(r){{return r.text()}})}},sendJSON:function(o){{return fetch('/__cz_msg',{{method:'POST',headers:{{'Content-Type':'application/json'}},body:JSON.stringify(o)}}).then(function(r){{return r.json()}})}},close:function(){{return fetch('/__cz_close',{{method:'POST'}})}}}};</script>"
+}
+
+#if target.os == "windows"
+use std.fs
+use std.net
+use std.http
+use std.strbuf
+
+const WV_KEY_READ: u32 = 0x20019
+const WV_KEY_WOW64_64: u32 = 0x0100
+const WV_KEY_WOW64_32: u32 = 0x0200
+const WV_REG_SZ: u32 = 1
+
+extern "kernel32.dll" fn MultiByteToWideChar(cp: u32, flags: u32, src: ptr, slen: i32, dst: ptr, dcap: i32) -> i32
+extern "kernel32.dll" fn WideCharToMultiByte(cp: u32, flags: u32, src: ptr, slen: i32, dst: ptr, dcap: i32, dc: ptr, udc: ptr) -> i32
+extern "kernel32.dll" fn GetModuleFileNameW(mod: ptr, buf: ptr, size: u32) -> u32
+extern "kernel32.dll" fn GetTempPathW(cap: u32, buf: ptr) -> u32
+extern "kernel32.dll" fn CreateProcessW(app: ptr, cmd: ptr, pa: ptr, ta: ptr, inherit: bool, flags: u32, env: ptr, cwd: ptr, si: ptr, pi: ptr) -> bool
+extern "kernel32.dll" fn CloseHandle(h: ptr) -> bool
+extern "advapi32.dll" fn RegOpenKeyExW(root: ptr, sub: ptr, opts: u32, sam: u32, out_key: *ptr) -> i32
+extern "advapi32.dll" fn RegQueryValueExW(key: ptr, val: ptr, res: ptr, kind: *u32, data: ptr, size: *u32) -> i32
+extern "advapi32.dll" fn RegCloseKey(key: ptr) -> i32
+extern "shell32.dll" fn ShellExecuteW(hwnd: ptr, op: ptr, file: ptr, params: ptr, dir: ptr, show: i32) -> isize
+
+#if target.arch == "x86"
+fn wv_arch_dir() -> str { return "x86" }
+#elif target.arch == "aarch64"
+fn wv_arch_dir() -> str { return "arm64" }
+#else
+fn wv_arch_dir() -> str { return "x64" }
+#endif
+
+fn wv_hkey_lm() -> ptr {
+    let base: u64 = 0x80000002
+    if sizeof(ptr) == 8 {
+        let hi: u64 = 0xFFFFFFFF
+        return (((hi << 32) | base) as usize) as ptr
+    }
+    return (base as usize) as ptr
+}
+
+fn wv_hkey_cu() -> ptr {
+    let base: u64 = 0x80000001
+    if sizeof(ptr) == 8 {
+        let hi: u64 = 0xFFFFFFFF
+        return (((hi << 32) | base) as usize) as ptr
+    }
+    return (base as usize) as ptr
+}
+
+fn wv_utf8_to_w(s: str, out: *u16, cap_chars: i32) -> i32 {
+    if cap_chars <= 1 { return 0 }
+    if s.len == 0 {
+        out[0] = 0
+        return 0
+    }
+    let n = MultiByteToWideChar(65001, 0, s.ptr as ptr, s.len as i32, out as ptr, cap_chars - 1)
+    if n < 0 {
+        out[0] = 0
+        return -1
+    }
+    out[n as usize] = 0
+    return n
+}
+
+fn wv_w_to_utf8(src: *u16, out: *u8, cap: usize) -> isize {
+    if cap == 0 { return 0 }
+    let n = WideCharToMultiByte(65001, 0, src as ptr, -1, out as ptr, cap as i32, null, null)
+    if n <= 1 {
+        out[0] = 0
+        return 0
+    }
+    return (n - 1) as isize
+}
+
+fn wv_reg_read_str(root: ptr, subkey: str, val_name: str, sam_extra: u32, out: *u8, cap: usize) -> isize {
+    var wk: [256]u16 = [0; 256]
+    var wv: [64]u16 = [0; 64]
+    if wv_utf8_to_w(subkey, &wk[0], 256) < 0 { return 0 }
+    if wv_utf8_to_w(val_name, &wv[0], 64) < 0 { return 0 }
+    var hkey: ptr = null
+    if RegOpenKeyExW(root, &wk[0] as ptr, 0, WV_KEY_READ | sam_extra, &hkey) != 0 || hkey == null {
+        return 0
+    }
+    var wdata: [512]u16 = [0; 512]
+    var vtype: u32 = 0
+    var sz: u32 = 1020
+    let rc = RegQueryValueExW(hkey, &wv[0] as ptr, null, &vtype, &wdata[0] as ptr, &sz)
+    let _cl = RegCloseKey(hkey)
+    if rc != 0 || vtype != WV_REG_SZ { return 0 }
+    let cidx = ((sz as usize) / 2)
+    if cidx < 512 { wdata[cidx] = 0 } else { wdata[511] = 0 }
+    return wv_w_to_utf8(&wdata[0], out, cap)
+}
+
+fn wv_join_exists(base: str, a: str, b: str, c: str, out: *u8, cap: usize) -> isize {
+    var tmp: [512]u8 = [0; 512]
+    var sb = strbuf_init(&tmp[0], 512)
+    let _1 = strbuf_push_str(&sb, base)
+    if a.len > 0 { let _2 = strbuf_push_str(&sb, "\\"); let _3 = strbuf_push_str(&sb, a) }
+    if b.len > 0 { let _4 = strbuf_push_str(&sb, "\\"); let _5 = strbuf_push_str(&sb, b) }
+    if c.len > 0 { let _6 = strbuf_push_str(&sb, "\\"); let _7 = strbuf_push_str(&sb, c) }
+    let p = str{ ptr: &tmp[0] as ptr, len: sb.len }
+    if fs_exists(p) {
+        return wv_copy_bytes(out, cap, &tmp[0], sb.len) as isize
+    }
+    return 0
+}
+
+fn wv_locate_dll(base_s: str, ver_s: str, out: *u8, cap: usize) -> isize {
+    let arch = wv_arch_dir()
+    var eb_buf: [32]u8 = [0; 32]
+    var esb = strbuf_init(&eb_buf[0], 32)
+    let _e1 = strbuf_push_str(&esb, "EBWebView\\")
+    let _e2 = strbuf_push_str(&esb, arch)
+    let eb_arch = str{ ptr: &eb_buf[0] as ptr, len: esb.len }
+    if ver_s.len > 0 {
+        let n1 = wv_join_exists(base_s, ver_s, eb_arch, "EmbeddedBrowserWebView.dll", out, cap)
+        if n1 > 0 { return n1 }
+        let n2 = wv_join_exists(base_s, ver_s, "", "EmbeddedBrowserWebView.dll", out, cap)
+        if n2 > 0 { return n2 }
+    }
+    let n3 = wv_join_exists(base_s, eb_arch, "", "EmbeddedBrowserWebView.dll", out, cap)
+    if n3 > 0 { return n3 }
+    return wv_join_exists(base_s, "", "", "EmbeddedBrowserWebView.dll", out, cap)
+}
+
+fn wv_find_local_loader(out: *u8, cap: usize) -> isize {
+    var wexe: [512]u16 = [0; 512]
+    let got = GetModuleFileNameW(null, &wexe[0] as ptr, 511)
+    if got == 0 { return 0 }
+    var exe_utf8: [512]u8 = [0; 512]
+    let elen = wv_w_to_utf8(&wexe[0], &exe_utf8[0], 512)
+    if elen <= 0 { return 0 }
+    var slash: isize = -1
+    var i: isize = elen - 1
+    while i >= 0 {
+        let ch = exe_utf8[i as usize]
+        if ch == 92 || ch == 47 {
+            slash = i
+            break
+        }
+        i -= 1
+    }
+    if slash <= 0 { return 0 }
+    let dir_s = str{ ptr: &exe_utf8[0] as ptr, len: slash as usize }
+    return wv_join_exists(dir_s, "", "", "WebView2Loader.dll", out, cap)
+}
+
+fn wv_probe_reg_key(root: ptr, key_path: str, sam_extra: u32, ver_out: *u8, ver_cap: usize, path_out: *u8, path_cap: usize) -> isize {
+    var loc: [512]u8 = [0; 512]
+    var ver: [64]u8 = [0; 64]
+    let llen = wv_reg_read_str(root, key_path, "location", sam_extra, &loc[0], 512)
+    if llen <= 0 { return 0 }
+    let vlen = wv_reg_read_str(root, key_path, "pv", sam_extra, &ver[0], 64)
+    let loc_s = str{ ptr: &loc[0] as ptr, len: llen as usize }
+    var ver_s = str{ ptr: &ver[0] as ptr, len: 0 }
+    if vlen > 0 { ver_s = str{ ptr: &ver[0] as ptr, len: vlen as usize } }
+    let plen = wv_locate_dll(loc_s, ver_s, path_out, path_cap)
+    if plen > 0 {
+        if ver_cap > 0 { let _vc = wv_copy_bytes(ver_out, ver_cap, &ver[0], ver_s.len) }
+        return plen
+    }
+    return 0
+}
+
+fn wv_probe_win(ver_out: *u8, ver_cap: usize, path_out: *u8, path_cap: usize) -> i32 {
+    if wv_find_local_loader(path_out, path_cap) > 0 {
+        let _vc = wv_copy_str(ver_out, ver_cap, "loader")
+        return WV_BACKEND_WEBVIEW2
+    }
+    let g1 = "SOFTWARE\\Microsoft\\EdgeUpdate\\Clients\\{{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}}"
+    let g2 = "SOFTWARE\\Microsoft\\EdgeUpdate\\Clients\\{{F3017226-FE2A-4295-8BEE-73A2BFB5C29F}}"
+    let lm = wv_hkey_lm()
+    let cu = wv_hkey_cu()
+    if wv_probe_reg_key(lm, g1, WV_KEY_WOW64_32, ver_out, ver_cap, path_out, path_cap) > 0 { return WV_BACKEND_WEBVIEW2 }
+    if wv_probe_reg_key(lm, g1, WV_KEY_WOW64_64, ver_out, ver_cap, path_out, path_cap) > 0 { return WV_BACKEND_WEBVIEW2 }
+    if wv_probe_reg_key(cu, g1, 0, ver_out, ver_cap, path_out, path_cap) > 0 { return WV_BACKEND_WEBVIEW2 }
+    if wv_probe_reg_key(lm, g2, WV_KEY_WOW64_32, ver_out, ver_cap, path_out, path_cap) > 0 { return WV_BACKEND_WEBVIEW2 }
+    if wv_probe_reg_key(lm, g2, WV_KEY_WOW64_64, ver_out, ver_cap, path_out, path_cap) > 0 { return WV_BACKEND_WEBVIEW2 }
+    if wv_probe_reg_key(cu, g2, 0, ver_out, ver_cap, path_out, path_cap) > 0 { return WV_BACKEND_WEBVIEW2 }
+    return WV_BACKEND_NONE
+}
+
+fn wv_find_browser_win(out: *u8, cap: usize) -> isize {
+    let p1 = "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe"
+    if fs_exists(p1) { return wv_copy_str(out, cap, p1) }
+    let p2 = "C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe"
+    if fs_exists(p2) { return wv_copy_str(out, cap, p2) }
+    let p3 = "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe"
+    if fs_exists(p3) { return wv_copy_str(out, cap, p3) }
+    let p4 = "C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe"
+    if fs_exists(p4) { return wv_copy_str(out, cap, p4) }
+    let p5 = "C:\\Program Files\\BraveSoftware\\Brave-Browser\\Application\\brave.exe"
+    if fs_exists(p5) { return wv_copy_str(out, cap, p5) }
+    return 0
+}
+
+fn wv_backend_kind() -> i32 {
+    var v: [64]u8 = [0; 64]
+    var p: [512]u8 = [0; 512]
+    let bk = wv_probe_win(&v[0], 64, &p[0], 512)
+    if bk != WV_BACKEND_NONE { return bk }
+    if wv_find_browser_win(&p[0], 512) > 0 { return WV_BACKEND_BROWSER_APP }
+    return WV_BACKEND_NONE
+}
+
+fn wv_is_available() -> bool {
+    return wv_backend_kind() != WV_BACKEND_NONE
+}
+
+fn wv_runtime_version(out_buf: *u8, cap: usize) -> isize {
+    var p: [512]u8 = [0; 512]
+    if wv_probe_win(out_buf, cap, &p[0], 512) != WV_BACKEND_NONE {
+        var n: usize = 0
+        while n < cap && out_buf[n] != 0 { n += 1 }
+        return n as isize
+    }
+    if wv_find_browser_win(&p[0], 512) > 0 {
+        return wv_copy_str(out_buf, cap, "browser-app")
+    }
+    return 0
+}
+
+fn wv_runtime_path(out_buf: *u8, cap: usize) -> isize {
+    var v: [64]u8 = [0; 64]
+    if wv_probe_win(&v[0], 64, out_buf, cap) != WV_BACKEND_NONE {
+        var n: usize = 0
+        while n < cap && out_buf[n] != 0 { n += 1 }
+        return n as isize
+    }
+    return wv_find_browser_win(out_buf, cap)
+}
+
+fn wv_write_temp_html(html: str, out_path: *u8, cap: usize) -> isize {
+    var wt: [512]u16 = [0; 512]
+    let n = GetTempPathW(511, &wt[0] as ptr)
+    if n == 0 { return -1 }
+    var dir_utf8: [512]u8 = [0; 512]
+    let dlen = wv_w_to_utf8(&wt[0], &dir_utf8[0], 512)
+    if dlen <= 0 { return -1 }
+    var full: [560]u8 = [0; 560]
+    var sb = strbuf_init(&full[0], 560)
+    let _1 = strbuf_push_bytes(&sb, &dir_utf8[0], dlen as usize)
+    let _2 = strbuf_push_str(&sb, "cz_webview_page.html")
+    let fpath = str{ ptr: &full[0] as ptr, len: sb.len }
+    match fs_write_all(fpath, html.ptr as ptr, html.len as u32) {
+        Ok(_w) => { return wv_copy_bytes(out_path, cap, &full[0], sb.len) as isize }
+        Err(_e) => { return -2 }
+    }
+}
+
+fn wv_open_url(title: str, url: str, width: i32, height: i32) -> i32 {
+    let _t = title
+    if !wv_url_is_safe(url) { return -3 }
+    var w = width
+    var h = height
+    if w <= 0 { w = 1024 }
+    if h <= 0 { h = 720 }
+    var exe: [512]u8 = [0; 512]
+    let elen = wv_find_browser_win(&exe[0], 512)
+    if elen > 0 {
+        var cmd: [1280]u8 = [0; 1280]
+        var sb = strbuf_init(&cmd[0], 1280)
+        let _1 = strbuf_push_str(&sb, "\"")
+        let _2 = strbuf_push_bytes(&sb, &exe[0], elen as usize)
+        let _3 = strbuf_push_str(&sb, "\" --app=\"")
+        let _4 = strbuf_push_str(&sb, url)
+        let _5 = strbuf_push_str(&sb, "\" --window-size=")
+        let _6 = strbuf_push_i64(&sb, w as i64)
+        let _7 = strbuf_push_str(&sb, ",")
+        let _8 = strbuf_push_i64(&sb, h as i64)
+        let _9 = strbuf_push_str(&sb, " --no-first-run")
+        var wexe: [512]u16 = [0; 512]
+        var wcmd: [1280]u16 = [0; 1280]
+        let exe_s = str{ ptr: &exe[0] as ptr, len: elen as usize }
+        let cmd_s = str{ ptr: &cmd[0] as ptr, len: sb.len }
+        let _ce = wv_utf8_to_w(exe_s, &wexe[0], 512)
+        let _cc = wv_utf8_to_w(cmd_s, &wcmd[0], 1280)
+        var si: [104]u8 = [0; 104]
+        var pi: [24]u8 = [0; 24]
+        let p_cb = &si[0] as *u32
+        if sizeof(ptr) == 8 { *p_cb = 104 } else { *p_cb = 68 }
+        if CreateProcessW(&wexe[0] as ptr, &wcmd[0] as ptr, null, null, false, 0, null, null, &si[0] as ptr, &pi[0] as ptr) {
+            let ph_p = &pi[0] as *ptr
+            let th_p = ((&pi[0] as usize) + sizeof(ptr)) as *ptr
+            if *ph_p != null { let _c1 = CloseHandle(*ph_p) }
+            if *th_p != null { let _c2 = CloseHandle(*th_p) }
+            return 0
+        }
+    }
+    var wop: [8]u16 = [0; 8]
+    var wurl: [1024]u16 = [0; 1024]
+    let _o = wv_utf8_to_w("open", &wop[0], 8)
+    let _u = wv_utf8_to_w(url, &wurl[0], 1024)
+    let rc = ShellExecuteW(null, &wop[0] as ptr, &wurl[0] as ptr, null, null, 1)
+    if rc > 32 { return 0 }
+    return -1
+}
+
+fn wv_open_html(title: str, html: str, width: i32, height: i32) -> i32 {
+    var pbuf: [560]u8 = [0; 560]
+    let plen = wv_write_temp_html(html, &pbuf[0], 560)
+    if plen <= 0 { return -2 }
+    var ubuf: [600]u8 = [0; 600]
+    var sb = strbuf_init(&ubuf[0], 600)
+    let _1 = strbuf_push_str(&sb, "file:///")
+    var i: usize = 0
+    while i < (plen as usize) {
+        var ch = pbuf[i]
+        if ch == 92 { ch = 47 }
+        let _b = strbuf_push_byte(&sb, ch)
+        i += 1
+    }
+    let url = str{ ptr: &ubuf[0] as ptr, len: sb.len }
+    return wv_open_url(title, url, width, height)
+}
+
+#elif target.os == "linux"
+use std.fs
+use std.net
+use std.http
+use std.strbuf
+
+extern "libc.so.6" fn fork() -> i32
+extern "libc.so.6" fn execvp(file: ptr, argv: ptr) -> i32
+extern "libc.so.6" fn _exit(code: i32) -> void
+
+fn wv_probe_webkit_linux(ver_out: *u8, ver_cap: usize, path_out: *u8, path_cap: usize) -> i32 {
+    if fs_exists("/usr/lib/x86_64-linux-gnu/libwebkit2gtk-4.1.so.0") {
+        let _v = wv_copy_str(ver_out, ver_cap, "webkit2gtk-4.1")
+        let _p = wv_copy_str(path_out, path_cap, "/usr/lib/x86_64-linux-gnu/libwebkit2gtk-4.1.so.0")
+        return WV_BACKEND_WEBKITGTK
+    }
+    if fs_exists("/usr/lib/aarch64-linux-gnu/libwebkit2gtk-4.1.so.0") {
+        let _v = wv_copy_str(ver_out, ver_cap, "webkit2gtk-4.1")
+        let _p = wv_copy_str(path_out, path_cap, "/usr/lib/aarch64-linux-gnu/libwebkit2gtk-4.1.so.0")
+        return WV_BACKEND_WEBKITGTK
+    }
+    if fs_exists("/usr/lib/i386-linux-gnu/libwebkit2gtk-4.1.so.0") {
+        let _v = wv_copy_str(ver_out, ver_cap, "webkit2gtk-4.1")
+        let _p = wv_copy_str(path_out, path_cap, "/usr/lib/i386-linux-gnu/libwebkit2gtk-4.1.so.0")
+        return WV_BACKEND_WEBKITGTK
+    }
+    if fs_exists("/usr/lib64/libwebkit2gtk-4.1.so.0") {
+        let _v = wv_copy_str(ver_out, ver_cap, "webkit2gtk-4.1")
+        let _p = wv_copy_str(path_out, path_cap, "/usr/lib64/libwebkit2gtk-4.1.so.0")
+        return WV_BACKEND_WEBKITGTK
+    }
+    if fs_exists("/usr/lib/x86_64-linux-gnu/libwebkit2gtk-4.0.so.0") {
+        let _v = wv_copy_str(ver_out, ver_cap, "webkit2gtk-4.0")
+        let _p = wv_copy_str(path_out, path_cap, "/usr/lib/x86_64-linux-gnu/libwebkit2gtk-4.0.so.0")
+        return WV_BACKEND_WEBKITGTK
+    }
+    if fs_exists("/usr/lib/aarch64-linux-gnu/libwebkit2gtk-4.0.so.0") {
+        let _v = wv_copy_str(ver_out, ver_cap, "webkit2gtk-4.0")
+        let _p = wv_copy_str(path_out, path_cap, "/usr/lib/aarch64-linux-gnu/libwebkit2gtk-4.0.so.0")
+        return WV_BACKEND_WEBKITGTK
+    }
+    if fs_exists("/usr/lib/i386-linux-gnu/libwebkit2gtk-4.0.so.0") {
+        let _v = wv_copy_str(ver_out, ver_cap, "webkit2gtk-4.0")
+        let _p = wv_copy_str(path_out, path_cap, "/usr/lib/i386-linux-gnu/libwebkit2gtk-4.0.so.0")
+        return WV_BACKEND_WEBKITGTK
+    }
+    return WV_BACKEND_NONE
+}
+
+fn wv_find_browser_linux(out: *u8, cap: usize) -> isize {
+    let p1 = "/usr/bin/chromium"
+    if fs_exists(p1) { return wv_copy_str(out, cap, p1) }
+    let p2 = "/usr/bin/chromium-browser"
+    if fs_exists(p2) { return wv_copy_str(out, cap, p2) }
+    let p3 = "/usr/bin/google-chrome"
+    if fs_exists(p3) { return wv_copy_str(out, cap, p3) }
+    let p4 = "/usr/bin/microsoft-edge"
+    if fs_exists(p4) { return wv_copy_str(out, cap, p4) }
+    let p5 = "/usr/bin/firefox"
+    if fs_exists(p5) { return wv_copy_str(out, cap, p5) }
+    return 0
+}
+
+fn wv_backend_kind() -> i32 {
+    var v: [64]u8 = [0; 64]
+    var p: [512]u8 = [0; 512]
+    let bk = wv_probe_webkit_linux(&v[0], 64, &p[0], 512)
+    if bk != WV_BACKEND_NONE { return bk }
+    if wv_find_browser_linux(&p[0], 512) > 0 { return WV_BACKEND_BROWSER_APP }
+    return WV_BACKEND_NONE
+}
+
+fn wv_is_available() -> bool {
+    return wv_backend_kind() != WV_BACKEND_NONE
+}
+
+fn wv_runtime_version(out_buf: *u8, cap: usize) -> isize {
+    var p: [512]u8 = [0; 512]
+    if wv_probe_webkit_linux(out_buf, cap, &p[0], 512) != WV_BACKEND_NONE {
+        var n: usize = 0
+        while n < cap && out_buf[n] != 0 { n += 1 }
+        return n as isize
+    }
+    if wv_find_browser_linux(&p[0], 512) > 0 {
+        return wv_copy_str(out_buf, cap, "browser-app")
+    }
+    return 0
+}
+
+fn wv_runtime_path(out_buf: *u8, cap: usize) -> isize {
+    var v: [64]u8 = [0; 64]
+    if wv_probe_webkit_linux(&v[0], 64, out_buf, cap) != WV_BACKEND_NONE {
+        var n: usize = 0
+        while n < cap && out_buf[n] != 0 { n += 1 }
+        return n as isize
+    }
+    return wv_find_browser_linux(out_buf, cap)
+}
+
+fn wv_write_temp_html(html: str, out_path: *u8, cap: usize) -> isize {
+    let p = "/tmp/cz_webview_page.html"
+    match fs_write_all(p, html.ptr as ptr, html.len as u32) {
+        Ok(_w) => { return wv_copy_str(out_path, cap, p) }
+        Err(_e) => { return -2 }
+    }
+}
+
+fn wv_open_url(title: str, url: str, width: i32, height: i32) -> i32 {
+    let _t = title
+    if !wv_url_is_safe(url) { return -3 }
+    var w = width
+    var h = height
+    if w <= 0 { w = 1024 }
+    if h <= 0 { h = 720 }
+    var exe: [512]u8 = [0; 512]
+    let elen = wv_find_browser_linux(&exe[0], 512)
+    if elen <= 0 { return -1 }
+    var app_arg: [1100]u8 = [0; 1100]
+    var asb = strbuf_init(&app_arg[0], 1100)
+    let _a1 = strbuf_push_str(&asb, "--app=")
+    let _a2 = strbuf_push_str(&asb, url)
+    var sz_arg: [64]u8 = [0; 64]
+    var ssb = strbuf_init(&sz_arg[0], 64)
+    let _s1 = strbuf_push_str(&ssb, "--window-size=")
+    let _s2 = strbuf_push_i64(&ssb, w as i64)
+    let _s3 = strbuf_push_str(&ssb, ",")
+    let _s4 = strbuf_push_i64(&ssb, h as i64)
+    let pid = fork()
+    if pid < 0 { return -2 }
+    if pid == 0 {
+        var argv: [4]ptr = [&exe[0] as ptr, &app_arg[0] as ptr, &sz_arg[0] as ptr, null]
+        let _r = execvp(&exe[0] as ptr, &argv[0] as ptr)
+        _exit(127)
+    }
+    return 0
+}
+
+fn wv_open_html(title: str, html: str, width: i32, height: i32) -> i32 {
+    var pbuf: [256]u8 = [0; 256]
+    let plen = wv_write_temp_html(html, &pbuf[0], 256)
+    if plen <= 0 { return -2 }
+    var ubuf: [300]u8 = [0; 300]
+    var sb = strbuf_init(&ubuf[0], 300)
+    let _1 = strbuf_push_str(&sb, "file://")
+    let _2 = strbuf_push_bytes(&sb, &pbuf[0], plen as usize)
+    let url = str{ ptr: &ubuf[0] as ptr, len: sb.len }
+    return wv_open_url(title, url, width, height)
+}
+
+#else
+// WebAssembly (wasm32) target stub — no OS WebView available.
+fn wv_backend_kind() -> i32 { return WV_BACKEND_NONE }
+fn wv_is_available() -> bool { return false }
+fn wv_runtime_version(out_buf: *u8, cap: usize) -> isize {
+    if cap > 0 { out_buf[0] = 0 }
+    return 0
+}
+fn wv_runtime_path(out_buf: *u8, cap: usize) -> isize {
+    if cap > 0 { out_buf[0] = 0 }
+    return 0
+}
+fn wv_write_temp_html(html: str, out_path: *u8, cap: usize) -> isize {
+    let _h = html
+    if cap > 0 { out_path[0] = 0 }
+    return -1
+}
+fn wv_open_url(title: str, url: str, width: i32, height: i32) -> i32 {
+    let _t = title
+    if !wv_url_is_safe(url) { return -3 }; let _u = url; let _w = width; let _h = height
+    return -1
+}
+fn wv_open_html(title: str, html: str, width: i32, height: i32) -> i32 {
+    let _t = title; let _h = html; let _w = width; let _ht = height
+    return -1
+}
+fn wv_bridge_start(port: u16) -> WvBridge {
+    let _p = port
+    return WvBridge{ sock: -1, port: 0, active: false }
+}
+fn wv_bridge_stop(b: *WvBridge) -> void {
+    b.sock = -1
+    b.active = false
+}
+fn wv_bridge_send_html(client: isize, html: str) -> bool {
+    let _c = client; let _h = html
+    return false
+}
+fn wv_bridge_reply_text(client: isize, body: str) -> bool {
+    let _c = client; let _b = body
+    return false
+}
+fn wv_bridge_reply_json(client: isize, json_body: str) -> bool {
+    let _c = client; let _j = json_body
+    return false
+}
+fn wv_bridge_poll(b: *WvBridge, req_buf: *u8, req_cap: usize, msg_out: *u8, msg_cap: usize, out_len: *usize, client_out: *isize) -> i32 {
+    let _b = b; let _r = req_buf; let _rc = req_cap; let _m = msg_out; let _mc = msg_cap
+    *out_len = 0
+    *client_out = -1
+    return WV_EV_NONE
+}
+#endif
+
+#if target.os == "windows"
+fn wv_send_all(conn: isize, data: ptr, len: usize) -> bool {
+    var sent: usize = 0
+    while sent < len {
+        let p = ((data as usize) + sent) as ptr
+        let n = net_tcp_send(conn, p, len - sent)
+        if n <= 0 { return false }
+        sent += n as usize
+    }
+    return true
+}
+
+fn wv_send_http(conn: isize, status: i32, reason: str, content_type: str, body: str) -> bool {
+    var hdr: [384]u8 = [0; 384]
+    var sb = strbuf_init(&hdr[0], 384)
+    let _1 = strbuf_push_str(&sb, "HTTP/1.1 ")
+    let _2 = strbuf_push_i64(&sb, status as i64)
+    let _3 = strbuf_push_str(&sb, " ")
+    let _4 = strbuf_push_str(&sb, reason)
+    let _5 = strbuf_push_str(&sb, "\r\nContent-Type: ")
+    let _6 = strbuf_push_str(&sb, content_type)
+    let _7 = strbuf_push_str(&sb, "\r\nContent-Length: ")
+    let _8 = strbuf_push_u64(&sb, body.len as u64)
+    let _9 = strbuf_push_str(&sb, "\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n")
+    let ok_h = wv_send_all(conn, &hdr[0] as ptr, sb.len)
+    var ok_b = true
+    if ok_h && body.len > 0 { ok_b = wv_send_all(conn, body.ptr as ptr, body.len) }
+    let _cl = net_tcp_close(conn)
+    return ok_h && ok_b
+}
+
+fn wv_bridge_start(port: u16) -> WvBridge {
+    let _ni = net_init()
+    let s = net_tcp_listen_loopback(port, 8)
+    if s < 0 { return WvBridge{ sock: -1, port: 0, active: false } }
+    return WvBridge{ sock: s, port: port, active: true }
+}
+
+fn wv_bridge_stop(b: *WvBridge) -> void {
+    if b.active && b.sock >= 0 { let _c = net_tcp_close(b.sock) }
+    b.sock = -1
+    b.active = false
+}
+
+fn wv_bridge_send_html(client: isize, html: str) -> bool {
+    return wv_send_http(client, 200, "OK", "text/html; charset=utf-8", html)
+}
+
+fn wv_bridge_reply_text(client: isize, body: str) -> bool {
+    return wv_send_http(client, 200, "OK", "text/plain; charset=utf-8", body)
+}
+
+fn wv_bridge_reply_json(client: isize, json_body: str) -> bool {
+    return wv_send_http(client, 200, "OK", "application/json", json_body)
+}
+
+fn wv_bridge_poll(b: *WvBridge, req_buf: *u8, req_cap: usize, msg_out: *u8, msg_cap: usize, out_len: *usize, client_out: *isize) -> i32 {
+    *out_len = 0
+    *client_out = -1
+    if !b.active || b.sock < 0 || req_cap == 0 { return WV_EV_NONE }
+    let conn = net_tcp_accept(b.sock)
+    if conn < 0 { return WV_EV_NONE }
+    let _to = net_set_timeout_ms(conn, 2000)
+    var total: usize = 0
+    while total < req_cap - 1 {
+        let p = ((req_buf as usize) + total) as ptr
+        let n = net_tcp_recv(conn, p, req_cap - 1 - total)
+        if n <= 0 { break }
+        total += n as usize
+        let boff = http_body_offset(req_buf, total)
+        if boff >= 0 {
+            let cl = http_content_length(req_buf, total)
+            if cl < 0 { break }
+            if total >= (boff as usize) + (cl as usize) { break }
+        }
+    }
+    req_buf[total] = 0
+    var meth: [16]u8 = [0; 16]
+    var rpath: [256]u8 = [0; 256]
+    var mlen: usize = 0
+    var plen: usize = 0
+    if !http_parse_req_line(req_buf, total, &meth[0], 16, &rpath[0], 256, &mlen, &plen) {
+        let _e = wv_send_http(conn, 400, "Bad Request", "text/plain", "bad request")
+        return WV_EV_NONE
+    }
+    if wv_str_eq_bytes(&meth[0], mlen, "GET") && (wv_str_eq_bytes(&rpath[0], plen, "/") || wv_str_eq_bytes(&rpath[0], plen, "/index.html")) {
+        *client_out = conn
+        return WV_EV_ASSET
+    }
+    if wv_str_eq_bytes(&meth[0], mlen, "POST") && wv_str_eq_bytes(&rpath[0], plen, "/__cz_msg") {
+        let boff = http_body_offset(req_buf, total)
+        if boff >= 0 && (boff as usize) <= total {
+            let blen = total - (boff as usize)
+            let bp = ((req_buf as usize) + (boff as usize)) as *u8
+            let copied = wv_copy_bytes(msg_out, msg_cap, bp, blen)
+            *out_len = copied
+        }
+        *client_out = conn
+        return WV_EV_MESSAGE
+    }
+    if wv_str_eq_bytes(&meth[0], mlen, "POST") && wv_str_eq_bytes(&rpath[0], plen, "/__cz_close") {
+        let _ok = wv_send_http(conn, 200, "OK", "text/plain", "ok")
+        return WV_EV_CLOSE
+    }
+    if wv_str_eq_bytes(&meth[0], mlen, "OPTIONS") || wv_str_eq_bytes(&rpath[0], plen, "/favicon.ico") {
+        let _nc = wv_send_http(conn, 204, "No Content", "text/plain", "")
+        return WV_EV_NONE
+    }
+    let _nf = wv_send_http(conn, 404, "Not Found", "text/plain", "not found")
+    return WV_EV_NONE
+}
+#elif target.os == "linux"
+fn wv_send_all(conn: isize, data: ptr, len: usize) -> bool {
+    var sent: usize = 0
+    while sent < len {
+        let p = ((data as usize) + sent) as ptr
+        let n = net_tcp_send(conn, p, len - sent)
+        if n <= 0 { return false }
+        sent += n as usize
+    }
+    return true
+}
+
+fn wv_send_http(conn: isize, status: i32, reason: str, content_type: str, body: str) -> bool {
+    var hdr: [384]u8 = [0; 384]
+    var sb = strbuf_init(&hdr[0], 384)
+    let _1 = strbuf_push_str(&sb, "HTTP/1.1 ")
+    let _2 = strbuf_push_i64(&sb, status as i64)
+    let _3 = strbuf_push_str(&sb, " ")
+    let _4 = strbuf_push_str(&sb, reason)
+    let _5 = strbuf_push_str(&sb, "\r\nContent-Type: ")
+    let _6 = strbuf_push_str(&sb, content_type)
+    let _7 = strbuf_push_str(&sb, "\r\nContent-Length: ")
+    let _8 = strbuf_push_u64(&sb, body.len as u64)
+    let _9 = strbuf_push_str(&sb, "\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n")
+    let ok_h = wv_send_all(conn, &hdr[0] as ptr, sb.len)
+    var ok_b = true
+    if ok_h && body.len > 0 { ok_b = wv_send_all(conn, body.ptr as ptr, body.len) }
+    let _cl = net_tcp_close(conn)
+    return ok_h && ok_b
+}
+
+fn wv_bridge_start(port: u16) -> WvBridge {
+    let _ni = net_init()
+    let s = net_tcp_listen_loopback(port, 8)
+    if s < 0 { return WvBridge{ sock: -1, port: 0, active: false } }
+    return WvBridge{ sock: s, port: port, active: true }
+}
+
+fn wv_bridge_stop(b: *WvBridge) -> void {
+    if b.active && b.sock >= 0 { let _c = net_tcp_close(b.sock) }
+    b.sock = -1
+    b.active = false
+}
+
+fn wv_bridge_send_html(client: isize, html: str) -> bool {
+    return wv_send_http(client, 200, "OK", "text/html; charset=utf-8", html)
+}
+
+fn wv_bridge_reply_text(client: isize, body: str) -> bool {
+    return wv_send_http(client, 200, "OK", "text/plain; charset=utf-8", body)
+}
+
+fn wv_bridge_reply_json(client: isize, json_body: str) -> bool {
+    return wv_send_http(client, 200, "OK", "application/json", json_body)
+}
+
+fn wv_bridge_poll(b: *WvBridge, req_buf: *u8, req_cap: usize, msg_out: *u8, msg_cap: usize, out_len: *usize, client_out: *isize) -> i32 {
+    *out_len = 0
+    *client_out = -1
+    if !b.active || b.sock < 0 || req_cap == 0 { return WV_EV_NONE }
+    let conn = net_tcp_accept(b.sock)
+    if conn < 0 { return WV_EV_NONE }
+    let _to = net_set_timeout_ms(conn, 2000)
+    var total: usize = 0
+    while total < req_cap - 1 {
+        let p = ((req_buf as usize) + total) as ptr
+        let n = net_tcp_recv(conn, p, req_cap - 1 - total)
+        if n <= 0 { break }
+        total += n as usize
+        let boff = http_body_offset(req_buf, total)
+        if boff >= 0 {
+            let cl = http_content_length(req_buf, total)
+            if cl < 0 { break }
+            if total >= (boff as usize) + (cl as usize) { break }
+        }
+    }
+    req_buf[total] = 0
+    var meth: [16]u8 = [0; 16]
+    var rpath: [256]u8 = [0; 256]
+    var mlen: usize = 0
+    var plen: usize = 0
+    if !http_parse_req_line(req_buf, total, &meth[0], 16, &rpath[0], 256, &mlen, &plen) {
+        let _e = wv_send_http(conn, 400, "Bad Request", "text/plain", "bad request")
+        return WV_EV_NONE
+    }
+    if wv_str_eq_bytes(&meth[0], mlen, "GET") && (wv_str_eq_bytes(&rpath[0], plen, "/") || wv_str_eq_bytes(&rpath[0], plen, "/index.html")) {
+        *client_out = conn
+        return WV_EV_ASSET
+    }
+    if wv_str_eq_bytes(&meth[0], mlen, "POST") && wv_str_eq_bytes(&rpath[0], plen, "/__cz_msg") {
+        let boff = http_body_offset(req_buf, total)
+        if boff >= 0 && (boff as usize) <= total {
+            let blen = total - (boff as usize)
+            let bp = ((req_buf as usize) + (boff as usize)) as *u8
+            let copied = wv_copy_bytes(msg_out, msg_cap, bp, blen)
+            *out_len = copied
+        }
+        *client_out = conn
+        return WV_EV_MESSAGE
+    }
+    if wv_str_eq_bytes(&meth[0], mlen, "POST") && wv_str_eq_bytes(&rpath[0], plen, "/__cz_close") {
+        let _ok = wv_send_http(conn, 200, "OK", "text/plain", "ok")
+        return WV_EV_CLOSE
+    }
+    if wv_str_eq_bytes(&meth[0], mlen, "OPTIONS") || wv_str_eq_bytes(&rpath[0], plen, "/favicon.ico") {
+        let _nc = wv_send_http(conn, 204, "No Content", "text/plain", "")
+        return WV_EV_NONE
+    }
+    let _nf = wv_send_http(conn, 404, "Not Found", "text/plain", "not found")
+    return WV_EV_NONE
+}
+#endif

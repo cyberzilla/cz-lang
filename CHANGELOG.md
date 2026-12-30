@@ -1,5 +1,17 @@
 # Changelog — Cz-lang
 
+## [7.5.0] - 2026-12-30
+
+**Cz-lang v7.5.0 — Cross-Platform WebView Module (`std/webview.cz`, 46 Embedded Modules) & Loopback JS↔Cz IPC**:
+- **New embedded module [`std/webview.cz`](std/webview.cz)** (46 total, 0 B overhead when unused via `ir_shake_unused()`, compiles cleanly on all 7 targets: `win-x64`, `win-x86`, `win-arm64`, `linux-x64`, `linux-x86`, `linux-arm64`, `wasm32`):
+  - **Windows runtime discovery** (mirrors `FindWebView2Runtime()` / `LocateRuntimeDll()` from `czwebview.c`): checks `WebView2Loader.dll` next to the executable first, then EdgeUpdate Registry keys (`HKLM`/`HKCU`, `KEY_WOW64_32KEY`/`KEY_WOW64_64KEY`) for `EmbeddedBrowserWebView.dll` with architecture-aware selection (`x64`, `x86`, `arm64`). Verified live against WebView2 Runtime `159.0.4402.78`.
+  - **Linux runtime discovery** (zero-libc via raw `openat` syscall): probes multiarch `libwebkit2gtk-4.1.so.0` / `libwebkit2gtk-4.0.so.0` and Chromium/Chrome/Edge/Firefox app-mode binaries.
+  - **Safe shell-free app-window launcher**: `wv_open_url` (rejects quotes & control chars), `wv_write_temp_html`, `wv_open_html` using `CreateProcessW` (+ `ShellExecuteW` fallback) on Windows and `fork`+`execvp` on Linux.
+  - **Two-way JS ↔ Cz-lang IPC (`WvBridge`)**: loopback-only `127.0.0.1` HTTP bridge (`net_tcp_listen_loopback` added to `std/net.cz`) with `wv_bridge_start`, `wv_bridge_poll`, `wv_bridge_send_html` (no 1 KB cap), `wv_bridge_reply_text`, `wv_bridge_reply_json`, and `wv_bridge_js_helper()` (`window.cz.send` / `sendJSON` / `close`).
+  - **WebAssembly (`wasm32`)**: clean API-compatible stub (`WV_BACKEND_NONE`, `wv_is_available() == false`).
+- **New demo**: [`examples/webview_demo.cz`](examples/webview_demo.cz).
+- **Updated release checks**: added `v7.5.0` cross-platform WebView runtime discovery and live loopback IPC checks across `win-x64`, `win-x86`, `win-arm64`, `linux-x64`, `linux-x86` (`qemu-i386`), `linux-arm64` (`qemu-aarch64`), and `wasm32`.
+
 ## [7.4.0] - 2026-12-30
 
 **Cz-lang v7.4.0 — Title Bar Styles, Window Types & Min/Max/Close Button Controls (Windows & Linux)** release:

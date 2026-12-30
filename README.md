@@ -1,8 +1,8 @@
-# Cz-lang (`v7.4.0`)
+# Cz-lang (`v7.5.0`)
 
-**Cz-lang** is a self-contained, *zero-CRT* native systems programming language with built-in declarative desktop UI, **45 embedded standard library modules**, and a single-binary compiler that emits native executables directly — no external linker, assembler, LLVM, JVM, or garbage collector required.
+**Cz-lang** is a self-contained, *zero-CRT* native systems programming language with built-in declarative desktop UI, **46 embedded standard library modules**, and a single-binary compiler that emits native executables directly — no external linker, assembler, LLVM, JVM, or garbage collector required.
 
-[![Release](https://img.shields.io/badge/release-v7.4.0-2563EB.svg)](https://github.com/cyberzilla/cz-lang/releases/tag/v7.4.0)
+[![Release](https://img.shields.io/badge/release-v7.5.0-2563EB.svg)](https://github.com/cyberzilla/cz-lang/releases/tag/v7.5.0)
 [![License: MIT](https://img.shields.io/badge/license-MIT-0F172A.svg)](LICENSE)
 [![Targets](https://img.shields.io/badge/targets-7_(PE64%20%7C%20PE32%20%7C%20ELF64%20%7C%20ELF32%20%7C%20Wasm32)-0D9488.svg)](#platform--target-matrix)
 
@@ -20,7 +20,7 @@ Cz-lang enforces a clean **two-extension discipline** across every project:
 
 | Design Goal | How Cz-lang Delivers |
 | :--- | :--- |
-| **Single-binary toolchain** | One standalone `cz` / `cz.exe` binary embeds the parser, IR optimizer, direct binary emitters, all **45 `std/*.cz` modules**, live preview VM, two-way Form Designer, formatter, package manager, and LSP server. |
+| **Single-binary toolchain** | One standalone `cz` / `cz.exe` binary embeds the parser, IR optimizer, direct binary emitters, all **46 `std/*.cz` modules**, live preview VM, two-way Form Designer, formatter, package manager, and LSP server. |
 | **Tiny zero-CRT binaries** | No mandatory libc, CRT, or GC. Whole-program tree-shaking (`ir_shake_unused()`) trims `hello.cz` down to **`<= 2,048 B`** (`--no-rsrc`), `net_diag.exe` from ~83 KB to ~22 KB, and `sci_calc.exe` from ~108 KB to ~79 KB. |
 | **Deterministic memory** | Stack-allocated fixed arrays, `std.arena`, caller-buffered collections (`std.vec`, `std.map`, `std.strbuf`, `std.sched`), `sys_alloc` / `sys_free_sized`, and LIFO `defer`. |
 | **Native cross-platform GUI** | 13 declarative widgets (including `table`), light/dark themes, native window styles (`normal`, `fixed_dialog`, `dialog`, `resize_dialog`, `tool`, `frameless`), min/max/close/topmost flags, and title bar / taskbar icons on Windows & Linux. |
@@ -168,7 +168,7 @@ on ToolWin.btnApply.click {
 | [docs/GUIDE.md](docs/GUIDE.md) | Quick-start guide, first CLI & GUI apps, daily workflow |
 | [docs/LANGUAGE.md](docs/LANGUAGE.md) | Full `*.cz` reference: keywords, types, `struct`/`packed struct`, `enum`/`match`, `defer`, generics, `trait`/`impl`, `async`/`await`, `#if` |
 | [docs/UI_AND_CZI.md](docs/UI_AND_CZI.md) | Full `*.czi` guide: 13 widgets, themes, window chrome styles & min/max/close/topmost flags, icons, events, preview & designer |
-| [docs/STDLIB.md](docs/STDLIB.md) | Complete catalog of all **45 embedded `std/*.cz` modules** and API summaries |
+| [docs/STDLIB.md](docs/STDLIB.md) | Complete catalog of all **46 embedded `std/*.cz` modules** and API summaries |
 | [docs/CLI_AND_TOOLING.md](docs/CLI_AND_TOOLING.md) | CLI commands, flags, `cz.toml` schema, `cz pkg`, 7-target matrix, VS Code/LSP, and `CZ005`–`CZ105` diagnostics |
 | [docs/ARCHITECTURE_AND_FFI.md](docs/ARCHITECTURE_AND_FFI.md) | Compiler pipeline, zero-CRT ABI, Win32/Linux FFI, inline `asm`, `wasm32`, optimizations, bootstrap, and current limitations |
 | [docs/SPEC_v0.1.md](docs/SPEC_v0.1.md) | Initial formal EBNF grammar specification & ADRs |
@@ -184,15 +184,15 @@ on ToolWin.btnApply.click {
   - Isolated backends in `src/backend/`: `regalloc.c`, `emit_x64_win.c`, `emit_x64_linux.c`, `emit_arm64.c`, `direct_internal.h`, `direct_buf.c`, `direct_rsrc.c`, `direct_pdb.c`, `direct_elf_dyn.c`, `direct_pe64.c`, `direct_pe32.c`, `direct_pe_arm64.c`, `direct_elf_x64.c`, `direct_elf_x64_cairo.c`, `direct_elf_x86.c`, `direct_elf_x86_cairo.c`, `direct_elf_arm64.c`, `direct_elf_arm64_cairo.c`, `direct_x86.c`, `direct_wasm32.c`.
 - **`compiler/`** — self-hosted Cz-lang compiler implementation (`cz_tokens.cz`, `cz_ast.cz`, `cz_parser.cz`, `cz_czi_parser.cz`, `cz_sema.cz`, `cz_ir.cz`, `cz_emit_x64.cz`, `czc_v1.cz`, `cz_bootstrap.cz`).
 - **`pal/`** — Platform Abstraction Layer (`pal/win/cz_ui_win.c`, `pal/linux/cz_sys_linux.S`, `pal/linux/cz_sys_arm64.S`).
-- **`std/`** — **45 embedded standard library modules**:
+- **`std/`** — **46 embedded standard library modules**:
   - *Core, Collections & Scheduler (13):* `arena`, `encoding`, `fmt`, `fs`, `map`, `math`, `mem`, `result`, `sched`, `strbuf`, `sys`, `time`, `vec`
-  - *UI, Dialog & Data (6):* `barcode`, `dialog`, `json`, `matrix2d` (QR/DataMatrix/Aztec), `sqlite`, `ui`
+  - *UI, Dialog, WebView & Data (7):* `barcode`, `dialog`, `json`, `matrix2d` (QR/DataMatrix/Aztec), `sqlite`, `ui`, `webview` (WebView2/WebKitGTK discovery, app launcher, loopback JS↔Cz IPC)
   - *Networking & Web (5):* `http`, `mqtt`, `net` (dual-stack IPv4/IPv6 + DNS), `tls`, `ws` (`ws://` & `wss://`)
   - *Crypto, Post-Quantum & Web3 (10):* `aead`, `crypto`, `csprng`, `ed25519`, `pqc` (ML-KEM-768), `secp256k1`, `u256`, `wallet`, `web3`, `x25519`
   - *Hardware & IoT (11):* `biometric`, `bt`, `camera`, `device`, `gpio`, `i2c`, `printer` (ESC/POS, ESC/P, ZPL, TSPL), `serial`, `spi`, `usb`, `wifi`
 - **`editors/vscode/`** — zero-`npm`-dependency VS Code extension (TextMate grammar, formatter, preview/design commands, stdio LSP client).
 - **`scripts/`** — portable release packaging automation (`package_release.ps1`, `package_linux.ps1`).
-- **`examples/`** — reference apps & demos (`hello.cz`, `serial_reader.cz`, `http_client.cz`, `http_server.cz`, `iot_gateway.cz`, `ui_counter/`, `ui_form/`, `net_diag/`, `serial_monitor/`, `sci_calc/`, `notes_app/`, `web3_demo.cz`, `wasm_contract.cz`, `wasm_wasi.cz`, `crypto_barcode_demo.cz`).
+- **`examples/`** — reference apps & demos (`hello.cz`, `serial_reader.cz`, `http_client.cz`, `http_server.cz`, `iot_gateway.cz`, `webview_demo.cz`, `ui_counter/`, `ui_form/`, `net_diag/`, `serial_monitor/`, `sci_calc/`, `notes_app/`, `web3_demo.cz`, `wasm_contract.cz`, `wasm_wasi.cz`, `crypto_barcode_demo.cz`).
 - **`tests/`** — C unit tests, per-phase E2E scripts, 3-stage bootstrap check, ARM64 suite, release verification, and `tests/golden/`.
 - **`rencana_blueprint_cz_lang.md`** — original architectural blueprint and phase checklist.
 

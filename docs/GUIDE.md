@@ -1,4 +1,4 @@
-# Cz-lang Getting Started Guide (`v7.4.0`)
+# Cz-lang Getting Started Guide (`v7.5.0`)
 
 A concise guide to writing, running, debugging, and distributing **Cz-lang** applications (`*.cz` for logic, `*.czi` for declarative user interfaces).
 
@@ -6,7 +6,7 @@ A concise guide to writing, running, debugging, and distributing **Cz-lang** app
 
 ## 1. Installation & Building the Compiler
 
-Cz-lang ships as a **single standalone binary (`cz.exe` / `cz`)** that embeds all **45 `std/*.cz` modules**, the `--direct` machine-code backend across 7 targets, Live Preview, Form Designer, code formatter, package manager, and LSP server — no NASM, MSVC, Zig, or LLVM is required to compile user programs.
+Cz-lang ships as a **single standalone binary (`cz.exe` / `cz`)** that embeds all **46 `std/*.cz` modules**, the `--direct` machine-code backend across 7 targets, Live Preview, Form Designer, code formatter, package manager, and LSP server — no NASM, MSVC, Zig, or LLVM is required to compile user programs.
 
 To build the compiler from source:
 

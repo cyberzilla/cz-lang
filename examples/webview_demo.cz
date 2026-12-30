@@ -1,0 +1,50 @@
+// examples/webview_demo.cz — Cross-platform WebView runtime probe & loopback JS<->Cz bridge demo
+// Build: cz build examples/webview_demo.cz --out=build/webview_demo.exe
+// Cross: cz build examples/webview_demo.cz --target=linux-x64 --out=build/webview_demo.elf
+use std.sys
+use std.webview
+
+fn main() -> i32 {
+    let kind = wv_backend_kind()
+    var ver_buf: [64]u8 = [0; 64]
+    var path_buf: [512]u8 = [0; 512]
+    let vlen = wv_runtime_version(&ver_buf[0], 64)
+    let plen = wv_runtime_path(&path_buf[0], 512)
+    let ver_s = str{ ptr: &ver_buf[0] as ptr, len: vlen as usize }
+    let path_s = str{ ptr: &path_buf[0] as ptr, len: plen as usize }
+
+    sys.println("webview.backend={kind} available={wv_is_available()}")
+    sys.println("webview.version={ver_s}")
+    sys.println("webview.path={path_s}")
+
+    let port: u16 = 18765
+    var br = wv_bridge_start(port)
+    if !br.active {
+        sys.println("webview.bridge=failed")
+        return 1
+    }
+    defer wv_bridge_stop(&br)
+
+    let html = "<!doctype html><html><body style='font-family:sans-serif;background:#0f172a;color:#f8fafc;padding:32px'><h2>Cz-lang WebView Bridge</h2><button onclick=\"window.cz.send('ping').then(r=>document.getElementById('out').textContent=r)\">Ping Cz</button><p id='out'></p><script>window.cz={{send:m=>fetch('/__cz_msg',{{method:'POST',body:String(m)}}).then(r=>r.text()),close:()=>fetch('/__cz_close',{{method:'POST'}})}}</script></body></html>"
+    let rc = wv_open_url("Cz-lang WebView", "http://127.0.0.1:18765/", 960, 640)
+    sys.println("webview.launch_rc={rc}")
+
+    var req: [4096]u8 = [0; 4096]
+    var msg: [1024]u8 = [0; 1024]
+    var mlen: usize = 0
+    var client: isize = -1
+    var running = true
+    while running {
+        let ev = wv_bridge_poll(&br, &req[0], 4096, &msg[0], 1024, &mlen, &client)
+        if ev == WV_EV_ASSET {
+            let _ok = wv_bridge_send_html(client, html)
+        } else if ev == WV_EV_MESSAGE {
+            let mstr = str{ ptr: &msg[0] as ptr, len: mlen }
+            sys.println("webview.msg={mstr}")
+            let _ok = wv_bridge_reply_text(client, "pong from Cz-lang!")
+        } else if ev == WV_EV_CLOSE {
+            running = false
+        }
+    }
+    return 0
+}

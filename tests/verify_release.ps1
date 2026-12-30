@@ -1,4 +1,4 @@
-$ErrorActionPreference = 'Stop'
+﻿$ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
 $cz = Join-Path $root 'build/cz.exe'
 $tmpDir = Join-Path $root 'build/e2e/release_check'
@@ -3692,6 +3692,99 @@ sys.exit(0 if ok else 1)
     & $wsl.Source -e bash -c "python3 '$wHP' '$w74_1' '$w74_2' '$w74_3'"
     $elfHasAbove = ([System.Text.Encoding]::ASCII.GetString([System.IO.File]::ReadAllBytes($v74E64)).Contains('_NET_WM_STATE_ABOVE'))
     Assert-True ($LASTEXITCODE -eq 0 -and $elfHasAbove) 'v7.4.0 live WSLg X0 _MOTIF_WM_HINTS + WM_NORMAL_HINTS + UTILITY + _NET_WM_STATE_ABOVE across x64/x86/arm64'
+}
+
+# v7.5.0: Cross-platform std/webview.cz (46th embedded module) — runtime discovery + loopback JS<->Cz IPC + all 46 std modules
+$v75Src = Join-Path $tmpDir 'v75_wv.cz'
+@'
+use std.sys
+use std.webview
+
+fn main() -> i32 {
+    let kind = wv_backend_kind()
+    var vbuf: [64]u8 = [0; 64]
+    var pbuf: [512]u8 = [0; 512]
+    let vl = wv_runtime_version(&vbuf[0], 64)
+    let pl = wv_runtime_path(&pbuf[0], 512)
+    let vs = str{ ptr: &vbuf[0] as ptr, len: vl as usize }
+    let ps = str{ ptr: &pbuf[0] as ptr, len: pl as usize }
+    let js = wv_bridge_js_helper()
+    if js.len < 64 { return 9 }
+    sys.println("KIND={kind} AVAIL={wv_is_available()} VER={vs}")
+    sys.println("PATH={ps}")
+    var br = wv_bridge_start(18785)
+    if !br.active { return 2 }
+    var req: [2048]u8 = [0; 2048]
+    var msg: [256]u8 = [0; 256]
+    var mlen: usize = 0
+    var cli: isize = -1
+    var i: i32 = 0
+    while i < 8 {
+        let ev = wv_bridge_poll(&br, &req[0], 2048, &msg[0], 256, &mlen, &cli)
+        if ev == WV_EV_ASSET {
+            let _a = wv_bridge_send_html(cli, "<html>ok</html>")
+            sys.println("EV_ASSET")
+        } else if ev == WV_EV_MESSAGE {
+            let ms = str{ ptr: &msg[0] as ptr, len: mlen }
+            sys.println("EV_MSG={ms}")
+            let _r = wv_bridge_reply_text(cli, "pong")
+        } else if ev == WV_EV_CLOSE {
+            sys.println("EV_CLOSE")
+            break
+        }
+        i += 1
+    }
+    wv_bridge_stop(&br)
+    return 0
+}
+'@ | Set-Content -Path $v75Src -Encoding utf8NoBOM
+$v75Py = Join-Path $tmpDir 'v75_ipc.py'
+@'
+import subprocess, sys, time, urllib.request
+p = subprocess.Popen(sys.argv[1:], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+time.sleep(0.5)
+try:
+    r1 = urllib.request.urlopen("http://127.0.0.1:18785/", timeout=4).read().decode()
+    r2 = urllib.request.urlopen(urllib.request.Request("http://127.0.0.1:18785/__cz_msg", data=b"hi-wv", method="POST"), timeout=4).read().decode()
+    r3 = urllib.request.urlopen(urllib.request.Request("http://127.0.0.1:18785/__cz_close", data=b"", method="POST"), timeout=4).read().decode()
+except Exception as e:
+    p.kill()
+    print(f"ERR={e}")
+    sys.exit(1)
+out, _ = p.communicate(timeout=5)
+print(out.strip())
+ok = (p.returncode == 0 and r1 == "<html>ok</html>" and r2 == "pong" and r3 == "ok" and "EV_MSG=hi-wv" in out and "EV_CLOSE" in out)
+sys.exit(0 if ok else 1)
+'@ | Set-Content -Path $v75Py -Encoding utf8NoBOM
+
+$v75Win64 = Join-Path $tmpDir 'v75_wv64.exe'
+$v75Win32 = Join-Path $tmpDir 'v75_wv32.exe'
+$v75WinA64 = Join-Path $tmpDir 'v75_wva64.exe'
+$v75Wasm = Join-Path $tmpDir 'v75_wv.wasm'
+& $cz build $v75Src --target=win-x64 "--out=$v75Win64"
+& $cz build $v75Src --target=win-x86 "--out=$v75Win32"
+& $cz build $v75Src --target=win-arm64 "--out=$v75WinA64"
+$v75WasmSrc = Join-Path $tmpDir 'v75_wv_wasm.cz'
+"use std.webview`nfn main() -> i32 { if wv_is_available() { return 1 }; return 0 }`n" | Set-Content -Path $v75WasmSrc -Encoding utf8NoBOM
+& $cz build $v75WasmSrc --target=wasm32 "--out=$v75Wasm"
+Assert-True ((Test-Path $v75WinA64) -and (Test-Path $v75Wasm)) 'v7.5.0 std.webview compiles on win-arm64 and wasm32'
+
+$v75Out64 = (& python $v75Py $v75Win64 2>&1 | Out-String).Trim()
+Assert-True ($LASTEXITCODE -eq 0 -and $v75Out64.Contains('EV_MSG=hi-wv')) "v7.5.0 live win-x64 std.webview runtime + loopback IPC ($v75Out64)"
+$v75Out32 = (& python $v75Py $v75Win32 2>&1 | Out-String).Trim()
+Assert-True ($LASTEXITCODE -eq 0 -and $v75Out32.Contains('EV_MSG=hi-wv')) "v7.5.0 live win-x86 std.webview runtime + loopback IPC ($v75Out32)"
+
+if ($wsl) {
+    $v75L64 = Join-Path $tmpDir 'v75_wv_lx64.elf'
+    $v75L86 = Join-Path $tmpDir 'v75_wv_lx86.elf'
+    $v75LA64 = Join-Path $tmpDir 'v75_wv_la64.elf'
+    & $cz build $v75Src --target=linux-x64 "--out=$v75L64"
+    & $cz build $v75Src --target=linux-x86 "--out=$v75L86"
+    & $cz build $v75Src --target=linux-arm64 "--out=$v75LA64"
+    $w75Py = Convert-ToWslPath $v75Py
+    $w75L64 = Convert-ToWslPath $v75L64; $w75L86 = Convert-ToWslPath $v75L86; $w75LA64 = Convert-ToWslPath $v75LA64
+    & $wsl.Source -e bash -c "chmod +x '$w75L64' '$w75L86' '$w75LA64' && python3 '$w75Py' '$w75L64' && python3 '$w75Py' qemu-i386 '$w75L86' && python3 '$w75Py' qemu-aarch64 '$w75LA64'"
+    Assert-True ($LASTEXITCODE -eq 0) 'v7.5.0 live Linux std.webview loopback IPC across x64/x86(qemu)/arm64(qemu)'
 }
 
 Write-Host "release_e2e tests: $pass passed, $fail failed"
