@@ -1,8 +1,8 @@
-# Cz-lang Documentation Wiki (`v7.5.0`)
+# Cz-lang Documentation Wiki (`v7.6.0`)
 
 Welcome to the official **Cz-lang** documentation wiki — a *zero-CRT* native systems programming language with a clean two-extension discipline (`*.cz` for logic, `*.czi` for declarative user interfaces).
 
-Every page below reflects the actual implementation of compiler **`v7.5.0`** (`src/`, `pal/`, `std/`, `examples/`).
+Every page below reflects the actual implementation of compiler **`v7.6.0`** (`src/`, `pal/`, `std/`, `examples/`).
 
 ## Learning Path (Beginner to Advanced)
 
@@ -41,6 +41,7 @@ Every page below reflects the actual implementation of compiler **`v7.5.0`** (`s
 | `examples/web3_demo.cz` | CLI / Web3 | Keccak-256, `secp256k1`/`ecrecover`, `ed25519`, BIP-39/32, EIP-1559, RLP/ABI. |
 | `examples/wasm_contract.cz` | Wasm32 | Pure WebAssembly module without LLVM or Emscripten. |
 | `examples/wasm_wasi.cz` | Wasm32 / WASI | Host `env` & `wasi_snapshot_preview1` (`fd_write`) imports + `f64` math. |
+| `examples/wasm_bindgen_demo.cz` | Wasm32 / Bindgen | Built-in `--bindgen` zero-dependency ES module (`.js`) + TypeScript (`.d.ts`) bindings without Rust or Node.js. |
 | `examples/ui_counter/` | GUI | Declarative counter application (`main.czi` + `main.cz`). |
 | `examples/ui_form/` | GUI | Multi-widget form with event binding and reactive state. |
 | `examples/net_diag/` | GUI + CLI | TCP loopback diagnostics & hex inspector (`echo_srv.cz`). |

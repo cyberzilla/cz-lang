@@ -1,4 +1,4 @@
-# Cz-lang Getting Started Guide (`v7.5.0`)
+# Cz-lang Getting Started Guide (`v7.6.0`)
 
 A concise guide to writing, running, debugging, and distributing **Cz-lang** applications (`*.cz` for logic, `*.czi` for declarative user interfaces).
 

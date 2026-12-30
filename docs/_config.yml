@@ -36,7 +36,7 @@ defaults:
     values:
       layout: default
 
-cz_version: "v7.5.0"
+cz_version: "v7.6.0"
 repo_url: "https://github.com/cyberzilla/cz-lang"
 
 wiki_nav:
@@ -68,8 +68,8 @@ wiki_nav:
 wiki_links:
   - title: GitHub Repository
     url: https://github.com/cyberzilla/cz-lang
-  - title: Releases (v7.5.0)
-    url: https://github.com/cyberzilla/cz-lang/releases/tag/v7.5.0
+  - title: Releases (v7.6.0)
+    url: https://github.com/cyberzilla/cz-lang/releases/tag/v7.6.0
   - title: Changelog
     url: https://github.com/cyberzilla/cz-lang/blob/main/CHANGELOG.md
   - title: VS Code Extension

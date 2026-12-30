@@ -1,0 +1,36 @@
+// examples/wasm_bindgen_demo.cz — Zero-dependency JS/TS bindings without Rust or Node.js
+// Build: cz build examples/wasm_bindgen_demo.cz --target=wasm32 --bindgen --out=build/wasm_bindgen_demo.wasm
+// Generates: build/wasm_bindgen_demo.wasm, build/wasm_bindgen_demo.js, build/wasm_bindgen_demo.d.ts
+
+extern "env" fn log_i64(v: i64) -> void
+
+fn add_i32(a: i32, b: i32) -> i32 {
+    return a + b
+}
+
+fn calc_fee(amount: f64, bps: f64) -> f64 {
+    return amount + (amount * bps) / 10000.0
+}
+
+fn is_even(n: i64) -> bool {
+    return (n % 2) == 0
+}
+
+fn str_len_sum(a: str, b: str) -> u32 {
+    return (a.len + b.len) as u32
+}
+
+fn byte_checksum(buf: *u8, len: u32) -> u32 {
+    var acc: u32 = 0
+    var i: u32 = 0
+    while i < len {
+        acc = (acc + (buf[i] as u32)) as u32
+        i += 1
+    }
+    return acc
+}
+
+fn main() -> i32 {
+    log_i64(42)
+    return add_i32(19, 23)
+}

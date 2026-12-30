@@ -1,5 +1,14 @@
 # Changelog — Cz-lang
 
+## [7.6.0] - 2026-12-30
+
+**Cz-lang v7.6.0 — Built-in Zero-Dependency `wasm32` `--bindgen` (JS ES Module + TypeScript `.d.ts`)**:
+- **New backend generator [`src/backend/direct_wasm32_bindgen.c`](src/backend/direct_wasm32_bindgen.c)** + CLI flag **`--bindgen`** (`src/main.c`, `src/driver/build.{h,c}`, `src/backend/direct_emit.h`): emits `<out>.js` (zero-dependency ES module for browsers, Deno, Bun, embedded WebViews, and Node.js) and `<out>.d.ts` (TypeScript definitions) straight from `IrModule` with no Rust, `wasm-bindgen`, `npm`, or Node.js required.
+- **WASM linear-memory allocator ([`src/backend/direct_wasm32.c`](src/backend/direct_wasm32.c))**: exports immutable `__heap_base`, aligned bump allocator `__cz_alloc(size, align)` (with overflow guard & auto `memory.grow`), and `__cz_heap_reset()` alongside `memory` and all user functions.
+- **Automatic marshaling & host stubs**: converts `bool` ↔ `boolean`, `i64`/`u64` ↔ `bigint`, `str` ↔ UTF-8 string (`TextEncoder`/`TextDecoder` + `{ ptr, len }` header in linear memory), and `*T`/`ptr` ↔ `number | Uint8Array`; auto-wires `env` and `wasi_snapshot_preview1` (`fd_write`) stubs with caller override support; throws `RangeError` if `__cz_alloc` fails on OOM.
+- **New example**: [`examples/wasm_bindgen_demo.cz`](examples/wasm_bindgen_demo.cz) (`857 B` `.wasm`, `3.5 KB` `.js`, `948 B` `.d.ts`).
+- **Tests**: added `v7.6.0` `--bindgen` verification to [`tests/verify_release.ps1`](tests/verify_release.ps1) (validates `add_i32`, `calc_fee`, `is_even`, `str_len_sum`, `byte_checksum`, `main`, `env.log_i64`, `resetHeap`, and `memory.grow`).
+
 ## [7.5.0] - 2026-12-30
 
 **Cz-lang v7.5.0 — Cross-Platform WebView Module (`std/webview.cz`, 46 Embedded Modules) & Loopback JS↔Cz IPC**:

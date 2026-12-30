@@ -32,7 +32,8 @@ cz --version | -v
 | `--ui=wire\|cairo\|auto` | `wire` | Linux GUI renderer: zero-dep X11 wire protocol, anti-aliased Cairo, or auto-fallback. |
 | `--opt=0\|1` | `1` | `1` enables constant folding, dead-code elimination, *tree-shaking* (`ir_shake_unused`), and linear-scan register allocation. |
 | `--aslr` | off | Enable ASLR relocations on `win-x86` (`PE32`). |
-| `-g` / `--debug` | off | On `win-x64`: emit CodeView `RSDS` debug directory and write a matching-GUID **PDB v7.0 (MSF 7.00)** file. |
+| `--debug` / `-g` | off | On `win-x64`: emit CodeView `RSDS` debug directory and write a matching-GUID **PDB v7.0 (MSF 7.00)** file. |
+| `--bindgen` | off | On `wasm32`: emit zero-dependency ES module `<out>.js` + TypeScript `<out>.d.ts` bindings (auto-marshal `bool`, `i64`/`u64` `bigint`, `str`, and `Uint8Array`, plus WASI/env stubs and `__cz_alloc` / `__cz_heap_reset`). |
 | `--no-rsrc` | off | Skip `.rsrc` (Windows) and `.desktop`/`.svg` (Linux); restores minimal CLI size (`<= 2,048 B`). |
 | `--app-name=<name>` | title/`cz.toml` | Sets `ProductName`/`FileDescription` (`VS_VERSIONINFO`), manifest, and `.desktop`. |
 | `--app-version=<x.y.z.w>` | `7.5.0.0` | Sets `VS_FIXEDFILEINFO` and `FileVersion`/`ProductVersion` strings. |
@@ -97,7 +98,7 @@ utils = "./vendor/utils"
 | `linux-x64` | ELF64 (`EM_X86_64`) | `SYS_exit(60)` | Wire X11 / Cairo / Auto + `_NET_WM_ICON` | `.symtab` + DWARF v4 `.debug_line` |
 | `linux-x86` | ELF32 (`EM_386`) | `int 0x80` `SYS_exit(1)` | Wire X11 / Cairo / Auto + `_NET_WM_ICON` | `.symtab` + DWARF v4 `.debug_line` |
 | `linux-arm64` | ELF64 (`EM_AARCH64`) | `SYS_exit(93)` | Wire X11 / Cairo / Auto + `_NET_WM_ICON` | `.symtab` + DWARF v4 `.debug_line` |
-| `wasm32` | WebAssembly | Exports / WASI | — | — |
+| `wasm32` | WebAssembly | Exports / WASI / `--bindgen` (`.js` + `.d.ts`) | — | — |
 
 ## 6. VS Code Extension & LSP (`editors/vscode/`)
 

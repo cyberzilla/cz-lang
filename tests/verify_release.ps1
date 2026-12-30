@@ -2485,7 +2485,7 @@ fn main() -> i32 { return check_abi() }
     $wAbiRes = if ((Get-Command node -ErrorAction SilentlyContinue) -and (Test-Path $wAbiOut)) {
         (& node -e "const fs=require('fs'); const e=new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync(process.argv[1]))).exports; console.log(e.check_abi()+'|'+e.check_str()+'|'+(e.memory.buffer.byteLength/65536));" $wAbiOut 2>&1 | Out-String).Trim()
     } else { '' }
-    Assert-True ($wAbiRes -eq '44488|5|5') "v5.0 wasm32 native 4B ptr/isize/usize & 8B str/Pair ABI ('$wAbiRes')"
+    Assert-True ($wAbiRes -eq '44488|5|7') "v5.0 wasm32 native 4B ptr/isize/usize & 8B str/Pair ABI ('$wAbiRes')"
 }
 
 # v5.1.0: Tree-shaking DCE size regression + sci_calc + win-x86 (PE32) + linux-x86 (ELF32 qemu-i386)
@@ -3786,6 +3786,19 @@ if ($wsl) {
     & $wsl.Source -e bash -c "chmod +x '$w75L64' '$w75L86' '$w75LA64' && python3 '$w75Py' '$w75L64' && python3 '$w75Py' qemu-i386 '$w75L86' && python3 '$w75Py' qemu-aarch64 '$w75LA64'"
     Assert-True ($LASTEXITCODE -eq 0) 'v7.5.0 live Linux std.webview loopback IPC across x64/x86(qemu)/arm64(qemu)'
 }
+
+# v7.6.0: Built-in zero-dep wasm32 --bindgen (JS ES module + TypeScript .d.ts + __cz_alloc / memory.grow)
+$v76Wasm = Join-Path $tmpDir 'v76_wb.wasm'
+$v76Js   = Join-Path $tmpDir 'v76_wb.js'
+$v76Dts  = Join-Path $tmpDir 'v76_wb.d.ts'
+& $cz build (Join-Path $root 'examples\wasm_bindgen_demo.cz') --target=wasm32 --bindgen "--out=$v76Wasm"
+$v76OkFiles = (Test-Path $v76Wasm) -and (Test-Path $v76Js) -and (Test-Path $v76Dts)
+$v76DtsTxt = if (Test-Path $v76Dts) { Get-Content $v76Dts -Raw } else { '' }
+$v76Run = if ($v76OkFiles -and (Get-Command node -ErrorAction SilentlyContinue)) {
+    $jsUrl = ([Uri]$v76Js).AbsoluteUri
+    (& node --input-type=module -e "import fs from 'node:fs'; import init from '$jsUrl'; const logs=[]; const m=await init(fs.readFileSync(process.argv[1]),{env:{log_i64:(v)=>logs.push(String(v))}}); const p1=m.alloc(64,8), p2=m.alloc(64,8); const g=m.alloc(1024*1024,16); console.log([m.add_i32(20,22),m.calc_fee(1000,250),m.is_even(42n),m.is_even(43n),m.str_len_sum('Halo','Cz!'),m.byte_checksum(new Uint8Array([10,20,30,40]),4),m.main(),logs.join(','),p2-p1,g>0,m.memory.buffer.byteLength/65536].join('|'));" $v76Wasm 2>&1 | Out-String).Trim()
+} else { '' }
+Assert-True ($v76OkFiles -and $v76DtsTxt.Contains('str_len_sum(a0: string, a1: string): number;') -and $v76Run -eq '42|1025|true|false|7|100|42|42|64|true|21') "v7.6.0 wasm32 --bindgen JS + d.ts + __cz_alloc + memory.grow ('$v76Run')"
 
 Write-Host "release_e2e tests: $pass passed, $fail failed"
 if ($fail -ne 0) { exit 1 }

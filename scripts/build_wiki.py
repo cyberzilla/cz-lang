@@ -54,7 +54,7 @@ def build_sidebar() -> str:
         "",
         "### Project Links",
         f"- [GitHub Repository]({REPO_URL})",
-        f"- [Releases (v7.5.0)]({REPO_URL}/releases/tag/v7.5.0)",
+        f"- [Releases (v7.6.0)]({REPO_URL}/releases/tag/v7.6.0)",
         f"- [Changelog]({REPO_URL}/blob/main/CHANGELOG.md)",
         f"- [VS Code Extension]({REPO_URL}/tree/main/editors/vscode)",
         f"- [Blueprint]({REPO_URL}/blob/main/rencana_blueprint_cz_lang.md)",

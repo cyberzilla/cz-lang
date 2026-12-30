@@ -671,7 +671,7 @@ bool direct_emit_wasm32(const IrModule *mod, DirectBin *out, DiagList *diags) {
         if (ext_to_imp[ei] != UINT32_MAX) ext_to_imp[ei] = imp_count++;
     }
 
-    w_uleb(&sec_type, imp_count + mod->func_count);
+    w_uleb(&sec_type, imp_count + mod->func_count + 2u);
     if (imp_count > 0) w_uleb(&sec_imp, imp_count);
     for (uint32_t ei = 0; ei < mod->extern_count; ei++) {
         if (ext_to_imp[ei] == UINT32_MAX) continue;
@@ -692,7 +692,7 @@ bool direct_emit_wasm32(const IrModule *mod, DirectBin *out, DiagList *diags) {
         w_uleb(&sec_imp, ext_to_imp[ei]); /* type index */
     }
 
-    w_uleb(&sec_func, mod->func_count);
+    w_uleb(&sec_func, mod->func_count + 2u);
     for (uint32_t fi = 0; fi < mod->func_count; fi++) {
         const IrFunc *fn = &mod->funcs[fi];
         db_u8(&sec_type, 0x60u); /* functype */
@@ -705,31 +705,103 @@ bool direct_emit_wasm32(const IrModule *mod, DirectBin *out, DiagList *diags) {
         }
         w_uleb(&sec_func, imp_count + fi);
     }
+    /* Runtime helper type: __cz_alloc(i32, i32) -> i32 */
+    db_u8(&sec_type, 0x60u); w_uleb(&sec_type, 2); db_u8(&sec_type, 0x7Fu); db_u8(&sec_type, 0x7Fu);
+    w_uleb(&sec_type, 1); db_u8(&sec_type, 0x7Fu);
+    w_uleb(&sec_func, imp_count + mod->func_count);
+    /* Runtime helper type: __cz_heap_reset() -> void */
+    db_u8(&sec_type, 0x60u); w_uleb(&sec_type, 0); w_uleb(&sec_type, 0);
+    w_uleb(&sec_func, imp_count + mod->func_count + 1u);
 
-    /* Memory section (id=5): auto-sized to cover static data + >= 256 KiB stack/heap */
-    uint32_t min_bytes = sp_init + 262144u;
+    /* Memory section (id=5): auto-sized to cover static data + 256 KiB stack + 128 KiB scratch heap */
+    uint32_t min_bytes = sp_init + 262144u + 131072u;
     uint32_t init_pages = (min_bytes + 65535u) / 65536u;
-    if (init_pages < 4u) init_pages = 4u;
+    if (init_pages < 7u) init_pages = 7u;
     w_uleb(&sec_mem, 1); db_u8(&sec_mem, 0x00u); w_uleb(&sec_mem, init_pages);
 
-    /* Global section (id=6): global[0] = mutable i32 stack pointer */
-    w_uleb(&sec_glob, 1); db_u8(&sec_glob, 0x7Fu); db_u8(&sec_glob, 0x01u);
-    w_i32_const(&sec_glob, (int32_t)sp_init); db_u8(&sec_glob, 0x0Bu);
+    /* Global section (id=6):
+     *   global[0] = mutable i32 stack pointer (frames grow up, restored on return)
+     *   global[1] = immutable i32 __heap_base (start of JS/host scratch heap)
+     *   global[2] = mutable i32 __heap_ptr (bump allocator cursor for __cz_alloc) */
+    uint32_t heap_base = sp_init + 262144u;
+    w_uleb(&sec_glob, 3);
+    db_u8(&sec_glob, 0x7Fu); db_u8(&sec_glob, 0x01u); w_i32_const(&sec_glob, (int32_t)sp_init); db_u8(&sec_glob, 0x0Bu);
+    db_u8(&sec_glob, 0x7Fu); db_u8(&sec_glob, 0x00u); w_i32_const(&sec_glob, (int32_t)heap_base); db_u8(&sec_glob, 0x0Bu);
+    db_u8(&sec_glob, 0x7Fu); db_u8(&sec_glob, 0x01u); w_i32_const(&sec_glob, (int32_t)heap_base); db_u8(&sec_glob, 0x0Bu);
 
-    /* Export section (id=7): memory + every local function (shifted by imp_count) */
-    w_uleb(&sec_exp, mod->func_count + 1u);
+    /* Export section (id=7): memory, __heap_base, runtime alloc helpers, and every local function */
+    w_uleb(&sec_exp, mod->func_count + 4u);
     w_str(&sec_exp, "memory", 6); db_u8(&sec_exp, 0x02u); w_uleb(&sec_exp, 0);
+    w_str(&sec_exp, "__heap_base", 11); db_u8(&sec_exp, 0x03u); w_uleb(&sec_exp, 1);
     for (uint32_t fi = 0; fi < mod->func_count; fi++) {
         const IrFunc *fn = &mod->funcs[fi];
         w_str(&sec_exp, fn->name.data, fn->name.len);
         db_u8(&sec_exp, 0x00u); w_uleb(&sec_exp, imp_count + fi);
     }
+    w_str(&sec_exp, "__cz_alloc", 10); db_u8(&sec_exp, 0x00u); w_uleb(&sec_exp, imp_count + mod->func_count);
+    w_str(&sec_exp, "__cz_heap_reset", 15); db_u8(&sec_exp, 0x00u); w_uleb(&sec_exp, imp_count + mod->func_count + 1u);
 
-    /* Code section (id=10) */
+    /* Code section (id=10): user functions + __cz_alloc(size, align) + __cz_heap_reset() */
     bool ok = true;
-    w_uleb(&sec_code, mod->func_count);
+    w_uleb(&sec_code, mod->func_count + 2u);
     for (uint32_t fi = 0; fi < mod->func_count; fi++) {
         if (!w_emit_func_body(mod, fi, str_offs, glob_offs, ext_to_imp, imp_count, &sec_code, diags)) { ok = false; break; }
+    }
+    if (ok) {
+        /* __cz_alloc(local0=size:i32, local1=align:i32) -> i32 */
+        DirectBin ab; memset(&ab, 0, sizeof(ab));
+        w_uleb(&ab, 2);
+        w_uleb(&ab, 1); db_u8(&ab, 0x7Fu); /* local2 = mask */
+        w_uleb(&ab, 1); db_u8(&ab, 0x7Fu); /* local3 = ptr */
+        /* if (align <= 1) align = 1 */
+        w_local_get(&ab, 1); w_i32_const(&ab, 1); db_u8(&ab, 0x48u); /* i32.lt_s */
+        db_u8(&ab, 0x04u); db_u8(&ab, 0x40u); w_i32_const(&ab, 1); w_local_set(&ab, 1); db_u8(&ab, 0x0Bu);
+        /* if (size < 0) size = 0 */
+        w_local_get(&ab, 0); w_i32_const(&ab, 0); db_u8(&ab, 0x48u);
+        db_u8(&ab, 0x04u); db_u8(&ab, 0x40u); w_i32_const(&ab, 0); w_local_set(&ab, 0); db_u8(&ab, 0x0Bu);
+        /* if (size == 0) return ptr; */
+        /* mask = align - 1; ptr = (global[2] + mask) & ~mask */
+        w_local_get(&ab, 1); w_i32_const(&ab, 1); db_u8(&ab, 0x6Bu); w_local_set(&ab, 2);
+        db_u8(&ab, 0x23u); w_uleb(&ab, 2); w_local_get(&ab, 2); db_u8(&ab, 0x6Au);
+        w_local_get(&ab, 2); w_i32_const(&ab, -1); db_u8(&ab, 0x73u); /* i32.xor (~mask) */
+        db_u8(&ab, 0x71u); /* i32.and */
+        w_local_set(&ab, 3);
+        /* guard overflow: if (ptr + size < ptr) return 0 */
+        w_local_get(&ab, 3); w_local_get(&ab, 0); db_u8(&ab, 0x6Au);
+        w_local_get(&ab, 3); db_u8(&ab, 0x49u); /* i32.lt_u */
+        db_u8(&ab, 0x04u); db_u8(&ab, 0x40u); w_i32_const(&ab, 0); db_u8(&ab, 0x0Fu); db_u8(&ab, 0x0Bu);
+        /* next = ptr + size; if (next > mem_bytes) grow((next - mem_bytes + 65535) >> 16) */
+        w_local_get(&ab, 3); w_local_get(&ab, 0); db_u8(&ab, 0x6Au);
+        db_u8(&ab, 0x3Fu); db_u8(&ab, 0x00u); w_i32_const(&ab, 16); db_u8(&ab, 0x74u); /* memory.size << 16 */
+        db_u8(&ab, 0x4Bu); /* i32.gt_u */
+        db_u8(&ab, 0x04u); db_u8(&ab, 0x40u);
+        w_local_get(&ab, 3); w_local_get(&ab, 0); db_u8(&ab, 0x6Au);
+        db_u8(&ab, 0x3Fu); db_u8(&ab, 0x00u); w_i32_const(&ab, 16); db_u8(&ab, 0x74u);
+        db_u8(&ab, 0x6Bu); /* diff */
+        w_i32_const(&ab, 65535); db_u8(&ab, 0x6Au);
+        w_i32_const(&ab, 16); db_u8(&ab, 0x76u); /* i32.shr_u -> pages */
+        db_u8(&ab, 0x40u); db_u8(&ab, 0x00u); /* memory.grow */
+        w_i32_const(&ab, -1); db_u8(&ab, 0x46u); /* == -1? */
+        db_u8(&ab, 0x04u); db_u8(&ab, 0x40u); w_i32_const(&ab, 0); db_u8(&ab, 0x0Fu); db_u8(&ab, 0x0Bu);
+        db_u8(&ab, 0x0Bu);
+        /* global[2] = ptr + size; return ptr */
+        w_local_get(&ab, 3); w_local_get(&ab, 0); db_u8(&ab, 0x6Au);
+        db_u8(&ab, 0x24u); w_uleb(&ab, 2);
+        w_local_get(&ab, 3);
+        db_u8(&ab, 0x0Bu);
+        w_uleb(&sec_code, ab.len);
+        db_bytes(&sec_code, ab.data, ab.len);
+        direct_bin_destroy(&ab);
+
+        /* __cz_heap_reset() -> void */
+        DirectBin rb; memset(&rb, 0, sizeof(rb));
+        w_uleb(&rb, 0); /* no locals */
+        db_u8(&rb, 0x23u); w_uleb(&rb, 1); /* global.get __heap_base */
+        db_u8(&rb, 0x24u); w_uleb(&rb, 2); /* global.set __heap_ptr */
+        db_u8(&rb, 0x0Bu);
+        w_uleb(&sec_code, rb.len);
+        db_bytes(&sec_code, rb.data, rb.len);
+        direct_bin_destroy(&rb);
     }
 
     /* Data section (id=11) */

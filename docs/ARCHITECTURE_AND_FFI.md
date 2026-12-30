@@ -92,10 +92,11 @@ In the dynamic ELF path (`src/backend/direct_elf_dyn.c`), external shared librar
 ## 4. WebAssembly (`--target=wasm32`)
 
 - Emits `.wasm` binaries directly from IR without LLVM or Emscripten.
-- Supports integers, `f64` floats, structs, strings, and `extern "env"` / `extern "wasi_snapshot_preview1"` host imports:
+- Supports integers, `f64` floats, structs, strings, `extern "env"` / `extern "wasi_snapshot_preview1"` host imports, and built-in zero-dependency JS/TypeScript binding generation (`--bindgen`, emitting `<out>.js` + `<out>.d.ts` plus `__heap_base`, `__cz_alloc`, and `__cz_heap_reset` with zero Rust, `npm`, or Node.js required):
   ```powershell
   cz build examples/wasm_contract.cz --target=wasm32 --out=build/contract.wasm
   cz build examples/wasm_wasi.cz --target=wasm32 --out=build/wasi_demo.wasm
+  cz build examples/wasm_bindgen_demo.cz --target=wasm32 --bindgen --out=build/wasm_bindgen_demo.wasm
   ```
 
 ---
@@ -121,7 +122,7 @@ The Cz-lang compiler subset written in Cz-lang itself (`compiler/cz_bootstrap.cz
 
 ## 7. Current Platform Limitations & Open Areas
 
-For transparency, the following items are outside local verification scope as of `v7.5.0`:
+For transparency, the following items are outside local verification scope as of `v7.6.0`:
 
 - **`win-arm64`**: PE64 headers, IAT, and `.rsrc` are structurally validated, not yet live-executed (GUI mode not yet implemented: `CZ055`).
 - **macOS (`Mach-O`)**: not yet supported.

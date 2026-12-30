@@ -49,6 +49,7 @@ typedef struct BuildOptions {
     bool no_rsrc;
     bool rsrc_explicit;
     bool debug_info;
+    bool bindgen;
     const char *app_name;
     const char *app_version;
     const char *app_company;

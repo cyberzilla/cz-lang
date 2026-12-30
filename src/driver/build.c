@@ -930,6 +930,30 @@ static bool compile_internal(
                 strbuf_push_fmt(&map_path, "%s.cz.map", out_exe_path->data);
                 (void)write_entire_file(map_path.data, map_buf.data, map_buf.len);
                 strbuf_destroy(&map_path);
+            } else if (is_wasm && opts->bindgen) {
+                const char *bn = out_exe_path->data;
+                for (const char *p = out_exe_path->data; *p; p++) {
+                    if (*p == '/' || *p == '\\') bn = p + 1;
+                }
+                StrBuf js_buf, dts_buf, js_path, dts_path;
+                strbuf_init(&js_buf); strbuf_init(&dts_buf);
+                strbuf_init(&js_path); strbuf_init(&dts_path);
+                if (direct_emit_wasm32_bindgen(&ir, bn, &js_buf, &dts_buf)) {
+                    derive_path(out_exe_path->data, ".js", &js_path);
+                    derive_path(out_exe_path->data, ".d.ts", &dts_path);
+                    if (!write_entire_file(js_path.data, js_buf.data ? js_buf.data : "", js_buf.len) ||
+                        !write_entire_file(dts_path.data, dts_buf.data ? dts_buf.data : "", dts_buf.len)) {
+                        SourceSpan sp = { file_view, 1, 1, 0, 1 };
+                        diag_error(diags_out, 76, sp, src_view, "gagal menulis output --bindgen (.js/.d.ts)");
+                        strbuf_destroy(&js_buf); strbuf_destroy(&dts_buf);
+                        strbuf_destroy(&js_path); strbuf_destroy(&dts_path);
+                        strbuf_destroy(&pdb_name_buf); strbuf_destroy(&map_buf);
+                        direct_bin_destroy(&pdb_bin); direct_bin_destroy(&dbin);
+                        goto win_cleanup;
+                    }
+                }
+                strbuf_destroy(&js_buf); strbuf_destroy(&dts_buf);
+                strbuf_destroy(&js_path); strbuf_destroy(&dts_path);
             } else if (is_linux && ir.ui_doc != NULL) {
                 write_linux_app_metadata(out_exe_path->data, &ir);
             }
