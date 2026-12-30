@@ -15,7 +15,7 @@ static void print_usage(void) {
     puts("  cz fmt [file.cz|file.czi|dir] [--check]");
     puts("  cz lsp [--self-test]");
     puts("  cz pkg <list|add <nama> <path>|add <nama> --git=<url> [--ref=<ref>]|fetch <nama> --registry=<url_atau_dir>|lock|verify> [--manifest=cz.toml]");
-    puts("  cz build [file.cz|file.czi|cz.toml] [--target=win-x64|win-x86|win-arm64|linux-x64|linux-x86|linux-arm64|wasm32] [--asm=auto|nasm|ml64|direct] [--direct] [--mode=cli|gui] [--ui=wire|cairo|auto] [--opt=0|1] [--aslr] [-g|--debug] [--strip] [--bindgen] [--no-rsrc] [--app-name=<nama>] [--app-version=<x.y.z.w>] [--company=<nama>] [--icon=<file.ico>] [-o <path>|--out=<path>]");
+    puts("  cz build [file.cz|file.czi|cz.toml] [--target=win-x64|win-x86|win-arm64|linux-x64|linux-x86|linux-arm64|wasm32] [--asm=auto|nasm|ml64|direct] [--direct] [--mode=cli|gui] [--ui=wire|cairo|auto] [--opt=0|1|2|3|s|z] [--aslr] [-g|--debug] [--strip] [--bindgen] [--no-rsrc] [--app-name=<nama>] [--app-version=<x.y.z.w>] [--company=<nama>] [--icon=<file.ico>] [-o <path>|--out=<path>]");
     puts("  cz run [file.cz|file.czi|cz.toml] [opsi build]");
     puts("  cz emit-asm [file.cz|file.czi|cz.toml] [--target=win-x64|win-x86|linux-x64|linux-x86|linux-arm64] [--asm=auto|nasm|ml64] [--opt=0|1] [--out=<path>]");
     puts("  cz test [dir] [--opt=0|1]");
@@ -105,6 +105,9 @@ int main(int argc, char **argv) {
         else if (strcmp(arg, "--ui=auto") == 0)  opts.ui_mode = LINUX_UI_AUTO;
         else if (strcmp(arg, "--opt=0") == 0)    { opts.opt_level = 0; opts.opt_explicit = true; }
         else if (strcmp(arg, "--opt=1") == 0)    { opts.opt_level = 1; opts.opt_explicit = true; }
+        else if (strcmp(arg, "--opt=2") == 0)    { opts.opt_level = 2; opts.opt_explicit = true; }
+        else if (strcmp(arg, "--opt=3") == 0)    { opts.opt_level = 3; opts.opt_explicit = true; }
+        else if (strcmp(arg, "--opt=s") == 0 || strcmp(arg, "--opt=z") == 0) { opts.opt_level = 2; opts.opt_explicit = true; }
         else if (strcmp(arg, "--aslr") == 0)     opts.aslr = true;
         else if (strcmp(arg, "--no-rsrc") == 0)  { opts.no_rsrc = true; opts.rsrc_explicit = true; }
         else if (strcmp(arg, "-g") == 0 || strcmp(arg, "--debug") == 0) opts.debug_info = true;

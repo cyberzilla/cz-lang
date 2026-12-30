@@ -829,7 +829,7 @@ static bool compile_internal(
     }
     ir.export_roots_only = is_wasm;
     if (opts->opt_level > 0) {
-        ir_optimize(&ir);
+        ir_optimize_ex(&ir, opts->opt_level);
         ir_shake_unused(&ir);
     }
     if (opts->cmd != CMD_EMIT_ASM && ir.main_func_index >= 0 && ui_doc_ptr != NULL) {

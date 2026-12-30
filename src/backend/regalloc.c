@@ -246,3 +246,146 @@ void regalloc_destroy(RegAllocResult *res) {
     free(res->slot_reg);
     memset(res, 0, sizeof(*res));
 }
+
+bool regalloc_linear_scan_xmm(const IrFunc *fn, RegAllocResult *out) {
+    memset(out, 0, sizeof(*out));
+    if (!fn || fn->slot_count == 0 || fn->instr_count == 0) return true;
+
+    for (uint32_t i = 0; i < fn->instr_count; i++) {
+        if (fn->instrs[i].op == IR_ASM) return true;
+    }
+
+    out->slot_reg = (int8_t *)malloc(fn->slot_count * sizeof(int8_t));
+    if (!out->slot_reg) return false;
+    for (uint32_t i = 0; i < fn->slot_count; i++) out->slot_reg[i] = -1;
+
+    bool *eligible = (bool *)calloc(fn->slot_count, sizeof(bool));
+    bool *seen     = (bool *)calloc(fn->slot_count, sizeof(bool));
+    uint32_t *first = (uint32_t *)calloc(fn->slot_count, sizeof(uint32_t));
+    uint32_t *last  = (uint32_t *)calloc(fn->slot_count, sizeof(uint32_t));
+    uint32_t *refs  = (uint32_t *)calloc(fn->slot_count, sizeof(uint32_t));
+    bool *in_loop   = (bool *)calloc(fn->slot_count, sizeof(bool));
+    uint32_t *label_pos = (uint32_t *)calloc(fn->label_count ? fn->label_count : 1u, sizeof(uint32_t));
+    bool *label_known = (bool *)calloc(fn->label_count ? fn->label_count : 1u, sizeof(bool));
+    if (!eligible || !seen || !first || !last || !refs || !in_loop || !label_pos || !label_known) {
+        free(eligible); free(seen); free(first); free(last); free(refs); free(in_loop); free(label_pos); free(label_known);
+        return true;
+    }
+
+    for (uint32_t s = 0; s < fn->slot_count; s++) {
+        const IrSlot *sl = &fn->slots[s];
+        if (!sl->is_param && sl->type && type_is_float(sl->type)) eligible[s] = true;
+    }
+    for (uint32_t i = 0; i < fn->instr_count; i++) {
+        const IrInstr *ins = &fn->instrs[i];
+        if (ins->op == IR_ADDR_OF && ins->a >= 0 && (uint32_t)ins->a < fn->slot_count) eligible[ins->a] = false;
+        if (ins->op == IR_LOAD_GLOBAL && ins->dst >= 0 && (uint32_t)ins->dst < fn->slot_count) eligible[ins->dst] = false;
+        if (ins->op == IR_STORE_GLOBAL && ins->a >= 0 && (uint32_t)ins->a < fn->slot_count) eligible[ins->a] = false;
+        if (ins->op == IR_LABEL && ins->label_id < fn->label_count) {
+            label_pos[ins->label_id] = i;
+            label_known[ins->label_id] = true;
+        }
+    }
+    for (uint32_t i = 0; i < fn->instr_count; i++) {
+        const IrInstr *ins = &fn->instrs[i];
+        if (ins->dst >= 0) { record_pos(eligible, seen, first, last, ins->dst, i); if (eligible[ins->dst]) refs[ins->dst]++; }
+        if (ins->a >= 0)   { record_pos(eligible, seen, first, last, ins->a, i);   if (eligible[ins->a])   refs[ins->a]++; }
+        if (ins->b >= 0)   { record_pos(eligible, seen, first, last, ins->b, i);   if (eligible[ins->b])   refs[ins->b]++; }
+        if (ins->op == IR_CALL || ins->op == IR_EXTERN_CALL) {
+            for (uint32_t k = 0; k < ins->arg_count; k++) {
+                int32_t ak = ins->args[k];
+                if (ak >= 0 && (uint32_t)ak < fn->slot_count) eligible[ak] = false;
+            }
+            if (ins->dst >= 0 && (uint32_t)ins->dst < fn->slot_count) eligible[ins->dst] = false;
+        }
+    }
+    for (uint32_t i = 0; i < fn->instr_count; i++) {
+        const IrInstr *ins = &fn->instrs[i];
+        if (ins->op == IR_JMP || ins->op == IR_JMP_IF || ins->op == IR_JMP_UNLESS) {
+            if (ins->label_id < fn->label_count && label_known[ins->label_id] && label_pos[ins->label_id] < i) {
+                uint32_t lstart = label_pos[ins->label_id];
+                uint32_t lend = i;
+                for (uint32_t s = 0; s < fn->slot_count; s++) {
+                    if (!seen[s] || !eligible[s]) continue;
+                    if (first[s] <= lend && last[s] >= lstart) in_loop[s] = true;
+                    if (first[s] <= lstart && last[s] >= lstart) {
+                        if (last[s] < lend) last[s] = lend;
+                    } else if (first[s] >= lstart && first[s] <= lend && last[s] > lend) {
+                        first[s] = lstart;
+                    }
+                }
+            }
+        }
+    }
+    /* Exclude any interval that spans a call (xmm8-xmm15 are caller-saved on SysV x64). */
+    for (uint32_t i = 0; i < fn->instr_count; i++) {
+        const IrInstr *ins = &fn->instrs[i];
+        if (ins->op == IR_CALL || ins->op == IR_EXTERN_CALL) {
+            for (uint32_t s = 0; s < fn->slot_count; s++) {
+                if (seen[s] && eligible[s] && first[s] <= i && last[s] >= i) {
+                    eligible[s] = false;
+                }
+            }
+        }
+    }
+
+    LiveInterval *ivs = (LiveInterval *)malloc(fn->slot_count * sizeof(LiveInterval));
+    uint32_t iv_count = 0;
+    if (ivs) {
+        for (uint32_t s = 0; s < fn->slot_count; s++) {
+            if (!seen[s] || !eligible[s]) continue;
+            if (!in_loop[s] && refs[s] <= 2u) continue;
+            ivs[iv_count].slot = (int32_t)s;
+            ivs[iv_count].start = first[s];
+            ivs[iv_count].end = last[s];
+            ivs[iv_count].reg = -1;
+            iv_count++;
+        }
+        qsort(ivs, iv_count, sizeof(LiveInterval), cmp_interval_start);
+        bool reg_busy[CZ_REGALLOC_X64_XMM_REGS];
+        memset(reg_busy, 0, sizeof(reg_busy));
+        LiveInterval *active[CZ_REGALLOC_X64_XMM_REGS];
+        uint32_t active_count = 0;
+        for (uint32_t i = 0; i < iv_count; i++) {
+            LiveInterval *cur = &ivs[i];
+            uint32_t w = 0;
+            for (uint32_t a = 0; a < active_count; a++) {
+                if (active[a]->end < cur->start) reg_busy[active[a]->reg] = false;
+                else active[w++] = active[a];
+            }
+            active_count = w;
+            int8_t free_reg = -1;
+            for (uint32_t r = 0; r < CZ_REGALLOC_X64_XMM_REGS; r++) {
+                if (!reg_busy[r]) { free_reg = (int8_t)r; break; }
+            }
+            if (free_reg >= 0) {
+                cur->reg = free_reg;
+                reg_busy[free_reg] = true;
+                active[active_count++] = cur;
+            } else if (active_count > 0) {
+                uint32_t spill_idx = 0;
+                for (uint32_t a = 1; a < active_count; a++) {
+                    if (active[a]->end > active[spill_idx]->end) spill_idx = a;
+                }
+                if (active[spill_idx]->end > cur->end) {
+                    cur->reg = active[spill_idx]->reg;
+                    active[spill_idx]->reg = -1;
+                    active[spill_idx] = cur;
+                }
+            }
+        }
+        for (uint32_t i = 0; i < iv_count; i++) {
+            if (ivs[i].reg >= 0) {
+                out->slot_reg[ivs[i].slot] = ivs[i].reg;
+                if (!out->used_reg[ivs[i].reg]) {
+                    out->used_reg[ivs[i].reg] = true;
+                    out->used_count++;
+                }
+            }
+        }
+        free(ivs);
+    }
+
+    free(eligible); free(seen); free(first); free(last); free(refs); free(in_loop); free(label_pos); free(label_known);
+    return true;
+}

@@ -1,0 +1,32 @@
+fn mix_step(x: i64, y: i64) -> i64 {
+    return ((x ^ y) + (y * 3)) & 0xFFFF
+}
+
+fn sum_tail(n: i64, acc: i64) -> i64 {
+    if n <= 0 { return acc }
+    return sum_tail(n - 1, acc + n)
+}
+
+fn main() -> i32 {
+    let t = sum_tail(1000, 0)
+    if t != 500500 { return 1 }
+
+    var m: i64 = 7
+    var i: i64 = 0
+    while i < 100 {
+        m = mix_step(m, i)
+        i += 1
+    }
+    if m == 0 { return 2 }
+
+    var fa: f64 = 1.5
+    var fb: f64 = 2.0
+    var j: i32 = 0
+    while j < 10 {
+        let neg = -fb
+        fa = fa + (neg * -0.5)
+        j += 1
+    }
+    if fa < 11.4 || fa > 11.6 { return 3 }
+    return 0
+}
