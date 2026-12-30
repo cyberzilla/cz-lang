@@ -2,6 +2,7 @@
 use std.net
 use std.strbuf
 use std.http
+use std.sys
 
 #if target.os == "windows"
 extern "kernel32.dll" fn MultiByteToWideChar(cp: u32, flags: u32, src: ptr, slen: i32, dst: ptr, dcap: i32) -> i32
@@ -375,24 +376,44 @@ fn tls_sc_read(c: *ScTlsConn, buf: ptr, len: usize) -> isize {
 
 fn tls_sc_http_exchange(c: *ScTlsConn, req: *u8, req_len: usize, out: *u8, out_cap: usize) -> isize {
     if tls_sc_write(c, req as ptr, req_len) <= 0 { tls_sc_close(c); return -7 }
-    var raw: [4096]u8 = [0; 4096]
+    var raw_cap: usize = 16384
+    if out_cap > 16760832 {
+        raw_cap = 16777216
+    } else if out_cap > 0 {
+        raw_cap = out_cap + 16384
+    }
+    let raw_p = sys_alloc(raw_cap)
+    if raw_p == null { tls_sc_close(c); return -10 }
+    let raw = raw_p as *u8
     var total: usize = 0
-    while total < 4096 {
-        let p = ((&raw[0] as usize) + total) as ptr
-        let n = tls_sc_read(c, p, 4096 - total)
+    while total < raw_cap {
+        let p = ((raw as usize) + total) as ptr
+        let n = tls_sc_read(c, p, raw_cap - total)
         if n <= 0 { break }
         total += n as usize
     }
     tls_sc_close(c)
-    if total == 0 { return -8 }
-    if http_is_chunked(&raw[0], total) { return http_decode_chunked(&raw[0], total, out, out_cap) }
-    let boff = http_body_offset(&raw[0], total)
-    if boff < 0 { return -9 }
-    var blen = total - (boff as usize)
-    if blen > out_cap { blen = out_cap }
-    var i: usize = 0
-    while i < blen { out[i] = raw[(boff as usize) + i]; i += 1 }
-    return blen as isize
+    if total == 0 {
+        let _fr0 = sys_free_sized(raw_p, raw_cap)
+        return -8
+    }
+    var res: isize = 0
+    if http_is_chunked(raw, total) {
+        res = http_decode_chunked(raw, total, out, out_cap)
+    } else {
+        let boff = http_body_offset(raw, total)
+        if boff < 0 {
+            res = -9
+        } else {
+            var blen = total - (boff as usize)
+            if blen > out_cap { blen = out_cap }
+            var i: usize = 0
+            while i < blen { out[i] = raw[(boff as usize) + i]; i += 1 }
+            res = blen as isize
+        }
+    }
+    let _fr = sys_free_sized(raw_p, raw_cap)
+    return res
 }
 
 fn tls_sc_get_body_ipv4_ex(a: u8, b: u8, c: u8, d: u8, port: u16, host: str, path: str, out: *u8, out_cap: usize, verify_cert: bool) -> isize {
@@ -584,11 +605,33 @@ extern "libssl.so.3" fn SSL_CTX_free(ctx: ptr) -> void
 extern "libssl.so.3" fn SSL_new(ctx: ptr) -> ptr
 extern "libssl.so.3" fn SSL_set_fd(ssl: ptr, fd: i32) -> i32
 extern "libssl.so.3" fn SSL_ctrl(ssl: ptr, cmd: i32, larg: isize, parg: ptr) -> isize
+extern "libssl.so.3" fn SSL_set1_host(ssl: ptr, hostname: ptr) -> i32
+extern "libssl.so.3" fn SSL_get0_param(ssl: ptr) -> ptr
+extern "libcrypto.so.3" fn X509_VERIFY_PARAM_set1_ip_asc(param: ptr, ipasc: ptr) -> i32
+extern "libcrypto.so.3" fn X509_VERIFY_PARAM_set_hostflags(param: ptr, flags: u32) -> void
 extern "libssl.so.3" fn SSL_connect(ssl: ptr) -> i32
 extern "libssl.so.3" fn SSL_write(ssl: ptr, buf: ptr, num: i32) -> i32
 extern "libssl.so.3" fn SSL_read(ssl: ptr, buf: ptr, num: i32) -> i32
 extern "libssl.so.3" fn SSL_shutdown(ssl: ptr) -> i32
 extern "libssl.so.3" fn SSL_free(ssl: ptr) -> void
+
+fn tls_ssl_strip_host(host: str) -> str {
+    let hp = host.ptr as *u8
+    if host.len >= 2 && hp[0] == 91 {
+        var i: usize = 1
+        while i < host.len && hp[i] != 93 { i += 1 }
+        if i < host.len { return str{ ptr: ((hp as usize) + 1) as ptr, len: i - 1 } }
+    }
+    var colons: usize = 0
+    var last_c: usize = 0
+    var j: usize = 0
+    while j < host.len {
+        if hp[j] == 58 { colons += 1; last_c = j }
+        j += 1
+    }
+    if colons == 1 { return str{ ptr: hp as ptr, len: last_c } }
+    return host
+}
 
 fn tls_ssl_open_fd(s: isize, host: str, verify_cert: bool, out_ctx: *ptr, out_ssl: *ptr) -> i32 {
     let meth = TLS_client_method()
@@ -596,7 +639,9 @@ fn tls_ssl_open_fd(s: isize, host: str, verify_cert: bool, out_ctx: *ptr, out_ss
     let ctx = SSL_CTX_new(meth)
     if ctx == null { return -2 }
     if verify_cert {
-        let _vp = SSL_CTX_set_default_verify_paths(ctx)
+        if SSL_CTX_set_default_verify_paths(ctx) != 1 {
+            SSL_CTX_free(ctx); return -12
+        }
         SSL_CTX_set_verify(ctx, 1, null)
     } else {
         SSL_CTX_set_verify(ctx, 0, null)
@@ -604,14 +649,45 @@ fn tls_ssl_open_fd(s: isize, host: str, verify_cert: bool, out_ctx: *ptr, out_ss
     let ssl = SSL_new(ctx)
     if ssl == null { SSL_CTX_free(ctx); return -5 }
     let _fd = SSL_set_fd(ssl, s as i32)
-    let clean = net_strip_ipv6_brackets(host)
+    let clean = tls_ssl_strip_host(host)
+    if verify_cert && (clean.len == 0 || clean.len >= 255) {
+        SSL_free(ssl); SSL_CTX_free(ctx); return -10
+    }
     var chost: [256]u8 = [0; 256]
     if clean.len > 0 && clean.len < 255 {
         let hp = clean.ptr as *u8
         var hi: usize = 0
-        while hi < clean.len { chost[hi] = hp[hi]; hi += 1 }
+        while hi < clean.len {
+            if hp[hi] == 0 {
+                SSL_free(ssl); SSL_CTX_free(ctx); return -10
+            }
+            chost[hi] = hp[hi]
+            hi += 1
+        }
         chost[clean.len] = 0
-        let _sni = SSL_ctrl(ssl, 55, 0, &chost[0] as ptr)
+        var v4: [4]u8 = [0; 4]
+        var v6: [16]u8 = [0; 16]
+        let is_ip = net_parse_ipv4(clean, &v4[0]) || net_parse_ipv6(clean, &v6[0])
+        if !is_ip {
+            let _sni = SSL_ctrl(ssl, 55, 0, &chost[0] as ptr)
+        }
+        if verify_cert {
+            let param = SSL_get0_param(ssl)
+            if param == null {
+                SSL_free(ssl); SSL_CTX_free(ctx); return -11
+            }
+            if is_ip {
+                if X509_VERIFY_PARAM_set1_ip_asc(param, &chost[0] as ptr) != 1 {
+                    SSL_free(ssl); SSL_CTX_free(ctx); return -11
+                }
+            } else {
+                // X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS = 0x4
+                X509_VERIFY_PARAM_set_hostflags(param, 4)
+                if SSL_set1_host(ssl, &chost[0] as ptr) != 1 {
+                    SSL_free(ssl); SSL_CTX_free(ctx); return -11
+                }
+            }
+        }
     }
     if SSL_connect(ssl) != 1 {
         SSL_free(ssl); SSL_CTX_free(ctx); return -6
@@ -667,30 +743,57 @@ fn tls_http_ssl_exchange(s: isize, ctx: ptr, ssl: ptr, req: *u8, req_len: usize,
     if SSL_write(ssl, req as ptr, req_len as i32) <= 0 {
         tls_ssl_close(s, ctx, ssl); return -7
     }
-    var raw: [4096]u8 = [0; 4096]
-    var dst = out
-    var dcap = out_cap
-    if decode_body { dst = &raw[0]; dcap = 4096 }
+    if !decode_body {
+        var total_raw: usize = 0
+        while total_raw < out_cap {
+            let p = ((out as usize) + total_raw) as ptr
+            let n = SSL_read(ssl, p, (out_cap - total_raw) as i32)
+            if n <= 0 { break }
+            total_raw += n as usize
+        }
+        tls_ssl_close(s, ctx, ssl)
+        return total_raw as isize
+    }
+    var raw_cap: usize = 16384
+    if out_cap > 16760832 {
+        raw_cap = 16777216
+    } else if out_cap > 0 {
+        raw_cap = out_cap + 16384
+    }
+    let raw_p = sys_alloc(raw_cap)
+    if raw_p == null {
+        tls_ssl_close(s, ctx, ssl); return -10
+    }
+    let raw = raw_p as *u8
     var total: usize = 0
-    while total < dcap {
-        let p = ((dst as usize) + total) as ptr
-        let n = SSL_read(ssl, p, (dcap - total) as i32)
+    while total < raw_cap {
+        let p = ((raw as usize) + total) as ptr
+        let n = SSL_read(ssl, p, (raw_cap - total) as i32)
         if n <= 0 { break }
         total += n as usize
     }
     tls_ssl_close(s, ctx, ssl)
-    if !decode_body { return total as isize }
-    if total == 0 { return -8 }
-    if http_is_chunked(&raw[0], total) {
-        return http_decode_chunked(&raw[0], total, out, out_cap)
+    if total == 0 {
+        let _fr0 = sys_free_sized(raw_p, raw_cap)
+        return -8
     }
-    let boff = http_body_offset(&raw[0], total)
-    if boff < 0 { return -9 }
-    var blen = total - (boff as usize)
-    if blen > out_cap { blen = out_cap }
-    var i: usize = 0
-    while i < blen { out[i] = raw[(boff as usize) + i]; i += 1 }
-    return blen as isize
+    var res: isize = 0
+    if http_is_chunked(raw, total) {
+        res = http_decode_chunked(raw, total, out, out_cap)
+    } else {
+        let boff = http_body_offset(raw, total)
+        if boff < 0 {
+            res = -9
+        } else {
+            var blen = total - (boff as usize)
+            if blen > out_cap { blen = out_cap }
+            var i: usize = 0
+            while i < blen { out[i] = raw[(boff as usize) + i]; i += 1 }
+            res = blen as isize
+        }
+    }
+    let _fr = sys_free_sized(raw_p, raw_cap)
+    return res
 }
 
 fn tls_get_raw_ipv4_ex(a: u8, b: u8, c: u8, d: u8, port: u16, host: str, path: str, out: *u8, out_cap: usize, verify_cert: bool) -> isize {

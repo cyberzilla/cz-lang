@@ -167,6 +167,7 @@ typedef struct IrExtern {
 typedef struct CzAppMeta {
     bool no_rsrc;
     bool debug_info;
+    bool strip_symbols;
     const char *app_name;
     const char *app_version;
     const char *company;

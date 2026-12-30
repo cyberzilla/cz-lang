@@ -1884,7 +1884,7 @@ static bool a64_elf64_emit_finish(
         db_u64(out, 64u);
         db_u64(out, 0u);
         db_u32(out, 0u);
-        uint16_t phnum = (dt.dyn_cnt > 0) ? 7u : 3u;
+        uint16_t phnum = (dt.dyn_cnt > 0) ? 8u : 4u;
         db_u16(out, 64u); db_u16(out, 56u); db_u16(out, phnum);
         db_u16(out, 0u); db_u16(out, 0u); db_u16(out, 0u);
         if (dt.dyn_cnt > 0) {
@@ -1915,6 +1915,10 @@ static bool a64_elf64_emit_finish(
             db_u64(out, rw_file_off + dyn_off); db_u64(out, rw_va + dyn_off); db_u64(out, rw_va + dyn_off);
             db_u64(out, dyn_sz); db_u64(out, dyn_sz); db_u64(out, 8u);
         }
+        /* PT_GNU_STACK (0x6474e551): PF_R | PF_W (non-executable stack) */
+        db_u32(out, 0x6474e551u); db_u32(out, 6u);
+        db_u64(out, 0u); db_u64(out, 0u); db_u64(out, 0u);
+        db_u64(out, 0u); db_u64(out, 0u); db_u64(out, 16u);
 
         db_pad_to(out, text_file_off);
         db_bytes(out, code.data, code.len);
@@ -1922,7 +1926,9 @@ static bool a64_elf64_emit_finish(
         db_bytes(out, ro.data, ro.len);
         db_pad_to(out, rw_file_off);
         if (rw_filesz > 0) db_bytes(out, rw.data, rw_filesz);
-        append_elf64_symtab(out, mod, fn_offs, &lines, text_file_off, text_va, code.len);
+        if (mod->app_meta.debug_info && !mod->app_meta.strip_symbols) {
+            append_elf64_symtab(out, mod, fn_offs, &lines, text_file_off, text_va, code.len);
+        }
         if (code.oom || ro.oom || rw.oom || fl.oom || out->oom) ok = false;
     }
 

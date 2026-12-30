@@ -809,6 +809,7 @@ static bool compile_internal(
     if (!ir_generate_with_ui(&prog, &sema, ui_doc_ptr, src_view, diags_out, &ir)) goto cleanup;
     ir.app_meta.no_rsrc = opts->no_rsrc;
     ir.app_meta.debug_info = opts->debug_info;
+    ir.app_meta.strip_symbols = opts->strip_symbols;
     ir.app_meta.app_name = opts->app_name;
     ir.app_meta.app_version = opts->app_version;
     ir.app_meta.company = opts->app_company;
@@ -916,6 +917,9 @@ static bool compile_internal(
                 direct_bin_destroy(&dbin);
                 goto win_cleanup;
             }
+#ifndef _WIN32
+            if (is_linux) chmod(out_exe_path->data, 0755);
+#endif
             if (!is_linux && !is_wasm && pdb_bin.len > 0) {
                 StrBuf pdb_path;
                 strbuf_init(&pdb_path);
@@ -1046,6 +1050,9 @@ static bool compile_internal(
             diag_error(diags_out, 75, sp, src_view, "gagal cross-compile ELF64: %s", out_exe_path->data);
             goto build_cleanup;
         }
+#ifndef _WIN32
+        chmod(out_exe_path->data, 0755);
+#endif
         remove(asm_path.data);
         ok = true;
         goto build_cleanup;
@@ -1585,15 +1592,21 @@ int driver_execute(const BuildOptions *opts) {
     print_diags(&diags);
     int rc = ok ? 0 : 1;
 
-#ifdef _WIN32
     if (ok && eff.cmd == CMD_RUN && out_exe.data) {
+#ifdef _WIN32
         StrBuf run_cmd;
         strbuf_init(&run_cmd);
         strbuf_push_fmt(&run_cmd, "\"%s\"", out_exe.data);
         rc = run_process(run_cmd.data);
         strbuf_destroy(&run_cmd);
-    }
+#else
+        StrBuf run_out;
+        strbuf_init(&run_out);
+        rc = run_process_capture_posix(out_exe.data, &run_out);
+        if (run_out.data && run_out.len > 0) (void)fwrite(run_out.data, 1, run_out.len, stdout);
+        strbuf_destroy(&run_out);
 #endif
+    }
 
     strbuf_destroy(&out_exe);
     diag_destroy(&diags);

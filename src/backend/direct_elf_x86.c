@@ -626,7 +626,7 @@ bool direct_emit_elf32_x86_ui(const IrModule *mod, uint32_t opt_level, uint32_t 
     if (!ok) { free(lines.items); goto cleanup; }
 
     bool has_dyn = (dt.dyn_cnt > 0);
-    uint32_t ph_count = has_dyn ? 7u : 3u;
+    uint32_t ph_count = has_dyn ? 8u : 4u;
     size_t hdr_sz = 52u + (size_t)ph_count * 32u;
     size_t text_file_off = align_up(hdr_sz, 0x1000u);
     uint32_t text_va = base_va + (uint32_t)text_file_off;
@@ -792,7 +792,7 @@ bool direct_emit_elf32_x86_ui(const IrModule *mod, uint32_t opt_level, uint32_t 
     db_u16(out, 2u); db_u16(out, 3u); db_u32(out, 1u);
     db_u32(out, text_va); db_u32(out, 52u); db_u32(out, 0u); db_u32(out, 0u);
     db_u16(out, 52u); db_u16(out, 32u); db_u16(out, (uint16_t)ph_count);
-    db_u16(out, 40u); db_u16(out, 0u); db_u16(out, 0u);
+    db_u16(out, 0u); db_u16(out, 0u); db_u16(out, 0u);
     if (has_dyn) {
         /* PT_PHDR (6) */
         db_u32(out, 6u); db_u32(out, 52u); db_u32(out, base_va + 52u); db_u32(out, base_va + 52u);
@@ -816,10 +816,14 @@ bool direct_emit_elf32_x86_ui(const IrModule *mod, uint32_t opt_level, uint32_t 
         db_u32(out, rw_va + (uint32_t)dyn_off); db_u32(out, rw_va + (uint32_t)dyn_off);
         db_u32(out, (uint32_t)dyn_sz); db_u32(out, (uint32_t)dyn_sz); db_u32(out, 6u); db_u32(out, 4u);
     }
+    /* PT_GNU_STACK (0x6474e551): PF_R | PF_W (non-executable stack) */
+    db_u32(out, 0x6474e551u); db_u32(out, 0u); db_u32(out, 0u); db_u32(out, 0u);
+    db_u32(out, 0u); db_u32(out, 0u); db_u32(out, 6u); db_u32(out, 4u);
 
     db_pad_to(out, 0x1000u); db_bytes(out, code.data, code.len);
     db_pad_to(out, 0x1000u); if (ro.len > 0) db_bytes(out, ro.data, ro.len);
     db_pad_to(out, 0x1000u); if (rw.len > 0) db_bytes(out, rw.data, rw.len);
+    if (mod->app_meta.debug_info && !mod->app_meta.strip_symbols) {
     /* Emit ELF32 .symtab + .strtab + optional DWARF v4 (.debug_abbrev/.debug_info/.debug_line) + .shstrtab */
     DirectBin shstr, symstr, symtab, dbg_ab, dbg_in, dbg_ln;
     memset(&shstr, 0, sizeof(shstr)); memset(&symstr, 0, sizeof(symstr)); memset(&symtab, 0, sizeof(symtab));
@@ -941,11 +945,15 @@ bool direct_emit_elf32_x86_ui(const IrModule *mod, uint32_t opt_level, uint32_t 
     db_u32(out, sh_sh_n); db_u32(out, 3u); db_u32(out, 0u); db_u32(out, 0u);
     db_u32(out, shstr_off); db_u32(out, (uint32_t)shstr.len); db_u32(out, 0u); db_u32(out, 0u); db_u32(out, 1u); db_u32(out, 0u);
     patch_u32(out, 32u, shoff);
+    out->data[46] = 40u; out->data[47] = 0u;
     out->data[48] = (uint8_t)(shnum & 0xFFu); out->data[49] = (uint8_t)(shnum >> 8);
     out->data[50] = (uint8_t)(shstrndx & 0xFFu); out->data[51] = (uint8_t)(shstrndx >> 8);
     if (shstr.oom || symstr.oom || symtab.oom || dbg_ab.oom || dbg_in.oom || dbg_ln.oom || code.oom || ro.oom || rw.oom || fl.oom || out->oom) ok = false;
     direct_bin_destroy(&shstr); direct_bin_destroy(&symstr); direct_bin_destroy(&symtab);
     direct_bin_destroy(&dbg_ab); direct_bin_destroy(&dbg_in); direct_bin_destroy(&dbg_ln);
+    } else if (code.oom || ro.oom || rw.oom || fl.oom || out->oom) {
+        ok = false;
+    }
     free(lines.items);
     free(str_vas); free(glob_vas); direct_bin_destroy(&ro); direct_bin_destroy(&rw);
 cleanup:

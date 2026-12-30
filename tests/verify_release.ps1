@@ -24,6 +24,48 @@ function Convert-ToWslPath([string]$winPath) {
     return "/mnt/$drive$rest"
 }
 
+function Get-FreeTcpPorts([int]$count) {
+    $listeners = New-Object System.Collections.Generic.List[System.Net.Sockets.TcpListener]
+    $ports = New-Object System.Collections.Generic.List[int]
+    try {
+        while ($ports.Count -lt $count) {
+            $l = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::IPv6Any, 0)
+            $l.Server.DualMode = $true
+            $l.Start()
+            $p = ([System.Net.IPEndPoint]$l.LocalEndpoint).Port
+            if (-not $ports.Contains($p)) {
+                $listeners.Add($l)
+                $ports.Add($p)
+            } else {
+                $l.Stop()
+            }
+        }
+    } finally {
+        foreach ($l in $listeners) { $l.Stop() }
+    }
+    return $ports.ToArray()
+}
+
+function Get-FreeUdpPorts([int]$count) {
+    $clients = New-Object System.Collections.Generic.List[System.Net.Sockets.UdpClient]
+    $ports = New-Object System.Collections.Generic.List[int]
+    try {
+        while ($ports.Count -lt $count) {
+            $u = [System.Net.Sockets.UdpClient]::new([System.Net.IPEndPoint]::new([System.Net.IPAddress]::IPv6Any, 0))
+            $p = ([System.Net.IPEndPoint]$u.Client.LocalEndPoint).Port
+            if (-not $ports.Contains($p)) {
+                $clients.Add($u)
+                $ports.Add($p)
+            } else {
+                $u.Close()
+            }
+        }
+    } finally {
+        foreach ($u in $clients) { $u.Close() }
+    }
+    return $ports.ToArray()
+}
+
 # 1. Cross-OS std/fs.cz + std/sys.cz (sys_alloc/sys_free_sized) + std/ui.cz parity test
 $fsSrc = Join-Path $tmpDir 'rel_stdlib.cz'
 @'
@@ -727,7 +769,7 @@ fn main() -> i32 {
     Assert-True ($dynRc -eq 42 -and $dynOut -eq 'DYN_SO_V28_OK') "v2.8 dynamic .so FFI (libc+libm) rc=$dynRc out='$dynOut'"
 
     $stPh = (& $wsl.Source -e bash -c "readelf -h /tmp/cz_v27_std | grep -i 'program headers:'" 2>&1 | Out-String).Trim()
-    Assert-True ($LASTEXITCODE -eq 0 -and $stPh -match ':\s*3$') "v2.8 static zero-libc ELF64 keeps phnum=3 ('$stPh')"
+    Assert-True ($LASTEXITCODE -eq 0 -and $stPh -match ':\s*4$') "v2.8 static zero-libc ELF64 keeps phnum=4 (+PT_GNU_STACK) ('$stPh')"
 
     $w28Czi = Join-Path $tmpDir 'widgets_v28.czi'
     @'
@@ -826,7 +868,7 @@ fn main() -> i32 {
     $a64DynInfo = (& $wsl.Source -e bash -c "readelf -h -l -d -r --use-dynamic '$wdynA'" 2>&1 | Out-String)
     Assert-True ($LASTEXITCODE -eq 0 -and
                  $a64DynInfo -match 'AArch64' -and
-                 $a64DynInfo -match 'Number of program headers:\s*7' -and
+                 $a64DynInfo -match 'Number of program headers:\s*8' -and
                  $a64DynInfo -match 'ld-linux-aarch64\.so\.1' -and
                  $a64DynInfo -match '\[libc\.so\.6\]' -and
                  $a64DynInfo -match '\[libm\.so\.6\]' -and
@@ -842,7 +884,7 @@ fn main() -> i32 {
         Assert-True ($a64LiveRc -eq 42 -and $a64LiveOut -eq 'DYN_SO_V28_OK') "v3.0 linux-arm64 dynamic .so FFI runs live in qemu-aarch64 rc=$a64LiveRc out='$a64LiveOut'"
     }
     $stA64Ph = (& $wsl.Source -e bash -c "readelf -h /tmp/cz_v29_arr_a64 | grep -i 'program headers:'" 2>&1 | Out-String).Trim()
-    Assert-True ($LASTEXITCODE -eq 0 -and $stA64Ph -match ':\s*3$') "v3.0 static zero-libc ARM64 ELF64 keeps phnum=3 ('$stA64Ph')"
+    Assert-True ($LASTEXITCODE -eq 0 -and $stA64Ph -match ':\s*4$') "v3.0 static zero-libc ARM64 ELF64 keeps phnum=4 (+PT_GNU_STACK) ('$stA64Ph')"
 
     # 27. v3.1.0: std/{arena,strbuf,json}, readable Window.widget.text, dynamic tab/list & net_diag X11/Win32/--asm=ml64
     $std31 = Join-Path $tmpDir 'std_v31.cz'
@@ -1130,8 +1172,8 @@ s.close()
     $dnsX = Join-Path $tmpDir 'dns_v34_x64.elf'
     $dnsA = Join-Path $tmpDir 'dns_v34_a64.elf'
     & $cz build $dnsSrc "--out=$dnsW"
-    & $cz build $dnsSrc --target=linux-x64 "--out=$dnsX"
-    & $cz build $dnsSrc --target=linux-arm64 "--out=$dnsA"
+    & $cz build $dnsSrc --target=linux-x64 -g "--out=$dnsX"
+    & $cz build $dnsSrc --target=linux-arm64 -g "--out=$dnsA"
     $dpw = Start-Process -FilePath python -ArgumentList $pyDns -PassThru -NoNewWindow
     Start-Sleep -Milliseconds 300
     $dnsWo = if (Test-Path $dnsW) { (& $dnsW | Out-String).Trim() } else { '' }
@@ -1188,12 +1230,12 @@ fn main() -> i32 {
 '@ | Set-Content -Path $dbgSrc -Encoding utf8NoBOM
     $dbgX = Join-Path $tmpDir 'dbg_v35_x64.elf'
     $dbgA = Join-Path $tmpDir 'dbg_v35_a64.elf'
-    & $cz build $dbgSrc --target=linux-x64 "--out=$dbgX"
-    & $cz build $dbgSrc --target=linux-arm64 "--out=$dbgA"
+    & $cz build $dbgSrc --target=linux-x64 -g "--out=$dbgX"
+    & $cz build $dbgSrc --target=linux-arm64 -g "--out=$dbgA"
     $wdbgX = Convert-ToWslPath $dbgX
     $wdbgA = Convert-ToWslPath $dbgA
     $dwOut = (& $wsl.Source -e bash -c "cp '$wdbgX' /tmp/cz_v35_dx && cp '$wdbgA' /tmp/cz_v35_da && echo LX:`$(readelf -wL /tmp/cz_v35_dx | grep -c 'dbg_v35\.cz' || true) && echo LA:`$(readelf -wL /tmp/cz_v35_da | grep -c 'dbg_v35\.cz' || true) && HA=`$(readelf -s /tmp/cz_v35_dx | awk '`$8==`"helper`"{print `"0x`"`$2}') && echo A2L:`$(addr2line -e /tmp/cz_v35_dx -f `$HA | tr '\n' ' ') && echo PHX:`$(readelf -h /tmp/cz_v35_dx | awk '/Number of program headers:/{print `$NF}')" 2>&1 | Out-String).Trim()
-    Assert-True ($dwOut -match 'LX:[4-9]' -and $dwOut -match 'LA:[4-9]' -and $dwOut -match 'A2L:helper dbg_v35\.cz:' -and $dwOut -match 'PHX:3') "v3.5 DWARF v4 .debug_line + addr2line + static phnum=3 out='$dwOut'"
+    Assert-True ($dwOut -match 'LX:[4-9]' -and $dwOut -match 'LA:[4-9]' -and $dwOut -match 'A2L:helper dbg_v35\.cz:' -and $dwOut -match 'PHX:4') "v3.5 DWARF v4 .debug_line + addr2line + static phnum=4 (+PT_GNU_STACK) out='$dwOut'"
 
     $tlsSrc = Join-Path $tmpDir 'tls_v35.cz'
     @'
@@ -1625,7 +1667,7 @@ srv.handle_request()
     $wGwX = Convert-ToWslPath $gwX
     $wGwA = Convert-ToWslPath $gwA
     $gwLnx = (& $wsl.Source -e bash -c "cp '$wGwX' /tmp/cz_gw41_x && chmod +x /tmp/cz_gw41_x && cp '$wGwA' /tmp/cz_gw41_a && chmod +x /tmp/cz_gw41_a && echo LX:`$(/tmp/cz_gw41_x) && echo A64:`$(qemu-aarch64 /tmp/cz_gw41_a) && echo PH:`$(readelf -h /tmp/cz_gw41_a | awk '/Number of program headers:/{print `$NF}')" 2>&1 | Out-String).Trim()
-    Assert-True ($gwWo -eq 'IOT_GW_OK:4:85:22' -and $gwLnx -match 'LX:IOT_GW_OK:4:85:22' -and $gwLnx -match 'A64:IOT_GW_OK:4:85:22' -and $gwLnx -match 'PH:3') "v4.1 IoT gateway + reachability DCE static phnum=3 Win+x64+ARM64 ($gwLnx)"
+    Assert-True ($gwWo -eq 'IOT_GW_OK:4:85:22' -and $gwLnx -match 'LX:IOT_GW_OK:4:85:22' -and $gwLnx -match 'A64:IOT_GW_OK:4:85:22' -and $gwLnx -match 'PH:4') "v4.1 IoT gateway + reachability DCE static phnum=4 (+PT_GNU_STACK) Win+x64+ARM64 ($gwLnx)"
 
     $winHwSrc = Join-Path $tmpDir 'win_hw_v41.cz'
     @'
@@ -1882,6 +1924,8 @@ int main(void) {
     Assert-True $w3ArmOk "v4.3 web3_demo official vectors (linux-arm64 QEMU)"
 
     # v4.3: BIP-39 PBKDF2 + live HTTP/HTTPS JSON-RPC + RFC 6455 WebSocket loopback (win-x64 & linux-x64)
+    $v43Ports = Get-FreeTcpPorts 3
+    $v43Http = $v43Ports[0]; $v43Https = $v43Ports[1]; $v43Ws = $v43Ports[2]
     $w3LiveSrc = Join-Path $tmpDir 'web3_live_v43.cz'
     $w3LivePy  = Join-Path $tmpDir 'web3_live_v43.py'
     @'
@@ -1897,16 +1941,16 @@ fn main() -> i32 {
     if hex_encode(&seed[0], 16, &hx[0], 39) != 32 { return 2 }
     sys.println("BIP39_SEED_16:{str{ ptr: &hx[0] as ptr, len: 32 }}")
     var blk: [64]u8 = [0; 64]
-    let bn = eth_rpc_block_number_http(127, 0, 0, 1, 18555, "127.0.0.1", "/", &blk[0], 63)
+    let bn = eth_rpc_block_number_http(127, 0, 0, 1, __P_HTTP__, "127.0.0.1", "/", &blk[0], 63)
     if bn <= 0 { return 3 }
     sys.println("ETH_RPC_HTTP:{str{ ptr: &blk[0] as ptr, len: bn as usize }}")
-    if sol_rpc_get_slot_http(127, 0, 0, 1, 18555, "127.0.0.1", "/") != 312345678 { return 4 }
-    if btc_rpc_block_count_http(127, 0, 0, 1, 18555, "127.0.0.1", "/") != 880123 { return 5 }
+    if sol_rpc_get_slot_http(127, 0, 0, 1, __P_HTTP__, "127.0.0.1", "/") != 312345678 { return 4 }
+    if btc_rpc_block_count_http(127, 0, 0, 1, __P_HTTP__, "127.0.0.1", "/") != 880123 { return 5 }
     var hb: [256]u8 = [0; 256]
-    let hl = rpc_call_https_ipv4(127, 0, 0, 1, 18556, "127.0.0.1", "/", "eth_chainId", "[]", 7, &hb[0], 255, false)
+    let hl = rpc_call_https_ipv4(127, 0, 0, 1, __P_HTTPS__, "127.0.0.1", "/", "eth_chainId", "[]", 7, &hb[0], 255, false)
     if hl <= 0 { return 6 }
     sys.println("ETH_RPC_HTTPS:{str{ ptr: &hb[0] as ptr, len: hl as usize }}")
-    let ws = ws_connect_ipv4(127, 0, 0, 1, 18557, "127.0.0.1:18557", "/ws")
+    let ws = ws_connect_ipv4(127, 0, 0, 1, __P_WS__, "127.0.0.1:__P_WS__", "/ws")
     if ws < 0 { return 7 }
     if !ws_send_text(ws, "eth_subscribe") { ws_close(ws); return 8 }
     var wb: [128]u8 = [0; 128]
@@ -1918,11 +1962,11 @@ fn main() -> i32 {
     sys.println("WEB3_LIVE_OK")
     return 0
 }
-'@ | Set-Content -Path $w3LiveSrc -Encoding utf8NoBOM
+'@.Replace('__P_HTTP__', "$v43Http").Replace('__P_HTTPS__', "$v43Https").Replace('__P_WS__', "$v43Ws") | Set-Content -Path $w3LiveSrc -Encoding utf8NoBOM
     @'
 import base64, hashlib, http.server, json, os, socket, ssl, subprocess, sys, tempfile, threading, time
 stop_ev = threading.Event()
-p_http, p_https, p_ws = 18555, 18556, 18557
+p_http, p_https, p_ws = __P_HTTP__, __P_HTTPS__, __P_WS__
 def run_http(r):
     class H(http.server.BaseHTTPRequestHandler):
         def log_message(self, *a): pass
@@ -1978,12 +2022,12 @@ with tempfile.TemporaryDirectory() as td:
     r1, r2, r3 = threading.Event(), threading.Event(), threading.Event()
     ts = [threading.Thread(target=run_http, args=(r1,), daemon=True), threading.Thread(target=run_https, args=(c, k, r2), daemon=True), threading.Thread(target=run_ws, args=(r3,), daemon=True)]
     for t in ts: t.start()
-    r1.wait(); r2.wait(); r3.wait()
+    r1.wait(timeout=2); r2.wait(timeout=2); r3.wait(timeout=2)
     try: print(subprocess.check_output([sys.argv[1]], stderr=subprocess.STDOUT, timeout=15).decode(), end="")
     finally:
         stop_ev.set()
         for t in ts: t.join(timeout=1)
-'@ | Set-Content -Path $w3LivePy -Encoding utf8NoBOM
+'@.Replace('__P_HTTP__', "$v43Http").Replace('__P_HTTPS__', "$v43Https").Replace('__P_WS__', "$v43Ws") | Set-Content -Path $w3LivePy -Encoding utf8NoBOM
     $w3LiveExe = Join-Path $tmpDir 'web3_live_v43.exe'
     $w3LiveElf = Join-Path $tmpDir 'web3_live_v43_x64'
     & $cz build $w3LiveSrc "--out=$w3LiveExe"
@@ -2003,9 +2047,13 @@ with tempfile.TemporaryDirectory() as td:
     Assert-True ($LASTEXITCODE -eq 0 -and $wasmRes -eq '55,144,100300') "v4.3 direct wasm32 contract execution in Node.js ($wasmRes)"
 
     # v4.4: Full IPv6 (TCP/UDP, RFC 4291/5952, DNS AAAA), HTTP/HTTPS IPv6, ws:// & wss:// (IPv4 & IPv6)
+    $v44Tcp = Get-FreeTcpPorts 6
+    $v44Udp = Get-FreeUdpPorts 2
+    $v44H6 = $v44Tcp[0]; $v44Hs6 = $v44Tcp[1]; $v44Ws4 = $v44Tcp[2]; $v44Ws6 = $v44Tcp[3]; $v44Wss4 = $v44Tcp[4]; $v44Wss6 = $v44Tcp[5]
+    $v44Dns4 = $v44Udp[0]; $v44Dns6 = $v44Udp[1]
     $v44Src = Join-Path $tmpDir 'ipv6_wss_v44.cz'
     $v44Py  = Join-Path $tmpDir 'ipv6_wss_v44.py'
-    @'
+    @"
 use std.sys
 use std.net
 use std.http
@@ -2030,39 +2078,39 @@ fn main() -> i32 {
     var lo6: [16]u8 = [0; 16]
     if !net_parse_ipv6("::1", &lo6[0]) { return 4 }
     var aaaa1: [16]u8 = [0; 16]; var aaaa2: [16]u8 = [0; 16]
-    if !net_dns_resolve_aaaa_via("v6.test", 127, 0, 0, 1, 18681, &aaaa1[0]) || aaaa1[15] != 0x42 { return 5 }
-    if !net_dns_resolve_aaaa_v6("v6.test", &lo6[0], 18682, &aaaa2[0]) || aaaa2[15] != 0x42 { return 6 }
+    if !net_dns_resolve_aaaa_via("v6.test", 127, 0, 0, 1, $v44Dns4, &aaaa1[0]) || aaaa1[15] != 0x42 { return 5 }
+    if !net_dns_resolve_aaaa_v6("v6.test", &lo6[0], $v44Dns6, &aaaa2[0]) || aaaa2[15] != 0x42 { return 6 }
     var hraw: [1024]u8 = [0; 1024]
-    let gn = http_get_ipv6(&lo6[0], 18675, "[::1]:18675", "/ping", &hraw[0], 1023)
+    let gn = http_get_ipv6(&lo6[0], $v44H6, "[::1]:$v44H6", "/ping", &hraw[0], 1023)
     if gn <= 0 || http_status_code(&hraw[0], gn as usize) != 200 { return 7 }
     var rb: [256]u8 = [0; 256]
-    if rpc_call_http_ipv6(&lo6[0], 18675, "[::1]:18675", "/", "eth_chainId", "[]", 5, &rb[0], 255) <= 0 { return 8 }
-    if rpc_call_https_ipv6(&lo6[0], 18676, "[::1]:18676", "/", "eth_chainId", "[]", 9, &rb[0], 255, false) <= 0 { return 9 }
+    if rpc_call_http_ipv6(&lo6[0], $v44H6, "[::1]:$v44H6", "/", "eth_chainId", "[]", 5, &rb[0], 255) <= 0 { return 8 }
+    if rpc_call_https_ipv6(&lo6[0], $v44Hs6, "[::1]:$v44Hs6", "/", "eth_chainId", "[]", 9, &rb[0], 255, false) <= 0 { return 9 }
     var wb: [256]u8 = [0; 256]; var op: u8 = 0
     var c1 = ws_conn_init()
-    if ws_open_url("ws://127.0.0.1:18677/ws", false, &c1) != 0 { return 10 }
+    if ws_open_url("ws://127.0.0.1:$v44Ws4/ws", false, &c1) != 0 { return 10 }
     if !ws_rpc_subscribe(&c1, "eth_subscribe", "[\"newHeads\"]", 1) { ws_conn_close(&c1); return 11 }
     if ws_conn_recv(&c1, &wb[0], 255, &op) <= 0 || op != 1 { ws_conn_close(&c1); return 12 }
     ws_conn_close(&c1)
     var c2 = ws_conn_init()
-    if ws_open_url("ws://[::1]:18678/ws", false, &c2) != 0 { return 13 }
+    if ws_open_url("ws://[::1]:$v44Ws6/ws", false, &c2) != 0 { return 13 }
     if !ws_conn_send_text(&c2, "v6") { ws_conn_close(&c2); return 14 }
     if ws_conn_recv(&c2, &wb[0], 255, &op) <= 0 || op != 1 { ws_conn_close(&c2); return 15 }
     ws_conn_close(&c2)
     var c3 = ws_conn_init()
-    if ws_open_url("wss://127.0.0.1:18679/ws", false, &c3) != 0 { return 16 }
+    if ws_open_url("wss://127.0.0.1:$v44Wss4/ws", false, &c3) != 0 { return 16 }
     if !ws_conn_send_text(&c3, "s4") { ws_conn_close(&c3); return 17 }
     if ws_conn_recv(&c3, &wb[0], 255, &op) <= 0 || op != 1 { ws_conn_close(&c3); return 18 }
     ws_conn_close(&c3)
     var c4 = ws_conn_init()
-    if ws_open_url("wss://[::1]:18680/ws", false, &c4) != 0 { return 19 }
+    if ws_open_url("wss://[::1]:$v44Wss6/ws", false, &c4) != 0 { return 19 }
     if !ws_conn_send_text(&c4, "s6") { ws_conn_close(&c4); return 20 }
     if ws_conn_recv(&c4, &wb[0], 255, &op) <= 0 || op != 1 { ws_conn_close(&c4); return 21 }
     ws_conn_close(&c4)
     sys.println("IPV6_WSS_OK")
     return 0
 }
-'@ | Set-Content -Path $v44Src -Encoding utf8NoBOM
+"@ | Set-Content -Path $v44Src -Encoding utf8NoBOM
     @'
 import base64, hashlib, http.server, json, os, socket, ssl, subprocess, sys, tempfile, threading, time
 stop_ev = threading.Event()
@@ -2132,22 +2180,22 @@ with tempfile.TemporaryDirectory() as td:
     subprocess.check_call(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", k, "-out", c, "-days", "1", "-subj", "/CN=localhost"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     ev = [threading.Event() for _ in range(8)]
     ts = [
-        threading.Thread(target=run_http6, args=(18675, ev[0], None), daemon=True),
-        threading.Thread(target=run_http6, args=(18676, ev[1], (c, k)), daemon=True),
-        threading.Thread(target=run_ws, args=(socket.AF_INET, "127.0.0.1", 18677, ev[2], None), daemon=True),
-        threading.Thread(target=run_ws, args=(socket.AF_INET6, "::1", 18678, ev[3], None), daemon=True),
-        threading.Thread(target=run_ws, args=(socket.AF_INET, "127.0.0.1", 18679, ev[4], (c, k)), daemon=True),
-        threading.Thread(target=run_ws, args=(socket.AF_INET6, "::1", 18680, ev[5], (c, k)), daemon=True),
-        threading.Thread(target=run_aaaa, args=(socket.AF_INET, "127.0.0.1", 18681, ev[6]), daemon=True),
-        threading.Thread(target=run_aaaa, args=(socket.AF_INET6, "::1", 18682, ev[7]), daemon=True),
+        threading.Thread(target=run_http6, args=(__P_H6__, ev[0], None), daemon=True),
+        threading.Thread(target=run_http6, args=(__P_HS6__, ev[1], (c, k)), daemon=True),
+        threading.Thread(target=run_ws, args=(socket.AF_INET, "127.0.0.1", __P_WS4__, ev[2], None), daemon=True),
+        threading.Thread(target=run_ws, args=(socket.AF_INET6, "::1", __P_WS6__, ev[3], None), daemon=True),
+        threading.Thread(target=run_ws, args=(socket.AF_INET, "127.0.0.1", __P_WSS4__, ev[4], (c, k)), daemon=True),
+        threading.Thread(target=run_ws, args=(socket.AF_INET6, "::1", __P_WSS6__, ev[5], (c, k)), daemon=True),
+        threading.Thread(target=run_aaaa, args=(socket.AF_INET, "127.0.0.1", __P_DNS4__, ev[6]), daemon=True),
+        threading.Thread(target=run_aaaa, args=(socket.AF_INET6, "::1", __P_DNS6__, ev[7]), daemon=True),
     ]
     for t in ts: t.start()
-    for e in ev: e.wait()
+    for e in ev: e.wait(timeout=2)
     try: print(subprocess.check_output([sys.argv[1]], stderr=subprocess.STDOUT, timeout=20).decode(), end="")
     finally:
         stop_ev.set()
         for t in ts: t.join(timeout=1)
-'@ | Set-Content -Path $v44Py -Encoding utf8NoBOM
+'@.Replace('__P_H6__', "$v44H6").Replace('__P_HS6__', "$v44Hs6").Replace('__P_WS4__', "$v44Ws4").Replace('__P_WS6__', "$v44Ws6").Replace('__P_WSS4__', "$v44Wss4").Replace('__P_WSS6__', "$v44Wss6").Replace('__P_DNS4__', "$v44Dns4").Replace('__P_DNS6__', "$v44Dns6") | Set-Content -Path $v44Py -Encoding utf8NoBOM
     $v44Exe = Join-Path $tmpDir 'ipv6_wss_v44.exe'
     $v44Elf = Join-Path $tmpDir 'ipv6_wss_v44_x64'
     & $cz build $v44Src "--out=$v44Exe"
@@ -2166,6 +2214,8 @@ with tempfile.TemporaryDirectory() as td:
     $wasiRes = (& node -e $wasiJs $wasiOut 2>&1 | Out-String).Trim()
     Assert-True ($LASTEXITCODE -eq 0 -and $wasiRes -eq '0|215|1025|WASI_OK') "v4.5 WASM WASI/env imports + f64 ops ($wasiRes)"
 
+    $v45Ports = Get-FreeTcpPorts 4
+    $v45Http = $v45Ports[0]; $v45Https = $v45Ports[1]; $v45Ws = $v45Ports[2]; $v45Wss = $v45Ports[3]
     $v45Src = Join-Path $tmpDir 'v45_suite.cz'
     $v45Py  = Join-Path $tmpDir 'v45_suite.py'
     @'
@@ -2198,19 +2248,19 @@ fn main() -> i32 {
     var ar_o: [4]U256 = [U256{}; 4]
     if ael <= 0 || abi_decode_u256_array_dyn(&ar_e[0], ael as usize, 0, &ar_o[0], 4) != 3 || !u256_eq(&ar_o[2], &ar_i[2]) { return 8 }
     var rb: [512]u8 = [0; 512]
-    if rpc_call_url_json("http://localhost:18875/rpc", "eth_chainId", "[]", 1, &rb[0], 511, false) <= 0 { return 9 }
-    if rpc_call_url_json("https://localhost:18876/rpc", "eth_chainId", "[]", 2, &rb[0], 511, false) <= 0 { return 10 }
-    if rpc_call_url_json("https://[::1]:18876/rpc", "eth_chainId", "[]", 3, &rb[0], 511, false) <= 0 { return 11 }
-    let hh = tls_post_json_ipv4_ex(127, 0, 0, 1, 18876, "rpc.cz.local", "/vh", "\{\"jsonrpc\":\"2.0\",\"method\":\"host_check\",\"params\":[],\"id\":4\}", &rb[0], 511, false)
+    if rpc_call_url_json("http://localhost:__P_HTTP__/rpc", "eth_chainId", "[]", 1, &rb[0], 511, false) <= 0 { return 9 }
+    if rpc_call_url_json("https://localhost:__P_HTTPS__/rpc", "eth_chainId", "[]", 2, &rb[0], 511, false) <= 0 { return 10 }
+    if rpc_call_url_json("https://[::1]:__P_HTTPS__/rpc", "eth_chainId", "[]", 3, &rb[0], 511, false) <= 0 { return 11 }
+    let hh = tls_post_json_ipv4_ex(127, 0, 0, 1, __P_HTTPS__, "rpc.cz.local", "/vh", "\{\"jsonrpc\":\"2.0\",\"method\":\"host_check\",\"params\":[],\"id\":4\}", &rb[0], 511, false)
     if hh <= 0 { return 12 }
     sys.println("VHOST:{str{ ptr: &rb[0] as ptr, len: hh as usize }}")
     var wb: [256]u8 = [0; 256]; var op: u8 = 0
     var c1 = ws_conn_init()
-    if ws_open_url("ws://localhost:18877/ws", false, &c1) != 0 { return 13 }
+    if ws_open_url("ws://localhost:__P_WS__/ws", false, &c1) != 0 { return 13 }
     if !ws_conn_send_text(&c1, "h1") || ws_conn_recv(&c1, &wb[0], 255, &op) <= 0 { ws_conn_close(&c1); return 14 }
     ws_conn_close(&c1)
     var c2 = ws_conn_init()
-    if ws_open_url("wss://localhost:18879/ws", false, &c2) != 0 { return 15 }
+    if ws_open_url("wss://localhost:__P_WSS__/ws", false, &c2) != 0 { return 15 }
     let pg = "cz"
     if !ws_conn_send_ping(&c2, pg.ptr as *u8, pg.len) { ws_conn_close(&c2); return 16 }
     if ws_conn_recv(&c2, &wb[0], 255, &op) != 2 || op != 10 { ws_conn_close(&c2); return 17 }
@@ -2219,7 +2269,7 @@ fn main() -> i32 {
     sys.println("V45_OK")
     return 0
 }
-'@ | Set-Content -Path $v45Src -Encoding utf8NoBOM
+'@.Replace('__P_HTTP__', "$v45Http").Replace('__P_HTTPS__', "$v45Https").Replace('__P_WS__', "$v45Ws").Replace('__P_WSS__', "$v45Wss") | Set-Content -Path $v45Src -Encoding utf8NoBOM
     @'
 import base64, hashlib, http.server, json, os, socket, ssl, subprocess, sys, tempfile, threading, time
 stop_ev = threading.Event()
@@ -2283,15 +2333,15 @@ with tempfile.TemporaryDirectory() as td:
     c, k = os.path.join(td, "c.pem"), os.path.join(td, "k.pem")
     subprocess.check_call(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", k, "-out", c, "-days", "1", "-subj", "/CN=localhost"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     ev = [threading.Event() for _ in range(4)]
-    ts = [threading.Thread(target=run_http, args=(18875, ev[0], None), daemon=True), threading.Thread(target=run_http, args=(18876, ev[1], (c, k)), daemon=True),
-          threading.Thread(target=run_ws, args=(18877, ev[2], None), daemon=True), threading.Thread(target=run_ws, args=(18879, ev[3], (c, k)), daemon=True)]
+    ts = [threading.Thread(target=run_http, args=(__P_HTTP__, ev[0], None), daemon=True), threading.Thread(target=run_http, args=(__P_HTTPS__, ev[1], (c, k)), daemon=True),
+          threading.Thread(target=run_ws, args=(__P_WS__, ev[2], None), daemon=True), threading.Thread(target=run_ws, args=(__P_WSS__, ev[3], (c, k)), daemon=True)]
     for t in ts: t.start()
-    for e in ev: e.wait()
+    for e in ev: e.wait(timeout=2)
     try: print(subprocess.check_output([sys.argv[1]], stderr=subprocess.STDOUT, timeout=20).decode(), end="")
     finally:
         stop_ev.set()
         for t in ts: t.join(timeout=1)
-'@ | Set-Content -Path $v45Py -Encoding utf8NoBOM
+'@.Replace('__P_HTTP__', "$v45Http").Replace('__P_HTTPS__', "$v45Https").Replace('__P_WS__', "$v45Ws").Replace('__P_WSS__', "$v45Wss") | Set-Content -Path $v45Py -Encoding utf8NoBOM
     $v45Exe = Join-Path $tmpDir 'v45_suite.exe'
     $v45X86 = Join-Path $tmpDir 'v45_suite_x86.exe'
     $v45Elf = Join-Path $tmpDir 'v45_suite_x64'
@@ -2693,7 +2743,7 @@ sys.exit(0 if ok else 1)
             & $cz build 'examples/sci_calc/main.cz' "--target=$tgt" --ui=cairo "--out=$kPath"
             $ww = Convert-ToWslPath $wPath
             $wirePh = (& $wsl.Source -e bash -c "readelf -h '$ww' | awk '/Number of program headers/{print `$NF}'" | Out-String).Trim()
-            Assert-True ($wirePh -eq '3') "v6.1 $tgt --ui=wire stays zero-dep phnum=3 (got $wirePh)"
+            Assert-True ($wirePh -eq '4') "v6.1 $tgt --ui=wire stays zero-dep phnum=4 (+PT_GNU_STACK) (got $wirePh)"
             $caBins[$arch] = @(
                 (Convert-ToWslPath $cPath),
                 (Convert-ToWslPath $aPath),
@@ -3073,7 +3123,7 @@ sys.exit(0 if all_ok else 1)
 
     # v7.0 ELF32 DWARF v4 .debug_line verification (readelf --debug-dump=decodedline)
     $d32 = Join-Path $tmpDir 'v70_dwarf_x86.elf'
-    & $cz build 'examples/hello.cz' --target=linux-x86 "--out=$d32"
+    & $cz build 'examples/hello.cz' --target=linux-x86 -g "--out=$d32"
     $wd32 = Convert-ToWslPath $d32
     $d32Out = (& $wsl.Source -e bash -c "readelf --debug-dump=decodedline '$wd32'" | Out-String)
     Assert-True ($LASTEXITCODE -eq 0 -and $d32Out -match 'CU: hello\.cz' -and $d32Out -match '0x8049') "v7.0 linux-x86 ELF32 DWARF v4 .debug_line decoded by readelf"
@@ -3695,6 +3745,7 @@ sys.exit(0 if ok else 1)
 }
 
 # v7.5.0: Cross-platform std/webview.cz (46th embedded module) — runtime discovery + loopback JS<->Cz IPC + all 46 std modules
+$v75Port = (Get-FreeTcpPorts 1)[0]
 $v75Src = Join-Path $tmpDir 'v75_wv.cz'
 @'
 use std.sys
@@ -3712,7 +3763,7 @@ fn main() -> i32 {
     if js.len < 64 { return 9 }
     sys.println("KIND={kind} AVAIL={wv_is_available()} VER={vs}")
     sys.println("PATH={ps}")
-    var br = wv_bridge_start(18785)
+    var br = wv_bridge_start(__P_WV__)
     if !br.active { return 2 }
     var req: [2048]u8 = [0; 2048]
     var msg: [256]u8 = [0; 256]
@@ -3737,16 +3788,16 @@ fn main() -> i32 {
     wv_bridge_stop(&br)
     return 0
 }
-'@ | Set-Content -Path $v75Src -Encoding utf8NoBOM
+'@.Replace('__P_WV__', "$v75Port") | Set-Content -Path $v75Src -Encoding utf8NoBOM
 $v75Py = Join-Path $tmpDir 'v75_ipc.py'
 @'
 import subprocess, sys, time, urllib.request
 p = subprocess.Popen(sys.argv[1:], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
 time.sleep(0.5)
 try:
-    r1 = urllib.request.urlopen("http://127.0.0.1:18785/", timeout=4).read().decode()
-    r2 = urllib.request.urlopen(urllib.request.Request("http://127.0.0.1:18785/__cz_msg", data=b"hi-wv", method="POST"), timeout=4).read().decode()
-    r3 = urllib.request.urlopen(urllib.request.Request("http://127.0.0.1:18785/__cz_close", data=b"", method="POST"), timeout=4).read().decode()
+    r1 = urllib.request.urlopen("http://127.0.0.1:__P_WV__/", timeout=4).read().decode()
+    r2 = urllib.request.urlopen(urllib.request.Request("http://127.0.0.1:__P_WV__/__cz_msg", data=b"hi-wv", method="POST"), timeout=4).read().decode()
+    r3 = urllib.request.urlopen(urllib.request.Request("http://127.0.0.1:__P_WV__/__cz_close", data=b"", method="POST"), timeout=4).read().decode()
 except Exception as e:
     p.kill()
     print(f"ERR={e}")
@@ -3755,7 +3806,7 @@ out, _ = p.communicate(timeout=5)
 print(out.strip())
 ok = (p.returncode == 0 and r1 == "<html>ok</html>" and r2 == "pong" and r3 == "ok" and "EV_MSG=hi-wv" in out and "EV_CLOSE" in out)
 sys.exit(0 if ok else 1)
-'@ | Set-Content -Path $v75Py -Encoding utf8NoBOM
+'@.Replace('__P_WV__', "$v75Port") | Set-Content -Path $v75Py -Encoding utf8NoBOM
 
 $v75Win64 = Join-Path $tmpDir 'v75_wv64.exe'
 $v75Win32 = Join-Path $tmpDir 'v75_wv32.exe'
@@ -3823,6 +3874,28 @@ console.log([cz.engine_version(), cz.is_eval_only(), lic.code, svg.startsWith('<
     (& node $v77Mjs $v77Wasm 2>&1 | Out-String).Trim()
 } else { '' }
 Assert-True ($v77DtsTxt.Contains('export function initSync(') -and $v77DtsTxt.Contains('engine_version(): string;') -and $v77Run -eq '1.0.0-cz|true|E00|true|true|true') "v7.7.0 wasm32 initSync + aggregate return + str return + wasm_rle_svg_demo ('$v77Run')"
+
+# v7.7.1 P0: -o alias, PT_GNU_STACK RW, opt-in -g / --strip symtab, TLS >4KB + hostname check
+$p0Exe = Join-Path $tmpDir 'p0_alias.exe'
+& $cz build (Join-Path $root 'examples/hello.cz') -o $p0Exe
+$p0AliasOut = if (Test-Path $p0Exe) { (& $p0Exe | Out-String).Trim() } else { '' }
+Assert-True ($LASTEXITCODE -eq 0 -and $p0AliasOut -eq 'Halo dari Cz-lang!') "v7.7.1 -o output alias works ('$p0AliasOut')"
+if ($wsl) {
+    $p0Lx = Join-Path $tmpDir 'p0_x64.elf'
+    $p0Lg = Join-Path $tmpDir 'p0_x64_g.elf'
+    $p0Ls = Join-Path $tmpDir 'p0_x64_strip.elf'
+    $p0L8 = Join-Path $tmpDir 'p0_x86.elf'
+    $p0La = Join-Path $tmpDir 'p0_a64.elf'
+    & $cz build (Join-Path $root 'examples/hello.cz') --target=linux-x64 -o $p0Lx
+    & $cz build (Join-Path $root 'examples/hello.cz') --target=linux-x64 -g -o $p0Lg
+    & $cz build (Join-Path $root 'examples/hello.cz') --target=linux-x64 -g --strip -o $p0Ls
+    & $cz build (Join-Path $root 'examples/hello.cz') --target=linux-x86 -o $p0L8
+    & $cz build (Join-Path $root 'examples/hello.cz') --target=linux-arm64 -o $p0La
+    $wx = Convert-ToWslPath $p0Lx; $wg = Convert-ToWslPath $p0Lg; $ws = Convert-ToWslPath $p0Ls
+    $w8 = Convert-ToWslPath $p0L8; $wa = Convert-ToWslPath $p0La
+    $p0Elf = (& $wsl.Source -e bash -c "echo GX:`$(readelf -lW '$wx' | grep -c 'GNU_STACK.*RW ' || true); echo G8:`$(readelf -lW '$w8' | grep -c 'GNU_STACK.*RW ' || true); echo GA:`$(readelf -lW '$wa' | grep -c 'GNU_STACK.*RW ' || true); echo SX:`$(readelf -S '$wx' | grep -c '\.symtab' || true); echo SG:`$(readelf -S '$wg' | grep -c '\.symtab' || true); echo SS:`$(readelf -S '$ws' | grep -c '\.symtab' || true)" 2>&1 | Out-String).Trim()
+    Assert-True ($p0Elf -match 'GX:1' -and $p0Elf -match 'G8:1' -and $p0Elf -match 'GA:1' -and $p0Elf -match 'SX:0' -and $p0Elf -match 'SG:1' -and $p0Elf -match 'SS:0') "v7.7.1 ELF PT_GNU_STACK RW (x64/x86/arm64) + opt-in -g / --strip ('$p0Elf')"
+}
 
 Write-Host "release_e2e tests: $pass passed, $fail failed"
 if ($fail -ne 0) { exit 1 }
