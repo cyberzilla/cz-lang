@@ -24,11 +24,13 @@ Optimizations active at `--opt=1` (plus `--opt=2|3|s|z` raising leaf inline budg
 
 | Workload | `--opt=0` Compile | `--opt=0` Size | `--opt=0` Run (med) | `--opt=1` Compile | `--opt=1` Size | `--opt=1` Run (med) | `--opt=1` vs `--opt=0` |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `01_fib_loops` (`fib(35)` + 10M loop) | 29.1 ms | 9,216 B | 132.10 ms | 19.7 ms | 9,216 B | **97.21 ms** | **1.36×** |
-| `02_matrix_mul_f64` (`64x64` × 20) | 18.5 ms | 10,752 B | 42.69 ms | 18.0 ms | **9,728 B** *(was 809 KB)* | **25.19 ms** | **1.69×** |
-| `03_json_parse` (50k `std.json` lookups) | 18.3 ms | 21,504 B | 160.97 ms | 19.4 ms | **14,336 B** | **84.65 ms** | **1.90×** |
-| `04_sha256_hash` (2000 × 4 KB = 8 MB) | 25.5 ms | 185,344 B | 510.42 ms | 38.5 ms | **15,872 B** *(was 33 KB)* | **199.96 ms** | **2.55×** *(11.7× smaller)* |
-| `05_byte_scan` (1000 × 64 KB = 64 MB) | 18.8 ms | 10,240 B | 303.76 ms | 19.1 ms | **9,216 B** *(was 182 KB)* | **151.87 ms** | **2.00×** |
+| `01_fib_loops` (`fib(35)` + 10M loop) | 25.2 ms | 9,216 B | 123.86 ms | 20.7 ms | 9,216 B | **120.37 ms** | 1.03× |
+| `02_matrix_mul_f64` (`64x64` × 20) | 16.7 ms | 10,752 B | 42.64 ms | 20.3 ms | **9,728 B** *(was 809 KB)* | **27.87 ms** | **1.53×** |
+| `03_json_parse` (50k `std.json` lookups) | 17.4 ms | 21,504 B | 229.10 ms | 27.0 ms | **13,824 B** | **102.77 ms** | **2.23×** |
+| `04_sha256_hash` (2000 × 4 KB = 8 MB) | 43.0 ms | 185,344 B | 466.06 ms | 30.8 ms | **15,872 B** *(was 33 KB)* | **177.41 ms** | **2.63×** *(11.7× smaller)* |
+| `05_byte_scan` (1000 × 64 KB = 64 MB) | 19.3 ms | 10,240 B | 312.52 ms | 21.4 ms | **9,216 B** *(was 182 KB)* | **142.55 ms** | **2.19×** |
+
+*Fase 1d adds caller-saved non-call-crossing GPRs (`r8, r9, r11`), direct in-place reg-imm/reg-reg ALU & `cmp rXX, imm`, and `std/simd.cz` (`47` embedded modules). `06_wasm_compute` runs in **13.51 ms** (`438 B`).*
 
 ## Linux x64 Progression (`--target=linux-x64 --opt=1`, WSL2, apples-to-apples)
 

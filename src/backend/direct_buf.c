@@ -2,7 +2,7 @@
 #include "../common/ui_theme.h"
 
 
-static const uint8_t X64_RA_ENC[5] = { 3u, 12u, 13u, 14u, 15u }; /* rbx, r12-r15 */
+static const uint8_t X64_RA_ENC[8] = { 3u, 12u, 13u, 14u, 15u, 8u, 9u, 11u }; /* rbx,r12-r15 + r8,r9,r11 */
 
 static struct {
     bool active;
@@ -255,7 +255,7 @@ static void em_lea_rcx_rbp(DirectBin *c, size_t neg_off) {
 }
 static void em_load_rax_rbp(DirectBin *c, const Type *t, size_t neg_off) {
     int8_t rr = dra_find(neg_off);
-    if (rr >= 0 && rr < 5) {
+    if (rr >= 0 && rr < 8) {
         uint8_t pr = X64_RA_ENC[rr];
         db_u8(c, (uint8_t)(0x48u | ((pr >> 3) ? 4u : 0u)));
         db_u8(c, 0x89u);
@@ -281,7 +281,7 @@ static void em_load_rax_rbp(DirectBin *c, const Type *t, size_t neg_off) {
 }
 static void em_load_rcx_keep_rax(DirectBin *c, size_t neg_off) {
     int8_t rr = dra_find(neg_off);
-    if (rr >= 0 && rr < 5) {
+    if (rr >= 0 && rr < 8) {
         uint8_t pr = X64_RA_ENC[rr];
         db_u8(c, (uint8_t)(0x48u | ((pr >> 3) ? 4u : 0u)));
         db_u8(c, 0x89u);
@@ -293,7 +293,7 @@ static void em_load_rcx_keep_rax(DirectBin *c, size_t neg_off) {
 }
 static void em_load_rcx_rbp(DirectBin *c, const Type *t, size_t neg_off) {
     int8_t rr = dra_find(neg_off);
-    if (rr >= 0 && rr < 5) {
+    if (rr >= 0 && rr < 8) {
         uint8_t pr = X64_RA_ENC[rr];
         db_u8(c, (uint8_t)(0x48u | ((pr >> 3) ? 4u : 0u)));
         db_u8(c, 0x89u);
@@ -306,7 +306,7 @@ static void em_load_rcx_rbp(DirectBin *c, const Type *t, size_t neg_off) {
 }
 static void em_store_rax_rbp_raw(DirectBin *c, const Type *t, size_t neg_off) {
     int8_t rr = dra_find(neg_off);
-    if (rr >= 0 && rr < 5) {
+    if (rr >= 0 && rr < 8) {
         uint8_t pr = X64_RA_ENC[rr];
         db_u8(c, (uint8_t)(0x48u | ((pr >> 3) ? 1u : 0u)));
         db_u8(c, 0x89u);
@@ -880,7 +880,7 @@ bool emit_direct_code(
         RegAllocResult ra; memset(&ra, 0, sizeof(ra));
         RegAllocResult xra; memset(&xra, 0, sizeof(xra));
         if (opt_level >= 1u && !has_asm) {
-            regalloc_linear_scan_n(fn, CZ_REGALLOC_X64_REGS, &ra);
+            regalloc_linear_scan_x64_full(fn, &ra);
             regalloc_linear_scan_xmm(fn, &xra);
         }
         bool has_sret = type_needs_indirect_abi(fn->ret_type);
@@ -1352,6 +1352,30 @@ bool emit_direct_code(
                     rax_hot = offs[ins->dst]; rax_ty = ins->type;
                     break;
                 case IR_ADD: case IR_SUB: case IR_MUL: case IR_AND: case IR_OR: case IR_XOR: {
+                    int8_t rd_ip = (ins->type && ins->type->size == 8u && !type_is_float(ins->type)) ? dra_find(offs[ins->dst]) : -1;
+                    if (ins->op != IR_MUL && rd_ip >= 0 && rd_ip < 8 && ins->dst == ins->a) {
+                        uint8_t pr = X64_RA_ENC[rd_ip];
+                        if (slot_const_ok && ins->b >= 0 && slot_const_ok[ins->b] &&
+                            (uint64_t)(int64_t)(int32_t)slot_const_v[ins->b] == slot_const_v[ins->b]) {
+                            int32_t iv = (int32_t)slot_const_v[ins->b];
+                            uint8_t ext = (uint8_t)(((ins->op == IR_ADD) ? 0xC0u : (ins->op == IR_SUB) ? 0xE8u :
+                                          (ins->op == IR_AND) ? 0xE0u : (ins->op == IR_OR)  ? 0xC8u : 0xF0u) | (pr & 7u));
+                            db_u8(code, (uint8_t)(0x48u | ((pr >> 3) ? 1u : 0u)));
+                            if (iv >= -128 && iv <= 127) { db_u8(code, 0x83); db_u8(code, ext); db_u8(code, (uint8_t)(int8_t)iv); }
+                            else                         { db_u8(code, 0x81); db_u8(code, ext); db_u32(code, (uint32_t)iv); }
+                            break;
+                        }
+                        int8_t rb_ip = (ins->b >= 0 && fn->slots[ins->b].type && fn->slots[ins->b].type->size == 8u) ? dra_find(offs[ins->b]) : -1;
+                        if (rb_ip >= 0 && rb_ip < 8) {
+                            uint8_t pb = X64_RA_ENC[rb_ip];
+                            uint8_t opb = (ins->op == IR_ADD) ? 0x01u : (ins->op == IR_SUB) ? 0x29u :
+                                          (ins->op == IR_AND) ? 0x21u : (ins->op == IR_OR)  ? 0x09u : 0x31u;
+                            db_u8(code, (uint8_t)(0x48u | ((pb >> 3) ? 4u : 0u) | ((pr >> 3) ? 1u : 0u)));
+                            db_u8(code, opb);
+                            db_u8(code, (uint8_t)(0xC0u | ((pb & 7u) << 3) | (pr & 7u)));
+                            break;
+                        }
+                    }
                     bool folded_imm = false;
                     if (slot_const_ok && ins->b >= 0 && slot_const_ok[ins->b]) {
                         uint64_t cv = slot_const_v[ins->b];
@@ -1527,21 +1551,36 @@ bool emit_direct_code(
                 case IR_CMP_EQ: case IR_CMP_NE: case IR_CMP_LT:
                 case IR_CMP_LE: case IR_CMP_GT: case IR_CMP_GE: {
                     bool cmp_imm = false;
+                    int8_t ra_cmp = (ins->src_type && ins->src_type->size == 8u && !type_is_float(ins->src_type)) ? dra_find(offs[ins->a]) : -1;
                     if (slot_const_ok && ins->b >= 0 && slot_const_ok[ins->b]) {
                         uint64_t cv = slot_const_v[ins->b];
                         if ((uint64_t)(int64_t)(int32_t)cv == cv) {
                             int32_t iv = (int32_t)cv;
-                            if (p_rax != offs[ins->a] || p_rax_ty != ins->src_type) {
-                                em_load_rax_rbp(code, ins->src_type, offs[ins->a]);
-                            }
-                            if (iv == 0) {
-                                db_u8(code, 0x48); db_u8(code, 0x85); db_u8(code, 0xC0); /* test rax, rax */
-                            } else if (iv >= -128 && iv <= 127) {
-                                db_u8(code, 0x48); db_u8(code, 0x83); db_u8(code, 0xF8); db_u8(code, (uint8_t)(int8_t)iv);
+                            if (ra_cmp >= 0 && ra_cmp < 8 && p_rax != offs[ins->a]) {
+                                uint8_t pr = X64_RA_ENC[ra_cmp];
+                                uint8_t rex = (uint8_t)(0x48u | ((pr >> 3) ? 1u : 0u));
+                                if (iv == 0) {
+                                    db_u8(code, (uint8_t)(0x48u | ((pr >> 3) ? 5u : 0u)));
+                                    db_u8(code, 0x85); db_u8(code, (uint8_t)(0xC0u | ((pr & 7u) << 3) | (pr & 7u)));
+                                } else if (iv >= -128 && iv <= 127) {
+                                    db_u8(code, rex); db_u8(code, 0x83); db_u8(code, (uint8_t)(0xF8u | (pr & 7u))); db_u8(code, (uint8_t)(int8_t)iv);
+                                } else {
+                                    db_u8(code, rex); db_u8(code, 0x81); db_u8(code, (uint8_t)(0xF8u | (pr & 7u))); db_u32(code, (uint32_t)iv);
+                                }
+                                cmp_imm = true;
                             } else {
-                                db_u8(code, 0x48); db_u8(code, 0x3D); db_u32(code, (uint32_t)iv);
+                                if (p_rax != offs[ins->a] || p_rax_ty != ins->src_type) {
+                                    em_load_rax_rbp(code, ins->src_type, offs[ins->a]);
+                                }
+                                if (iv == 0) {
+                                    db_u8(code, 0x48); db_u8(code, 0x85); db_u8(code, 0xC0); /* test rax, rax */
+                                } else if (iv >= -128 && iv <= 127) {
+                                    db_u8(code, 0x48); db_u8(code, 0x83); db_u8(code, 0xF8); db_u8(code, (uint8_t)(int8_t)iv);
+                                } else {
+                                    db_u8(code, 0x48); db_u8(code, 0x3D); db_u32(code, (uint32_t)iv);
+                                }
+                                cmp_imm = true;
                             }
-                            cmp_imm = true;
                         }
                     }
                     if (!cmp_imm) {

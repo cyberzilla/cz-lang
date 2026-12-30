@@ -1,16 +1,16 @@
-# Standard Library Reference (`std/*.cz` — 46 Embedded Modules)
+# Standard Library Reference (`std/*.cz` — 47 Embedded Modules)
 
-All **46 `std/*.cz` modules** are embedded directly inside the compiler binary (`src/driver/embedded_std.h`). No external stdlib files need to be shipped alongside the compiler, and whole-program *tree-shaking* (`ir_shake_unused()` under `--opt=1`) eliminates unreachable functions, globals, externs, and strings so `hello.cz` stays `<= 2 KB` (`--no-rsrc`).
+All **47 `std/*.cz` modules** are embedded directly inside the compiler binary (`src/driver/embedded_std.h`). No external stdlib files need to be shipped alongside the compiler, and whole-program *tree-shaking* (`ir_shake_unused()` under `--opt=1`) eliminates unreachable functions, globals, externs, and strings so `hello.cz` stays `<= 2 KB` (`--no-rsrc`).
 
-All `46/46` modules are verified to import simultaneously in a single program and compile cleanly across all six native targets (`win-x64`, `win-x86`, `win-arm64`, `linux-x64`, `linux-x86`, `linux-arm64`).
+All `47/47` modules are verified to import simultaneously in a single program and compile cleanly across all six native targets (`win-x64`, `win-x86`, `win-arm64`, `linux-x64`, `linux-x86`, `linux-arm64`).
 
 ---
 
-## Category Summary (Total: `46` Modules)
+## Category Summary (Total: `47` Modules)
 
 | Category | Count | Modules |
 | :--- | ---: | :--- |
-| 1. Core, Collections & Scheduler | 13 | `arena`, `encoding`, `fmt`, `fs`, `map`, `math`, `mem`, `result`, `sched`, `strbuf`, `sys`, `time`, `vec` |
+| 1. Core, Collections & Scheduler | 14 | `arena`, `encoding`, `fmt`, `fs`, `map`, `math`, `mem`, `result`, `sched`, `simd`, `strbuf`, `sys`, `time`, `vec` |
 | 2. UI, Dialog, WebView & Data | 7 | `barcode`, `dialog`, `json`, `matrix2d`, `sqlite`, `ui`, `webview` |
 | 3. Networking & Web | 5 | `http`, `mqtt`, `net`, `tls`, `ws` |
 | 4. Cryptography, PQC & Web3 | 10 | `aead`, `crypto`, `csprng`, `ed25519`, `pqc`, `secp256k1`, `u256`, `wallet`, `web3`, `x25519` |
@@ -24,7 +24,7 @@ All `46/46` modules are verified to import simultaneously in a single program an
 
 ---
 
-## 1. Core, Collections & Scheduler (`13` Modules)
+## 1. Core, Collections & Scheduler (`14` Modules)
 
 | Module | Status | Key Functions / Purpose |
 | :--- | :--- | :--- |
@@ -41,6 +41,7 @@ All `46/46` modules are verified to import simultaneously in a single program an
 | `std.vec` | `[stable: pure-Cz]` | Bounded dynamic arrays backed by caller buffers (`VecI64`, `VecU8`): `vec_i64_init`, `vec_i64_clear`, `vec_i64_is_empty`, `vec_i64_is_full`, `vec_i64_push`, `vec_i64_pop`, `vec_i64_get`, `vec_i64_get_or`, `vec_i64_set`, `vec_i64_swap_remove`, `vec_i64_contains`, `vec_u8_init`, `vec_u8_clear`, `vec_u8_push`, `vec_u8_pop`, `vec_u8_get`, `vec_u8_push_bytes`. |
 | `std.map` | `[stable: pure-Cz]` | Open-addressing hash map (FNV-1a + linear probing + tombstones: `MapU64`, `MapStr`): `map_u64_init`, `map_u64_set`, `map_u64_get`, `map_u64_get_or`, `map_u64_has`, `map_u64_del`, `map_u64_clear`, and `map_str_*` variants. |
 | `std.sched` | `[stable: pure-Cz]` | Zero-allocation cooperative event loop & task scheduler across OSes + `wasm32` (`SchedLoop`, `SchedTask`, `SchedChanI64`): `sched_loop_init`, `sched_spawn`, `sched_spawn_after_ms`, `sched_spawn_interval_ms`, `sched_yield_step`, `sched_sleep_task`, `sched_wait_fd`, `sched_wake_fd`, `sched_complete`, `sched_cancel`, `sched_next_ready`, `sched_active_count`, `sched_nearest_wait_ms`, `sched_task_result`, `sched_chan_init`, `sched_chan_push`, `sched_chan_pop`, `sched_chan_is_empty`, `sched_chan_len`. |
+| `std.simd` | `[stable: pure-Cz]` | Portable 128-bit vector lanes (`F32x4`, `F64x2`, `I32x4`): `f32x4_*`, `f64x2_*`, `i32x4_*`, `simd_dot_f64`, `simd_dot_f32`, `simd_find_byte3`. |
 
 ### Example: Cooperative Scheduler (`std.sched`)
 ```cz

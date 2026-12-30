@@ -1,0 +1,19 @@
+use std.simd
+
+fn main() -> i32 {
+    let a = F32x4 { x0: 1.0, x1: 2.0, x2: 3.0, x3: 4.0 }
+    let b = f32x4_splat(2.0)
+    let c = f32x4_add(a, b)
+    if f32x4_dot(c, b) != 36.0 { return 1 }
+
+    var x: [5]f64 = [1.0, 2.0, 3.0, 4.0, 5.0]
+    var y: [5]f64 = [5.0, 4.0, 3.0, 2.0, 1.0]
+    if simd_dot_f64(&x[0], &y[0], 5) != 35.0 { return 2 }
+
+    let iv = i32x4_add(i32x4_splat(10), I32x4 { x0: 1, x1: 2, x2: 3, x3: 4 })
+    if i32x4_hsum(iv) != 50 { return 3 }
+
+    let s = "hello:world"
+    if simd_find_byte3(s.ptr as *u8, s.len, 44, 58, 10) != 5 { return 4 }
+    return 0
+}
