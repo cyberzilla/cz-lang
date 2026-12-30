@@ -1,0 +1,47 @@
+name: Sync GitHub Wiki
+
+on:
+  push:
+    branches: [ main ]
+    paths:
+      - 'docs/**.md'
+      - 'scripts/build_wiki.py'
+      - '.github/workflows/wiki.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Clone GitHub Wiki repository
+        id: clone_wiki
+        run: |
+          if git clone "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.wiki.git" wiki_repo; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::GitHub Wiki is not initialized yet. Enable Wikis in Settings -> Features and save the first page once on the Wiki tab, then re-run this workflow."
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Generate Wiki pages from docs/
+        if: steps.clone_wiki.outputs.ready == 'true'
+        run: python3 scripts/build_wiki.py --docs docs --out wiki_repo
+
+      - name: Commit & push Wiki changes
+        if: steps.clone_wiki.outputs.ready == 'true'
+        working-directory: wiki_repo
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          if git diff --cached --quiet; then
+            echo "Wiki is already up to date."
+            exit 0
+          fi
+          git commit -m "docs: sync GitHub Wiki from docs/ (${GITHUB_SHA::7})"
+          git push origin HEAD
