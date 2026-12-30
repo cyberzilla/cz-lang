@@ -105,3 +105,109 @@ fn image_encode_bmp_rgb(rgb: *u8, w: usize, h: usize, out: *u8, out_cap: usize) 
     }
     return total as isize
 }
+
+fn img_get_le32(p: *u8, off: usize) -> u32 {
+    return (p[off] as u32) | ((p[off + 1] as u32) << 8) |
+           ((p[off + 2] as u32) << 16) | ((p[off + 3] as u32) << 24)
+}
+
+// Decodes an uncompressed 24-bit BMP into tightly packed RGB bytes (top-down).
+fn image_decode_bmp_rgb(bmp: *u8, len: usize, out_rgb: *u8, out_cap: usize, out_w: *usize, out_h: *usize) -> isize {
+    if len < 54 || bmp[0] != 66 || bmp[1] != 77 { return -1 }
+    let off = img_get_le32(bmp, 10) as usize
+    let w = img_get_le32(bmp, 18) as usize
+    let h = img_get_le32(bmp, 22) as usize
+    let bpp = (bmp[28] as u32) | ((bmp[29] as u32) << 8)
+    let comp = img_get_le32(bmp, 30)
+    if bpp != 24 || comp != 0 || w == 0 || h == 0 { return -2 }
+    let stride = ((w * 3 + 3) / 4) * 4
+    let need_out = w * h * 3
+    if off + stride * h > len || out_cap < need_out { return -3 }
+    var y: usize = 0
+    while y < h {
+        let src_row = off + y * stride
+        let dst_row = (h - 1 - y) * w * 3
+        var x: usize = 0
+        while x < w {
+            out_rgb[dst_row + x * 3 + 0] = bmp[src_row + x * 3 + 2]
+            out_rgb[dst_row + x * 3 + 1] = bmp[src_row + x * 3 + 1]
+            out_rgb[dst_row + x * 3 + 2] = bmp[src_row + x * 3 + 0]
+            x += 1
+        }
+        y += 1
+    }
+    *out_w = w
+    *out_h = h
+    return need_out as isize
+}
+
+// Encodes RGB pixels as a binary PPM (P6) image.
+fn image_encode_ppm_rgb(rgb: *u8, w: usize, h: usize, out: *u8, out_cap: usize) -> isize {
+    var hdr: [64]u8 = [0; 64]
+    hdr[0] = 80; hdr[1] = 54; hdr[2] = 10 // "P6\n"
+    var pos: usize = 3
+    var digits: [20]u8 = [0; 20]
+    var v = w
+    var nd: usize = 0
+    if v == 0 { digits[0] = 48; nd = 1 }
+    while v > 0 { digits[nd] = (48 + (v % 10)) as u8; v /= 10; nd += 1 }
+    while nd > 0 { nd -= 1; hdr[pos] = digits[nd]; pos += 1 }
+    hdr[pos] = 32; pos += 1
+    v = h; nd = 0
+    if v == 0 { digits[0] = 48; nd = 1 }
+    while v > 0 { digits[nd] = (48 + (v % 10)) as u8; v /= 10; nd += 1 }
+    while nd > 0 { nd -= 1; hdr[pos] = digits[nd]; pos += 1 }
+    hdr[pos] = 10; hdr[pos + 1] = 50; hdr[pos + 2] = 53; hdr[pos + 3] = 53; hdr[pos + 4] = 10
+    pos += 5
+    let px = w * h * 3
+    if out_cap < pos + px { return -1 }
+    var i: usize = 0
+    while i < pos { out[i] = hdr[i]; i += 1 }
+    i = 0
+    while i < px { out[pos + i] = rgb[i]; i += 1 }
+    return (pos + px) as isize
+}
+
+fn image_decode_ppm_rgb(ppm: *u8, len: usize, out_rgb: *u8, out_cap: usize, out_w: *usize, out_h: *usize) -> isize {
+    if len < 9 || ppm[0] != 80 || ppm[1] != 54 { return -1 }
+    var pos: usize = 2
+    while pos < len && (ppm[pos] == 32 || ppm[pos] == 10 || ppm[pos] == 13 || ppm[pos] == 9) { pos += 1 }
+    var w: usize = 0
+    while pos < len && ppm[pos] >= 48 && ppm[pos] <= 57 { w = w * 10 + ((ppm[pos] - 48) as usize); pos += 1 }
+    while pos < len && (ppm[pos] == 32 || ppm[pos] == 10 || ppm[pos] == 13 || ppm[pos] == 9) { pos += 1 }
+    var h: usize = 0
+    while pos < len && ppm[pos] >= 48 && ppm[pos] <= 57 { h = h * 10 + ((ppm[pos] - 48) as usize); pos += 1 }
+    while pos < len && (ppm[pos] == 32 || ppm[pos] == 10 || ppm[pos] == 13 || ppm[pos] == 9) { pos += 1 }
+    var mv: usize = 0
+    while pos < len && ppm[pos] >= 48 && ppm[pos] <= 57 { mv = mv * 10 + ((ppm[pos] - 48) as usize); pos += 1 }
+    if w == 0 || h == 0 || mv != 255 || pos >= len { return -2 }
+    pos += 1
+    let px = w * h * 3
+    if pos + px > len || out_cap < px { return -3 }
+    var i: usize = 0
+    while i < px { out_rgb[i] = ppm[pos + i]; i += 1 }
+    *out_w = w
+    *out_h = h
+    return px as isize
+}
+
+// Nearest-neighbor RGB resize (zero allocation).
+fn image_resize_nearest_rgb(src: *u8, sw: usize, sh: usize, dst: *u8, dw: usize, dh: usize) -> bool {
+    if sw == 0 || sh == 0 || dw == 0 || dh == 0 { return false }
+    var y: usize = 0
+    while y < dh {
+        let sy = (y * sh) / dh
+        var x: usize = 0
+        while x < dw {
+            let sx = (x * sw) / dw
+            let si = (sy * sw + sx) * 3
+            let di = (y * dw + x) * 3
+            dst[di + 0] = src[si + 0]
+            dst[di + 1] = src[si + 1]
+            dst[di + 2] = src[si + 2]
+            x += 1
+        }
+        y += 1
+    }
+    return true
+}

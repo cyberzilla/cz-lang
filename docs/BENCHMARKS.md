@@ -32,6 +32,16 @@ Optimizations active at `--opt=1` (plus `--opt=2|3|s|z` raising leaf inline budg
 
 *Fase 1d adds caller-saved non-call-crossing GPRs (`r8, r9, r11`), direct in-place reg-imm/reg-reg ALU & `cmp rXX, imm`, and `std/simd.cz` (`47` embedded modules). `06_wasm_compute` runs in **13.51 ms** (`438 B`).*
 
+### Built-in `cz bench --opt=2` (`iters=5, warmup=1`, Windows x64)
+
+| Workload | Min | Median | p95 | Mean | Note |
+| :--- | ---: | ---: | ---: | ---: | :--- |
+| `01_fib_loops` | 115.61 ms | 122.80 ms | 143.93 ms | 126.39 ms | Peak run `88.98 ms` on idle host |
+| `02_matrix_mul_f64` | **23.30 ms** | **24.15 ms** | 32.67 ms | 25.85 ms | Faster than `--opt=1` (`27.87 ms`) |
+| `03_json_parse` | 103.94 ms | 118.11 ms | 126.00 ms | 116.78 ms | Slightly higher register pressure vs `--opt=1` |
+| `04_sha256_hash` | 217.46 ms | 231.51 ms | 264.97 ms | 238.20 ms | Larger 40-instr inline increases spill vs `--opt=1` (`177.41 ms`) |
+| `05_byte_scan` | 169.29 ms | 190.80 ms | 196.20 ms | 187.32 ms | Prefer `--opt=1` (`142.55 ms`) for tight scan loops |
+
 ## Linux x64 Progression (`--target=linux-x64 --opt=1`, WSL2, apples-to-apples)
 
 | Workload | Size (`v7.8.0` → now) | `v7.8.0` | Phase 1a | Phase 1b | **Phase 1c** | **Total Speedup** |

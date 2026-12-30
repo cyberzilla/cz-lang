@@ -86,8 +86,8 @@ fn main() -> i32 {
 | `std.regex` | `[stable: pure-Cz]` | Backtracking-free NFA regex matcher (ReDoS-safe; literals, `.`, `^`, `$`, `?`, `*`, `+`, `\`, `[a-z]`, `[^0-9]`): `regex_match`, `regex_full_match`. |
 | `std.csv` | `[stable: pure-Cz]` | RFC 4180 zero-allocation CSV reader & writer: `csv_next_field`, `csv_write_field`. |
 | `std.toml` | `[stable: pure-Cz]` | Minimal section-aware TOML reader: `toml_get_str`, `toml_get_i64`. |
-| `std.compress` | `[stable: pure-Cz]` | Adler-32 checksum, RLE compression, and RFC 1950 zlib stored-block encoder: `adler32`, `rle_compress`, `rle_decompress`, `zlib_store_encode`. |
-| `std.image` | `[stable: pure-Cz]` | Pure PNG (RGBA stored zlib) & BMP (RGB 24-bit) encoders: `image_encode_png_rgba`, `image_encode_bmp_rgb`. |
+| `std.compress` | `[stable: pure-Cz]` | Adler-32, CRC-32, RLE compression, RFC 1950 zlib stored encode/decode, and RFC 1952 gzip stored encode/decode: `adler32`, `rle_compress`, `rle_decompress`, `zlib_store_encode`, `zlib_store_decode`, `gzip_store_encode`, `gzip_store_decode`. |
+| `std.image` | `[stable: pure-Cz]` | Pure PNG (RGBA stored zlib) encode, BMP (RGB 24-bit) encode/decode, PPM (`P6`) encode/decode, and nearest-neighbor RGB resize: `image_encode_png_rgba`, `image_encode_bmp_rgb`, `image_decode_bmp_rgb`, `image_encode_ppm_rgb`, `image_decode_ppm_rgb`, `image_resize_nearest_rgb`. |
 
 ---
 
@@ -100,8 +100,8 @@ fn main() -> i32 {
 | `std.tls` | `[stable: OS-native FFI]` | Native cross-OS HTTPS/TLS 1.2/1.3 client (Windows SChannel `secur32.dll` / WinHTTP; Linux OpenSSL `libssl.so.3` + `libcrypto.so.3` with hostname/IP verification & dynamic response buffer): `tls_sc_open_host`, `tls_sc_open_ipv4`, `tls_sc_open_ipv6`, `tls_sc_write`, `tls_sc_read`, `tls_sc_close`, `tls_get`, `tls_get_body`, `tls_get_ex`, `tls_post_json`, `tls_post_json_ex`, `tls_ssl_open_fd`, `tls_ssl_write`, `tls_ssl_read`, `tls_ssl_close`. |
 | `std.ws` | `[stable: OS-native FFI]` | RFC 6455 WebSocket client (`ws://` & `wss://`, IPv4/IPv6/auto-DNS, ping/pong): `ws_open_url`, `ws_open_ipv4`, `ws_open_ipv6`, `wss_open_host`, `wss_open_ipv4`, `wss_open_ipv6`, `ws_conn_send_text`, `ws_conn_send_binary`, `ws_conn_send_ping`, `ws_conn_recv`, `ws_conn_close`. |
 | `std.mqtt` | `[stable: pure-Cz]` | Zero-allocation MQTT 3.1.1 client for IoT pub/sub (over `std.net`): `mqtt_connect`, `mqtt_publish`, `mqtt_subscribe`, `mqtt_ping`, `mqtt_disconnect`, `mqtt_parse_publish`. |
-| `std.web` | `[stable: pure-Cz]` | HTTP route table with `:param`/`*` matching & response builder (`WebRoute`, `WebRouter`): `web_router_init`, `web_route_add`, `web_match_pattern`, `web_router_dispatch`, `web_build_response`. |
-| `std.orm` | `[stable: pure-Cz]` | Parameterized SQL query builders & string escaping helpers: `orm_select_by_id`, `orm_insert_placeholders`, `orm_quote_sql_str`. |
+| `std.web` | `[stable: pure-Cz]` | HTTP route table with `:param`/`*` matching, query parser & response builder (`WebRoute`, `WebRouter`): `web_router_init`, `web_route_add`, `web_match_pattern`, `web_router_dispatch`, `web_query_get`, `web_build_response`. |
+| `std.orm` | `[stable: pure-Cz]` | Parameterized SQL query builders, string escaping & PostgreSQL wire v3 message encoders: `orm_select_by_id`, `orm_insert_placeholders`, `orm_delete_by_id`, `orm_update_set_i64`, `orm_quote_sql_str`, `pg_encode_startup`, `pg_encode_query`. |
 
 ---
 

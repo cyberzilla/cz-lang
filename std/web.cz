@@ -86,3 +86,33 @@ fn web_build_response(sb: *StrBuf, status_code: i32, status_text: str, content_t
     let _9 = strbuf_push_str(sb, "\r\nConnection: close\r\n\r\n")
     return strbuf_push_str(sb, body) >= 0
 }
+
+// Extracts query parameter value from "a=1&b=hello" (writes to out_buf, returns length or -1).
+fn web_query_get(query: str, key: str, out_buf: *u8, out_cap: usize) -> isize {
+    let qp = query.ptr as *u8
+    let kp = key.ptr as *u8
+    var i: usize = 0
+    while i < query.len {
+        var matched = true
+        var k: usize = 0
+        while k < key.len {
+            if i + k >= query.len || qp[i + k] != kp[k] { matched = false; break }
+            k += 1
+        }
+        if matched && i + key.len < query.len && qp[i + key.len] == 61 { // '='
+            var p = i + key.len + 1
+            var o: usize = 0
+            while p < query.len && qp[p] != 38 { // '&'
+                if o >= out_cap { return -2 }
+                out_buf[o] = qp[p]
+                o += 1
+                p += 1
+            }
+            if o < out_cap { out_buf[o] = 0 }
+            return o as isize
+        }
+        while i < query.len && qp[i] != 38 { i += 1 }
+        if i < query.len && qp[i] == 38 { i += 1 }
+    }
+    return -1
+}

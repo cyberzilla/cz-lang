@@ -1,0 +1,58 @@
+use std.compress
+use std.image
+use std.orm
+use std.strbuf
+use std.web
+
+fn main() -> i32 {
+    // 1. zlib + gzip stored round-trip
+    let msg = "Cz-lang zero-CRT lossless roundtrip!"
+    var zbuf: [128]u8 = [0; 128]
+    var gbuf: [128]u8 = [0; 128]
+    var dec: [128]u8 = [0; 128]
+    let zn = zlib_store_encode(msg.ptr as *u8, msg.len, &zbuf[0], 128)
+    if zn <= 0 { return 1 }
+    let zd = zlib_store_decode(&zbuf[0], zn as usize, &dec[0], 128)
+    if zd != (msg.len as isize) { return 2 }
+    var i: usize = 0
+    while i < msg.len {
+        if dec[i] != (msg.ptr as *u8)[i] { return 3 }
+        i += 1
+    }
+    let gn = gzip_store_encode(msg.ptr as *u8, msg.len, &gbuf[0], 128)
+    if gn <= 0 { return 4 }
+    let gd = gzip_store_decode(&gbuf[0], gn as usize, &dec[0], 128)
+    if gd != (msg.len as isize) { return 5 }
+
+    // 2. BMP & PPM encode/decode + resize round-trip
+    var rgb: [12]u8 = [255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 0]
+    var bmp: [128]u8 = [0; 128]
+    var ppm: [128]u8 = [0; 128]
+    var out_rgb: [12]u8 = [0; 12]
+    var ow: usize = 0
+    var oh: usize = 0
+    let bn = image_encode_bmp_rgb(&rgb[0], 2, 2, &bmp[0], 128)
+    if bn <= 54 { return 6 }
+    if image_decode_bmp_rgb(&bmp[0], bn as usize, &out_rgb[0], 12, &ow, &oh) != 12 { return 7 }
+    if ow != 2 || oh != 2 || out_rgb[0] != 255 || out_rgb[4] != 255 || out_rgb[8] != 255 { return 8 }
+    let pn = image_encode_ppm_rgb(&rgb[0], 2, 2, &ppm[0], 128)
+    if pn <= 0 { return 9 }
+    if image_decode_ppm_rgb(&ppm[0], pn as usize, &out_rgb[0], 12, &ow, &oh) != 12 { return 10 }
+    if ow != 2 || oh != 2 || out_rgb[10] != 255 { return 11 }
+    var big: [48]u8 = [0; 48]
+    if !image_resize_nearest_rgb(&rgb[0], 2, 2, &big[0], 4, 4) { return 12 }
+    if big[0] != 255 || big[45] != 255 || big[46] != 255 { return 13 }
+
+    // 3. ORM builders + PG wire v3 + web_query_get
+    var sdata: [128]u8 = [0; 128]
+    var sb = strbuf_init(&sdata[0], 128)
+    if !orm_delete_by_id(&sb, "users", "id", 9) { return 14 }
+    if !orm_update_set_i64(&sb, "users", "score", 42, "id", 9) { return 15 }
+    var pgbuf: [128]u8 = [0; 128]
+    if pg_encode_query("SELECT 1;", &pgbuf[0], 128) != 15 || pgbuf[0] != 81 { return 16 }
+    if pg_encode_startup("cz", "app", &pgbuf[0], 128) <= 8 || pgbuf[5] != 3 { return 17 }
+    var qval: [32]u8 = [0; 32]
+    let qn = web_query_get("page=2&lang=cz&ok=1", "lang", &qval[0], 32)
+    if qn != 2 || qval[0] != 99 || qval[1] != 122 { return 18 }
+    return 0
+}
