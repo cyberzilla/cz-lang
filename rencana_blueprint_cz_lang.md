@@ -1,171 +1,171 @@
-# Rencana & Blueprint Pengembangan Cz-lang (v0.1 – v1.0)
+# Cz-lang Development Plan & Blueprint (v0.1 – v1.0)
 
-- **Status:** Perencanaan / Fase 0 (Spesifikasi)
-- **Nama Resmi & Repo:** **Cz-lang** (merek singkat: **Cz**, repositori: `cz-lang`)
-- **Ekstensi File (Disiplin 2 Ekstensi):**
-  - `*.cz` — Logika, modul, utilitas CLI, dan *event handler* (tanpa header `.h` ganda)
-  - `*.czi` — **Cz Interface**: deklarasi antarmuka visual (*UI layout*) murni, bebas logika imperatif
-- **Compiler & CLI:** `cz` / `cz.exe` (satu biner tunggal dengan subperintah `build`, `run`, `emit-asm`, `test`)
-- **Kode Diagnostik Error:** `CZxxx` (contoh: `error[CZ012]: tipe tidak cocok`, `warn[CZ104]: kontrol belum memiliki handler`)
-- **Bahasa Host Bootstrap (v0):** C11/C17 murni (*zero-dependency*)
-- **Output Kompilasi:** Assembly murni (*native binary*, tanpa VM/CRT berat)
-- **Assembler Utama:** NASM (sintaks Intel untuk multi-platform); opsi FASM (khusus Windows x64 tanpa linker terpisah)
-- **Target Awal:** Windows x86-64 (PE64 `.exe`)
-- **Target Multi-Platform:** Linux x64 (ELF64), ARM64 Linux (ELF64), Android (AArch64), macOS (Mach-O), WebAssembly (opsional)
+- **Status:** Planning / Phase 0 (Specification)
+- **Official Name & Repo:** **Cz-lang** (short brand: **Cz**, repository: `cz-lang`)
+- **File Extensions (2-Extension Discipline):**
+  - `*.cz` — Logic, modules, CLI utilities, and *event handlers* (no duplicate `.h` headers)
+  - `*.czi` — **Cz Interface**: pure visual interface (*UI layout*) declarations, free of imperative logic
+- **Compiler & CLI:** `cz` / `cz.exe` (single binary with `build`, `run`, `emit-asm`, and `test` subcommands)
+- **Error Diagnostic Codes:** `CZxxx` (e.g., `error[CZ012]: type mismatch`, `warn[CZ104]: control has no handler`)
+- **Bootstrap Host Language (v0):** Pure C11/C17 (*zero-dependency*)
+- **Compilation Output:** Pure Assembly (*native binary*, without a heavy VM/CRT)
+- **Primary Assembler:** NASM (Intel syntax for multi-platform); optional FASM (Windows x64 only, without a separate linker)
+- **Initial Target:** Windows x86-64 (PE64 `.exe`)
+- **Multi-Platform Targets:** Linux x64 (ELF64), ARM64 Linux (ELF64), Android (AArch64), macOS (Mach-O), WebAssembly (optional)
 
 ---
 
-## 1. Visi & Filosofi Desain
+## 1. Vision & Design Philosophy
 
-**Cz-lang** adalah bahasa pemrograman mandiri (bukan sekadar *dialect* bahasa C) yang dirancang agar mudah ditulis, ringkas, lengkap secara struktur data, memiliki dukungan UI deklaratif modern bergaya *design-first* ala VB6, serta mampu mengakses *hardware* dan API OS secara langsung—dengan *output* akhir berupa biner Assembly yang kecil, cepat, dan mandiri (*offline-first* & *zero-dependency*).
+**Cz-lang** is an independent programming language (not merely a C *dialect*) designed to be easy to write, concise, complete in its data structures, equipped with modern *design-first* declarative UI support in the style of VB6, and capable of accessing *hardware* and OS APIs directly—producing a final *output* of a small, fast, standalone Assembly binary (*offline-first* & *zero-dependency*).
 
-### 1.1 Resep Gabungan Bahasa (DNA Desain)
+### 1.1 Language Recipe (Design DNA)
 
-| Target Fitur | Referensi Utama | DNA yang Diambil | DNA yang Dibuang |
+| Feature Target | Primary Reference | DNA Adopted | DNA Rejected |
 | :--- | :--- | :--- | :--- |
-| Mudah & Singkat | Kotlin, Go, Lua | *Type inference* (`let`/`var`), keyword minim, *null-safety* (`?`), *named arguments*, interpolasi string (`"Suhu: {x}"`) | Boilerplate OOP berlapis (gaya Java), indentasi kaku |
-| Lengkap & Aman | Rust (konsep inti) | `enum` (*tagged union*), `match` menyeluruh, `Option<T>` / `Result<T, E>` | *Borrow checker* & *lifetime annotation* kompleks |
-| Direct ke Device | Zig, C | Pointer mentah (`*T`), `packed struct` (presisi byte/bit), `defer`, blok `asm { ... }` | Header file `.h` ganda, *preprocessor macro* tekstual |
-| FFI OS Praktis | VB6 (`Declare`) | Deklarasi pemanggilan `.dll` / *shared library* satu baris tanpa *glue code* C | Runtime COM/OCX eksternal, tipe `Variant` lambat |
-| Visual & UI | QML / SwiftUI, VB6 (`.frm`) | File layout murni `*.czi`, pendekatan *design-first* (*event* opsional), *binding* `on Form.id.event` terpisah, *reactive* `state` | *Browser engine* berat (Electron/WebView), *framework* GUI ratusan MB |
+| Easy & Concise | Kotlin, Go, Lua | *Type inference* (`let`/`var`), minimal keywords, *null-safety* (`?`), *named arguments*, string interpolation (`"Temp: {x}"`) | Layered OOP boilerplate (Java-style), rigid indentation |
+| Complete & Safe | Rust (core concepts) | `enum` (*tagged union*), exhaustive `match`, `Option<T>` / `Result<T, E>` | Complex *borrow checker* & *lifetime annotations* |
+| Direct to Device | Zig, C | Raw pointers (`*T`), `packed struct` (byte/bit precision), `defer`, `asm { ... }` blocks | Duplicate `.h` header files, textual *preprocessor macros* |
+| Practical OS FFI | VB6 (`Declare`) | One-line `.dll` / *shared library* call declarations without C *glue code* | External COM/OCX runtimes, slow `Variant` type |
+| Visual & UI | QML / SwiftUI, VB6 (`.frm`) | Pure layout files `*.czi`, *design-first* approach (optional *events*), separate `on Form.id.event` *bindings*, *reactive* `state` | Heavy *browser engines* (Electron/WebView), hundreds-of-MB GUI *frameworks* |
 
-### 1.2 Konvensi Ekosistem & Disiplin Ekstensi
+### 1.2 Ecosystem Conventions & Extension Discipline
 
-Cz-lang menerapkan **disiplin dua ekstensi kode** agar ekosistem tetap bersih bagi *compiler*, *globbing*, dan asosiasi sistem operasi:
+Cz-lang enforces a **two-code-extension discipline** so the ecosystem stays clean for the *compiler*, *globbing*, and OS file associations:
 
-| Komponen | Konvensi Penamaan | Peran & Contoh Pemakaian |
+| Component | Naming Convention | Role & Usage Examples |
 | :--- | :--- | :--- |
-| Nama Resmi & Repo | **Cz-lang** (`cz-lang`) | Judul proyek, dokumentasi, dan repositori |
-| File Logika & Modul | `*.cz` | Padanan `.bas` / `.cls` / kode `.frm` (`main.cz`, `sensor.cz`, `std/ui.cz`) |
-| File Antarmuka Visual | `*.czi` (*Cz Interface*) | Padanan bagian desain `.frm` — deklarasi layout murni (`main.czi`). Elemen *reusable UserControl* ditulis sebagai blok `component` di dalam `*.czi` (tidak membuat ekstensi ketiga) |
-| CLI Tunggal | `cz` / `cz.exe` | `cz build main.cz --target=win-x64` atau `--mode=cli\|gui` |
-| File Manifest *(pasca v0.1)* | `cz.toml` atau `cz.cfg` | Metadata proyek, target *default*, ikon aplikasi |
-| Kode Diagnostik | `CZxxx` | `error[CZ001]: token tidak dikenal`, `warn[CZ104]: kontrol belum memiliki handler` |
-| Modul Standar | `std/*.cz` | `std/mem.cz`, `std/sys.cz`, `std/fs.cz`, `std/device.cz`, `std/ui.cz` |
+| Official Name & Repo | **Cz-lang** (`cz-lang`) | Project title, documentation, and repository |
+| Logic & Module Files | `*.cz` | Equivalent of `.bas` / `.cls` / `.frm` code (`main.cz`, `sensor.cz`, `std/ui.cz`) |
+| Visual Interface Files | `*.czi` (*Cz Interface*) | Equivalent of the `.frm` design section — pure layout declarations (`main.czi`). Reusable *UserControl* elements are written as `component` blocks inside `*.czi` (no third extension created) |
+| Single CLI | `cz` / `cz.exe` | `cz build main.cz --target=win-x64` or `--mode=cli\|gui` |
+| Manifest File *(post v0.1)* | `cz.toml` or `cz.cfg` | Project metadata, *default* target, application icon |
+| Diagnostic Codes | `CZxxx` | `error[CZ001]: unknown token`, `warn[CZ104]: control has no handler` |
+| Standard Modules | `std/*.cz` | `std/mem.cz`, `std/sys.cz`, `std/fs.cz`, `std/device.cz`, `std/ui.cz` |
 
-> **Catatan definisi baku `.czi`:** Di Cz-lang, istilah *Interface* pada **`*.czi` (*Cz Interface*)** selalu merujuk pada **antarmuka visual (*User Interface layout*)**, bukan kontrak tipe OOP. Jika kelak Cz-lang membutuhkan kontrak tipe/polimorfisme, gunakan keyword `trait` atau `protocol` (bukan `interface`) agar makna tidak pernah bertabrakan.
+> **Canonical definition note for `.czi`:** In Cz-lang, the term *Interface* in **`*.czi` (*Cz Interface*)** always refers to a **visual interface (*User Interface layout*)**, not an OOP type contract. If Cz-lang ever needs type contracts/polymorphism, use the `trait` or `protocol` keyword (not `interface`) so meanings never collide.
 
-### 1.3 Prinsip Inti Rekayasa
+### 1.3 Core Engineering Principles
 
-1. **Satu cara jelas untuk satu tujuan:** Hindari duplikasi fitur (misalnya tidak mencampur `try/catch` dengan `Result`).
-2. **Sintaks tingkat tinggi, runtime tipis:** Fitur visual dan reaktivitas `state` / mutasi properti kontrol diselesaikan di tahap kompilasi (*desugaring* / *lowering*), bukan melalui Virtual DOM atau *garbage collector*.
-3. **Design-first & ramah *Visual Form Designer*:** File `*.czi` murni berisi deklarasi visual dan properti agar dapat di-*parse* dua arah oleh *Form Designer* tanpa risiko merusak logika di `*.cz`.
-4. **Zero-dependency:** Compiler bootstrap `cz.exe` dan biner hasil kompilasi tidak bergantung pada runtime berat pihak ketiga, CDN, maupun pustaka UI eksternal.
-5. **Kode sumber bersih dan mudah dibaca:** Setiap modul compiler, runtime, dan *output* Assembly v0 dirancang agar mudah diinspeksi dan di-*debug* manusia.
+1. **One clear way for one purpose:** Avoid duplicate features (for example, do not mix `try/catch` with `Result`).
+2. **High-level syntax, thin runtime:** Visual features and `state` reactivity / control property mutations are resolved at compile time (*desugaring* / *lowering*), not through a Virtual DOM or *garbage collector*.
+3. **Design-first & *Visual Form Designer*-friendly:** `*.czi` files contain only visual declarations and properties so they can be round-trip *parsed* by a *Form Designer* without risking breakage to logic in `*.cz`.
+4. **Zero-dependency:** The bootstrap compiler `cz.exe` and compiled binaries do not depend on heavy third-party runtimes, CDNs, or external UI libraries.
+5. **Clean, readable source code:** Every compiler module, runtime component, and v0 Assembly *output* is designed to be easy for humans to inspect and *debug*.
 
 ---
 
-## 2. Arsitektur Kompilasi Multi-Platform
+## 2. Multi-Platform Compilation Architecture
 
-Kunci agar **Cz-lang** bisa multi-platform adalah **memisahkan frontend dari backend melalui Low-Level Typed IR yang netral terhadap CPU dan OS**.
+The key to making **Cz-lang** multi-platform is **decoupling the frontend from the backend via a CPU- and OS-neutral Low-Level Typed IR**.
 
-### 2.1 Pipeline Kompilasi (6 Tahap)
+### 2.1 Compilation Pipeline (6 Stages)
 
 ```text
 Source (*.cz & *.czi UTF-8)
    |
    v
-[1] Lexer                   -> Aliran token + metadata (file, baris, kolom)
+[1] Lexer                   -> Token stream + metadata (file, line, column)
    |
    v
-[2] Parser                  -> AST logika (*.cz) & AST layout murni (*.czi) di Arena Allocator
+[2] Parser                  -> Logic AST (*.cz) & pure layout AST (*.czi) in Arena Allocator
    |
    v
-[3] Semantic & Desugaring   -> Symbol table, type check, validasi ID kontrol, binding on Form.id.event,
-                               lowering UI/defer/interpolasi
+[3] Semantic & Desugaring   -> Symbol table, type check, control ID validation, on Form.id.event binding,
+                               UI/defer/interpolation lowering
    |
    v
-[4] Low-Level Typed IR      -> Three-Address Code (buta CPU & OS)
+[4] Low-Level Typed IR      -> Three-Address Code (CPU & OS agnostic)
    |
    v
-[5] IR Optimizer Ringan     -> Constant folding, dead code elimination, static UI_MARK_DIRTY
+[5] Light IR Optimizer      -> Constant folding, dead code elimination, static UI_MARK_DIRTY
    |
    v
-[6] Pluggable Emitter       -> Assembly target-spesifik (.asm)
+[6] Pluggable Emitter       -> Target-specific Assembly (.asm)
    |
    v
-Assembler / Linker          -> Biner native (.exe console/GUI, ELF, Mach-O, .so, .wasm)
+Assembler / Linker          -> Native binary (.exe console/GUI, ELF, Mach-O, .so, .wasm)
 ```
 
-### 2.2 Mode Kompilasi: CLI, GUI, & Hibrida
+### 2.2 Compilation Modes: CLI, GUI, & Hybrid
 
-Satu *toolchain* `cz.exe` mendukung tiga pola eksekusi seperti fleksibilitas `.bas` dan `.frm` di VB6—tanpa menyeret beban satu sama lain:
+A single `cz.exe` *toolchain* supports three execution patterns with the flexibility of `.bas` and `.frm` in VB6—without dragging each other's overhead along:
 
-| Mode Proyek | Pola Sumber | Subsystem Windows / Link Linux | Perilaku & Beban Binary |
+| Project Mode | Source Pattern | Windows Subsystem / Linux Link | Behavior & Binary Overhead |
 | :--- | :--- | :--- | :--- |
-| **CLI Murni** *(gaya `.bas`)* | Hanya `*.cz` dengan `fn main()`, tanpa `use ui` / `*.czi` | PE64 `console` (`/SUBSYSTEM:CONSOLE`); Linux tanpa X11/Wayland | *stdout*/*stderr* aktif; seluruh kode `pal_ui` dan *import* grafis dilewati total |
-| **GUI Murni** *(gaya `.frm`)* | Mengimpor `use ui "main.czi"` tanpa `fn main()` | PE64 `GUI` (`/SUBSYSTEM:WINDOWS`); tanpa jendela hitam konsol | Compiler otomatis membangkitkan *entry point* untuk membuat jendela utama & menjalankan *event loop* |
-| **Hibrida** *(gaya `Sub Main` -> `Form1.Show`)* | `fn main()` + `use ui "main.czi"` | Otomatis `GUI` (dapat ditimpa lewat `--mode=cli`) | Bebas memproses argumen CLI, mode `--headless`, *single-instance*, lalu memanggil `Main.show()` bila diperlukan |
+| **Pure CLI** *(`.bas`-style)* | Only `*.cz` with `fn main()`, no `use ui` / `*.czi` | PE64 `console` (`/SUBSYSTEM:CONSOLE`); Linux without X11/Wayland | *stdout*/*stderr* active; all `pal_ui` code and graphics *imports* are skipped completely |
+| **Pure GUI** *(`.frm`-style)* | Imports `use ui "main.czi"` without `fn main()` | PE64 `GUI` (`/SUBSYSTEM:WINDOWS`); no black console window | The compiler automatically generates the *entry point* to create the main window & run the *event loop* |
+| **Hybrid** *(`Sub Main` -> `Form1.Show` style)* | `fn main()` + `use ui "main.czi"` | Automatically `GUI` (can be overridden via `--mode=cli`) | Free to process CLI arguments, `--headless` mode, *single-instance* checks, then call `Main.show()` when needed |
 
-Override eksplisit selalu tersedia lewat CLI:
-- `cz build main.cz --mode=cli` — memaksa *console subsystem* (berguna juga untuk memantau log *debug* aplikasi GUI).
-- `cz build main.cz --mode=gui` — memaksa *window subsystem* tanpa jendela konsol.
+Explicit overrides are always available via the CLI:
+- `cz build main.cz --mode=cli` — forces the *console subsystem* (also useful for monitoring *debug* logs in GUI applications).
+- `cz build main.cz --mode=gui` — forces the *window subsystem* without a console window.
 
-### 2.3 Strategi Target Platform
+### 2.3 Target Platform Strategy
 
-| Target | Arsitektur & Format | ABI / Calling Convention | Strategi UI & Device | Prioritas |
+| Target | Architecture & Format | ABI / Calling Convention | UI & Device Strategy | Priority |
 | :--- | :--- | :--- | :--- | :--- |
-| `win-x64` | x86-64, PE64 (`.exe`) | MS x64 (`RCX, RDX, R8, R9`, shadow space 32B, align 16B) | Win32 + Direct2D/DirectWrite (atau GDI+); COM/HID/WinUSB | Fase 1 (Utama) |
-| `linux-x64` | x86-64, ELF64 | SysV AMD64 (`RDI, RSI, RDX, RCX, R8, R9`, red zone 128B) | X11/Wayland + Cairo/OpenGL/Vulkan; `/dev/tty*` & syscall | Fase 5 |
-| `linux-arm64` | AArch64, ELF64 | AAPCS64 (`X0-X7`, SP align 16B) | Wayland/EGL; `/dev/tty*`, GPIO, I2C, SPI | Fase 6+ |
-| `android-arm64` | AArch64, `.so` (ELF) | AAPCS64 via NDK / NativeActivity atau JNI | Native surface (OpenGL ES/Vulkan) atau wrapper Kotlin | Opsional lanjutan |
-| `macos-arm64` | AArch64, Mach-O | ARM64 Apple + kewajiban code signing | Cocoa/AppKit + Metal; IOKit | Opsional lanjutan |
-| `wasm32` | WebAssembly (`.wat`/`.wasm`) | Stack machine + impor JS | Canvas 2D / WebGL / DOM binding | Opsional lanjutan |
+| `win-x64` | x86-64, PE64 (`.exe`) | MS x64 (`RCX, RDX, R8, R9`, 32B shadow space, 16B align) | Win32 + Direct2D/DirectWrite (or GDI+); COM/HID/WinUSB | Phase 1 (Primary) |
+| `linux-x64` | x86-64, ELF64 | SysV AMD64 (`RDI, RSI, RDX, RCX, R8, R9`, 128B red zone) | X11/Wayland + Cairo/OpenGL/Vulkan; `/dev/tty*` & syscalls | Phase 5 |
+| `linux-arm64` | AArch64, ELF64 | AAPCS64 (`X0-X7`, 16B SP align) | Wayland/EGL; `/dev/tty*`, GPIO, I2C, SPI | Phase 6+ |
+| `android-arm64` | AArch64, `.so` (ELF) | AAPCS64 via NDK / NativeActivity or JNI | Native surface (OpenGL ES/Vulkan) or Kotlin wrapper | Advanced optional |
+| `macos-arm64` | AArch64, Mach-O | Apple ARM64 + mandatory code signing | Cocoa/AppKit + Metal; IOKit | Advanced optional |
+| `wasm32` | WebAssembly (`.wat`/`.wasm`) | Stack machine + JS imports | Canvas 2D / WebGL / DOM bindings | Advanced optional |
 
-### 2.4 Jalur Assembler & Linker
+### 2.4 Assembler & Linker Paths
 
-| Jalur | Alat | Kelebihan | Kekurangan | Penggunaan |
+| Path | Tooling | Pros | Cons | Usage |
 | :--- | :--- | :--- | :--- | :--- |
-| NASM + Linker *(Default)* | `nasm` + `lld-link` / `lld` | Satu sintaks Intel untuk `win64`, `elf64`, dan `macho64`; mudah di-*debug* | Perlu tahap *linking* terpisah | Standar multi-platform |
-| FASM *(Opsi Windows)* | 1 file `fasm.exe` | Langsung menghasilkan PE64 `.exe` (`console` maupun `GUI`) beserta Import Table tanpa linker | Dialek khusus & fokus x86/x64 | Mode cepat Windows x64 |
-| Direct PE64 Emitter | Tanpa alat eksternal | 100% *standalone* dalam satu biner `cz.exe` | Harus menulis encoding opcode x86-64 & header PE sendiri | Tahap lanjut pasca v1.0 |
+| NASM + Linker *(Default)* | `nasm` + `lld-link` / `lld` | Single Intel syntax for `win64`, `elf64`, and `macho64`; easy to *debug* | Requires a separate *linking* step | Multi-platform standard |
+| FASM *(Windows Option)* | Single `fasm.exe` file | Directly emits PE64 `.exe` (`console` or `GUI`) including the Import Table without a linker | Custom dialect & focused on x86/x64 | Fast Windows x64 mode |
+| Direct PE64 Emitter | No external tools | 100% *standalone* inside a single `cz.exe` binary | Must implement x86-64 opcode encoding & PE headers directly | Advanced post-v1.0 stage |
 
 ---
 
-## 3. Desain Bahasa & Sistem Tipe
+## 3. Language Design & Type System
 
-### 3.1 Tipe Data Primitif (Ukuran Eksplisit Lintas OS)
+### 3.1 Primitive Data Types (Explicit Cross-OS Sizes)
 
-Hindari tipe ambigu seperti `int` atau `long` karena ukurannya berbeda antara Windows (LLP64) dan Linux (LP64).
+Avoid ambiguous types like `int` or `long` because their sizes differ between Windows (LLP64) and Linux (LP64).
 
-- **Integer bertanda:** `i8`, `i16`, `i32`, `i64`, `isize`
-- **Integer tak bertanda:** `u8`, `u16`, `u32`, `u64`, `usize`
+- **Signed integers:** `i8`, `i16`, `i32`, `i64`, `isize`
+- **Unsigned integers:** `u8`, `u16`, `u32`, `u64`, `usize`
 - **Floating-point:** `f32`, `f64`
-- **Logika & Teks:** `bool`, `str` (slice UTF-8 `{ ptr: *u8, len: usize }`)
-- **Memori & Koleksi:** `ptr` (pointer tak bertipe), `*T` (pointer bertipe), `[]T` (slice `{ ptr, len }`), `[N]T` (array statis)
-- **Kosong:** `void`
+- **Boolean & Text:** `bool`, `str` (UTF-8 slice `{ ptr: *u8, len: usize }`)
+- **Memory & Collections:** `ptr` (untyped pointer), `*T` (typed pointer), `[]T` (slice `{ ptr, len }`), `[N]T` (static array)
+- **Empty:** `void`
 
-### 3.2 Tipe Komposit & Error Handling
+### 3.2 Composite Types & Error Handling
 
-- `struct`: Tata letak teratur sesuai *alignment* target.
-- `packed struct`: Presisi byte/bit tanpa *padding* tersembunyi untuk protokol serial, USB, header file biner, dan register perangkat.
-- `enum`: *Tagged union* yang dapat membawa data per varian.
-- `?T` (`Option<T>`): *Null-safety* eksplisit.
-- `Result<T, E>`: Pengembalian `Ok(nilai)` atau `Err(kesalahan)` tanpa *exception* tersembunyi.
-- `match`: Pencocokan pola menyeluruh (*exhaustive*) yang divalidasi pada waktu kompilasi.
+- `struct`: Ordered layout following the target's *alignment*.
+- `packed struct`: Byte/bit precision with no hidden *padding* for serial protocols, USB, binary file headers, and device registers.
+- `enum`: *Tagged union* capable of carrying data per variant.
+- `?T` (`Option<T>`): Explicit *null-safety*.
+- `Result<T, E>`: Returns `Ok(value)` or `Err(error)` with no hidden *exceptions*.
+- `match`: *Exhaustive* pattern matching validated at compile time.
 
-### 3.3 Model Memori (Tanpa Garbage Collector)
+### 3.3 Memory Model (No Garbage Collector)
 
-1. **Stack frame:** Variabel lokal default dengan ukuran tetap.
-2. **Scoped Arena:** Alokasi cepat (*bump pointer*) untuk string sementara, parsing, dan satu bingkai layout UI; seluruh arena direset sekaligus saat *scope* berakhir.
-3. **Heap eksplisit:** Melalui alokator standar (`pal_sys`) untuk data yang hidup lintas fungsi.
-4. **`defer`:** Menjamin eksekusi kode pembersihan (seperti `CloseHandle` / menutup *socket*) tepat sebelum fungsi kembali di semua jalur keluar.
+1. **Stack frame:** Default local variables with fixed size.
+2. **Scoped Arena:** Fast allocation (*bump pointer*) for temporary strings, parsing, and a single UI layout frame; the entire arena resets at once when the *scope* ends.
+3. **Explicit heap:** Via the standard allocator (`pal_sys`) for data that outlives a function.
+4. **`defer`:** Guarantees cleanup code (such as `CloseHandle` / closing a *socket*) runs right before the function returns on every exit path.
 
-### 3.4 FFI, Device & Kompilasi Bersyarat
+### 3.4 FFI, Devices & Conditional Compilation
 
-- Deklarasi library eksternal satu baris gaya VB6: `extern "kernel32.dll" fn ReadFile(...) -> bool`
-- Blok assembly sebaris untuk operasi tingkat perangkat keras: `asm { ... }`
-- Seleksi target statis saat kompilasi: `#if target.os == "windows" ... #elif target.os == "linux" ... #endif`
+- VB6-style one-line external library declaration: `extern "kernel32.dll" fn ReadFile(...) -> bool`
+- Inline assembly block for hardware-level operations: `asm { ... }`
+- Static compile-time target selection: `#if target.os == "windows" ... #elif target.os == "linux" ... #endif`
 
-### 3.5 Desain Lapisan Visual Deklaratif (`*.czi`, Design-First ala VB6)
+### 3.5 Declarative Visual Layer Design (`*.czi`, Design-First ala VB6)
 
-- **Pemisahan layout & logika:** File `*.czi` hanya memuat deklarasi `window`, `component`, container (`column`, `row`), dan kontrol (`label`, `button`, dll.) beserta properti visualnya.
-- **Event opsional (*no-op* default):** Kontrol di `*.czi` boleh dikompilasi dan dijalankan tanpa satu baris aksi pun—efek *hover*/tekan tetap berjalan di `pal_ui`, dan *compiler* tidak menghasilkan *stub* handler kosong di Assembly (opsional menampilkan peringatan `warn[CZ104]` pada mode rilis).
-- **Binding terpisah di `*.cz`:** Hubungkan logika dari file `*.cz` menggunakan `use ui "main.czi"` dan blok `on Window.id.event { ... }`.
-- **Mutasi langsung & reaktivitas statis:** Baik mutasi langsung properti kontrol (`Main.lblStatus.text = "Siap"`) maupun variabel `state` di-*lower* ke mekanisme IR yang sama (`UI_MARK_DIRTY`), sehingga `pal_ui` hanya menggambar ulang area yang berubah tanpa *Virtual DOM*.
-- **Siap *Visual Form Designer* dua arah:** Karena bebas logika imperatif, `*.czi` dapat disimpan ulang oleh *Form Designer* (drag-and-drop) tanpa menyentuh atau merusak file `*.cz`.
+- **Separation of layout & logic:** `*.czi` files contain only `window`, `component`, container (`column`, `row`), and control (`label`, `button`, etc.) declarations together with their visual properties.
+- **Optional events (*no-op* by default):** Controls in `*.czi` can be compiled and run without a single line of action code—*hover*/press effects still work in `pal_ui`, and the *compiler* does not emit empty handler *stubs* in Assembly (optionally emitting `warn[CZ104]` in release mode).
+- **Separate bindings in `*.cz`:** Connect logic from `*.cz` files using `use ui "main.czi"` and `on Window.id.event { ... }` blocks.
+- **Direct mutation & static reactivity:** Both direct control property mutation (`Main.lblStatus.text = "Ready"`) and `state` variables are *lowered* to the same IR mechanism (`UI_MARK_DIRTY`), so `pal_ui` only redraws changed regions without a *Virtual DOM*.
+- **Ready for a two-way *Visual Form Designer*:** Because they are free of imperative logic, `*.czi` files can be rewritten by a *Form Designer* (drag-and-drop) without touching or breaking `*.cz` files.
 
-### 3.6 Daftar Keyword Awal v0.1
+### 3.6 Initial v0.1 Keyword List
 
 ```text
 fn, extern, return, let, var, const, struct, packed, enum,
@@ -174,9 +174,9 @@ true, false, null, as, sizeof, asm,
 use, ui, window, component, state, on
 ```
 
-### 3.7 Contoh Pemisahan File (`main.czi` + `main.cz`)
+### 3.7 File Separation Example (`main.czi` + `main.cz`)
 
-**File `main.czi` (Layout murni — valid dijalankan meski belum ada aksi di `main.cz`):**
+**File `main.czi` (Pure layout — valid to run even with no actions in `main.cz`):**
 
 ```text
 window Main(title: "Monitor Sensor", width: 420, height: 240, theme: dark) {
@@ -192,7 +192,7 @@ window Main(title: "Monitor Sensor", width: 420, height: 240, theme: dark) {
 }
 ```
 
-**File `sensor.cz` (Modul device & `packed struct`):**
+**File `sensor.cz` (Device module & `packed struct`):**
 
 ```text
 #if target.os == "windows"
@@ -229,7 +229,7 @@ fn baca_sensor(port: ptr) -> Result<SensorPacket, str> {
 }
 ```
 
-**File `main.cz` (Binding event terpisah — dapat diisi bertahap):**
+**File `main.cz` (Separate event bindings — can be filled in incrementally):**
 
 ```text
 use ui "main.czi"
@@ -261,104 +261,104 @@ on Main.btnReset.click {
 
 ---
 
-## 4. Arsitektur Runtime, PAL & Standard Library
+## 4. Runtime Architecture, PAL & Standard Library
 
-### 4.1 Runtime Inti (Minimalis, Tanpa CRT Gemuk)
+### 4.1 Core Runtime (Minimal, Without a Bloated CRT)
 
-- `arena`: *Bump allocator* untuk kebutuhan runtime/UI.
-- `str`: Operasi slice UTF-8 (`len`, `slice`, `eq`, interpolasi).
-- `panic`: Penanganan kesalahan fatal dan kode keluar proses.
-- Tidak ada *background garbage collector* atau *thread* tersembunyi.
+- `arena`: *Bump allocator* for runtime/UI needs.
+- `str`: UTF-8 slice operations (`len`, `slice`, `eq`, interpolation).
+- `panic`: Fatal error handling and process exit codes.
+- No *background garbage collector* or hidden *threads*.
 
 ### 4.2 Platform Abstraction Layer (`pal/`)
 
-| Modul | Tanggung Jawab | Implementasi Windows (`pal/win/`) | Implementasi Linux (`pal/linux/`) |
+| Module | Responsibilities | Windows Implementation (`pal/win/`) | Linux Implementation (`pal/linux/`) |
 | :--- | :--- | :--- | :--- |
-| `pal_sys` | Alokasi memori, CLI args, clock monotonik, exit | `VirtualAlloc`, `GetCommandLineW`, `QueryPerformanceCounter`, `ExitProcess` | `mmap`, `argv`/`envp`, `clock_gettime`, `syscall exit` |
-| `pal_io` | File, konsol, pipe, socket | `CreateFileW`, `ReadFile`, `WriteFile`, Winsock2 | `open`, `read`, `write`, POSIX sockets |
+| `pal_sys` | Memory allocation, CLI args, monotonic clock, exit | `VirtualAlloc`, `GetCommandLineW`, `QueryPerformanceCounter`, `ExitProcess` | `mmap`, `argv`/`envp`, `clock_gettime`, `syscall exit` |
+| `pal_io` | Files, console, pipes, sockets | `CreateFileW`, `ReadFile`, `WriteFile`, Winsock2 | `open`, `read`, `write`, POSIX sockets |
 | `pal_device` | Serial/COM, HID, USB | Win32 COM port, SetupAPI/WinUSB/HID | `/dev/tty*`, `termios`, `ioctl`, `libusb`/hidraw |
-| `pal_ui` | Window, event loop, input, kanvas 2D | Win32 + Direct2D/DirectWrite (atau GDI+) | X11/Wayland + Cairo/OpenGL/Vulkan |
+| `pal_ui` | Window, event loop, input, 2D canvas | Win32 + Direct2D/DirectWrite (or GDI+) | X11/Wayland + Cairo/OpenGL/Vulkan |
 
 ### 4.3 Standard Library (`std/*.cz`)
 
-Sebisa mungkin ditulis menggunakan **Cz-lang** sendiri di atas kontrak `pal/`:
-- `std/mem.cz`: Utilisasi *arena*, salin/set buffer byte.
-- `std/sys.cz`: Argumen proses, environment, waktu, exit.
-- `std/fs.cz`: Baca/tulis file & direktori.
-- `std/device.cz`: Framing serial, pembacaan `packed struct`, *endianness helpers*.
-- `std/ui.cz`: Definisi *widget*, *layout box model* (flex/column/row), tema gelap, serta *event dispatch*.
+Written as much as possible in **Cz-lang** itself on top of the `pal/` contract:
+- `std/mem.cz`: *Arena* utilities, byte buffer copy/set.
+- `std/sys.cz`: Process arguments, environment, time, exit.
+- `std/fs.cz`: File & directory read/write.
+- `std/device.cz`: Serial framing, `packed struct` reading, *endianness helpers*.
+- `std/ui.cz`: *Widget* definitions, *layout box model* (flex/column/row), dark theme, and *event dispatch*.
 
 ---
 
-## 5. Aturan Kritis ABI & Konvensi Platform
+## 5. Critical ABI Rules & Platform Conventions
 
 ### 5.1 Windows x64 (MS x64 ABI)
-- 4 argumen integer/pointer pertama: `RCX`, `RDX`, `R8`, `R9` (argumen ke-5 dst lewat stack).
-- Wajib menyediakan **shadow space 32 byte** sebelum instruksi `call`.
-- Register `RSP` wajib berkelipatan **16 byte** tepat sebelum `call`.
-- Nilai kembalian berada di `RAX`.
-- Tanpa CRT, titik masuk (*entry point*) harus berakhir dengan panggilan `ExitProcess`, **bukan** instruksi `ret`.
+- First 4 integer/pointer arguments: `RCX`, `RDX`, `R8`, `R9` (5th argument onward on the stack).
+- Must reserve **32 bytes of shadow space** before the `call` instruction.
+- The `RSP` register must be **16-byte** aligned immediately before `call`.
+- Return value is placed in `RAX`.
+- Without a CRT, the *entry point* must end with a call to `ExitProcess`, **not** a `ret` instruction.
 
 ### 5.2 Linux x64 (SysV AMD64 ABI)
-- 6 argumen integer/pointer pertama: `RDI`, `RSI`, `RDX`, `RCX`, `R8`, `R9`.
-- Terdapat *red zone* 128 byte di bawah `RSP`.
-- `RSP` tetap berkelipatan 16 byte sebelum `call`.
+- First 6 integer/pointer arguments: `RDI`, `RSI`, `RDX`, `RCX`, `R8`, `R9`.
+- Provides a 128-byte *red zone* below `RSP`.
+- `RSP` must remain 16-byte aligned before `call`.
 
 ### 5.3 ARM64 (AAPCS64)
-- 8 argumen pertama: `X0` hingga `X7`.
-- Stack pointer `SP` wajib selalu berkelipatan 16 byte.
+- First 8 arguments: `X0` through `X7`.
+- Stack pointer `SP` must always remain 16-byte aligned.
 
-### 5.4 Aturan String Lintas OS
-- Seluruh teks internal di dalam compiler `cz`, IR, dan `std/*.cz` wajib **UTF-8**.
-- Konversi UTF-8 ke UTF-16 (*wide char*) hanya boleh dilakukan di dalam `pal/win/` tepat saat memanggil fungsi Win32 berakhiran `W`.
-
----
-
-## 6. Spesifikasi Awal Low-Level Typed IR (Three-Address Code)
-
-Instruksi IR sengaja dibuat seragam dan bebas nama register fisik:
-
-- **Alokasi & Memori:** `ALLOC_STACK`, `LOAD`, `STORE`, `FIELD_PTR`, `INDEX_PTR`, `CAST`, `SIZEOF`
-- **Konstanta & Aritmatika:** `CONST_INT`, `CONST_FLOAT`, `CONST_STR`, `ADD`, `SUB`, `MUL`, `DIV`, `MOD`, `NEG`
-- **Bitwise & Perbandingan:** `AND`, `OR`, `XOR`, `SHL`, `SHR`, `CMP_EQ`, `CMP_NE`, `CMP_LT`, `CMP_LE`, `CMP_GT`, `CMP_GE`
-- **Alur Kontrol:** `LABEL`, `JMP`, `JMP_IF`, `JMP_UNLESS`, `RET`
-- **Pemanggilan:** `CALL`, `EXTERN_CALL` (menyimpan nama simbol & library untuk Import Table)
-- **Metadata UI (Pra-Lowering):** `UI_MARK_DIRTY(widget_or_state_id)` yang disisipkan otomatis setelah mutasi properti kontrol atau `state` terikat.
-
-Pada v0.1, emitter cukup menerjemahkan tiap nilai virtual IR ke slot stack `[rbp - offset]` dan mengevaluasinya lewat akumulator `RAX`. Optimasi alokasi register (*linear scan register allocation*) ditunda hingga Fase 6.
+### 5.4 Cross-OS String Rules
+- All internal text inside the `cz` compiler, IR, and `std/*.cz` must be **UTF-8**.
+- UTF-8 to UTF-16 (*wide char*) conversion may only happen inside `pal/win/` right when calling Win32 functions ending in `W`.
 
 ---
 
-## 7. Struktur Direktori Proyek (`cz-lang/`, Bootstrap C11/C17)
+## 6. Initial Low-Level Typed IR Specification (Three-Address Code)
+
+IR instructions are intentionally uniform and free of physical register names:
+
+- **Allocation & Memory:** `ALLOC_STACK`, `LOAD`, `STORE`, `FIELD_PTR`, `INDEX_PTR`, `CAST`, `SIZEOF`
+- **Constants & Arithmetic:** `CONST_INT`, `CONST_FLOAT`, `CONST_STR`, `ADD`, `SUB`, `MUL`, `DIV`, `MOD`, `NEG`
+- **Bitwise & Comparisons:** `AND`, `OR`, `XOR`, `SHL`, `SHR`, `CMP_EQ`, `CMP_NE`, `CMP_LT`, `CMP_LE`, `CMP_GT`, `CMP_GE`
+- **Control Flow:** `LABEL`, `JMP`, `JMP_IF`, `JMP_UNLESS`, `RET`
+- **Calls:** `CALL`, `EXTERN_CALL` (stores symbol & library name for the Import Table)
+- **UI Metadata (Pre-Lowering):** `UI_MARK_DIRTY(widget_or_state_id)` inserted automatically after mutating a control property or bound `state`.
+
+In v0.1, the emitter simply maps each virtual IR value to a stack slot `[rbp - offset]` and evaluates it through the `RAX` accumulator. Register allocation optimization (*linear scan register allocation*) is deferred until Phase 6.
+
+---
+
+## 7. Project Directory Structure (`cz-lang/`, C11/C17 Bootstrap)
 
 ```text
 cz-lang/
   rencana_blueprint_cz_lang.md
   docs/
-    SPEC_v0.1.md            # Spesifikasi formal Fase 0 (keyword, presedensi, EBNF, CZxxx, ADR)
+    SPEC_v0.1.md            # Formal Phase 0 specification (keywords, precedence, EBNF, CZxxx, ADRs)
   src/
-    main.c                  # CLI cz.exe: build, run, emit-asm, test, --target, --mode, --out, --opt
+    main.c                  # cz.exe CLI: build, run, emit-asm, test, --target, --mode, --out, --opt
     common/
       arena.c / arena.h     # Bump allocator (AST, IR, string interning)
-      str.c / str.h         # Slice UTF-8 & StringBuilder
-      diag.c / diag.h       # Pelapor error format CZxxx dengan cuplikan baris & kolom
+      str.c / str.h         # UTF-8 slice & StringBuilder
+      diag.c / diag.h       # CZxxx-formatted error reporter with line & column snippets
     frontend/
-      lexer.c / lexer.h     # Tokenizer UTF-8 (dipakai bersama oleh *.cz & *.czi)
-      ast.h                 # Definisi node AST (logika *.cz & layout murni *.czi)
+      lexer.c / lexer.h     # UTF-8 tokenizer (shared by *.cz & *.czi)
+      ast.h                 # AST node definitions (*.cz logic & pure *.czi layout)
       parser.c / parser.h   # Recursive descent + Pratt expression parser
-      czi_parser.c          # Parser khusus deklarasi visual murni *.czi (ramah Designer)
-      sema.c / sema.h       # Symbol table, type checker, binding on Form.id.event, & desugaring
+      czi_parser.c          # Dedicated parser for pure *.czi visual declarations (Designer-friendly)
+      sema.c / sema.h       # Symbol table, type checker, on Form.id.event binding, & desugaring
     ir/
-      ir.h                  # Definisi opcode Three-Address Code
-      ir_gen.c              # Lowering AST -> IR + static UI dirty tracking
+      ir.h                  # Three-Address Code opcode definitions
+      ir_gen.c              # AST -> IR lowering + static UI dirty tracking
       ir_opt.c              # Constant folding & dead code elimination
     backend/
-      backend.h             # Kontrak interface seragam seluruh emitter
-      emit_x64_win.c        # Emitter Assembly x86-64 (MS x64 ABI, PE64 console/GUI)
-      emit_x64_linux.c      # Emitter Assembly x86-64 (SysV ABI, ELF64)
-      emit_arm64.c          # Emitter AArch64 (Tahap lanjut)
+      backend.h             # Uniform interface contract for all emitters
+      emit_x64_win.c        # x86-64 Assembly emitter (MS x64 ABI, PE64 console/GUI)
+      emit_x64_linux.c      # x86-64 Assembly emitter (SysV ABI, ELF64)
+      emit_arm64.c          # AArch64 emitter (later stage)
     driver/
-      build.c               # Orkestrasi deteksi mode CLI/GUI/hibrida, nasm/fasm & linker
+      build.c               # Orchestrates CLI/GUI/hybrid mode detection, nasm/fasm & linker
   std/
     mem.cz
     sys.cz
@@ -366,109 +366,109 @@ cz-lang/
     device.cz
     ui.cz
   pal/
-    win/                    # Win32, Direct2D/GDI+, COM port, konversi UTF-16
-    linux/                  # Syscall, termios, X11/Wayland
+    win/                    # Win32, Direct2D/GDI+, COM port, UTF-16 conversion
+    linux/                  # Syscalls, termios, X11/Wayland
   tests/
-    golden/                 # Pasangan file *.cz / *.czi + output ekspektasi
+    golden/                 # Pairs of *.cz / *.czi files + expected output
   examples/
-    hello.cz                # Mode CLI murni
-    serial_reader.cz        # Akses device / packed struct
+    hello.cz                # Pure CLI mode
+    serial_reader.cz        # Device access / packed struct
     ui_counter/
-      main.czi              # Layout murni (bisa dijalankan tanpa aksi)
-      main.cz               # Binding event terpisah
+      main.czi              # Pure layout (runnable without actions)
+      main.cz               # Separate event bindings
 ```
 
 ---
 
-## 8. Peta Jalan Eksekusi (Build Plan Bertahap)
+## 8. Execution Roadmap (Phased Build Plan)
 
-| Fase | Versi | Fokus Utama | Kriteria Lulus (Definition of Done) |
+| Phase | Version | Primary Focus | Exit Criteria (Definition of Done) |
 | :--- | :--- | :--- | :--- |
-| Fase 0 | Spec | Spesifikasi **Cz-lang** (`*.cz` & `*.czi`) dan EBNF v0.1 | Dokumen grammar final; daftar keyword & kode `CZxxx` bebas konflik |
-| Fase 1 | v0.1 | Vertical slice `cz.exe` Windows x64 (CLI murni) | File `*.cz` (fungsi, `i64`, `bool`, `str`, `if`/`while`, `extern`) menjadi `.exe` konsol tanpa CRT |
-| Fase 2 | v0.2 | Inti bahasa lengkap | `struct`, `packed struct`, `enum`, `match`, `Result`/`Option`, pointer/slice, `defer`, `for`, interpolasi, `#if target.os` lolos golden tests |
-| Fase 3 | v0.3 | Akses device & std dasar | Blok `asm`, `std/mem.cz`, `std/fs.cz`, `std/device.cz`; berhasil membuat utilitas nyata pembaca biner/COM port |
-| Fase 4 | v0.4 | Mesin visual deklaratif (`*.czi`, design-first) | `czi_parser.c`, *event* opsional (*no-op*), binding `on Form.id.event`, mode GUI & hibrida menghasilkan `.exe` native ramping |
-| Fase 5 | v0.5 | Multi-platform pertama | `cz build --target=linux-x64` melakukan *cross-compile* dari Windows ke ELF64 & berjalan di Linux/WSL |
-| Fase 6 | v1.0 | Self-hosting & optimasi | Compiler ditulis ulang dalam `*.cz`; *double-bootstrap* menghasilkan biner identik bit-for-bit + *linear scan register allocation* |
+| Phase 0 | Spec | **Cz-lang** (`*.cz` & `*.czi`) specification and v0.1 EBNF | Final grammar document; conflict-free keyword & `CZxxx` code lists |
+| Phase 1 | v0.1 | Windows x64 vertical slice `cz.exe` (pure CLI) | `*.cz` file (functions, `i64`, `bool`, `str`, `if`/`while`, `extern`) builds into a CRT-free console `.exe` |
+| Phase 2 | v0.2 | Complete language core | `struct`, `packed struct`, `enum`, `match`, `Result`/`Option`, pointers/slices, `defer`, `for`, interpolation, `#if target.os` pass golden tests |
+| Phase 3 | v0.3 | Device access & initial stdlib | `asm` blocks, `std/mem.cz`, `std/fs.cz`, `std/device.cz`; builds a real binary/COM port reader utility |
+| Phase 4 | v0.4 | Declarative visual engine (`*.czi`, design-first) | `czi_parser.c`, optional *events* (*no-op*), `on Form.id.event` bindings, GUI & hybrid modes produce lean native `.exe` binaries |
+| Phase 5 | v0.5 | First multi-platform target | `cz build --target=linux-x64` *cross-compiles* from Windows to ELF64 & runs on Linux/WSL |
+| Phase 6 | v1.0 | Self-hosting & optimization | Compiler rewritten in `*.cz`; *double-bootstrap* produces bit-for-bit identical binaries + *linear scan register allocation* |
 
-### Checklist Operasional per Fase
+### Operational Checklists per Phase
 
-#### Fase 0 — Spesifikasi Inti
-- [x] Tetapkan nama resmi bahasa (**Cz-lang**), disiplin 2 ekstensi (`*.cz` dan `*.czi`), dan CLI (`cz.exe`).
-- [x] Tetapkan konsep *design-first* ala VB6 (*event* opsional, binding terpisah) dan mode CLI/GUI/hibrida.
-- [x] Kunci daftar keyword v0.1, kode diagnostik `CZxxx`, dan tabel presedensi operator. (lihat `docs/SPEC_v0.1.md`)
-- [x] Tulis grammar formal EBNF ringkas untuk `*.cz` dan `*.czi`. (lihat `docs/SPEC_v0.1.md`)
-- [x] Bekukan contoh referensi (`hello.cz`, `serial_reader.cz`, `ui_counter/main.czi` + `main.cz`).
+#### Phase 0 — Core Specification
+- [x] Establish the official language name (**Cz-lang**), 2-extension discipline (`*.cz` and `*.czi`), and CLI (`cz.exe`).
+- [x] Establish the VB6-style *design-first* concept (optional *events*, separate bindings) and CLI/GUI/hybrid modes.
+- [x] Lock the v0.1 keyword list, `CZxxx` diagnostic codes, and operator precedence table. (see `docs/SPEC_v0.1.md`)
+- [x] Write a concise formal EBNF grammar for `*.cz` and `*.czi`. (see `docs/SPEC_v0.1.md`)
+- [x] Freeze reference examples (`hello.cz`, `serial_reader.cz`, `ui_counter/main.czi` + `main.cz`).
 
-#### Fase 1 — Vertical Slice (v0.1, Windows x64)
-- [x] Implementasi `arena`, `str`, dan `diag` (format `error[CZxxx]`) di C11/C17 murni.
-- [x] Implementasi `lexer` UTF-8 lengkap dengan baris/kolom.
-- [x] Implementasi `parser` (*recursive descent* + *Pratt parser*).
-- [x] Implementasi `sema` dasar (fungsi, variabel lokal, tipe `i64`/`bool`/`str`/`ptr`).
-- [x] Implementasi `ir_gen` dasar dan `emit_x64_win.c` (MS x64 ABI, PE64 console, `ExitProcess`).
-- [x] Integrasi `driver/build.c` dengan NASM+linker (dan opsi lokal `--asm=ml64` + `link.exe` MSVC).
-- [x] Verifikasi `examples/hello.cz` memanggil `WriteFile` & `ExitProcess` langsung.
+#### Phase 1 — Vertical Slice (v0.1, Windows x64)
+- [x] Implement `arena`, `str`, and `diag` (`error[CZxxx]` format) in pure C11/C17.
+- [x] Implement UTF-8 `lexer` complete with line/column tracking.
+- [x] Implement `parser` (*recursive descent* + *Pratt parser*).
+- [x] Implement basic `sema` (functions, local variables, `i64`/`bool`/`str`/`ptr` types).
+- [x] Implement basic `ir_gen` and `emit_x64_win.c` (MS x64 ABI, PE64 console, `ExitProcess`).
+- [x] Integrate `driver/build.c` with NASM+linker (plus local `--asm=ml64` + MSVC `link.exe` option).
+- [x] Verify `examples/hello.cz` calls `WriteFile` & `ExitProcess` directly.
 
-#### Fase 2 — Kelengkapan Inti Bahasa (v0.2)
-- [x] Dukungan semua tipe integer/float eksplisit dan *cast* `as`.
-- [x] Dukungan `struct`, `packed struct`, `sizeof`, pointer `*T`, dan slice `[]T`.
-- [x] Dukungan `enum`, `Option<T>`, `Result<T, E>`, dan `match` menyeluruh.
-- [x] Dukungan `defer`, loop `for`, dan interpolasi string.
-- [x] Dukungan `#if target.os` / `#elif` / `#endif`.
-- [x] Tambah `ir_opt.c` (*constant folding* & *dead code elimination*).
-- [x] Siapkan suite `tests/golden/` otomatis (`cz test`).
+#### Phase 2 — Complete Language Core (v0.2)
+- [x] Support all explicit integer/float types and `as` *casts*.
+- [x] Support `struct`, `packed struct`, `sizeof`, `*T` pointers, and `[]T` slices.
+- [x] Support `enum`, `Option<T>`, `Result<T, E>`, and exhaustive `match`.
+- [x] Support `defer`, `for` loops, and string interpolation.
+- [x] Support `#if target.os` / `#elif` / `#endif`.
+- [x] Add `ir_opt.c` (*constant folding* & *dead code elimination*).
+- [x] Set up the automated `tests/golden/` suite (`cz test`).
 
-#### Fase 3 — Device & Standard Library Awal (v0.3)
-- [x] Dukungan blok `asm { ... }` di parser, IR, dan emitter.
-- [x] Tulis `pal/win/` untuk `sys`, `io`, dan `device` (UTF-16 `CreateFileW`, `VirtualAlloc`, `QueryPerformanceCounter`, `serial_reader.cz`).
-- [x] Tulis `std/mem.cz`, `std/sys.cz`, `std/fs.cz`, dan `std/device.cz`.
-- [x] Bangun & uji `examples/serial_reader.cz` atau parser file biner nyata.
+#### Phase 3 — Devices & Initial Standard Library (v0.3)
+- [x] Support `asm { ... }` blocks in parser, IR, and emitter.
+- [x] Write `pal/win/` for `sys`, `io`, and `device` (UTF-16 `CreateFileW`, `VirtualAlloc`, `QueryPerformanceCounter`, `serial_reader.cz`).
+- [x] Write `std/mem.cz`, `std/sys.cz`, `std/fs.cz`, and `std/device.cz`.
+- [x] Build & test `examples/serial_reader.cz` or a real binary file parser.
 
-#### Fase 4 — Mesin UI Deklaratif Native (`*.czi`, v0.4)
-- [x] Implementasi `frontend/czi_parser.c` (layout murni bebas logika imperatif, mendukung blok `window` & `component`).
-- [x] Dukungan mode kompilasi otomatis (`CLI` / `GUI` / `hibrida`) dan *flag* `--mode=cli|gui` di `driver/build.c`.
-- [x] Tulis `pal/win/ui` berbasis Win32 native zero-CRT (`pal/win/cz_ui_win.c`).
-- [x] Implementasi *event* opsional (*no-op* default, *jump table* hanya untuk *handler* yang aktif, opsional `warn[CZ104]`).
-- [x] Implementasi *binding* `on Window.id.event`, mutasi properti kontrol (`Main.lblStatus.text = ...`), dan `UI_MARK_DIRTY`.
-- [x] Uji `examples/ui_counter/main.czi` dijalankan sendirian tanpa aksi, lalu dihubungkan dengan `main.cz`.
+#### Phase 4 — Native Declarative UI Engine (`*.czi`, v0.4)
+- [x] Implement `frontend/czi_parser.c` (pure layout free of imperative logic, supporting `window` & `component` blocks).
+- [x] Support automatic compilation modes (`CLI` / `GUI` / `hybrid`) and `--mode=cli|gui` *flags* in `driver/build.c`.
+- [x] Write zero-CRT native Win32-based `pal/win/ui` (`pal/win/cz_ui_win.c`).
+- [x] Implement optional *events* (*no-op* by default, *jump table* only for active *handlers*, optional `warn[CZ104]`).
+- [x] Implement `on Window.id.event` *bindings*, control property mutations (`Main.lblStatus.text = ...`), and `UI_MARK_DIRTY`.
+- [x] Test `examples/ui_counter/main.czi` running standalone without actions, then wired to `main.cz`.
 
-#### Fase 5 — Bukti Multi-Platform (v0.5)
-- [x] Implementasi `backend/emit_x64_linux.c` (SysV ABI, format ELF64, syscall `SYS_exit(60)` zero-CRT).
-- [x] Implementasi `pal/linux/` (`cz_sys_linux.S` syscall shim, `#elif target.os == "linux"` di `std/sys.cz`).
-- [x] Uji *cross-compile* dari Windows menggunakan `cz build --target=linux-x64`.
-- [x] Jalankan seluruh `tests/golden/` CLI & `linux_suite.elf` di Linux / WSL Ubuntu.
+#### Phase 5 — Multi-Platform Proof (v0.5)
+- [x] Implement `backend/emit_x64_linux.c` (SysV ABI, ELF64 format, zero-CRT `SYS_exit(60)` syscall).
+- [x] Implement `pal/linux/` (`cz_sys_linux.S` syscall shim, `#elif target.os == "linux"` in `std/sys.cz`).
+- [x] Test *cross-compilation* from Windows using `cz build --target=linux-x64`.
+- [x] Run the full CLI `tests/golden/` suite & `linux_suite.elf` on Linux / WSL Ubuntu.
 
-#### Fase 6 — Self-Hosting & Optimasi (v1.0)
-- [x] Tambah *linear scan register allocation* pada tahap backend (`src/backend/regalloc.c`, callee-saved `rbx`/`r12`–`r15` di Win64 & Linux x64, trafik stack `196 -> 40`).
-- [x] Perbaiki *use-after-free* cuplikan baris `diag.c` (`line_text` disalin ke `DiagList.arena`) & tambah *auto-deref* `p.field` untuk `*Struct` di `sema.c` + `ir_gen.c`.
-- [x] Tulis ulang *lexer*, *parser*, `czi_parser`, *sema*, *IR*, dan *emitter* menggunakan `*.cz` *(seluruh pipeline modular aktif di `compiler/`: `cz_tokens.cz`, `cz_ast.cz`, `cz_parser.cz`, `cz_czi_parser.cz`, `cz_sema.cz`, `cz_ir.cz`, `cz_emit_x64.cz`, `czc_v1.cz` -> **133.120 B** zero-CRT PE64; mengompilasi `struct`+`*Struct`+`const`+`extern` 5-arg+`str`+`fib`+loop menjadi `v1_out.exe` **4.096 B** cetak `SELF_IR_OK`, exit `42`)*.
-- [x] Kompilasi compiler v1 menggunakan v0 -> `stage1` (`build/bootstrap/stage1.exe`, **117.248 B** dari `compiler/cz_bootstrap.cz`).
-- [x] Kompilasi compiler v1 menggunakan `stage1` -> `stage2` (`build/bootstrap/stage2.exe`, **186.880 B**, `BOOT_OK:fn=94,ir=10596,fold=13`).
-- [x] Kompilasi compiler v1 menggunakan `stage2` -> `stage3` (`build/bootstrap/stage3.exe`, **186.880 B**).
-- [x] Verifikasi hash biner `stage2 == stage3` (*reproducible bootstrap*, `link /BREPRO`):
+#### Phase 6 — Self-Hosting & Optimization (v1.0)
+- [x] Add *linear scan register allocation* in the backend stage (`src/backend/regalloc.c`, callee-saved `rbx`/`r12`–`r15` on Win64 & Linux x64, stack traffic `196 -> 40`).
+- [x] Fix line-snippet *use-after-free* in `diag.c` (`line_text` copied into `DiagList.arena`) & add `p.field` *auto-deref* for `*Struct` in `sema.c` + `ir_gen.c`.
+- [x] Rewrite *lexer*, *parser*, `czi_parser`, *sema*, *IR*, and *emitter* in `*.cz` *(full modular pipeline active in `compiler/`: `cz_tokens.cz`, `cz_ast.cz`, `cz_parser.cz`, `cz_czi_parser.cz`, `cz_sema.cz`, `cz_ir.cz`, `cz_emit_x64.cz`, `czc_v1.cz` -> **133,120 B** zero-CRT PE64; compiles `struct`+`*Struct`+`const`+5-arg `extern`+`str`+`fib`+loop into `v1_out.exe` **4,096 B** printing `SELF_IR_OK`, exit `42`)*.
+- [x] Compile the v1 compiler using v0 -> `stage1` (`build/bootstrap/stage1.exe`, **117,248 B** from `compiler/cz_bootstrap.cz`).
+- [x] Compile the v1 compiler using `stage1` -> `stage2` (`build/bootstrap/stage2.exe`, **186,880 B**, `BOOT_OK:fn=94,ir=10596,fold=13`).
+- [x] Compile the v1 compiler using `stage2` -> `stage3` (`build/bootstrap/stage3.exe`, **186,880 B**).
+- [x] Verify `stage2 == stage3` binary hashes (*reproducible bootstrap*, `link /BREPRO`):
   - `SHA256(stage2.asm) == SHA256(stage3.asm)` = `2795C19847778769FAD3BD0028655C79EEA6AE0DC64D60B3065B86DE2BF9FE9F`
   - `SHA256(stage2.exe) == SHA256(stage3.exe)` = `9B8FF91B7D47CB40E1923F2F1B8582A8C9A255A9B71940D35B7ECDD8DB747F85`
-- [x] Mulai `backend/emit_arm64.c` setelah v1.0 stabil (`src/backend/emit_arm64.c`, `pal/linux/cz_sys_arm64.S`, target `linux-arm64` AAPCS64 zero-libc -> `arm64_suite.elf` **9.184 B** `EM_AARCH64`, terverifikasi **live** di `qemu-aarch64` WSL: `ARM64_OK:arch=64,sum=55,pkt=300` exit `0`, `02_const_fold` exit `42`).
+- [x] Start `backend/emit_arm64.c` after v1.0 stabilizes (`src/backend/emit_arm64.c`, `pal/linux/cz_sys_arm64.S`, `linux-arm64` AAPCS64 zero-libc target -> `arm64_suite.elf` **9,184 B** `EM_AARCH64`, verified **live** in WSL `qemu-aarch64`: `ARM64_OK:arch=64,sum=55,pkt=300` exit `0`, `02_const_fold` exit `42`).
 
 ---
 
-## 9. Strategi Pengujian & Verifikasi
+## 9. Testing & Verification Strategy
 
-- **Golden Tests (`tests/golden/`):** Setiap fitur baru wajib memiliki minimal 1 kasus sukses (bandingkan *stdout* & *exit code*) dan 1 kasus gagal kompilasi (verifikasi kode `CZxxx`, baris, dan kolom).
-- **Validasi Mode Subsystem:** Pastikan kompilasi mode CLI tidak menyertakan simbol/import `pal_ui`, sementara mode GUI berjalan tanpa memunculkan jendela konsol.
-- **Validasi `*.czi` Standalone:** Uji file `*.czi` tanpa *handler* di `*.cz` selalu lulus kompilasi dan tidak membangkitkan *stub* fungsi kosong di Assembly.
-- **Validasi ABI Otomatis:** Uji pemanggilan fungsi dengan 1, 4, 5, dan 8 parameter untuk memastikan *shadow space* dan perataan *stack* 16 byte tidak meleset.
-- **Validasi `packed struct`:** Bandingkan `sizeof` dan *offset* tiap field terhadap representasi byte protokol nyata.
-- **Inspeksi Assembly (`cz emit-asm`):** Wajib tersedia sejak Fase 1 agar setiap hasil generasi kode dapat diaudit secara manual.
+- **Golden Tests (`tests/golden/`):** Every new feature must include at least 1 passing case (comparing *stdout* & *exit code*) and 1 compile-fail case (verifying `CZxxx` code, line, and column).
+- **Subsystem Mode Validation:** Ensure CLI mode builds exclude `pal_ui` symbols/imports, while GUI mode runs without spawning a console window.
+- **Standalone `*.czi` Validation:** Verify `*.czi` files without *handlers* in `*.cz` always compile cleanly and do not emit empty function *stubs* in Assembly.
+- **Automated ABI Validation:** Test function calls with 1, 4, 5, and 8 parameters to verify *shadow space* and 16-byte *stack* alignment remain exact.
+- **`packed struct` Validation:** Compare `sizeof` and each field *offset* against real protocol byte representations.
+- **Assembly Inspection (`cz emit-asm`):** Must be available from Phase 1 so all generated code can be audited manually.
 
 ---
 
-## 10. Aturan Disiplin & Mitigasi Risiko
+## 10. Discipline Rules & Risk Mitigation
 
-1. **Kunci register & ABI di `backend/`:** Frontend dan IR tidak boleh mengenal nama register (`RCX`, `RDI`, `X0`) atau ukuran *shadow space*.
-2. **Disiplin dua ekstensi:** Jaga ekosistem hanya pada `*.cz` (logika) dan `*.czi` (antarmuka visual); jangan menambah ekstensi kode ketiga.
-3. **Jangan bangun UI sebelum FFI & `packed struct` matang:** Lapisan visual berdiri langsung di atas pemanggilan API OS dan struktur data yang akurat.
-4. **Kendalikan *feature creep*:** Tunda *generics* penuh, *async/await*, *reflection*, dan *package manager* hingga pasca v1.0.
-5. **Gunakan satu target OS hingga v0.4:** Hindari menulis emitter Linux atau ARM64 sebelum arsitektur frontend dan IR teruji penuh di Windows x64.
-6. **Jaga kebersihan kode & dokumentasi:** Semua kode ditulis penuh dan mudah dibaca tanpa *minification* maupun jalan pintas *macro* yang membingungkan.
+1. **Lock registers & ABI inside `backend/`:** The frontend and IR must never know register names (`RCX`, `RDI`, `X0`) or *shadow space* sizes.
+2. **Two-extension discipline:** Keep the ecosystem strictly to `*.cz` (logic) and `*.czi` (visual interface); do not add a third code extension.
+3. **Do not build UI before FFI & `packed struct` mature:** The visual layer sits directly on top of OS API calls and accurate data structures.
+4. **Control *feature creep*:** Defer full *generics*, *async/await*, *reflection*, and a *package manager* until after v1.0.
+5. **Stick to one target OS through v0.4:** Avoid writing Linux or ARM64 emitters before the frontend and IR architecture are thoroughly proven on Windows x64.
+6. **Maintain clean code & documentation:** Write all code in full and keep it readable, with no *minification* or confusing *macro* shortcuts.

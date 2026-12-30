@@ -1,113 +1,107 @@
-# Spesifikasi Formal Cz-lang (v0.1 – Fondasi Fase 0)
+# Cz-lang Formal Specification (v0.1 – Phase 0 Foundation)
 
-- **Status:** Beku untuk Fase 0 (acuan implementasi bootstrap Fase 1–4)
-- **Blueprint Induk:** [rencana_blueprint_cz_lang.md](../rencana_blueprint_cz_lang.md)
-- **Bahasa Host Bootstrap:** C11/C17 murni (*zero-dependency*)
-- **Encoding Sumber:** UTF-8 tanpa BOM, baris diakhiri LF atau CRLF
+- **Status:** Frozen for Phase 0 (reference for Phases 1–4 bootstrap implementation)
+- **Parent Blueprint:** [rencana_blueprint_cz_lang.md](../rencana_blueprint_cz_lang.md)
+- **Bootstrap Host Language:** Pure C11/C17 (*zero-dependency*)
+- **Source Encoding:** UTF-8 without BOM, LF or CRLF line endings
 
-> **Disiplin fase:** Dokumen ini mengunci tata bahasa menyeluruh untuk `*.cz` dan `*.czi` agar *lexer* dan *parser* tidak perlu dirombak antar fase. Tabel cakupan pada Bagian 1 membatasi fitur apa saja yang wajib hidup di **v0.1 (Fase 1)** versus fase berikutnya.
+> **Phase discipline:** This document locks down the full grammar for `*.cz` and `*.czi` so the *lexer* and *parser* do not need to be rewritten between phases. The scope table in Section 1 limits which features are required in **v0.1 (Phase 1)** versus later phases.
 
 ---
 
-## 1. Cakupan Fitur per Fase (Anti Feature Creep)
+## 1. Feature Scope per Phase (Anti Feature Creep)
 
-| Fitur | Fase 1 (`v0.1` CLI) | Fase 2 (`v0.2`) | Fase 3 (`v0.3`) | Fase 4 (`v0.4` UI) |
+| Feature | Phase 1 (`v0.1` CLI) | Phase 2 (`v0.2`) | Phase 3 (`v0.3`) | Phase 4 (`v0.4` UI) |
 | :--- | :---: | :---: | :---: | :---: |
-| `fn`, `extern`, `return`, `let`, `var`, `const` | Wajib | Wajib | Wajib | Wajib |
-| `if`/`else`, `while`, `break`, `continue` | Wajib | Wajib | Wajib | Wajib |
-| Tipe: `i64`, `i32`, `u32`, `u8`, `usize`, `bool`, `str`, `ptr`, `*T`, `void` | Wajib | Wajib | Wajib | Wajib |
-| Akses field slice built-in `.ptr` / `.len`, `&x`, `*p`, cast `as` | Wajib | Wajib | Wajib | Wajib |
-| Operator aritmatika, perbandingan, logika, bitwise, assignment | Wajib | Wajib | Wajib | Wajib |
-| `i8`, `i16`, `u16`, `u64`, `isize`, `f32`, `f64`, `[N]T`, `[]T` | — | Wajib | Wajib | Wajib |
-| `struct`, `packed struct`, `sizeof`, `enum`, `match`, `?T`, `Result<T, E>` | — | Wajib | Wajib | Wajib |
-| `defer`, `for .. in`, interpolasi string `"{expr}"`, `#if`/`#elif`/`#endif` | — | Wajib | Wajib | Wajib |
-| Blok `asm { ... }`, `std/mem.cz`, `std/sys.cz`, `std/fs.cz`, `std/device.cz` | — | — | Wajib | Wajib |
-| `*.czi`, `use ui`, `window`, `component`, `state`, `on Window.id.event`, `UI_MARK_DIRTY` | — | — | — | Wajib |
+| `fn`, `extern`, `return`, `let`, `var`, `const` | Required | Required | Required | Required |
+| `if`/`else`, `while`, `break`, `continue` | Required | Required | Required | Required |
+| Types: `i64`, `i32`, `u32`, `u8`, `usize`, `bool`, `str`, `ptr`, `*T`, `void` | Required | Required | Required | Required |
+| Built-in slice fields `.ptr` / `.len`, `&x`, `*p`, cast `as` | Required | Required | Required | Required |
+| Arithmetic, comparison, logical, bitwise, and assignment operators | Required | Required | Required | Required |
+| `i8`, `i16`, `u16`, `u64`, `isize`, `f32`, `f64`, `[N]T`, `[]T` | — | Required | Required | Required |
+| `struct`, `packed struct`, `sizeof`, `enum`, `match`, `?T`, `Result<T, E>` | — | Required | Required | Required |
+| `defer`, `for .. in`, string interpolation `"{expr}"`, `#if`/`#elif`/`#endif` | — | Required | Required | Required |
+| `asm { ... }` blocks, `std/mem.cz`, `std/sys.cz`, `std/fs.cz`, `std/device.cz` | — | — | Required | Required |
+| `*.czi`, `use ui`, `window`, `component`, `state`, `on Window.id.event`, `UI_MARK_DIRTY` | — | — | — | Required |
 
 ---
 
-## 2. Aturan Leksikal (Dipakai Bersama `*.cz` & `*.czi`)
+## 2. Lexical Rules (Shared by `*.cz` & `*.czi`)
 
-### 2.1 Whitespace, Statement Terminator, & Komentar
-- Spasi (`' '`, `'\t'`, `'\r'`) diabaikan.
-- **Semicolon (`;`) opsional:** akhir baris (`'\n'`) bertindak sebagai *implicit terminator* **kecuali** token terakhir adalah operator biner/unary terbuka, koma `,`, titik `.`, titik dua `:`, `=`, `(`, `[`, `{`, `=>`, atau `->`. *Implicit terminator* tidak disisipkan di dalam tanda kurung `(...)` atau `[...]`.
-- Komentar baris: `// ...` hingga akhir baris.
-- Komentar blok: `/* ... */` (mendukung *nesting* agar blok kode berkomentar aman).
+### 2.1 Whitespace, Statement Terminators & Comments
+- Spaces (`' '`, `'\t'`, `'\r'`) are ignored.
+- **Optional semicolon (`;`):** newline (`'\n'`) acts as an *implicit terminator* **except** when the previous token is an open binary/unary operator, comma `,`, dot `.`, colon `:`, `=`, `(`, `[`, `{`, `=>`, or `->`. Implicit terminators are not inserted inside `(...)` or `[...]`.
+- Line comment: `// ...` until end of line.
+- Block comment: `/* ... */` (supports *nesting* so commented-out blocks stay safe).
 
-### 2.2 Identifier
-- Pola: `[A-Za-z_][A-Za-z0-9_]*` (ASCII identifier untuk kepastian ABI & linker; teks string & komentar tetap UTF-8 penuh).
-- Peka huruf besar/kecil (*case-sensitive*).
+### 2.2 Identifiers
+- Pattern: `[A-Za-z_][A-Za-z0-9_]*` (ASCII identifiers for predictable ABI and linker behavior; string literals and comments remain full UTF-8).
+- Case-sensitive.
 
-### 2.3 Literal
-- **Integer:** desimal (`42`, `1_000`), heksadesimal (`0xFF`, `0xFFFFFFF5`), biner (`0b1010_0101`). Pemisah `_` boleh di antara digit.
-  - Default inferensi: `i64` (integer bertanda) atau menyesuaikan tipe konteks eksplisit (`u32`, `u8`, dll.) dengan validasi rentang di `sema` (`CZ028`).
-- **Float:** `3.14`, `1.0e-5`, `0.5_0`. Default inferensi: `f64`.
-- **String (`"..."`):** UTF-8; mendukung escape `\n`, `\r`, `\t`, `\\`, `\"`, `\'`, `\0`, `\xHH`, `\u{HHHH}`.
-  - **Interpolasi (aktif Fase 2):** `{expr}` di dalam string dipecah lexer menjadi token `TOK_STR_PART` dan ekspresi sisipan. Literal kurung kurawal ditulis `{{` dan `}}`.
-- **Char/Byte (`'a'`):** menghasilkan nilai karakter Unicode (`u32`) atau `u8` bila konteks/ASCII.
-- **Color Literal (`#RRGGBB` / `#RRGGBBAA`):** khusus mode leksikal `*.czi` (menghindari bentrok dengan direktif `#if` / `#elif` / `#endif` di `*.cz`).
-  - Di `*.cz`, karakter `#` di awal baris hanya valid untuk direktif `#if`, `#elif`, `#else`, `#endif`.
-  - Di `*.czi`, `#` selalu memulai color literal 6 atau 8 digit hex.
+### 2.3 Literals
+- **Integer:** decimal (`42`, `1_000`), hexadecimal (`0xFF`, `0xFFFFFFF5`), binary (`0b1010_0101`). `_` separators allowed between digits.
+  - Default inference: `i64` (signed) or adapted to explicit target type (`u32`, `u8`, etc.) with range validation in `sema` (`CZ028`).
+- **Float:** `3.14`, `1.0e-5`, `0.5_0`. Default inference: `f64`.
+- **String (`"..."`):** UTF-8; escapes `\n`, `\r`, `\t`, `\\`, `\"`, `\'`, `\0`, `\xHH`, `\u{HHHH}`.
+  - **Interpolation (Phase 2+):** `{expr}` inside strings splits into `TOK_STR_PART` tokens and embedded expressions. Literal braces are written `{{` and `}}`.
+- **Char/Byte (`'a'`):** produces a Unicode scalar (`u32`) or `u8` depending on context/ASCII.
+- **Color Literal (`#RRGGBB` / `#RRGGBBAA`):** exclusive to `*.czi` lexical mode (avoids colliding with `#if` / `#elif` / `#endif` in `*.cz`).
+  - In `*.cz`, `#` at line start is only valid for `#if`, `#elif`, `#else`, `#endif`.
+  - In `*.czi`, `#` always starts a 6- or 8-digit hex color literal.
 
-### 2.4 Daftar Keyword v0.1 (Terkunci — 30 Keyword)
+### 2.4 v0.1 Keyword List (Frozen — 30 Keywords)
 
-| Kategori | Keyword |
+| Category | Keywords |
 | :--- | :--- |
-| Deklarasi & Modul | `fn`, `extern`, `let`, `var`, `const`, `struct`, `packed`, `enum`, `use` |
-| Alur Kontrol | `return`, `if`, `else`, `match`, `while`, `for`, `in`, `break`, `continue`, `defer` |
-| Literal & Operator Kata | `true`, `false`, `null`, `as`, `sizeof`, `asm` |
-| UI & Reaktivitas (`*.cz` / `*.czi`) | `ui`, `window`, `component`, `state`, `on` |
+| Declarations & Modules | `fn`, `extern`, `let`, `var`, `const`, `struct`, `packed`, `enum`, `use` |
+| Control Flow | `return`, `if`, `else`, `match`, `while`, `for`, `in`, `break`, `continue`, `defer` |
+| Literals & Word Operators | `true`, `false`, `null`, `as`, `sizeof`, `asm` |
+| UI & Reactivity (`*.cz` / `*.czi`) | `ui`, `window`, `component`, `state`, `on` |
 
-> *Total 30 keyword inti persis blueprint:*
-> `fn`, `extern`, `return`, `let`, `var`, `const`, `struct`, `packed`, `enum`,
-> `if`, `else`, `match`, `while`, `for`, `in`, `break`, `continue`, `defer`,
-> `true`, `false`, `null`, `as`, `sizeof`, `asm`,
-> `use`, `ui`, `window`, `component`, `state`, `on`.
->
-> (Angka di judul dikoreksi ke **30** agar sinkron dengan daftar blueprint.)
+> *Note: later releases (`v2.0+`) added `trait`, `impl`, `async`, and `await`, bringing the current compiler lexer total to 34 keywords (see [LANGUAGE.md](LANGUAGE.md)).*
 
-### 2.5 Identifier Cadangan (Bukan Keyword Keras)
-- **Tipe primitif:** `i8`, `i16`, `i32`, `i64`, `isize`, `u8`, `u16`, `u32`, `u64`, `usize`, `f32`, `f64`, `bool`, `str`, `ptr`, `void`. (Diproses di *symbol table* awal oleh `sema`, sehingga tabel keyword lexer tetap ringkas.)
-- **Tipe & konstruktor bawaan (Fase 2):** `Option`, `Result`, `Some`, `None`, `Ok`, `Err`.
-- **Reserved untuk masa depan (dilarang sebagai nama user baru di `sema`? Tidak — cukup dicadangkan di dokumentasi):** `trait`, `protocol` (untuk kontrak tipe OOP/polimorfisme agar tidak pernah menabrak makna `*.czi`).
+### 2.5 Reserved Identifiers (Not Hard Keywords in v0.1)
+- **Primitive types:** `i8`, `i16`, `i32`, `i64`, `isize`, `u8`, `u16`, `u32`, `u64`, `usize`, `f32`, `f64`, `bool`, `str`, `ptr`, `void` (seeded in the symbol table by `sema`).
+- **Built-in types & constructors (Phase 2):** `Option`, `Result`, `Some`, `None`, `Ok`, `Err`.
+- **Reserved for future polymorphism:** `trait`, `protocol` (to avoid colliding with `*.czi` UI meaning).
 
-### 2.6 Token Operator & Delimiter
-- **1 karakter:** `+`, `-`, `*`, `/`, `%`, `&`, `|`, `^`, `~`, `!`, `<`, `>`, `=`, `.`, `,`, `:`, `;`, `?`, `(`, `)`, `{`, `}`, `[`, `]`, `#`
-- **2 karakter:** `==`, `!=`, `<=`, `>=`, `&&`, `||`, `<<`, `>>`, `->`, `=>`, `..`, `+=`, `-=`, `*=`, `/=`, `%=`, `&=`, `|=`, `^=`
-- **3 karakter:** `<<=`, `>>=`, `..=`
+### 2.6 Operators & Delimiters
+- **1-character:** `+`, `-`, `*`, `/`, `%`, `&`, `|`, `^`, `~`, `!`, `<`, `>`, `=`, `.`, `,`, `:`, `;`, `?`, `(`, `)`, `{`, `}`, `[`, `]`, `#`
+- **2-character:** `==`, `!=`, `<=`, `>=`, `&&`, `||`, `<<`, `>>`, `->`, `=>`, `..`, `+=`, `-=`, `*=`, `/=`, `%=`, `&=`, `|=`, `^=`
+- **3-character:** `<<=`, `>>=`, `..=`
 
 ---
 
-## 3. Tabel Presedensi Operator (Pratt Parser)
+## 3. Operator Precedence Table (Pratt Parser)
 
-Binding power (`lbp`, `rbp`) diurutkan dari **terendah ke tertinggi**. Operator *left-associative* memakai `rbp = lbp + 1`; *right-associative* memakai `rbp = lbp`.
+Binding powers (`lbp`, `rbp`) are ordered from **lowest to highest**. Left-associative operators use `rbp = lbp + 1`; right-associative operators use `rbp = lbp`.
 
-| Level | `lbp` | Operator | Asosiatif | Deskripsi |
+| Level | `lbp` | Operators | Assoc. | Description |
 | :---: | :---: | :--- | :---: | :--- |
-| 1 | 10 | `=`, `+=`, `-=`, `*=`, `/=`, `%=`, `&=`, `|=`, `^=`, `<<=`, `>>=` | Kanan | Assignment (hanya di posisi *statement*, bukan sub-ekspresi bebas) |
-| 2 | 20 | `..`, `..=` | Non-asos. | Range (dipakai di `for .. in` / pattern) |
-| 3 | 30 | `\|\|` | Kiri | Logical OR (*short-circuit*) |
-| 4 | 40 | `&&` | Kiri | Logical AND (*short-circuit*) |
-| 5 | 50 | `==`, `!=`, `<`, `<=`, `>`, `>=` | Non-asos. | Perbandingan (mencegah chaining ambigu `a < b < c`) |
-| 6 | 60 | `\|` | Kiri | Bitwise OR |
-| 7 | 70 | `^` | Kiri | Bitwise XOR |
-| 8 | 80 | `&` | Kiri | Bitwise AND |
-| 9 | 90 | `<<`, `>>` | Kiri | Bit shift |
-| 10 | 100 | `+`, `-` | Kiri | Penjumlahan & pengurangan |
-| 11 | 110 | `*`, `/`, `%` | Kiri | Perkalian, pembagian, modulo |
-| 12 | 120 | `as` | Kiri | Konversi tipe eksplisit (`expr as Type`) |
-| 13 | 130 | `-`, `!`, `~`, `&`, `*` *(prefix)* | Kanan | Negasi, logika NOT, bitwise NOT, address-of, deref |
-| 14 | 140 | `()`, `[]`, `.field`, `?` *(postfix try/unwrap?)* | Kiri | Call, index, akses field/namespace, *(postfix `?` dicadangkan Fase 2)* |
+| 1 | 10 | `=`, `+=`, `-=`, `*=`, `/=`, `%=`, `&=`, `|=`, `^=`, `<<=`, `>>=` | Right | Assignment (statement position only, not arbitrary sub-expression) |
+| 2 | 20 | `..`, `..=` | Non-assoc. | Range (used in `for .. in` / patterns) |
+| 3 | 30 | `\|\|` | Left | Logical OR (*short-circuit*) |
+| 4 | 40 | `&&` | Left | Logical AND (*short-circuit*) |
+| 5 | 50 | `==`, `!=`, `<`, `<=`, `>`, `>=` | Non-assoc. | Comparison (prevents ambiguous chaining `a < b < c`) |
+| 6 | 60 | `\|` | Left | Bitwise OR |
+| 7 | 70 | `^` | Left | Bitwise XOR |
+| 8 | 80 | `&` | Left | Bitwise AND |
+| 9 | 90 | `<<`, `>>` | Left | Bit shift |
+| 10 | 100 | `+`, `-` | Left | Addition & subtraction |
+| 11 | 110 | `*`, `/`, `%` | Left | Multiplication, division, modulo |
+| 12 | 120 | `as` | Left | Explicit type cast (`expr as Type`) |
+| 13 | 130 | `-`, `!`, `~`, `&`, `*` *(prefix)* | Right | Negation, logical NOT, bitwise NOT, address-of, deref |
+| 14 | 140 | `()`, `[]`, `.field`, `?` *(postfix)* | Left | Call, indexing, field/namespace access |
 
-> **Aturan parser ekspresi:** `if`, `match`, `{ ... }` dapat diposisikan sebagai *expression* pada konteks RHS (`let x = ...`) mulai Fase 2. Pada v0.1, `if` dan `while` adalah *statement*.
+> **Current compiler note:** `if` and `match` are implemented as **statements** (not RHS expressions) in compiler `v7.4.0`.
 
 ---
 
-## 4. Grammar Formal EBNF
+## 4. Formal EBNF Grammar
 
-Notasi: `=` definisi, `|` alternatif, `[ x ]` opsional (0..1), `{ x }` pengulangan (0..N), `"..."` token literal.
+Notation: `=` definition, `|` alternative, `[ x ]` optional (0..1), `{ x }` repetition (0..N), `"..."` literal token.
 
-### 4.1 Grammar Logika & Modul (`*.cz`)
+### 4.1 Logic & Module Grammar (`*.cz`)
 
 ```ebnf
 cz_file         = { top_item } EOF ;
@@ -123,51 +117,51 @@ top_item        = cond_directive
                 | event_handler
                 ;
 
-(* Kompilasi bersyarat — Fase 2 *)
+(* Conditional compilation — Phase 2 *)
 cond_directive  = "#" "if" cond_expr { top_item }
                   { "#" "elif" cond_expr { top_item } }
                   [ "#" "else" { top_item } ]
                   "#" "endif" ;
 cond_expr       = "target" "." IDENT ( "==" | "!=" ) STRING ;
 
-(* Impor modul & layout visual *)
+(* Module & visual layout imports *)
 use_decl        = "use" "ui" STRING term
                 | "use" path [ "as" IDENT ] term ;
 path            = IDENT { "." IDENT } ;
 
-(* Deklarasi FFI satu baris *)
+(* Single-line FFI declaration *)
 extern_fn_decl  = "extern" STRING "fn" IDENT "(" [ param_list ] ")" [ "->" type ] term ;
 
-(* Fungsi *)
+(* Functions *)
 fn_decl         = "fn" IDENT "(" [ param_list ] ")" [ "->" type ] block ;
 param_list      = param { "," param } [ "," ] ;
 param           = IDENT ":" type ;
 
-(* Konstanta & state reaktif *)
+(* Constants & reactive state *)
 const_decl      = "const" IDENT [ ":" type ] "=" expr term ;
 state_decl      = "state" IDENT [ ":" type ] "=" expr term ;
 
-(* Struct & packed struct — Fase 2 *)
+(* Struct & packed struct — Phase 2 *)
 struct_decl     = [ "packed" ] "struct" IDENT "{" { field_decl } "}" ;
 field_decl      = IDENT ":" type [ "," | term ] ;
 
-(* Enum (tagged union) — Fase 2 *)
+(* Enum (tagged union) — Phase 2 *)
 enum_decl       = "enum" IDENT "{" { enum_variant } "}" ;
 enum_variant    = IDENT [ "(" type_list ")" ] [ "," | term ] ;
 type_list       = type { "," type } [ "," ] ;
 
-(* Event binding terpisah — Fase 4 *)
+(* Detached event binding — Phase 4 *)
 event_handler   = "on" path block ;
-(* Contoh: on Main.load { ... } atau on Main.btnBaca.click { ... } *)
+(* Example: on Main.load { ... } or on Main.btnRead.click { ... } *)
 
-(* Tipe *)
+(* Types *)
 type            = "?" type
                 | "*" type
                 | "[" [ INT ] "]" type
                 | IDENT [ "<" type_list ">" ]
                 ;
 
-(* Statement & Block *)
+(* Statements & Blocks *)
 block           = "{" { stmt } "}" ;
 stmt            = let_stmt
                 | const_decl
@@ -207,7 +201,7 @@ expr_or_assign_stmt = expr [ assign_op expr ] term ;
 assign_op       = "=" | "+=" | "-=" | "*=" | "/=" | "%="
                 | "&=" | "|=" | "^=" | "<<=" | ">>=" ;
 
-(* Ekspresi (urutan prioritas diatur Pratt Parser, Bagian 3) *)
+(* Expressions (precedence handled by Pratt Parser, Section 3) *)
 expr            = prefix_or_primary { postfix_or_infix } ;
 primary         = literal
                 | IDENT [ struct_lit_body ]
@@ -217,17 +211,17 @@ primary         = literal
 struct_lit_body = "{" [ struct_lit_item { "," struct_lit_item } [ "," ] ] "}" ;
 struct_lit_item = IDENT ":" expr ;
 arg_list        = arg { "," arg } [ "," ] ;
-arg             = [ IDENT ":" ] expr ;   (* mendukung named arguments *)
+arg             = [ IDENT ":" ] expr ;   (* supports named arguments *)
 
 literal         = INT | FLOAT | STRING | INTERP_STRING | CHAR | "true" | "false" | "null" ;
-term            = ";" | NEWLINE_IMPLICIT | (* tepat sebelum "}" *) ;
+term            = ";" | NEWLINE_IMPLICIT | (* immediately before "}" *) ;
 ```
 
-> **Catatan disambiguasi `IDENT struct_lit_body`:** agar `if cond { ... }` dan `while cond { ... }` tidak salah dibaca sebagai struct literal `cond{ ... }`, parser mematikan *struct literal syntax* pada posisi kondisi header `if`, `while`, `for`, `match` (sama seperti aturan Go/Rust).
+> **Disambiguating `IDENT struct_lit_body`:** so `if cond { ... }` and `while cond { ... }` are not parsed as struct literal `cond{ ... }`, the parser disables struct literal syntax inside `if`, `while`, `for`, and `match` headers (same rule as Go/Rust).
 
-### 4.2 Grammar Antarmuka Visual Murni (`*.czi`, Fase 4)
+### 4.2 Pure Visual Interface Grammar (`*.czi`, Phase 4)
 
-Bebas dari statement imperatif (`if`, `while`, `let`, `var`, `return`, pemanggilan fungsi, assignment).
+Free of imperative statements (`if`, `while`, `let`, `var`, `return`, function calls, assignments).
 
 ```ebnf
 czi_file        = { czi_top_decl } EOF ;
@@ -247,104 +241,95 @@ prop_value      = STRING
                 | INT
                 | FLOAT
                 | "true" | "false"
-                | COLOR_HEX        (* #RRGGBB atau #RRGGBBAA *)
-                | IDENT            (* enum visual/id: dark, bold, lblSuhu, dll. *)
+                | COLOR_HEX        (* #RRGGBB or #RRGGBBAA *)
+                | IDENT            (* visual enum / id: dark, bold, lblTemp, etc. *)
                 ;
 ```
 
-> **Invarian *Visual Form Designer*:** Setiap node `*.czi` dapat di-*round-trip* (`parse -> AST -> print`) tanpa menyentuh `*.cz`. `id: <IDENT>` wajib unik di dalam satu `window`/`component` (divalidasi di `sema`: `CZ041`).
+> **Visual Form Designer invariant:** Every `*.czi` node can *round-trip* (`parse -> AST -> print`) without touching `*.cz`. `id: <IDENT>` must be unique within a `window`/`component` (`CZ041`).
 
 ---
 
-## 5. Katalog Kode Diagnostik (`CZxxx`)
+## 5. Diagnostic Code Catalog (`CZxxx`)
 
-Format output wajib satu baris utama + cuplikan baris & kolom:
+Required output format: one headline plus source line & column caret snippet:
 
 ```text
-error[CZ021]: tipe tidak cocok: mengharapkan 'u32', ditemukan 'str'
+error[CZ021]: type mismatch: expected 'u32', found 'str'
   --> examples/hello.cz:12:24
    |
 12 |     WriteFile(h, msg, msg, &written, null)
    |                        ^^^
 ```
 
-### 5.1 Error (`CZ001`–`CZ099`)
+### 5.1 Errors (`CZ001`–`CZ099`)
 
-| Rentang | Modul | Kode & Makna |
+| Range | Module | Codes & Meanings |
 | :--- | :--- | :--- |
-| `CZ001`–`CZ019` | Lexer & Parser | `CZ001` token/karakter tidak dikenal<br>`CZ002` string/char tidak ditutup<br>`CZ003` escape sequence tidak valid<br>`CZ004` komentar blok tidak ditutup<br>`CZ005` format angka/color literal tidak valid<br>`CZ010` sintaks tidak terduga (token tak cocok grammar)<br>`CZ011` delimiter hilang (`)`, `}`, `]`, `,`, `:`)<br>`CZ012` ekspresi tidak valid<br>`CZ013` konstruksi imperatif dilarang di dalam `*.czi`<br>`CZ014` direktif `#if`/`#elif`/`#else`/`#endif` tidak seimbang |
-| `CZ020`–`CZ049` | Sema, Type, & Binding | `CZ020` simbol/variabel tidak dideklarasikan<br>`CZ021` tipe tidak cocok<br>`CZ022` duplikasi deklarasi simbol dalam scope sama<br>`CZ023` mutasi pada simbol immutable (`let`/`const`)<br>`CZ024` jumlah argumen tidak cocok<br>`CZ025` fungsi non-void tidak mengembalikan nilai di semua jalur<br>`CZ026` `break`/`continue` di luar loop<br>`CZ027` tipe tidak dikenal<br>`CZ028` nilai literal di luar rentang tipe target<br>`CZ029` operator tidak valid untuk tipe operand<br>`CZ030` konversi `as` tidak diizinkan<br>`CZ031` dereferensi/address-of tidak valid<br>`CZ032` field tidak ditemukan pada struct/slice<br>`CZ033` `match` tidak menyeluruh (*non-exhaustive*)<br>`CZ034` titik masuk ganda atau tidak valid (konflik mode CLI/GUI)<br>`CZ040` file `*.czi` tidak ditemukan<br>`CZ041` duplikasi `id` kontrol di `window`/`component`<br>`CZ042` binding `on Window.id.event` merujuk ke window/id/event yang tidak ada<br>`CZ043` properti UI tidak dikenal atau tipe nilai salah |
-| `CZ050`–`CZ069` | IR & Backend | `CZ050` target platform belum didukung<br>`CZ051` fitur belum diimplementasikan pada fase/backend ini<br>`CZ052` instruksi IR tidak valid (kesalahan internal compiler)<br>`CZ053` pelanggaran batas `extern` / ABI (nama library/simbol kosong)<br>`CZ054` instruksi di dalam blok `asm` tidak valid |
-| `CZ070`–`CZ089` | Driver & I/O | `CZ070` file sumber tidak ditemukan atau gagal dibaca<br>`CZ071` ekstensi file tidak valid (hanya `*.cz` dan `*.czi`)<br>`CZ072` argumen CLI tidak dikenal atau kombinasi flag tidak valid<br>`CZ073` assembler (`nasm`/`fasm`/`ml64`) tidak ditemukan<br>`CZ074` linker (`lld-link`/`link`) tidak ditemukan<br>`CZ075` kegagalan eksekusi assembler atau linker<br>`CZ076` gagal menulis output `.asm` / `.obj` / `.exe` |
+| `CZ001`–`CZ019` | Lexer & Parser | `CZ001` unknown token/character<br>`CZ002` unterminated string/char<br>`CZ003` invalid escape sequence<br>`CZ004` unterminated block comment<br>`CZ005` invalid numeric/color literal<br>`CZ010` unexpected syntax token<br>`CZ011` missing delimiter (`)`, `}`, `]`, `,`, `:`)<br>`CZ012` invalid expression<br>`CZ013` imperative construct disallowed inside `*.czi`<br>`CZ014` unbalanced `#if`/`#elif`/`#else`/`#endif` directive |
+| `CZ020`–`CZ049` | Sema, Type & Binding | `CZ020` undeclared symbol/variable<br>`CZ021` type mismatch<br>`CZ022` duplicate symbol in same scope<br>`CZ023` mutation of immutable symbol (`let`/`const`)<br>`CZ024` argument count / named argument mismatch<br>`CZ025` non-void function missing return path<br>`CZ026` `break`/`continue` outside loop<br>`CZ027` unknown type<br>`CZ028` literal out of target range<br>`CZ029` invalid operator for operand type<br>`CZ030` disallowed `as` cast<br>`CZ031` invalid dereference / address-of<br>`CZ032` unknown struct/slice field<br>`CZ033` non-exhaustive `match`<br>`CZ034` invalid or conflicting CLI/GUI entry point<br>`CZ040` `*.czi` / module file not found<br>`CZ041` duplicate control `id` inside `window`/`component`<br>`CZ042` `on Window.id.event` targets missing window/id/event<br>`CZ043` unknown UI property or wrong value type |
+| `CZ050`–`CZ069` | IR & Backend | `CZ050` unsupported target platform<br>`CZ051` unimplemented feature for phase/backend<br>`CZ052` invalid IR instruction (internal compiler error)<br>`CZ053` `extern` / ABI boundary violation<br>`CZ054` invalid instruction inside `asm` block |
+| `CZ070`–`CZ089` | Driver & I/O | `CZ070` source file missing or unreadable<br>`CZ071` invalid file extension (`*.cz` and `*.czi` only)<br>`CZ072` unknown CLI flag or invalid flag combination<br>`CZ073` assembler (`nasm`/`fasm`/`ml64`) not found<br>`CZ074` linker (`lld-link`/`link`) not found<br>`CZ075` assembler or linker execution failure<br>`CZ076` failed writing output binary (or invalid `--icon=` `.ico`) |
 
-### 5.2 Warning (`CZ100`–`CZ199`)
+### 5.2 Warnings (`CZ100`–`CZ199`)
 
-| Kode | Makna |
+| Code | Meaning |
 | :--- | :--- |
-| `CZ100` | Variabel lokal atau parameter tidak pernah digunakan |
-| `CZ101` | Kode tidak terjangkau (*unreachable*) setelah `return`/`break`/`continue` |
-| `CZ102` | Fungsi privat tidak pernah dipanggil |
-| `CZ103` | Shadowing nama variabel di scope dalam |
-| `CZ104` | Kontrol interaktif (mis. `button`) belum memiliki handler `on` (opsional / mode rilis) |
+| `CZ100` | Unused local variable or parameter |
+| `CZ101` | Unreachable code after `return`/`break`/`continue` |
+| `CZ102` | Unused private function |
+| `CZ103` | Local variable shadows an outer-scope declaration |
+| `CZ104` | Interactive control (e.g. `button`) has no `on` handler |
+| `CZ105` | GUI file (`use ui`) defines `fn main()` — bypasses `cz_ui_run()` in `--direct` mode *(added in `v7.2.0`)* |
 
 ---
 
-## 6. Kontrak Arsitektur & ADR Ringkas
+## 6. Architecture Contracts & ADRs (Summary)
 
-### ADR-001: Kontrak `backend.h` & Isolasi ABI
-- Frontend (`src/frontend/`) dan IR (`src/ir/`) **dilarang** mengandung nama register fisik (`RCX`, `RDX`, `RDI`, `X0`, dll.), ukuran *shadow space*, maupun format PE/ELF.
-- Seluruh backend mengimplementasikan kontrak seragam:
-  - `target_name` (`"win-x64"`, `"linux-x64"`, dst.)
+### ADR-001: `backend.h` Contract & ABI Isolation
+- Frontend (`src/frontend/`) and IR (`src/ir/`) must **not** mention physical register names (`RCX`, `RDX`, `RDI`, `X0`, etc.), shadow space sizes, or PE/ELF details.
+- Every backend implements the uniform contract:
+  - `target_name` (`"win-x64"`, `"linux-x64"`, etc.)
   - `emit(const IrModule *mod, const BackendOpts *opts, StrBuf *out_asm, DiagList *diags) -> bool`
-- Pada **v0.1**, tiap nilai virtual IR dialokasikan ke slot stack `[rbp - offset]` dan dievaluasi lewat akumulator `RAX` (stack-allocated lowering untuk kemudahan audit `cz emit-asm`).
+- In **v0.1**, virtual IR values lower to stack slots `[rbp - offset]` via `RAX` (later augmented with linear-scan regalloc in `src/backend/regalloc.c`).
 
-### ADR-002: Disiplin 2 Ekstensi & Semantik `*.czi`
-- Ekstensi sumber resmi hanya `*.cz` dan `*.czi`. Komponen UI reusable memakai `component` di dalam `*.czi`, bukan ekstensi baru.
-- `*.czi` hanya boleh diimpor via `use ui "path.czi"`. Jika dijalankan mandiri (`cz run main.czi` di Fase 4), driver membuat stub entry otomatis tanpa menuntut file `*.cz`.
+### ADR-002: Two-Extension Discipline & `*.czi` Semantics
+- Official source extensions are strictly `*.cz` and `*.czi`. Reusable UI components use `component` inside `*.czi`.
+- `*.czi` is imported via `use ui "path.czi"` or run standalone (`cz run main.czi`).
 
-### ADR-003: Strategi Toolchain Bootstrap & Assembler/Linker (Berdasarkan Audit Mesin)
-Temuan audit lingkungan lokal (2026-12-29):
-- **Tersedia & berfungsi:**
-  - MSVC 14.52.37025 (`cl.exe`, `link.exe`, `ml64.exe`) + Windows SDK `10.0.26100.0` (`kernel32.lib`)
-  - `zig 0.17.1` (`C:\zig-x86_64-windows-0.17.1\zig.exe`)
-  - `git`, `python 3.10`, `node`
-- **Bermasalah / belum terpasang:**
-  - `C:\Program Files\LLVM\bin\clang.exe` dan `lld-link.exe` gagal dijalankan ("not a valid application for this OS platform").
-  - `nasm` dan `fasm` belum terpasang di mesin ini.
+### ADR-003: Bootstrap Toolchain & Assembler/Linker Strategy (Initial Audit)
+Local environment audit findings (2026-12-29):
+- **Available:** MSVC 14.52.37025 (`cl.exe`, `link.exe`, `ml64.exe`) + Windows SDK `10.0.26100.0`, `zig 0.17.1`, `git`, `python 3.10`, `node`.
+- **Missing / broken at audit time:** `clang.exe` / `lld-link.exe` failed to launch; `nasm` and `fasm` were not installed.
 
-**Keputusan arsitektur:**
-1. Source compiler bootstrap ditulis **C11/C17 standar murni** agar dapat dikompilasi baik dengan `cl.exe /std:c11` (MSVC) maupun `zig cc -std=c11` (tanpa mengunci satu vendor compiler host).
-2. Format assembly utama di `emit_x64_win.c` tetap **NASM (sintaks Intel)** sesuai blueprint.
-3. Di `driver/build.c`, deteksi alat dilakukan eksplisit lewat *toolchain probing* (dengan override flag `--asm=nasm|fasm|ml64` bila kelak diperlukan untuk pengujian lokal sebelum NASM dipasang). Keputusan apakah akan memasang NASM/FASM atau menambah dialek `ml64` sementara dikonfirmasi sebelum implementasi `driver/build.c` di Fase 1.
+**Architectural decision:**
+1. Bootstrap compiler source is pure **standard C11/C17** so both `cl.exe /std:c11` and `zig cc -std=c11` compile it cleanly.
+2. External assembly syntax in `emit_x64_win.c` uses **NASM (Intel syntax)** (with `--asm=ml64` dialect support).
+3. *(Superseded as default in `v2.x+`)* Direct zero-tool binary emission (`--direct`) now handles PE64, PE32, PE64 ARM64, ELF64 x64, ELF32 x86, ELF64 ARM64, and Wasm32 without external assemblers or linkers.
 
-### ADR-004: Semantik Inti v0.1 (`str`, Pointer, `defer`, ABI Win64)
-- `str` direpresentasikan sebagai pasangan `{ ptr: *u8, len: usize }` (16 byte). Akses `s.ptr` (`*u8`) dan `s.len` (`usize`) built-in sejak v0.1 agar FFI langsung ke Win32 `WriteFile` bersih tanpa magic wrapper.
-- String literal (`"Halo\n"`) disimpan di section `.rdata` sebagai UTF-8 **null-terminated** (menjaga kompatibilitas C/Win32 bila diperlukan), tetapi `str.len` tidak menghitung byte `\0`.
-- Pada Windows x64 (`win-x64`):
-  - 4 argumen integer/pointer pertama: `RCX`, `RDX`, `R8`, `R9`; argumen ke-5 dst di stack `[rsp + 32 + 8*(i-4)]`.
-  - Wajib *shadow space* 32 byte sebelum setiap `call` dan `RSP % 16 == 0` tepat sebelum `call`.
-  - Fungsi `fn main()` yang mengembalikan `i64`/`i32`/`u32` (atau `void`) dipanggil oleh stub entry `_start`, lalu `_start` memanggil `ExitProcess` (bukan `ret`).
-- `defer` (Fase 2) dieksekusi LIFO di setiap jalur `return` maupun akhir blok scope.
+### ADR-004: v0.1 Core Semantics (`str`, Pointers, `defer`, Win64 ABI)
+- `str` is a `{ ptr: *u8, len: usize }` pair (16 bytes on 64-bit). `.ptr` and `.len` are built-in fields.
+- String literals are stored null-terminated in `.rdata` for C/Win32 interop, while `str.len` excludes the trailing `\0`.
+- On Windows x64 (`win-x64`): first 4 integer/pointer args go in `RCX`, `RDX`, `R8`, `R9`; 5th+ go on stack `[rsp + 32 + 8*(i-4)]`; 32-byte shadow space and 16-byte stack alignment required before every `call`. `_start` invokes `fn main()` and exits via `ExitProcess`.
+- `defer` executes LIFO on every `return` and scope exit.
 
-### ADR-005: Kontrak Low-Level Typed IR v0.1
-Setiap `IrInstr` berbentuk Three-Address Code: `{ op, type, dst, a, b, sym_or_meta }`.
-- **Alokasi & Memori:** `ALLOC_STACK`, `LOAD`, `STORE`, `ADDR_OF`, `FIELD_PTR`, `INDEX_PTR`, `CAST`, `SIZEOF`
-- **Konstanta & Aritmatika:** `CONST_INT`, `CONST_FLOAT`, `CONST_STR`, `ADD`, `SUB`, `MUL`, `DIV`, `MOD`, `NEG`
-- **Bitwise & Perbandingan:** `AND`, `OR`, `XOR`, `NOT`, `SHL`, `SHR`, `CMP_EQ`, `CMP_NE`, `CMP_LT`, `CMP_LE`, `CMP_GT`, `CMP_GE`
-- **Alur Kontrol:** `LABEL`, `JMP`, `JMP_IF`, `JMP_UNLESS`, `RET`
-- **Pemanggilan:** `CALL`, `EXTERN_CALL` (menyimpan pasangan `lib_name` & `sym_name` untuk Import Table)
-- **UI (Fase 4):** `UI_MARK_DIRTY`
+### ADR-005: Low-Level Typed IR v0.1 Contract
+Each `IrInstr` is Three-Address Code: `{ op, type, dst, a, b, sym_or_meta }`.
+- **Allocation & Memory:** `ALLOC_STACK`, `LOAD`, `STORE`, `ADDR_OF`, `FIELD_PTR`, `INDEX_PTR`, `CAST`, `SIZEOF`
+- **Constants & Arithmetic:** `CONST_INT`, `CONST_FLOAT`, `CONST_STR`, `ADD`, `SUB`, `MUL`, `DIV`, `MOD`, `NEG`
+- **Bitwise & Comparisons:** `AND`, `OR`, `XOR`, `NOT`, `SHL`, `SHR`, `CMP_EQ`, `CMP_NE`, `CMP_LT`, `CMP_LE`, `CMP_GT`, `CMP_GE`
+- **Control Flow:** `LABEL`, `JMP`, `JMP_IF`, `JMP_UNLESS`, `RET`
+- **Calls:** `CALL`, `EXTERN_CALL` (stores `lib_name` & `sym_name` for import tables)
+- **UI (Phase 4):** `UI_MARK_DIRTY`
 
-> Penambahan minimal dibanding daftar blueprint: `ADDR_OF` (untuk operator `&x`) dan `NOT` (untuk unary `!` / `~`) agar lowering v0.1 bebas trik tersembunyi.
-
-### ADR-006: Satu Blueprint Tunggal
-`rencana_blueprint_cz_lang.md` adalah dokumen blueprint induk (tidak menduplikasi menjadi `PLAN.md`). Spesifikasi teknis yang dibekukan berada di `docs/SPEC_v0.1.md`.
+### ADR-006: Single Blueprint
+`rencana_blueprint_cz_lang.md` serves as the single parent blueprint document (no duplicate `PLAN.md`). Frozen technical specs live in `docs/SPEC_v0.1.md`.
 
 ---
 
-## 7. Gerbang Verifikasi (Phase Gates)
+## 7. Phase Gates
 
-| Transisi | Syarat Lulus Terukur |
+| Transition | Measurable Exit Criteria |
 | :--- | :--- |
-| **Fase 0 → Fase 1** | (1) `docs/SPEC_v0.1.md` lengkap & tanpa kode `CZxxx` duplikat; (2) 4 file contoh referensi (`examples/hello.cz`, `examples/serial_reader.cz`, `examples/ui_counter/main.czi`, `examples/ui_counter/main.cz`) konsisten 100% dengan EBNF dan disiplin 2 ekstensi; (3) keputusan *assembler/linker* lokal dan init Git disetujui. |
-| **Fase 1 → Fase 2** | `cz.exe` terbangun bersih tanpa warning (`-Wall`/`/W4`) dari C11 murni; `cz emit-asm examples/hello.cz` menghasilkan Assembly x64 valid (shadow space 32B, align 16B, `ExitProcess`); `examples/hello.cz` terkompilasi ke `.exe` konsol dan mencetak tepat `"Halo dari Cz-lang!\n"` dengan exit code `0`; kasus gagal mengembalikan kode `CZxxx`, baris, & kolom yang tepat. |
+| **Phase 0 → Phase 1** | (1) `docs/SPEC_v0.1.md` complete with no duplicate `CZxxx` codes; (2) 4 reference examples (`examples/hello.cz`, `examples/serial_reader.cz`, `examples/ui_counter/main.czi`, `examples/ui_counter/main.cz`) 100% consistent with EBNF and the 2-extension rule; (3) local toolchain strategy and Git init approved. |
+| **Phase 1 → Phase 2** | `cz.exe` builds cleanly with zero warnings (`-Wall`/`/W4`) from pure C11; `cz emit-asm examples/hello.cz` emits valid x64 assembly (32B shadow space, 16B alignment, `ExitProcess`); `examples/hello.cz` compiles to a console `.exe` printing `"Halo dari Cz-lang!\n"` with exit code `0`; failing cases emit exact `CZxxx`, line, and column diagnostics. |

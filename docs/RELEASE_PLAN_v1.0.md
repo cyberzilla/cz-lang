@@ -1,17 +1,17 @@
-# Cz-lang v1.0.0 — Rencana Kesiapan Rilis (Release Plan)
+# Cz-lang v1.0.0 — Release Readiness Plan (Archive)
 
-Dokumen ini melengkapi blueprint `rencana_blueprint_cz_lang.md` dengan kriteria konkret agar **Cz-lang v1.0.0** siap didistribusikan dan dipakai pengembang untuk membuat aplikasi nyata.
+This document complements the blueprint [rencana_blueprint_cz_lang.md](../rencana_blueprint_cz_lang.md) with concrete exit criteria used to certify **Cz-lang v1.0.0** as ready for distribution and real-world developer use.
 
-## Target & Kriteria Lulus Rilis (Release Gate)
+## Targets & Release Gate Criteria
 
-| Slice | Deliverable | Kriteria Lulus | Status |
+| Slice | Deliverable | Exit Criteria | Status |
 | :--- | :--- | :--- | :---: |
-| **R1** | Audit repositori, `.gitignore`, dan kesiapan Git | Ignore `dist/`, `build/`, `*.elf`, `*.s`; identitas Git valid | Done |
-| **R2** | Paritas `pal/linux/` & `std/` lintas OS | `openat`/`close`/`mmap`/`munmap` di x64 & AArch64; `std/fs.cz` & `std/sys.cz` (`sys_alloc`) berjalan di Windows, Linux x64 (WSL), dan ARM64 (`qemu-aarch64`); tambah `std/ui.cz` | Done |
-| **R3** | Manifest `cz.toml` & `cz init` | `cz init <dir>` membuat proyek siap jalan (`cz.toml` + `main.cz`); `cz build`/`cz run` otomatis membaca `cz.toml` tanpa argumen file | Done |
-| **R4** | Paket rilis mandiri & dokumentasi | `LICENSE` (MIT), `CHANGELOG.md`, `scripts/package_release.ps1` menghasilkan `dist/cz-lang-v1.0.0-win-x64.zip` + `SHA256SUMS.txt`; resolusi `std/`/`pal/`/`cz_ui_win.obj` aman dari folder eksternal mana pun | Done |
-| **R5** | Verifikasi penuh & tag rilis | Lulus `build.ps1 -Compiler zig -Test`, `build.ps1 -Compiler msvc -Test`, `tests/verify_release.ps1`, smoke test zip terelokasi di luar repo, `git init` + commit + tag `v1.0.0` | Done |
+| **R1** | Repository audit, `.gitignore`, and Git readiness | Ignore `dist/`, `build/`, `*.elf`, `*.s`; valid Git identity | Done |
+| **R2** | Cross-OS `pal/linux/` & `std/` parity | `openat`/`close`/`mmap`/`munmap` on x64 & AArch64; `std/fs.cz` & `std/sys.cz` (`sys_alloc`) working on Windows, Linux x64 (WSL), and ARM64 (`qemu-aarch64`); add `std/ui.cz` | Done |
+| **R3** | `cz.toml` manifest & `cz init` | `cz init <dir>` scaffolds a ready-to-run project (`cz.toml` + `main.cz`); `cz build`/`cz run` automatically read `cz.toml` without file arguments | Done |
+| **R4** | Standalone release bundle & docs | MIT `LICENSE`, `CHANGELOG.md`, `scripts/package_release.ps1` producing `dist/cz-lang-v1.0.0-win-x64.zip` + `SHA256SUMS.txt`; safe resolution of `std/`/`pal/`/`cz_ui_win.obj` from any external directory | Done |
+| **R5** | Full verification & release tag | Pass `build.ps1 -Compiler zig -Test`, `build.ps1 -Compiler msvc -Test`, `tests/verify_release.ps1`, relocated zip smoke test outside repo, `git init` + commit + tag `v1.0.0` | Done |
 
-## Batas Ruang Lingkup v1.0.0
-- Fokus rilis **v1.0.0**: toolchain stabil Windows x64 (`win-x64`), cross-compile Linux zero-libc (`linux-x64`, `linux-arm64`), UI deklaratif Win32 `*.czi`, `std/{mem,sys,fs,device,ui}.cz`, manifest `cz.toml`, bootstrap 3-tahap reproducible (`stage2 == stage3`).
-- Dijadwalkan ke **v1.1+**: UI `*.czi` native Linux (X11/Wayland), Visual Form Designer dua arah, regalloc ARM64, paritas penuh `cz_bootstrap.cz` untuk `enum`/`match`/`*.czi`, *direct PE64/ELF64 emitter*, serta fitur bahasa v2.0 (*generics*, `async/await`, LSP, package manager).
+## v1.0.0 Scope Boundaries
+- **`v1.0.0` focus**: stable Windows x64 (`win-x64`) toolchain, zero-libc Linux cross-compilation (`linux-x64`, `linux-arm64`), declarative Win32 `*.czi` UI, `std/{mem,sys,fs,device,ui}.cz`, `cz.toml` manifest, reproducible 3-stage bootstrap (`stage2 == stage3`).
+- **Deferred to `v1.1+`** *(subsequently delivered across `v2.0`–`v7.4`)*: native Linux `*.czi` UI (X11/Cairo), two-way Visual Form Designer, ARM64 regalloc, `enum`/`match`/`*.czi` parity, direct PE64/ELF64 emitters, and `v2.0` language features (generics, `async/await`, LSP, package manager).

@@ -1,27 +1,27 @@
-# Panduan Mulai Cepat Cz-lang (`v7.4.0`)
+# Cz-lang Getting Started Guide (`v7.4.0`)
 
-Panduan ringkas untuk mulai menulis, menjalankan, men-debug, dan mendistribusikan aplikasi **Cz-lang** (`*.cz` untuk logika, `*.czi` untuk antarmuka deklaratif).
+A concise guide to writing, running, debugging, and distributing **Cz-lang** applications (`*.cz` for logic, `*.czi` for declarative user interfaces).
 
-> Untuk dokumentasi lengkap per topik, lihat indeks wiki di [docs/README.md](README.md).
+> For detailed documentation by topic, visit the wiki index at [docs/README.md](README.md).
 
-## 1. Instalasi & Build Compiler
+## 1. Installation & Building the Compiler
 
-Cz-lang hadir sebagai **1 file biner mandiri (`cz.exe` / `cz`)** yang sudah menanam seluruh **45 modul `std/*.cz`**, backend mesin `--direct` lintas 7 target, Live Preview, Form Designer, formatter, package manager, dan LSP server — tanpa perlu memasang NASM, MSVC, Zig, atau LLVM untuk mengompilasi program pengguna.
+Cz-lang ships as a **single standalone binary (`cz.exe` / `cz`)** that embeds all **45 `std/*.cz` modules**, the `--direct` machine-code backend across 7 targets, Live Preview, Form Designer, code formatter, package manager, and LSP server — no NASM, MSVC, Zig, or LLVM is required to compile user programs.
 
-Jika ingin membangun compiler dari source code:
+To build the compiler from source:
 
 ```powershell
-# Windows (pilih Zig atau MSVC BuildTools)
+# Windows (choose either Zig or MSVC BuildTools)
 .\build.ps1 -Compiler zig -Test
 .\build.ps1 -Compiler msvc -Test
 
-# Jalankan CI gate lengkap (hygiene + Zig + MSVC + GCC -Werror + ASan/LSan/UBSan + fuzz)
+# Full CI gate (hygiene + Zig + MSVC + GCC -Werror + ASan/LSan/UBSan + fuzz)
 .\tests\verify_ci.ps1
 ```
 
-Hasil build utama berada di `build/cz.exe`.
+The built compiler binary is placed at `build/cz.exe`.
 
-## 2. Proyek Pertama (`cz init` & `cz run`)
+## 2. Your First Project (`cz init` & `cz run`)
 
 ```powershell
 cz init my_app
@@ -29,31 +29,31 @@ cd my_app
 cz run
 ```
 
-`cz init` membuat `cz.toml` dan `main.cz`. Contoh program minimal (`examples/hello.cz`):
+`cz init` creates `cz.toml` and `main.cz`. Minimal program example (`main.cz`):
 
 ```cz
 use std.sys
 
 fn main() -> u32 {
-    sys.println("Halo dari Cz-lang!")
+    sys.println("Hello from Cz-lang!")
     return 0
 }
 ```
 
-Untuk biner CLI paling kecil (`<= 2,048 B` di Windows), tambahkan `--no-rsrc`:
+For the smallest possible CLI binary (`<= 2,048 B` on Windows), pass `--no-rsrc`:
 
 ```powershell
 cz build examples/hello.cz --no-rsrc --out=build/hello.exe
 ```
 
-## 3. Intisari Bahasa (`*.cz`)
+## 3. Language Essentials (`*.cz`)
 
-- **Variabel & konstanta**: `let` (immutabel), `var` (mutabel), `const` (compile-time), `state` (global / reaktif UI).
-- **Tipe primitif & komposit**: `i8 i16 i32 i64 isize u8 u16 u32 u64 usize f32 f64 bool str ptr void *T [N]T []T ?T Result<T, E> Option<T>`.
-- **Struktur data**: `struct`, `packed struct`, `enum`, `match` (diperiksa *exhaustive* oleh `sema`).
-- **Cleanup deterministik**: `defer` dieksekusi dalam urutan **LIFO** saat keluar scope, `return`, `break`, atau `continue`.
-- **Tidak ada GC**: memori dikelola via stack, `std.arena`, `sys_alloc`/`sys_free_sized`, dan `defer`.
-- **Fitur lanjutan**: generik `<T>`, `trait`/`impl`, `async`/`await`, *named arguments*, dan kompilasi kondisional `#if target.os == "windows"` / `"linux"`.
+- **Variables & constants**: `let` (immutable), `var` (mutable), `const` (compile-time), `state` (global / UI-reactive).
+- **Primitive & composite types**: `i8 i16 i32 i64 isize u8 u16 u32 u64 usize f32 f64 bool str ptr void *T [N]T []T ?T Result<T, E> Option<T>`.
+- **Data structures**: `struct`, `packed struct`, `enum`, and `match` (exhaustiveness-checked by `sema`).
+- **Deterministic cleanup**: `defer` runs in **LIFO** order upon leaving scope, `return`, `break`, or `continue`.
+- **No GC**: manage memory with stack arrays, `std.arena`, `sys_alloc` / `sys_free_sized`, and `defer`.
+- **Advanced features**: generics `<T>`, `trait` / `impl`, `async` / `await` syntax, named arguments, and conditional compilation `#if target.os == "windows"` / `"linux"`.
 
 ```cz
 use std.sys
@@ -62,7 +62,7 @@ use std.vec
 use std.map
 
 fn main() -> i32 {
-    defer sys.println("cleanup LIFO")
+    defer sys.println("LIFO cleanup")
 
     var buf: [4]i64 = [0; 4]
     var v = vec_i64_init(&buf[0], 4)
@@ -78,25 +78,25 @@ fn main() -> i32 {
 }
 ```
 
-Selengkapnya: [LANGUAGE.md](LANGUAGE.md).
+See [LANGUAGE.md](LANGUAGE.md) for the full reference.
 
-## 4. Aplikasi GUI Pertama (`*.czi` + `*.cz`)
+## 4. Your First GUI App (`*.czi` + `*.cz`)
 
-File `*.czi` mendefinisikan tampilan secara murni deklaratif (13 widget: `window`, `column`, `row`, `label`, `button`, `input`, `textarea`, `checkbox`, `progress`, `slider`, `tab`, `list`, `table`).
+`*.czi` files describe the UI declaratively using 13 built-in widgets (`window`, `column`, `row`, `label`, `button`, `input`, `textarea`, `checkbox`, `progress`, `slider`, `tab`, `list`, `table`).
 
 ```czi
 // app.czi
-window ToolWin(title: "Catatan Cepat", width: 420, height: 260, style: "fixed_dialog", maximize: false) {
+window ToolWin(title: "Quick Note", width: 420, height: 260, style: "fixed_dialog", maximize: false) {
     column(padding: 14, gap: 8) {
-        label(id: lblInfo, text: "Siap digunakan", size: 16, bold: true)
-        input(id: txtNote, text: "", placeholder: "Tulis sesuatu...")
-        button(id: btnApply, text: "Terapkan")
+        label(id: lblInfo, text: "Ready", size: 16, bold: true)
+        input(id: txtNote, text: "", placeholder: "Type something...")
+        button(id: btnApply, text: "Apply")
     }
 }
 ```
 
 ```cz
-// app.cz (JANGAN definisikan fn main() di file GUI — akan memicu warn[CZ105])
+// app.cz (do NOT define fn main() in GUI files — emits warn[CZ105])
 use ui "app.czi"
 
 on ToolWin.btnApply.click {
@@ -105,39 +105,39 @@ on ToolWin.btnApply.click {
 ```
 
 ```powershell
-# Coba langsung tanpa compile ke .exe (auto hot-reload / F5)
+# Run instantly without compiling to .exe (auto hot-reload / F5)
 cz preview app.cz
 
-# Edit visual dua arah (drag & drop, inspector, Undo, Ctrl+S -> *.czi)
+# Edit visually two-way (drag reorder, inspector, Undo, Ctrl+S -> *.czi)
 cz design app.czi
 
-# Compile standalone dengan ikon title bar & manifest otomatis
+# Compile standalone with automatic title bar icon & manifest
 cz build app.cz --out=build/app.exe
 cz build app.cz --target=linux-x64 --ui=cairo --out=build/app.elf
 ```
 
-> **Tip penting:** Pada file `*.cz` yang memakai `use ui "..."`, **jangan** menambahkan `fn main()` karena pada mode `--direct` fungsi `main()` akan melewati `cz_ui_run()` sehingga jendela tidak muncul (compiler mengeluarkan `warn[CZ105]`).
+> **Important tip:** In a `*.cz` file that imports a UI with `use ui "..."`, **do not** define `fn main()`. In `--direct` mode, a user-defined `main()` bypasses `cz_ui_run()` and prevents the window from appearing (the compiler emits `warn[CZ105]`).
 
-Selengkapnya: [UI_AND_CZI.md](UI_AND_CZI.md).
+See [UI_AND_CZI.md](UI_AND_CZI.md) for details.
 
-## 5. Alur Kerja Harian & Tooling
+## 5. Daily Workflow & Tooling
 
-| Kebutuhan | Perintah |
+| Task | Command |
 | :--- | :--- |
-| Format kode otomatis | `cz fmt src/ --check` atau `cz fmt app.cz` |
-| Tambah dependensi lokal / git | `cz pkg add mylib path/to/lib` atau `cz pkg add mylib --git=<url> [--ref=<ref>]` |
-| Ambil dari registry HTTP/HTTPS | `cz pkg fetch greet --registry=https://host/reg` |
-| Kunci & verifikasi SHA-256 | `cz pkg lock` lalu `cz pkg verify` |
-| Build debug Windows (PDB v7.0) | `cz build app.cz -g --out=build/app.exe` |
-| Kustomisasi ikon & metadata exe | `cz build app.cz --app-name="Demo" --app-version=1.2.0.0 --company="Acme" --icon=app.ico` |
-| Uji golden test suite | `cz test tests/golden` |
-| Ekstensi VS Code + LSP | Pasang dari folder [`editors/vscode/`](../editors/vscode/) |
+| Format source files | `cz fmt src/ --check` or `cz fmt app.cz` |
+| Add local / git dependency | `cz pkg add mylib path/to/lib` or `cz pkg add mylib --git=<url> [--ref=<ref>]` |
+| Fetch from HTTP/HTTPS registry | `cz pkg fetch greet --registry=https://host/reg` |
+| Lock & verify SHA-256 hashes | `cz pkg lock` then `cz pkg verify` |
+| Windows debug build (PDB v7.0) | `cz build app.cz -g --out=build/app.exe` |
+| Custom exe icon & metadata | `cz build app.cz --app-name="Demo" --app-version=1.2.0.0 --company="Acme" --icon=app.ico` |
+| Run golden test suite | `cz test tests/golden` |
+| VS Code extension + LSP | Install from [`editors/vscode/`](../editors/vscode/) |
 
-Selengkapnya: [CLI_AND_TOOLING.md](CLI_AND_TOOLING.md), [STDLIB.md](STDLIB.md), dan [ARCHITECTURE_AND_FFI.md](ARCHITECTURE_AND_FFI.md).
+See also: [CLI_AND_TOOLING.md](CLI_AND_TOOLING.md), [STDLIB.md](STDLIB.md), and [ARCHITECTURE_AND_FFI.md](ARCHITECTURE_AND_FFI.md).
 
-## 6. Aplikasi Contoh untuk Dipelajari
+## 6. Reference Apps to Explore
 
-- **Utilitas harian nyata**: `examples/notes_app/` (`std.result`, `std.vec`, `std.map`, `std.dialog`, `std.fs`) dan `examples/sci_calc/` (kalkulator saintifik + konverter satuan).
-- **Jaringan & protokol**: `examples/http_client.cz`, `examples/http_server.cz`, `examples/net_diag/`.
-- **Kriptografi, QR/Barcode & Web3**: `examples/crypto_barcode_demo.cz`, `examples/web3_demo.cz`.
+- **Everyday desktop utilities**: `examples/notes_app/` (`std.result`, `std.vec`, `std.map`, `std.dialog`, `std.fs`) and `examples/sci_calc/` (scientific calculator + unit converter).
+- **Networking & protocols**: `examples/http_client.cz`, `examples/http_server.cz`, `examples/net_diag/`.
+- **Crypto, QR/Barcode & Web3**: `examples/crypto_barcode_demo.cz`, `examples/web3_demo.cz`.
 - **IoT & WebAssembly**: `examples/serial_reader.cz`, `examples/serial_monitor/`, `examples/iot_gateway.cz`, `examples/wasm_contract.cz`, `examples/wasm_wasi.cz`.

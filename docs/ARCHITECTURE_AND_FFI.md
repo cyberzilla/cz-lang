@@ -1,10 +1,10 @@
-# Arsitektur Internal, Zero-CRT, FFI & WebAssembly
+# Internal Architecture, Zero-CRT, FFI & WebAssembly
 
-Dokumen ini menjelaskan cara kerja internal **Cz-lang** agar kontributor maupun pengguna tingkat lanjut memahami perilaku memori, performa, pemanggilan OS/C API, dan batasannya.
+This guide explains how **Cz-lang** works under the hood so contributors and advanced users understand memory behavior, optimizations, native OS/C interop, and current platform limits.
 
 ---
 
-## 1. Alur Pipeline Compiler
+## 1. Compiler Pipeline
 
 ```text
 *.cz + *.czi + embedded std/*.cz
@@ -16,10 +16,10 @@ Lexer (src/frontend/lexer.c)
 Parser & CZI Parser (parser.c, parser_expr.c, czi_parser.c)
    │
    ▼
-Lowering v2 (lower_v2.c: generik <T>, trait/impl, async/await, named args)
+Lowering v2 (lower_v2.c: generics <T>, trait/impl, async/await, named args)
    │
    ▼
-Semantic Analysis (sema.c, sema_expr.c: tipe, exhaustiveness match, warn CZ10x)
+Semantic Analysis (sema.c, sema_expr.c: types, match exhaustiveness, CZ10x warnings)
    │
    ▼
 IR Generation (ir_gen.c)
@@ -28,7 +28,7 @@ IR Generation (ir_gen.c)
 IR Optimizer & Tree-Shaker (ir_opt.c: const folding, DCE, ir_shake_unused)
    │
    ▼
-Linear-Scan Register Allocator (regalloc.c: rbx, r12–r15 pada x64)
+Linear-Scan Register Allocator (regalloc.c: rbx, r12–r15 on x64)
    │
    ▼
 Backend Emitter (--direct zero-tool default / asm opt-in):
@@ -43,27 +43,27 @@ Backend Emitter (--direct zero-tool default / asm opt-in):
 
 ---
 
-## 2. Disiplin Zero-CRT & Manajemen Memori
+## 2. Zero-CRT Discipline & Memory Management
 
-- **Tidak ada CRT / libc yang ditautkan wajib** dan **tidak ada garbage collector**.
-- Entry point minimal langsung memanggil `fn main()` (atau `cz_ui_run()` untuk aplikasi GUI), lalu keluar melalui OS API:
+- **No mandatory CRT / libc linkage** and **no garbage collector**.
+- Minimal entry points call `fn main()` directly (or `cz_ui_run()` for GUI apps), then terminate through native OS APIs:
   - Windows (`win-x64`, `win-x86`, `win-arm64`): `kernel32.dll!ExitProcess`.
   - Linux `x64`: raw syscall `SYS_exit(60)`.
   - Linux `x86`: `int 0x80` `SYS_exit(1)`.
   - Linux `arm64`: raw syscall `SYS_exit(93)`.
-- **Pola manajemen memori yang dianjurkan**:
-  1. Stack array berukuran tetap (`var buf: [256]u8 = [0; 256]`) untuk pekerjaan singkat.
-  2. `std.arena` untuk alokasi berkelompok yang di-reset sekaligus.
-  3. `std.vec` / `std.map` / `std.strbuf` / `std.sched` di atas buffer milik caller (zero-malloc).
-  4. `sys_alloc()` / `sys_free_sized()` yang dipasangkan dengan `defer` bila butuh alokasi ukuran dinamis.
-- **Catatan zero-CRT MSVC**: jika menulis runtime C pendukung (seperti `pal/win/cz_ui_win.c`), hindari buffer stack lokal `> 4 KB` dalam satu fungsi agar MSVC `/Zl /GS-` tidak menyisipkan pemanggilan `__chkstk`.
+- **Recommended memory patterns**:
+  1. Fixed-size stack arrays (`var buf: [256]u8 = [0; 256]`) for short-lived scratch data.
+  2. `std.arena` for grouped allocations reset all at once.
+  3. Caller-buffered `std.vec` / `std.map` / `std.strbuf` / `std.sched` (zero-malloc).
+  4. `sys_alloc()` / `sys_free_sized()` paired with `defer` when dynamic sizing is required.
+- **MSVC zero-CRT note**: when writing supporting C runtime code (such as `pal/win/cz_ui_win.c`), avoid local stack buffers `> 4 KB` inside a single function so MSVC `/Zl /GS-` does not emit unresolved `__chkstk` calls.
 
 ---
 
-## 3. FFI Native (`extern`) & Inline Assembly
+## 3. Native FFI (`extern`) & Inline Assembly
 
 ### Windows DLL FFI
-Deklarasikan nama DLL dan tanda tangan fungsi persis seperti ABI Win32 (`MS x64` pada `win-x64`, `stdcall` pada `win-x86`):
+Declare the DLL name and function signature matching the Win32 ABI (`MS x64` on `win-x64`, `stdcall` on `win-x86`):
 
 ```cz
 #if target.os == "windows"
@@ -72,9 +72,9 @@ extern "user32.dll" fn MessageBoxW(hwnd: ptr, text: *u16, caption: *u16, flags: 
 #endif
 ```
 
-Pada mode `--direct`, compiler membangun tabel impor PE (`IDT`, `ILT`, `IAT`) langsung dari deklarasi `extern` yang benar-benar terjangkau (*tree-shaken*).
+In `--direct` mode, the compiler constructs the PE import tables (`IDT`, `ILT`, `IAT`) directly from reachable (*tree-shaken*) `extern` declarations.
 
-### Linux Shared Library & Raw Syscall
+### Linux Shared Libraries & Raw Syscalls
 ```cz
 #if target.os == "linux"
 extern "linux" fn cz_linux_clock_gettime(clk_id: i32, ts: ptr) -> i32
@@ -82,17 +82,17 @@ extern "libsqlite3.so.0" fn sqlite3_open(filename: *u8, db: *ptr) -> i32
 #endif
 ```
 
-Pada jalur ELF dinamis (`src/backend/direct_elf_dyn.c`), library eksternal dimuat lewat `DT_NEEDED`/`dlopen`, sedangkan fungsi `cz_linux_*` dipetakan langsung ke syscall kernel tanpa libc.
+In the dynamic ELF path (`src/backend/direct_elf_dyn.c`), external shared libraries load via `DT_NEEDED`/`dlopen`, while `cz_linux_*` functions map straight to kernel syscalls with no libc.
 
 ### Inline Assembly (`asm`)
-Blok `asm` didukung untuk instruksi rendah tertentu (mis. akses register khusus / optimasi target) — selalu bungkus dengan `#if target.arch == "..."` agar tetap portabel.
+`asm` blocks support low-level target instructions — always guard them with `#if target.arch == "..."` to stay portable.
 
 ---
 
 ## 4. WebAssembly (`--target=wasm32`)
 
-- Compiler menghasilkan file `.wasm` langsung dari IR tanpa LLVM atau Emscripten.
-- Mendukung integer, float `f64`, struct, string, serta impor host `extern "env"` dan `extern "wasi_snapshot_preview1"`:
+- Emits `.wasm` binaries directly from IR without LLVM or Emscripten.
+- Supports integers, `f64` floats, structs, strings, and `extern "env"` / `extern "wasi_snapshot_preview1"` host imports:
   ```powershell
   cz build examples/wasm_contract.cz --target=wasm32 --out=build/contract.wasm
   cz build examples/wasm_wasi.cz --target=wasm32 --out=build/wasi_demo.wasm
@@ -100,32 +100,32 @@ Blok `asm` didukung untuk instruksi rendah tertentu (mis. akses register khusus 
 
 ---
 
-## 5. Optimasi Compiler (`--opt=1`)
+## 5. Compiler Optimizations (`--opt=1`)
 
-- **Constant folding & dead-code elimination (DCE)** di `src/ir/ir_opt.c`.
-- **Whole-program tree-shaking (`ir_shake_unused`)**: memangkas seluruh fungsi, global, string, dan impor `extern` dari modul `std/*.cz` yang tidak terjangkau dari `main` maupun handler UI (`net_diag.exe` ~83 KB → ~22 KB, `sci_calc.exe` ~108 KB → ~79 KB, `hello.exe --no-rsrc` = `2,048 B`).
-- **Register allocation (`src/backend/regalloc.c`)**: linear scan Poletto–Sarkar atas 5 register callee-saved (`rbx, r12–r15`) pada `win-x64` dan `linux-x64` (~79,6% pengurangan trafik stack `[rbp - N]`).
+- **Constant folding & dead-code elimination (DCE)** in `src/ir/ir_opt.c`.
+- **Whole-program tree-shaking (`ir_shake_unused`)**: removes unreachable functions, globals, strings, and `extern` imports across all `std/*.cz` modules (`net_diag.exe` ~83 KB → ~22 KB, `sci_calc.exe` ~108 KB → ~79 KB, `hello.exe --no-rsrc` = `2,048 B`).
+- **Register allocation (`src/backend/regalloc.c`)**: Poletto–Sarkar linear scan across 5 callee-saved registers (`rbx, r12–r15`) on `win-x64` and `linux-x64` (~79.6% reduction in `[rbp - N]` stack traffic).
 
 ---
 
 ## 6. Reproducible 3-Stage Self-Hosting Bootstrap
 
-Subset compiler yang ditulis dalam bahasa Cz-lang (`compiler/cz_bootstrap.cz`) membuktikan determinisme *self-hosting* 3 tahap (`stage1` dibangun oleh compiler C → `stage2` dibangun oleh `stage1` → `stage3` dibangun oleh `stage2`):
+The Cz-lang compiler subset written in Cz-lang itself (`compiler/cz_bootstrap.cz`) proves deterministic 3-stage self-hosting (`stage1` built by the C compiler → `stage2` built by `stage1` → `stage3` built by `stage2`):
 
 ```powershell
 .\tests\verify_bootstrap.ps1
-# Verifikasi otomatis: SHA256(stage2.asm) == SHA256(stage3.asm) & SHA256(stage2.exe) == SHA256(stage3.exe)
+# Automatically verifies: SHA256(stage2.asm) == SHA256(stage3.asm) & SHA256(stage2.exe) == SHA256(stage3.exe)
 ```
 
 ---
 
-## 7. Batasan Platform & Ruang Pengembangan Terbuka
+## 7. Current Platform Limitations & Open Areas
 
-Untuk menjaga keakuratan dokumentasi, berikut batasan yang belum berada dalam cakupan verifikasi lokal `v7.4.0`:
+For transparency, the following items are outside local verification scope as of `v7.4.0`:
 
-- **`win-arm64`**: validasi mencakup header PE64, IAT, dan `.rsrc`, belum dieksekusi live (belum ada GUI `CZ055`).
-- **macOS (`Mach-O`)**: belum didukung.
-- **Perangkat fisik**: belum diuji langsung di hardware Windows 7, CPU x86 32-bit asli, perangkat USB/GPIO/I2C/SPI/kamera/printer/biometrik fisik, maupun RPC mainnet Web3 publik.
-- **PDB/CodeView**: format biner MSF `7.00` + `RSDS` terverifikasi secara struktural (GUID cocok, `S_PUB32`, `DEBUG_S_LINES`), tetapi belum diuji dibuka langsung di WinDbg / `cdb` / `llvm-pdbutil`.
-- **UI inline `--direct` vs runtime penuh**: clipboard `Ctrl+C/V/X` & `WM_MOUSEWHEEL` scrollbar aktif penuh di `pal/win/cz_ui_win.c` dan `cz preview`; jalur inline machine-code `--direct` (`pe64`/`pe32`/Cairo) mendukung `Tab`, `Up`/`Down`, dan `Ctrl+Backspace` clear.
-- **Konkurensi**: `std.sched` menyediakan scheduler kooperatif + channel zero-alloc; runtime `async`/multi-thread preemptive penuh belum ada.
+- **`win-arm64`**: PE64 headers, IAT, and `.rsrc` are structurally validated, not yet live-executed (GUI mode not yet implemented: `CZ055`).
+- **macOS (`Mach-O`)**: not yet supported.
+- **Physical hardware & mainnet endpoints**: not live-tested on physical Windows 7, native 32-bit x86 CPUs, physical USB/GPIO/I2C/SPI/camera/printer/biometric devices, or public Web3 mainnet RPC endpoints.
+- **PDB / CodeView**: MSF `7.00` + `RSDS` binary layout is structurally validated (matching GUID, `S_PUB32`, `DEBUG_S_LINES`), but not yet opened directly inside WinDbg / `cdb` / `llvm-pdbutil`.
+- **Inline `--direct` UI vs full runtime**: clipboard `Ctrl+C/V/X` & `WM_MOUSEWHEEL` scrollbars are fully active in `pal/win/cz_ui_win.c` and `cz preview`; inline machine-code `--direct` (`pe64`/`pe32`/Cairo) supports `Tab`, `Up`/`Down`, and `Ctrl+Backspace` clear.
+- **Concurrency**: `std.sched` provides a zero-allocation cooperative scheduler and ring channel; a full preemptive multi-threaded `async` runtime is not yet implemented.

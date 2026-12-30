@@ -1,108 +1,108 @@
-# Referensi Bahasa Cz-lang (`*.cz`)
+# Cz-lang Language Reference (`*.cz`)
 
-Dokumen ini menjelaskan seluruh sintaks, tipe data, aturan scope, dan fitur modern bahasa **Cz-lang** sebagaimana diimplementasikan oleh compiler `v7.4.0`. Untuk grammar EBNF formal awal, lihat juga [SPEC_v0.1.md](SPEC_v0.1.md).
+This reference documents the complete syntax, type system, scoping rules, and modern language features of **Cz-lang** as implemented by compiler **`v7.4.0`**. For the initial formal EBNF grammar, see [SPEC_v0.1.md](SPEC_v0.1.md).
 
 ---
 
-## 1. Struktur File & Komentar
+## 1. File Structure & Comments
 
-- Komentar satu baris menggunakan `// ...` hingga akhir baris.
-- Titik koma (`;`) opsional di akhir pernyataan.
-- Encoding file sumber wajib **UTF-8**.
-- Setiap program CLI wajib memiliki `fn main()` (jika tidak ada dan tidak memakai `use ui`, compiler menghasilkan `error[CZ034]`).
-- Program GUI memakai `use ui "file.czi"` dan **tidak** mendefinisikan `fn main()` (lihat [UI_AND_CZI.md](UI_AND_CZI.md)).
+- Single-line comments use `// ...` until the end of the line.
+- Semicolons (`;`) are optional at the end of statements.
+- Source files must be encoded in **UTF-8**.
+- Every CLI program must define `fn main()` (otherwise, if no `use ui` is present, the compiler reports `error[CZ034]`).
+- GUI programs import a layout with `use ui "file.czi"` and must **not** define `fn main()` (see [UI_AND_CZI.md](UI_AND_CZI.md)).
 
-## 2. Daftar Keyword (`34` Kata Kunci + Preprocessor)
+## 2. Keywords (`34` Reserved Words + Preprocessor)
 
-Seluruh keyword berikut dicadangkan oleh lexer (`src/frontend/lexer.c`):
+The following keywords are reserved by the lexer (`src/frontend/lexer.c`):
 
-| Kategori | Keyword |
+| Category | Keywords |
 | :--- | :--- |
-| Deklarasi | `fn`, `extern`, `let`, `var`, `const`, `state`, `struct`, `packed`, `enum`, `trait`, `impl` |
-| Kontrol Alur | `if`, `else`, `match`, `while`, `for`, `in`, `break`, `continue`, `return`, `defer` |
-| Nilai & Tipe | `true`, `false`, `null`, `as`, `sizeof` |
-| Modul & UI | `use`, `ui`, `window`, `component`, `on` |
-| Tingkat Lanjut | `async`, `await`, `asm` |
+| Declarations | `fn`, `extern`, `let`, `var`, `const`, `state`, `struct`, `packed`, `enum`, `trait`, `impl` |
+| Control Flow | `if`, `else`, `match`, `while`, `for`, `in`, `break`, `continue`, `return`, `defer` |
+| Values & Types | `true`, `false`, `null`, `as`, `sizeof` |
+| Modules & UI | `use`, `ui`, `window`, `component`, `on` |
+| Advanced | `async`, `await`, `asm` |
 | Preprocessor | `#if`, `#elif`, `#else`, `#endif` |
 
-> **Perhatian penamaan:** hindari menggunakan keyword seperti `async`, `state`, `on`, `in`, `use`, atau `ui` sebagai nama file modul (`std.sched` dipakai alih-alih `std.async`), nama variabel, maupun nama field struct.
+> **Naming note:** avoid using reserved keywords such as `async`, `state`, `on`, `in`, `use`, or `ui` as module filenames (`std.sched` is used instead of `std.async`), variable names, or struct field names.
 
-## 3. Literal & Interpolasi String
+## 3. Literals & String Interpolation
 
-- **Integer**: desimal `42`, heksadesimal `0xFF`, biner `0b1010`, dengan pemisah opsional sesuai lexer (`u64` / `i64` range check `error[CZ028]`).
-- **Float**: `3.14`, `0.5`, `1.0e-3` (IEEE-754 `f32`/`f64`; invalid memicu `error[CZ005]`).
-- **Boolean**: `true`, `false`.
+- **Integers**: decimal `42`, hexadecimal `0xFF`, binary `0b1010`, with optional separators as supported by the lexer (`u64` / `i64` range check: `error[CZ028]`).
+- **Floats**: `3.14`, `0.5`, `1.0e-3` (IEEE-754 `f32`/`f64`; invalid literals trigger `error[CZ005]`).
+- **Booleans**: `true`, `false`.
 - **Null pointer**: `null`.
-- **String UTF-8**: `"Halo dunia\n"` dengan escape `\n`, `\r`, `\t`, `\\`, `\"`, `\0`.
-- **String interpolation**: ekspresi di dalam `{...}` dievaluasi otomatis menjadi string pada runtime zero-CRT:
+- **UTF-8 strings**: `"Hello world\n"` with escapes `\n`, `\r`, `\t`, `\\`, `\"`, `\0`.
+- **String interpolation**: expressions inside `{...}` are formatted automatically at runtime with zero CRT:
   ```cz
-  let nama = "Budi"
-  let nilai = 95
-  sys.println("Halo {nama}, skor = {nilai}")
+  let name = "Alex"
+  let score = 95
+  sys.println("Hello {name}, score = {score}")
   ```
-- **Properti built-in `str` / slice**: `.ptr` (pointer byte pertama) dan `.len` (panjang byte).
+- **Built-in `str` / slice properties**: `.ptr` (pointer to first byte) and `.len` (byte length).
 
-## 4. Sistem Tipe
+## 4. Type System
 
-### Tipe Primitif
+### Primitive Types
 
-| Tipe | Ukuran | Keterangan |
+| Type | Size | Description |
 | :--- | ---: | :--- |
-| `i8`, `i16`, `i32`, `i64`, `isize` | 1, 2, 4, 8, ptr | Integer bertanda (*signed*). |
-| `u8`, `u16`, `u32`, `u64`, `usize` | 1, 2, 4, 8, ptr | Integer tak bertanda (*unsigned*). |
-| `f32`, `f64` | 4, 8 | Floating-point IEEE-754. |
+| `i8`, `i16`, `i32`, `i64`, `isize` | 1, 2, 4, 8, ptr | Signed integers. |
+| `u8`, `u16`, `u32`, `u64`, `usize` | 1, 2, 4, 8, ptr | Unsigned integers. |
+| `f32`, `f64` | 4, 8 | IEEE-754 floating-point numbers. |
 | `bool` | 1 | Boolean (`true` / `false`). |
-| `str` | 16 (64-bit) / 8 (32-bit) | Pasangan `{ ptr, len }` UTF-8 non-null-terminated. |
-| `ptr` | 8 / 4 | Pointer mentah tak bertipe (mirip `void*`). |
-| `void` | 0 | Tidak ada nilai balik (dilarang untuk variabel/field/array `CZ021`/`CZ027`). |
+| `str` | 16 (64-bit) / 8 (32-bit) | Non-null-terminated UTF-8 `{ ptr, len }` pair. |
+| `ptr` | 8 / 4 | Untyped raw pointer (equivalent to `void*`). |
+| `void` | 0 | No return value (disallowed for variables, fields, or arrays: `CZ021`/`CZ027`). |
 
-### Tipe Komposit & Generik Bawaan
+### Composite & Built-in Generic Types
 
-- **Pointer bertipe**: `*T` (ambil alamat dengan `&x` pada lvalue, dereferensi dengan `*p` — `error[CZ031]`).
-- **Array berukuran tetap**: `[N]T` (batas `1 <= N <= 1048576`, `error[CZ028]`).
-  - Sintaks inisialisasi wajib menyertakan `=`:
+- **Typed pointers**: `*T` (take address with `&x` on an lvalue, dereference with `*p` — `error[CZ031]`).
+- **Fixed-size arrays**: `[N]T` (bounds `1 <= N <= 1048576`, `error[CZ028]`).
+  - Array declarations require an `=` initializer:
     ```cz
     var a: [4]i32 = [10, 20, 30, 40]
     var z: [8]u8 = [0; 8]
     ```
-  - Perhatikan urutan `[N]T` (bukan `[T; N]`).
-- **Slice**: `[]T` (pasangan pointer + panjang).
-- **Optional & Result bawaan compiler**: `?T`, `Option<T>` (`Some(v)` / `None`), dan `Result<T, E>` (`Ok(v)` / `Err(e)`).
-  > Jangan mendeklarasikan ulang `struct Result` / `struct Option` di kode pengguna; untuk wrapper konkret berbasis struct gunakan `ResultI64`, `OptionI64`, `ResultPtr` dari `std.result`.
-- **Konversi tipe eksplisit**: `expr as TargetType` (tidak ada konversi implisit yang menghilangkan presisi).
-- **Ukuran tipe**: `sizeof(T)`.
+  - Note the order `[N]T` (not `[T; N]`).
+- **Slices**: `[]T` (pointer + length pair).
+- **Compiler built-in Optional & Result**: `?T`, `Option<T>` (`Some(v)` / `None`), and `Result<T, E>` (`Ok(v)` / `Err(e)`).
+  > Do not redeclare `struct Result` or `struct Option` in user code; for concrete struct-based wrappers, use `ResultI64`, `OptionI64`, and `ResultPtr` from `std.result`.
+- **Explicit casts**: `expr as TargetType` (no implicit lossy conversions).
+- **Type size**: `sizeof(T)`.
 
-## 5. Variabel, Konstanta & State
+## 5. Variables, Constants & State
 
 ```cz
-const MAX_RETRY: i32 = 3        // wajib literal konstan (error[CZ012])
-state counter: i64 = 0          // variabel global statis (reaktif pada UI *.czi)
+const MAX_RETRY: i32 = 3        // must be a constant literal (error[CZ012])
+state counter: i64 = 0          // static global variable (reactive in *.czi UI)
 
-fn contoh() -> i32 {
-    let x: i32 = 10             // immutabel
-    var y = 20                  // mutabel, tipe di-infer
+fn example() -> i32 {
+    let x: i32 = 10             // immutable
+    var y = 20                  // mutable, inferred type
     y += x
     return y
 }
 ```
 
-Menutupi (*shadowing*) variabel dari scope luar diperbolehkan tetapi memicu peringatan `warn[CZ103]`.
+Shadowing a variable from an outer scope is allowed but emits `warn[CZ103]`.
 
-## 6. Operator
+## 6. Operators
 
-- **Aritmatika**: `+`, `-`, `*`, `/`, `%`, unary `-`.
-- **Bitwise**: `&`, `|`, `^`, `~`, `<<`, `>>` (hanya integer, `error[CZ029]`).
-- **Perbandingan**: `==`, `!=`, `<`, `<=`, `>`, `>=`.
-- **Logika**: `&&`, `||`, `!` (hanya `bool`, `error[CZ029]`).
-- **Assignment gabungan**: `=`, `+=`, `-=`, `*=`, `/=`, `%=`, `&=`, `|=`, `^=`, `<<=`, `>>=`.
-- **Alamat & dereferensi**: `&lvalue`, `*ptr`, indexing `arr[i]`, akses field `s.field` (mendukung *auto-deref* untuk `*Struct`).
+- **Arithmetic**: `+`, `-`, `*`, `/`, `%`, unary `-`.
+- **Bitwise**: `&`, `|`, `^`, `~`, `<<`, `>>` (integers only, `error[CZ029]`).
+- **Comparison**: `==`, `!=`, `<`, `<=`, `>`, `>=`.
+- **Logical**: `&&`, `||`, `!` (`bool` only, `error[CZ029]`).
+- **Compound assignment**: `=`, `+=`, `-=`, `*=`, `/=`, `%=`, `&=`, `|=`, `^=`, `<<=`, `>>=`.
+- **Memory & member access**: `&lvalue`, `*ptr`, indexing `arr[i]`, field access `s.field` (with *auto-deref* for `*Struct`).
 
-## 7. Kontrol Alur
+## 7. Control Flow
 
-Perhatikan bahwa di Cz-lang `if` dan `match` adalah **statement** (bukan ekspresi penugasan `let x = if ...`).
+Note that in Cz-lang, `if` and `match` are **statements**, not value-returning expressions (`let x = if ...` is a syntax error `CZ012`).
 
 ```cz
-fn klasifikasi(n: i32) -> i32 {
+fn classify(n: i32) -> i32 {
     if n < 0 {
         return -1
     } else if n == 0 {
@@ -112,7 +112,7 @@ fn klasifikasi(n: i32) -> i32 {
     }
 }
 
-fn loop_contoh() -> i64 {
+fn loop_example() -> i64 {
     var total: i64 = 0
     var i: i64 = 0
     while i < 10 {
@@ -128,15 +128,15 @@ fn loop_contoh() -> i64 {
 }
 ```
 
-## 8. `struct`, `packed struct`, `enum`, dan `match`
+## 8. `struct`, `packed struct`, `enum`, and `match`
 
 ```cz
-struct Titik {
+struct Point {
     x: i64,
     y: i64
 }
 
-// Layout rapat tanpa padding (cocok untuk protokol jaringan/hardware/header biner)
+// Tightly packed layout without padding (ideal for binary headers, wire protocols, hardware)
 packed struct FrameHeader {
     magic: u16,
     kind: u8,
@@ -149,7 +149,7 @@ enum Status {
     Failed(i32)
 }
 
-fn baca_status(s: Status) -> i32 {
+fn read_status(s: Status) -> i32 {
     var out: i32 = 0
     match s {
         Idle => { out = 0 }
@@ -160,38 +160,38 @@ fn baca_status(s: Status) -> i32 {
 }
 ```
 
-`sema` memeriksa kelengkapan (*exhaustiveness*) `match` terhadap seluruh varian `enum` (`Option`/`Result` maupun `enum` kustom). Gunakan `_ => { ... }` untuk cabang wildcard.
+`sema` checks `match` exhaustiveness against all `enum` variants (including `Option`, `Result`, and user-defined enums). Use `_ => { ... }` as a wildcard arm.
 
-## 9. `defer` (Cleanup Deterministik LIFO)
+## 9. `defer` (Deterministic LIFO Cleanup)
 
-Pernyataan `defer` dijadwalkan untuk berjalan tepat saat keluar dari scope saat ini, dalam urutan **terakhir masuk, pertama keluar (LIFO)** — berlaku untuk akhir blok, `return`, `break`, dan `continue`.
+`defer` schedules a statement or block to run when exiting the current scope in **last-in, first-out (LIFO)** order — across normal block exit, `return`, `break`, and `continue`.
 
 ```cz
 use std.fs
 use std.sys
 
-fn tulis_aman() -> i32 {
-    defer sys.println("3. selesai")
-    defer sys.println("2. bersih-bersih")
-    sys.println("1. mulai")
+fn safe_write() -> i32 {
+    defer sys.println("3. done")
+    defer sys.println("2. cleanup")
+    sys.println("1. start")
     return 0
 }
 ```
 
-## 10. Fungsi, Named Arguments, Generik, Trait & Async
+## 10. Functions, Named Arguments, Generics, Traits & Async
 
 ```cz
-// Named arguments (boleh diacak atau dicampur posisional; salah memicu error[CZ024])
+// Named arguments (may be reordered or mixed with positional args; invalid triggers error[CZ024])
 fn sub3(a: i32, b: i32, c: i32) -> i32 {
     return a * 100 + b * 10 + c
 }
 let n = sub3(c: 3, a: 1, b: 2)   // 123
 
-// Generik struct & fungsi (monomorphization di fase lower_v2)
+// Generic structs & functions (monomorphized in lower_v2)
 struct Box<T> { value: T }
 fn pick_first<T>(a: T, b: T) -> T { return a }
 
-// Trait & implementasi
+// Traits & implementations
 struct Item { weight: i64 }
 trait Scorer {
     fn score(self: *Item) -> i64
@@ -200,17 +200,17 @@ impl Scorer for Item {
     fn score(self: *Item) -> i64 { return self.weight * 2 }
 }
 
-// Syntax async / await (lowering deterministik; untuk event-loop kooperatif gunakan std.sched)
+// async / await syntax (deterministic lowering; use std.sched for cooperative event loops)
 async fn double_val(x: i64) -> i64 { return x + x }
 ```
 
-## 11. Sistem Modul (`use`) & Kompilasi Kondisional (`#if`)
+## 11. Module System (`use`) & Conditional Compilation (`#if`)
 
-- Modul standar tertanam di dalam `cz`: `use std.sys`, `use std.net`, `use std.vec`, dst.
-- Modul file lokal relatif terhadap file pemanggil: `use "./helper.cz"` atau `use "sci_math.cz"`.
-- Modul antarmuka deklaratif: `use ui "main.czi"`.
-- Jika modul tidak ditemukan, compiler melaporkan `error[CZ040]` atau `error[CZ070]`.
-- Kompilasi kondisional lintas OS dan arsitektur (`#if` wajib ditutup `#endif`, jika tidak memicu `error[CZ014]`):
+- Embedded standard library modules: `use std.sys`, `use std.net`, `use std.vec`, etc.
+- Local modules relative to the importing file: `use "./helper.cz"` or `use "sci_math.cz"`.
+- Declarative UI layouts: `use ui "main.czi"`.
+- Missing modules trigger `error[CZ040]` or `error[CZ070]`.
+- Cross-OS and cross-architecture conditional compilation (every `#if` must be closed with `#endif`, otherwise `error[CZ014]`):
 
 ```cz
 #if target.os == "windows"
@@ -220,4 +220,4 @@ extern "linux" fn cz_linux_nanosleep(req: ptr, rem: ptr) -> i32
 #endif
 ```
 
-Variabel target yang didukung meliputi `target.os` (`"windows"`, `"linux"`, `"wasm"`) dan `target.arch` (`"x64"`, `"x86"`, `"arm64"`, `"wasm32"`).
+Supported target variables include `target.os` (`"windows"`, `"linux"`, `"wasm"`) and `target.arch` (`"x64"`, `"x86"`, `"arm64"`, `"wasm32"`).
