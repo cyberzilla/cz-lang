@@ -50,7 +50,8 @@ typedef enum ExprKind {
     EXPR_SIZEOF,
     EXPR_STRUCT_LIT,
     EXPR_ARRAY_LIT,
-    EXPR_AWAIT
+    EXPR_AWAIT,
+    EXPR_TRY
 } ExprKind;
 
 typedef struct Expr Expr;

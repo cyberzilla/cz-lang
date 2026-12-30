@@ -1,0 +1,17 @@
+fn main() -> i32 {
+    var hits: i32 = 0
+    var x: i32 = 2
+    match x {
+        1 => { hits = 10 }
+        2 => { hits = 20 }
+        _ => { hits = 30 }
+    }
+    if hits != 20 { return 1 }
+    let c = 'A'
+    match c {
+        'A' => { hits += 22 }
+        _ => { hits = 0 }
+    }
+    if hits != 42 { return 2 }
+    return 0
+}

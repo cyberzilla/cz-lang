@@ -1,0 +1,14 @@
+struct Pair {
+    first: i32,
+    second: i64
+}
+
+fn make_pair(a: i32, b: i64) -> Pair {
+    return Pair { first: a, second: b }
+}
+
+fn main() -> i32 {
+    let p = make_pair(12, 30)
+    if p.first + (p.second as i32) != 42 { return 1 }
+    return 0
+}

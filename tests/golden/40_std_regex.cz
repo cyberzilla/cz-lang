@@ -1,0 +1,14 @@
+use std.regex
+
+fn main() -> i32 {
+    if !regex_match("^hello", "hello world") { return 1 }
+    if regex_match("^world", "hello world") { return 2 }
+    if !regex_match("[a-z]+-[0-9]+$", "id-42") { return 3 }
+    if !regex_full_match("a+b*c?", "aaabbc") { return 4 }
+    if regex_full_match("a+b", "aaabc") { return 5 }
+    if !regex_match("[^0-9]+", "123abc456") { return 6 }
+    // Anti-ReDoS sanity check: classic exponential pattern finishes instantaneously in NFA (20x 'a?' + 20x 'a+' vs 20 'a's matches in linear time!).
+    if !regex_full_match("a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+", "aaaaaaaaaaaaaaaaaaaa") { return 7 }
+    if regex_full_match("a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+", "aaaaaaaaaaaaaaaaaaa") { return 8 }
+    return 0
+}

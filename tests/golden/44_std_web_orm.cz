@@ -1,0 +1,28 @@
+use std.web
+use std.orm
+use std.strbuf
+
+fn main() -> i32 {
+    var rbuf: [4]WebRoute = [WebRoute { method: "", pattern: "", handler_id: 0 }; 4]
+    var rt = web_router_init(&rbuf[0], 4)
+    let _1 = web_route_add(&rt, "GET", "/users/:id", 10)
+    let _2 = web_route_add(&rt, "GET", "/static/*", 20)
+    var param: [32]u8 = [0; 32]
+    var plen: usize = 0
+    if web_router_dispatch(&rt, "GET", "/users/42", &param[0], 31, &plen) != 10 { return 1 }
+    if plen != 2 || param[0] != 52 || param[1] != 50 { return 2 }
+    if web_router_dispatch(&rt, "GET", "/static/app.js", &param[0], 31, &plen) != 20 { return 3 }
+    if web_router_dispatch(&rt, "POST", "/users/42", &param[0], 31, &plen) != -1 { return 4 }
+
+    var sbuf: [256]u8 = [0; 256]
+    var sb = strbuf_init(&sbuf[0], 256)
+    if !web_build_response(&sb, 200, "OK", "text/plain", "hi") { return 5 }
+    if sb.len < 50 { return 6 }
+
+    if !orm_select_by_id(&sb, "users", "id,name", "id", 7) { return 7 }
+    if !orm_insert_placeholders(&sb, "users", "a,b,c", 3) { return 8 }
+    strbuf_clear(&sb)
+    if !orm_quote_sql_str(&sb, "O'Reilly") { return 9 }
+    if sb.len != 11 { return 10 } // 'O''Reilly'
+    return 0
+}

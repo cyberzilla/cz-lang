@@ -1,0 +1,16 @@
+use std.aead
+
+fn main() -> i32 {
+    var key: [32]u8 = [0x01; 32]
+    var nonce: [12]u8 = [0x02; 12]
+    let aad = "hdr"
+    let pt = "secret-msg-cz"
+    var ct: [32]u8 = [0; 32]
+    var tag: [16]u8 = [0; 16]
+    chacha20_poly1305_encrypt(&key[0], &nonce[0], aad.ptr as *u8, aad.len, pt.ptr as *u8, pt.len, &ct[0], &tag[0])
+    var out: [32]u8 = [0; 32]
+    if !chacha20_poly1305_decrypt(&key[0], &nonce[0], aad.ptr as *u8, aad.len, &ct[0], pt.len, &tag[0], &out[0]) { return 1 }
+    tag[0] = (tag[0] ^ 1) as u8
+    if chacha20_poly1305_decrypt(&key[0], &nonce[0], aad.ptr as *u8, aad.len, &ct[0], pt.len, &tag[0], &out[0]) { return 2 }
+    return 0
+}

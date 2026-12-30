@@ -392,6 +392,35 @@ Type *sema_check_expr(SemaCtx *ctx, Expr *e, Type *expected) {
             e->resolved_type = inner;
             return inner;
         }
+        case EXPR_TRY: {
+            Type *inner = sema_check_expr(ctx, e->as.unary.operand, NULL);
+            if (!inner || inner->kind == TY_ERROR) {
+                t = ctx->res->ty_error;
+                break;
+            }
+            if (inner->kind != TY_ENUM || (inner->enum_builtin != 1u && inner->enum_builtin != 2u)) {
+                diag_error(ctx->diags, 29, e->span, ctx->source_text,
+                           "operator '?' hanya valid untuk Option<T> atau Result<T, E>");
+                t = ctx->res->ty_error;
+                break;
+            }
+            Type *ret = ctx->cur_ret_type;
+            if (!ret || ret->kind != TY_ENUM || ret->enum_builtin != inner->enum_builtin) {
+                diag_error(ctx->diags, 22, e->span, ctx->source_text,
+                           "operator '?' mengharuskan fungsi saat ini mengembalikan %s yang kompatibel",
+                           inner->enum_builtin == 1u ? "Option<...>" : "Result<..., E>");
+                t = ctx->res->ty_error;
+                break;
+            }
+            if (inner->enum_builtin == 2u && !sema_type_assignable(ret->type_arg1, inner->type_arg1)) {
+                diag_error(ctx->diags, 22, e->span, ctx->source_text,
+                           "tipe error pada operator '?' tidak cocok dengan tipe return Result<..., E>");
+                t = ctx->res->ty_error;
+                break;
+            }
+            t = inner->type_arg0;
+            break;
+        }
         case EXPR_SIZEOF:
             e->as.sizeof_expr.resolved_target = sema_resolve_typeref(ctx, e->as.sizeof_expr.target);
             if (e->as.sizeof_expr.resolved_target) sema_ensure_type_layout(ctx, e->as.sizeof_expr.resolved_target);

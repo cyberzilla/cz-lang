@@ -1,0 +1,14 @@
+struct Big {
+    a: i64,
+    b: i64,
+    c: i64,
+    d: i64
+}
+
+fn main() -> i32 {
+    if sizeof(i8) != 1 { return 1 }
+    if sizeof(i32) != 4 { return 2 }
+    if sizeof(i64) != 8 { return 3 }
+    if sizeof(Big) != 32 { return 4 }
+    return 0
+}

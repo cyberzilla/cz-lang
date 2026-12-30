@@ -90,6 +90,7 @@ static bool can_end_stmt(TokenKind k) {
         case TOK_RPAREN:
         case TOK_RBRACKET:
         case TOK_RBRACE:
+        case TOK_QUESTION:
         case TOK_HASH_ELSE:
         case TOK_HASH_ENDIF:
             return true;

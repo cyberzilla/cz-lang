@@ -350,7 +350,8 @@ int ps_infix_lbp(TokenKind k) {
         case TOK_KW_AS:      return 120;
         case TOK_LPAREN:
         case TOK_LBRACKET:
-        case TOK_DOT:        return 140;
+        case TOK_DOT:
+        case TOK_QUESTION:   return 140;
         default:             return 0;
     }
 }

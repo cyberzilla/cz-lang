@@ -45,6 +45,7 @@ typedef struct BuildOptions {
     int opt_level; /* 0 = none, 1 = constant folding + DCE (default) */
     bool opt_explicit;
     bool aslr;
+    bool borrow_check;
     bool headless_test;
     bool no_rsrc;
     bool rsrc_explicit;

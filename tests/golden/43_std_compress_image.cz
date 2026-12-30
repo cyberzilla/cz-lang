@@ -1,0 +1,33 @@
+use std.compress
+use std.image
+
+fn main() -> i32 {
+    let src = "AAAAAAABBBCDDDDDEEEEE"
+    var comp: [64]u8 = [0; 64]
+    var back: [64]u8 = [0; 64]
+    let clen = rle_compress(src.ptr as *u8, src.len, &comp[0], 64)
+    if clen <= 0 || (clen as usize) >= src.len { return 1 }
+    let dlen = rle_decompress(&comp[0], clen as usize, &back[0], 64)
+    if dlen != (src.len as isize) { return 2 }
+    let sp = src.ptr as *u8
+    var i: usize = 0
+    while i < src.len {
+        if back[i] != sp[i] { return 3 }
+        i += 1
+    }
+    var zbuf: [64]u8 = [0; 64]
+    let zlen = zlib_store_encode(src.ptr as *u8, src.len, &zbuf[0], 64)
+    if zlen != ((src.len + 11) as isize) || zbuf[0] != 0x78 { return 4 }
+
+    var rgba: [16]u8 = [255; 16] // 2x2 RGBA
+    var scr: [32]u8 = [0; 32]
+    var png: [256]u8 = [0; 256]
+    let plen = image_encode_png_rgba(&rgba[0], 2, 2, &scr[0], 32, &png[0], 256)
+    if plen <= 45 || png[0] != 137 || png[1] != 80 || png[2] != 78 || png[3] != 71 { return 5 }
+
+    var rgb: [12]u8 = [128; 12] // 2x2 RGB
+    var bmp: [128]u8 = [0; 128]
+    let blen = image_encode_bmp_rgb(&rgb[0], 2, 2, &bmp[0], 128)
+    if blen != 70 || bmp[0] != 66 || bmp[1] != 77 { return 6 }
+    return 0
+}

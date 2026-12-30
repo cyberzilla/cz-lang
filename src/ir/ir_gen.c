@@ -568,6 +568,60 @@ static int32_t lower_expr(IrGenCtx *ctx, const Expr *e) {
         }
         case EXPR_AWAIT:
             return lower_expr(ctx, e->as.unary.operand);
+        case EXPR_TRY: {
+            Type *et = e->as.unary.operand->resolved_type;
+            int32_t eval = lower_expr(ctx, e->as.unary.operand);
+            int32_t ebase = new_slot(fn, ctx->sema->ty_ptr, false, 0);
+            IrInstr *ad = emit(fn, IR_ADDR_OF);
+            ad->dst = ebase; ad->a = eval; ad->type = ctx->sema->ty_ptr;
+
+            int32_t tag_slot = new_slot(fn, ctx->sema->ty_u32, false, 0);
+            IrInstr *ldt = emit(fn, IR_LOAD);
+            ldt->dst = tag_slot; ldt->a = ebase; ldt->type = ctx->sema->ty_u32; ldt->src_type = ctx->sema->ty_u32;
+
+            bool is_opt = (et->enum_builtin == 1u);
+            int32_t ok_tag = new_slot(fn, ctx->sema->ty_u32, false, 0);
+            IrInstr *ct = emit(fn, IR_CONST_INT);
+            ct->dst = ok_tag; ct->type = ctx->sema->ty_u32; ct->imm_u64 = is_opt ? 1u : 0u;
+
+            int32_t is_ok = new_slot(fn, ctx->sema->ty_bool, false, 0);
+            IrInstr *cmp = emit(fn, IR_CMP_EQ);
+            cmp->dst = is_ok; cmp->a = tag_slot; cmp->b = ok_tag;
+            cmp->type = ctx->sema->ty_bool; cmp->src_type = ctx->sema->ty_u32;
+
+            uint32_t lbl_ok = new_label(fn);
+            IrInstr *br = emit(fn, IR_JMP_IF);
+            br->a = is_ok; br->label_id = lbl_ok;
+
+            /* Early return None or Err(payload) after running active defers in LIFO order. */
+            int32_t ret_enum = -1;
+            if (is_opt) {
+                ret_enum = emit_enum_construct(ctx, fn->ret_type, 0, NULL, 0);
+            } else {
+                const EnumVariant *ev_in = &et->variants[1];
+                int32_t eptr = new_slot(fn, ctx->sema->ty_ptr, false, 0);
+                IrInstr *efp = emit(fn, IR_FIELD_PTR);
+                efp->dst = eptr; efp->a = ebase; efp->imm_u64 = (uint64_t)ev_in->payload_offsets[0]; efp->type = ctx->sema->ty_ptr;
+                int32_t err_val = new_slot(fn, ev_in->payload_types[0], false, 0);
+                IrInstr *eld = emit(fn, IR_LOAD);
+                eld->dst = err_val; eld->a = eptr; eld->type = ev_in->payload_types[0]; eld->src_type = ev_in->payload_types[0];
+                ret_enum = emit_enum_construct(ctx, fn->ret_type, 1, &err_val, 1);
+            }
+            emit_defers_from(ctx, 1u, false);
+            IrInstr *rt = emit(fn, IR_RET);
+            rt->a = ret_enum; rt->type = fn->ret_type;
+
+            IrInstr *lok = emit(fn, IR_LABEL);
+            lok->label_id = lbl_ok;
+            const EnumVariant *ok_ev = &et->variants[is_opt ? 1 : 0];
+            int32_t optr = new_slot(fn, ctx->sema->ty_ptr, false, 0);
+            IrInstr *ofp = emit(fn, IR_FIELD_PTR);
+            ofp->dst = optr; ofp->a = ebase; ofp->imm_u64 = (uint64_t)ok_ev->payload_offsets[0]; ofp->type = ctx->sema->ty_ptr;
+            int32_t dst = new_slot(fn, e->resolved_type, false, 0);
+            IrInstr *old = emit(fn, IR_LOAD);
+            old->dst = dst; old->a = optr; old->type = e->resolved_type; old->src_type = e->resolved_type;
+            return dst;
+        }
         case EXPR_SIZEOF: {
             int32_t dst = new_slot(fn, ctx->sema->ty_usize, false, 0);
             IrInstr *ins = emit(fn, IR_CONST_INT);

@@ -1,0 +1,107 @@
+// std/image.cz — [stable: pure-Cz] Zero-CRT PNG/BMP/PPM encoder & basic pixel buffer (zero-alloc)
+use std.crypto
+use std.compress
+
+fn img_put_be32(p: *u8, off: usize, v: u32) -> void {
+    p[off]     = ((v >> 24) & 0xFF) as u8
+    p[off + 1] = ((v >> 16) & 0xFF) as u8
+    p[off + 2] = ((v >> 8) & 0xFF) as u8
+    p[off + 3] = (v & 0xFF) as u8
+}
+
+fn img_put_le32(p: *u8, off: usize, v: u32) -> void {
+    p[off]     = (v & 0xFF) as u8
+    p[off + 1] = ((v >> 8) & 0xFF) as u8
+    p[off + 2] = ((v >> 16) & 0xFF) as u8
+    p[off + 3] = ((v >> 24) & 0xFF) as u8
+}
+
+fn png_write_chunk(out: *u8, o: usize, tag4: str, data: *u8, dlen: usize) -> usize {
+    img_put_be32(out, o, dlen as u32)
+    let tp = tag4.ptr as *u8
+    out[o + 4] = tp[0]; out[o + 5] = tp[1]; out[o + 6] = tp[2]; out[o + 7] = tp[3]
+    var i: usize = 0
+    while i < dlen { out[o + 8 + i] = data[i]; i += 1 }
+    let crc = crc32_ieee(((out as usize) + o + 4) as *u8, 4 + dlen)
+    img_put_be32(out, o + 8 + dlen, crc)
+    return o + 12 + dlen
+}
+
+// Writes a valid RGBA PNG (max raw filtered scanlines <= 65535 B) using std.compress zlib_store_encode.
+fn image_encode_png_rgba(rgba: *u8, w: usize, h: usize, scratch: *u8, scratch_cap: usize, out: *u8, out_cap: usize) -> isize {
+    let raw_len = h * (1 + w * 4)
+    if raw_len > 65535 || scratch_cap < raw_len || out_cap < raw_len + 96 { return -1 }
+    var y: usize = 0
+    while y < h {
+        let row_dst = y * (1 + w * 4)
+        scratch[row_dst] = 0 // filter type 0 (None)
+        let row_src = y * w * 4
+        var x: usize = 0
+        while x < w * 4 {
+            scratch[row_dst + 1 + x] = rgba[row_src + x]
+            x += 1
+        }
+        y += 1
+    }
+    // PNG signature
+    out[0] = 137; out[1] = 80; out[2] = 78; out[3] = 71
+    out[4] = 13;  out[5] = 10; out[6] = 26; out[7] = 10
+    var pos: usize = 8
+
+    var ihdr: [13]u8 = [0; 13]
+    img_put_be32(&ihdr[0], 0, w as u32)
+    img_put_be32(&ihdr[0], 4, h as u32)
+    ihdr[8] = 8  // bit depth
+    ihdr[9] = 6  // color type RGBA
+    ihdr[10] = 0 // deflate
+    ihdr[11] = 0 // filter
+    ihdr[12] = 0 // non-interlaced
+    pos = png_write_chunk(out, pos, "IHDR", &ihdr[0], 13)
+
+    // Encode zlib payload directly into out + pos + 8 to avoid an extra scratch buffer.
+    let zlen = zlib_store_encode(scratch, raw_len, ((out as usize) + pos + 8) as *u8, out_cap - pos - 32)
+    if zlen < 0 { return -2 }
+    let tp = "IDAT".ptr as *u8
+    img_put_be32(out, pos, zlen as u32)
+    out[pos + 4] = tp[0]; out[pos + 5] = tp[1]; out[pos + 6] = tp[2]; out[pos + 7] = tp[3]
+    let idat_crc = crc32_ieee(((out as usize) + pos + 4) as *u8, 4 + (zlen as usize))
+    img_put_be32(out, pos + 8 + (zlen as usize), idat_crc)
+    pos += 12 + (zlen as usize)
+
+    var dummy: [1]u8 = [0]
+    pos = png_write_chunk(out, pos, "IEND", &dummy[0], 0)
+    return pos as isize
+}
+
+// Writes an uncompressed 24-bit bottom-up BMP image.
+fn image_encode_bmp_rgb(rgb: *u8, w: usize, h: usize, out: *u8, out_cap: usize) -> isize {
+    let stride = ((w * 3 + 3) / 4) * 4
+    let px_sz = stride * h
+    let total = 54 + px_sz
+    if out_cap < total { return -1 }
+    var i: usize = 0
+    while i < total { out[i] = 0; i += 1 }
+    out[0] = 66; out[1] = 77 // 'BM'
+    img_put_le32(out, 2, total as u32)
+    img_put_le32(out, 10, 54)
+    img_put_le32(out, 14, 40)
+    img_put_le32(out, 18, w as u32)
+    img_put_le32(out, 22, h as u32)
+    out[26] = 1
+    out[28] = 24
+    img_put_le32(out, 34, px_sz as u32)
+    var y: usize = 0
+    while y < h {
+        let src_row = (h - 1 - y) * w * 3
+        let dst_row = 54 + y * stride
+        var x: usize = 0
+        while x < w {
+            out[dst_row + x * 3 + 0] = rgb[src_row + x * 3 + 2] // B
+            out[dst_row + x * 3 + 1] = rgb[src_row + x * 3 + 1] // G
+            out[dst_row + x * 3 + 2] = rgb[src_row + x * 3 + 0] // R
+            x += 1
+        }
+        y += 1
+    }
+    return total as isize
+}

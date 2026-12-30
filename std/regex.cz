@@ -1,0 +1,196 @@
+// std/regex.cz — [stable: pure-Cz] Linear-time backtracking-free NFA/Pike-style matcher (zero-CRT, zero-alloc, ReDoS-safe)
+// Supports: literals, '.', '^', '$', '?', '*', '+', '\' escapes, character classes '[abc]', '[a-z]', '[^0-9]'.
+
+fn rx_class_match(pat: *u8, plen: usize, ppos: usize, ch: u8, out_next: *usize) -> bool {
+    var i = ppos
+    var neg = false
+    if i < plen && pat[i] == 94 { neg = true; i += 1 } // '^'
+    var matched = false
+    while i < plen && pat[i] != 93 { // ']'
+        var c1 = pat[i]
+        if c1 == 92 && i + 1 < plen { i += 1; c1 = pat[i] }
+        if i + 2 < plen && pat[i + 1] == 45 && pat[i + 2] != 93 { // '-'
+            var c2 = pat[i + 2]
+            i += 3
+            if c2 == 92 && i < plen { c2 = pat[i]; i += 1 }
+            if ch >= c1 && ch <= c2 { matched = true }
+        } else {
+            if ch == c1 { matched = true }
+            i += 1
+        }
+    }
+    if i >= plen || pat[i] != 93 { return false }
+    *out_next = i + 1
+    if neg { return !matched }
+    return matched
+}
+
+fn rx_atom_len(pat: *u8, plen: usize, ppos: usize) -> usize {
+    if ppos >= plen { return 0 }
+    let c = pat[ppos]
+    if c == 92 && ppos + 1 < plen { return 2 } // escape
+    if c == 91 { // '[...]'
+        var i = ppos + 1
+        while i < plen {
+            if pat[i] == 92 && i + 1 < plen { i += 2 }
+            else if pat[i] == 93 { return i + 1 - ppos }
+            else { i += 1 }
+        }
+        return plen - ppos
+    }
+    return 1
+}
+
+fn rx_match_atom(pat: *u8, plen: usize, ppos: usize, ch: u8) -> bool {
+    if ppos >= plen { return false }
+    let c = pat[ppos]
+    if c == 46 { return ch != 10 } // '.' matches non-newline
+    if c == 92 && ppos + 1 < plen { return pat[ppos + 1] == ch }
+    if c == 91 {
+        var nxt: usize = 0
+        return rx_class_match(pat, plen, ppos + 1, ch, &nxt)
+    }
+    return c == ch
+}
+
+fn rx_match_here(pat: *u8, plen: usize, ppos: usize, txt: *u8, tlen: usize, tpos: usize) -> bool {
+    var states_a: [256]u8 = [0; 256]
+    var states_b: [256]u8 = [0; 256]
+    var nst = plen + 1
+    if nst > 256 { return false }
+
+    // Initial epsilon closure: track active pattern positions via linear-time DP across txt[tpos..tlen].
+    var p = ppos
+    states_a[p] = 1
+    var k: usize = tpos
+    while true {
+        // Expand zero-length quantifiers ('?', '*') and '$' assertions inside states_a.
+        var changed = true
+        while changed {
+            changed = false
+            var s = ppos
+            while s < plen {
+                if states_a[s] != 0 {
+                    let alen = rx_atom_len(pat, plen, s)
+                    let qpos = s + alen
+                    if qpos < plen && (pat[qpos] == 42 || pat[qpos] == 63) { // '*' or '?'
+                        if states_a[qpos + 1] == 0 {
+                            states_a[qpos + 1] = 1
+                            changed = true
+                        }
+                    } else if pat[s] == 36 && s + 1 == plen && k == tlen { // '$'
+                        if states_a[plen] == 0 {
+                            states_a[plen] = 1
+                            changed = true
+                        }
+                    }
+                }
+                s += 1
+            }
+        }
+        if states_a[plen] != 0 { return true }
+        if k >= tlen { return false }
+
+        let ch = txt[k]
+        var i: usize = 0
+        while i < nst { states_b[i] = 0; i += 1 }
+        var s = ppos
+        while s < plen {
+            if states_a[s] != 0 && !(pat[s] == 36 && s + 1 == plen) {
+                let alen = rx_atom_len(pat, plen, s)
+                let qpos = s + alen
+                if rx_match_atom(pat, plen, s, ch) {
+                    if qpos < plen && pat[qpos] == 42 { // '*'
+                        states_b[s] = 1
+                        states_b[qpos + 1] = 1
+                    } else if qpos < plen && pat[qpos] == 43 { // '+'
+                        states_b[s] = 1
+                        states_b[qpos + 1] = 1
+                    } else if qpos < plen && pat[qpos] == 63 { // '?'
+                        states_b[qpos + 1] = 1
+                    } else {
+                        states_b[qpos] = 1
+                    }
+                }
+            }
+            s += 1
+        }
+        i = 0
+        while i < nst { states_a[i] = states_b[i]; i += 1 }
+        k += 1
+    }
+    return false
+}
+
+fn regex_match(pattern: str, text: str) -> bool {
+    let pp = pattern.ptr as *u8
+    let tp = text.ptr as *u8
+    if pattern.len > 0 && pp[0] == 94 { // '^'
+        return rx_match_here(pp, pattern.len, 1, tp, text.len, 0)
+    }
+    var i: usize = 0
+    while i <= text.len {
+        if rx_match_here(pp, pattern.len, 0, tp, text.len, i) { return true }
+        i += 1
+    }
+    return false
+}
+
+fn regex_full_match(pattern: str, text: str) -> bool {
+    let pp = pattern.ptr as *u8
+    let tp = text.ptr as *u8
+    var ppos: usize = 0
+    var plen = pattern.len
+    if plen > 0 && pp[0] == 94 { ppos = 1 }
+    // Ensure pattern reaches plen exactly at tlen (check end state only after consuming all bytes).
+    var states_a: [256]u8 = [0; 256]
+    var states_b: [256]u8 = [0; 256]
+    if plen + 1 > 256 { return false }
+    states_a[ppos] = 1
+    var k: usize = 0
+    while true {
+        var changed = true
+        while changed {
+            changed = false
+            var s = ppos
+            while s < plen {
+                if states_a[s] != 0 {
+                    let alen = rx_atom_len(pp, plen, s)
+                    let qpos = s + alen
+                    if qpos < plen && (pp[qpos] == 42 || pp[qpos] == 63) {
+                        if states_a[qpos + 1] == 0 { states_a[qpos + 1] = 1; changed = true }
+                    } else if pp[s] == 36 && s + 1 == plen && k == text.len {
+                        if states_a[plen] == 0 { states_a[plen] = 1; changed = true }
+                    }
+                }
+                s += 1
+            }
+        }
+        if k == text.len { return states_a[plen] != 0 }
+        let ch = tp[k]
+        var i: usize = 0
+        while i <= plen { states_b[i] = 0; i += 1 }
+        var s = ppos
+        while s < plen {
+            if states_a[s] != 0 && !(pp[s] == 36 && s + 1 == plen) {
+                let alen = rx_atom_len(pp, plen, s)
+                let qpos = s + alen
+                if rx_match_atom(pp, plen, s, ch) {
+                    if qpos < plen && (pp[qpos] == 42 || pp[qpos] == 43) {
+                        states_b[s] = 1
+                        states_b[qpos + 1] = 1
+                    } else if qpos < plen && pp[qpos] == 63 {
+                        states_b[qpos + 1] = 1
+                    } else {
+                        states_b[qpos] = 1
+                    }
+                }
+            }
+            s += 1
+        }
+        i = 0
+        while i <= plen { states_a[i] = states_b[i]; i += 1 }
+        k += 1
+    }
+    return false
+}

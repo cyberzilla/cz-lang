@@ -1,0 +1,22 @@
+use std.csv
+use std.strbuf
+
+fn main() -> i32 {
+    let line = "alpha,\"beta, \"\"two\"\"\",42\n"
+    var pos: usize = 0
+    var field: [64]u8 = [0; 64]
+    var row_end = false
+    let n1 = csv_next_field(line.ptr as *u8, line.len, &pos, &field[0], 63, &row_end)
+    if n1 != 5 || row_end { return 1 }
+    let n2 = csv_next_field(line.ptr as *u8, line.len, &pos, &field[0], 63, &row_end)
+    if n2 != 11 || row_end || field[4] != 44 { return 2 }
+    let n3 = csv_next_field(line.ptr as *u8, line.len, &pos, &field[0], 63, &row_end)
+    if n3 != 2 || !row_end || field[0] != 52 || field[1] != 50 { return 3 }
+
+    var out: [64]u8 = [0; 64]
+    var sb = strbuf_init(&out[0], 64)
+    if !csv_write_field(&sb, "a,b", true) { return 4 }
+    if !csv_write_field(&sb, "ok", false) { return 5 }
+    if sb.len != 8 { return 6 }
+    return 0
+}

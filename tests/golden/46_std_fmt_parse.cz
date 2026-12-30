@@ -1,0 +1,10 @@
+use std.fmt
+
+fn main() -> i32 {
+    if !str_eq("cz-lang", "cz-lang") { return 1 }
+    if str_eq("cz", "cx") { return 2 }
+    if !str_starts_with("https://cz-lang.dev", "https://") { return 3 }
+    if str_find_byte("a:b:c", 58) != 1 { return 4 }
+    if parse_i64("-12345") != -12345 { return 5 }
+    return 0
+}

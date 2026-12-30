@@ -1,0 +1,12 @@
+use std.mem
+
+fn main() -> i32 {
+    var a: [16]u8 = [0; 16]
+    var b: [16]u8 = [0; 16]
+    mem_set(&a[0], 0x5A, 16)
+    mem_copy(&b[0], &a[0], 16)
+    if !mem_eq(&a[0], &b[0], 16) { return 1 }
+    b[15] = 0x5B
+    if mem_eq(&a[0], &b[0], 16) { return 2 }
+    return 0
+}

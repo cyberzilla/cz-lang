@@ -512,6 +512,16 @@ static Expr *parse_expr_bp_impl(Parser *p, int min_bp) {
             continue;
         }
 
+        if (op == TOK_QUESTION) {
+            SourceSpan sp = ps_cur(p)->span;
+            ps_advance(p);
+            Expr *te = ps_alloc_expr(p, EXPR_TRY, sp);
+            te->as.unary.op = TOK_QUESTION;
+            te->as.unary.operand = lhs;
+            lhs = te;
+            continue;
+        }
+
         if (op == TOK_LBRACKET) {
             SourceSpan sp = ps_cur(p)->span;
             ps_advance(p);

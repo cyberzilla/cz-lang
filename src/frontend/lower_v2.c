@@ -199,6 +199,7 @@ static Expr *clone_expr(Arena *a, const Expr *e, const TSubst *sub) {
             break;
         case EXPR_UNARY:
         case EXPR_AWAIT:
+        case EXPR_TRY:
             c->as.unary.operand = clone_expr(a, e->as.unary.operand, sub);
             break;
         case EXPR_BINARY:
@@ -484,6 +485,7 @@ static void rewrite_expr(LowerV2Ctx *c, Expr *e) {
             break;
         case EXPR_UNARY:
         case EXPR_AWAIT:
+        case EXPR_TRY:
             rewrite_expr(c, e->as.unary.operand);
             break;
         case EXPR_BINARY:
@@ -750,6 +752,7 @@ static void hoist_rewrite_expr(Arena *a, Expr **ep, const StrView *hoisted, size
             break;
         case EXPR_UNARY:
         case EXPR_AWAIT:
+        case EXPR_TRY:
             hoist_rewrite_expr(a, &e->as.unary.operand, hoisted, hcount, f_param);
             break;
         case EXPR_BINARY:

@@ -1,0 +1,88 @@
+// std/web.cz — [stable: pure-Cz] Zero-allocation HTTP router & response helper (matches exact, prefix, and :param)
+use std.strbuf
+
+struct WebRoute {
+    method: str,
+    pattern: str,
+    handler_id: i32
+}
+
+struct WebRouter {
+    routes: *WebRoute,
+    count: usize,
+    cap: usize
+}
+
+fn web_router_init(buf: *WebRoute, cap: usize) -> WebRouter {
+    return WebRouter { routes: buf, count: 0, cap: cap }
+}
+
+fn web_route_add(r: *WebRouter, method: str, pattern: str, handler_id: i32) -> bool {
+    if r.count >= r.cap { return false }
+    r.routes[r.count] = WebRoute { method: method, pattern: pattern, handler_id: handler_id }
+    r.count += 1
+    return true
+}
+
+fn web_str_eq(a: str, b: str) -> bool {
+    if a.len != b.len { return false }
+    let pa = a.ptr as *u8
+    let pb = b.ptr as *u8
+    var i: usize = 0
+    while i < a.len { if pa[i] != pb[i] { return false }; i += 1 }
+    return true
+}
+
+// Matches pattern segment-by-segment; supports ':param' capture (writes captured value to out_param) & trailing '*'.
+fn web_match_pattern(pattern: str, path: str, out_param: *u8, param_cap: usize, out_param_len: *usize) -> bool {
+    let pp = pattern.ptr as *u8
+    let tp = path.ptr as *u8
+    var pi: usize = 0
+    var ti: usize = 0
+    *out_param_len = 0
+    while pi < pattern.len && ti < path.len {
+        if pp[pi] == 42 { return true } // '*' wildcard
+        if pp[pi] == 58 { // ':param'
+            while pi < pattern.len && pp[pi] != 47 { pi += 1 }
+            var plen: usize = 0
+            while ti < path.len && tp[ti] != 47 {
+                if plen < param_cap { out_param[plen] = tp[ti]; plen += 1 }
+                ti += 1
+            }
+            if plen < param_cap { out_param[plen] = 0 }
+            *out_param_len = plen
+            continue
+        }
+        if pp[pi] != tp[ti] { return false }
+        pi += 1
+        ti += 1
+    }
+    if pi < pattern.len && pp[pi] == 42 { return true }
+    return pi == pattern.len && ti == path.len
+}
+
+fn web_router_dispatch(r: *WebRouter, method: str, path: str, out_param: *u8, param_cap: usize, out_param_len: *usize) -> i32 {
+    var i: usize = 0
+    while i < r.count {
+        if web_str_eq(r.routes[i].method, method) || web_str_eq(r.routes[i].method, "*") {
+            if web_match_pattern(r.routes[i].pattern, path, out_param, param_cap, out_param_len) {
+                return r.routes[i].handler_id
+            }
+        }
+        i += 1
+    }
+    return -1
+}
+
+fn web_build_response(sb: *StrBuf, status_code: i32, status_text: str, content_type: str, body: str) -> bool {
+    let _1 = strbuf_push_str(sb, "HTTP/1.1 ")
+    let _2 = strbuf_push_i64(sb, status_code as i64)
+    let _3 = strbuf_push_str(sb, " ")
+    let _4 = strbuf_push_str(sb, status_text)
+    let _5 = strbuf_push_str(sb, "\r\nContent-Type: ")
+    let _6 = strbuf_push_str(sb, content_type)
+    let _7 = strbuf_push_str(sb, "\r\nContent-Length: ")
+    let _8 = strbuf_push_u64(sb, body.len as u64)
+    let _9 = strbuf_push_str(sb, "\r\nConnection: close\r\n\r\n")
+    return strbuf_push_str(sb, body) >= 0
+}

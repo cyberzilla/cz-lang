@@ -1,0 +1,10 @@
+fn divide(a: i32, b: i32) -> i32 {
+    return a / b
+}
+
+fn main() -> i32 {
+    let q = divide(a: 84, b: 2)
+    let r = divide(b: 7, a: 49)
+    if q != 42 || r != 7 { return 1 }
+    return 0
+}

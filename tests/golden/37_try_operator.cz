@@ -1,0 +1,41 @@
+fn parse_pos(x: i32) -> Result<i32, i32> {
+    if x < 0 { return Err(-1) }
+    return Ok(x * 2)
+}
+
+fn chain_pos(a: i32, b: i32) -> Result<i32, i32> {
+    let x = parse_pos(a)?
+    let y = parse_pos(b)?
+    return Ok(x + y)
+}
+
+fn maybe_inc(x: i32) -> Option<i32> {
+    if x == 0 { return None }
+    return Some(x + 1)
+}
+
+fn chain_opt(a: i32, b: i32) -> Option<i32> {
+    let x = maybe_inc(a)?
+    let y = maybe_inc(b)?
+    return Some(x + y)
+}
+
+fn main() -> i32 {
+    match chain_pos(10, 11) {
+        Ok(v) => { if v != 42 { return 1 } }
+        Err(_) => { return 2 }
+    }
+    match chain_pos(10, -5) {
+        Ok(_) => { return 3 }
+        Err(e) => { if e != -1 { return 4 } }
+    }
+    match chain_opt(4, 5) {
+        Some(v) => { if v != 11 { return 5 } }
+        None => { return 6 }
+    }
+    match chain_opt(4, 0) {
+        Some(_) => { return 7 }
+        None => { }
+    }
+    return 0
+}

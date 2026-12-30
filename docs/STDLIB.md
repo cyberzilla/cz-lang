@@ -1,18 +1,18 @@
-# Standard Library Reference (`std/*.cz` — 47 Embedded Modules)
+# Standard Library Reference (`std/*.cz` — 55 Embedded Modules)
 
-All **47 `std/*.cz` modules** are embedded directly inside the compiler binary (`src/driver/embedded_std.h`). No external stdlib files need to be shipped alongside the compiler, and whole-program *tree-shaking* (`ir_shake_unused()` under `--opt=1`) eliminates unreachable functions, globals, externs, and strings so `hello.cz` stays `<= 2 KB` (`--no-rsrc`).
+All **55 `std/*.cz` modules** are embedded directly inside the compiler binary (`src/driver/embedded_std.h`). No external stdlib files need to be shipped alongside the compiler, and whole-program *tree-shaking* (`ir_shake_unused()` under `--opt=1`) eliminates unreachable functions, globals, externs, and strings so `hello.cz` stays `<= 2 KB` (`--no-rsrc`).
 
-All `47/47` modules are verified to import simultaneously in a single program and compile cleanly across all six native targets (`win-x64`, `win-x86`, `win-arm64`, `linux-x64`, `linux-x86`, `linux-arm64`).
+All `55/55` modules are verified to import simultaneously in a single program and compile cleanly across all six native targets (`win-x64`, `win-x86`, `win-arm64`, `linux-x64`, `linux-x86`, `linux-arm64`).
 
 ---
 
-## Category Summary (Total: `47` Modules)
+## Category Summary (Total: `55` Modules)
 
 | Category | Count | Modules |
 | :--- | ---: | :--- |
-| 1. Core, Collections & Scheduler | 14 | `arena`, `encoding`, `fmt`, `fs`, `map`, `math`, `mem`, `result`, `sched`, `simd`, `strbuf`, `sys`, `time`, `vec` |
-| 2. UI, Dialog, WebView & Data | 7 | `barcode`, `dialog`, `json`, `matrix2d`, `sqlite`, `ui`, `webview` |
-| 3. Networking & Web | 5 | `http`, `mqtt`, `net`, `tls`, `ws` |
+| 1. Core, Collections, Sync & Scheduler | 15 | `arena`, `encoding`, `fmt`, `fs`, `map`, `math`, `mem`, `result`, `sched`, `simd`, `strbuf`, `sync`, `sys`, `time`, `vec` |
+| 2. UI, Dialog, WebView, Image & Data | 12 | `barcode`, `compress`, `csv`, `dialog`, `image`, `json`, `matrix2d`, `regex`, `sqlite`, `toml`, `ui`, `webview` |
+| 3. Networking, Web & ORM | 7 | `http`, `mqtt`, `net`, `orm`, `tls`, `web`, `ws` |
 | 4. Cryptography, PQC & Web3 | 10 | `aead`, `crypto`, `csprng`, `ed25519`, `pqc`, `secp256k1`, `u256`, `wallet`, `web3`, `x25519` |
 | 5. Hardware & IoT | 11 | `biometric`, `bt`, `camera`, `device`, `gpio`, `i2c`, `printer`, `serial`, `spi`, `usb`, `wifi` |
 
@@ -24,7 +24,7 @@ All `47/47` modules are verified to import simultaneously in a single program an
 
 ---
 
-## 1. Core, Collections & Scheduler (`14` Modules)
+## 1. Core, Collections, Sync & Scheduler (`15` Modules)
 
 | Module | Status | Key Functions / Purpose |
 | :--- | :--- | :--- |
@@ -42,6 +42,7 @@ All `47/47` modules are verified to import simultaneously in a single program an
 | `std.map` | `[stable: pure-Cz]` | Open-addressing hash map (FNV-1a + linear probing + tombstones: `MapU64`, `MapStr`): `map_u64_init`, `map_u64_set`, `map_u64_get`, `map_u64_get_or`, `map_u64_has`, `map_u64_del`, `map_u64_clear`, and `map_str_*` variants. |
 | `std.sched` | `[stable: pure-Cz]` | Zero-allocation cooperative event loop & task scheduler across OSes + `wasm32` (`SchedLoop`, `SchedTask`, `SchedChanI64`): `sched_loop_init`, `sched_spawn`, `sched_spawn_after_ms`, `sched_spawn_interval_ms`, `sched_yield_step`, `sched_sleep_task`, `sched_wait_fd`, `sched_wake_fd`, `sched_complete`, `sched_cancel`, `sched_next_ready`, `sched_active_count`, `sched_nearest_wait_ms`, `sched_task_result`, `sched_chan_init`, `sched_chan_push`, `sched_chan_pop`, `sched_chan_is_empty`, `sched_chan_len`. |
 | `std.simd` | `[stable: pure-Cz]` | Portable 128-bit vector lanes (`F32x4`, `F64x2`, `I32x4`): `f32x4_*`, `f64x2_*`, `i32x4_*`, `simd_dot_f64`, `simd_dot_f32`, `simd_find_byte3`. |
+| `std.sync` | `[stable: pure-Cz]` | Bounded ring channel & spinlock primitives (`SpinLock`, `ChanI64`): `spinlock_init`, `spinlock_try_lock`, `spinlock_lock`, `spinlock_unlock`, `chan_i64_init`, `chan_i64_send`, `chan_i64_recv`, `chan_i64_close`, `chan_i64_len`, `chan_i64_is_closed` (single-thread fallback; atomic backing arrives in Fase 3). |
 
 ### Example: Cooperative Scheduler (`std.sched`)
 ```cz
@@ -70,7 +71,7 @@ fn main() -> i32 {
 
 ---
 
-## 2. UI, Dialog, WebView & Data (`7` Modules)
+## 2. UI, Dialog, WebView, Image & Data (`12` Modules)
 
 | Module | Status | Key Functions / Purpose |
 | :--- | :--- | :--- |
@@ -81,10 +82,15 @@ fn main() -> i32 {
 | `std.sqlite` | `[stable: OS-native FFI]` | Cross-OS native SQLite3 wrapper with parameterized binding: `sql_open`, `sql_close`, `sql_exec`, `sql_prepare`, `sql_bind_i64`, `sql_bind_text`, `sql_step`, `sql_reset`, `sql_col_i64`, `sql_col_text`, `sql_col_str`, `sql_errmsg`, `sql_finalize`. |
 | `std.barcode` | `[stable: pure-Cz]` | Pure 1D barcode encoder & decoder (Code 128 Set B, Code 39, EAN-13, UPC-A, EAN-8, ITF-14, Codabar) + SVG export: `barcode_code128b`, `barcode_code39`, `barcode_ean13`, `barcode_upca`, `barcode_ean8`, `barcode_itf14`, `barcode_codabar`, `barcode1d_to_svg`, `barcode_decode_code128b`, `barcode_decode_ean13`. |
 | `std.matrix2d` | `[stable: pure-Cz]` | Pure 2D matrix encoder & decoder (QR Code ISO/IEC 18004 v1..6, DataMatrix, Compact Aztec) + SVG & ESC/POS raster: `qr_encode_m`, `qr_decode_m`, `datamatrix_encode`, `datamatrix_decode`, `aztec_compact_encode`, `aztec_compact_decode`, `matrix2d_to_svg`, `matrix2d_to_escpos_raster`. |
+| `std.regex` | `[stable: pure-Cz]` | Backtracking-free NFA regex matcher (ReDoS-safe; literals, `.`, `^`, `$`, `?`, `*`, `+`, `\`, `[a-z]`, `[^0-9]`): `regex_match`, `regex_full_match`. |
+| `std.csv` | `[stable: pure-Cz]` | RFC 4180 zero-allocation CSV reader & writer: `csv_next_field`, `csv_write_field`. |
+| `std.toml` | `[stable: pure-Cz]` | Minimal section-aware TOML reader: `toml_get_str`, `toml_get_i64`. |
+| `std.compress` | `[stable: pure-Cz]` | Adler-32 checksum, RLE compression, and RFC 1950 zlib stored-block encoder: `adler32`, `rle_compress`, `rle_decompress`, `zlib_store_encode`. |
+| `std.image` | `[stable: pure-Cz]` | Pure PNG (RGBA stored zlib) & BMP (RGB 24-bit) encoders: `image_encode_png_rgba`, `image_encode_bmp_rgb`. |
 
 ---
 
-## 3. Networking & Web (`5` Modules)
+## 3. Networking, Web & ORM (`7` Modules)
 
 | Module | Status | Key Functions / Purpose |
 | :--- | :--- | :--- |
@@ -93,6 +99,8 @@ fn main() -> i32 {
 | `std.tls` | `[stable: OS-native FFI]` | Native cross-OS HTTPS/TLS 1.2/1.3 client (Windows SChannel `secur32.dll` / WinHTTP; Linux OpenSSL `libssl.so.3` + `libcrypto.so.3` with hostname/IP verification & dynamic response buffer): `tls_sc_open_host`, `tls_sc_open_ipv4`, `tls_sc_open_ipv6`, `tls_sc_write`, `tls_sc_read`, `tls_sc_close`, `tls_get`, `tls_get_body`, `tls_get_ex`, `tls_post_json`, `tls_post_json_ex`, `tls_ssl_open_fd`, `tls_ssl_write`, `tls_ssl_read`, `tls_ssl_close`. |
 | `std.ws` | `[stable: OS-native FFI]` | RFC 6455 WebSocket client (`ws://` & `wss://`, IPv4/IPv6/auto-DNS, ping/pong): `ws_open_url`, `ws_open_ipv4`, `ws_open_ipv6`, `wss_open_host`, `wss_open_ipv4`, `wss_open_ipv6`, `ws_conn_send_text`, `ws_conn_send_binary`, `ws_conn_send_ping`, `ws_conn_recv`, `ws_conn_close`. |
 | `std.mqtt` | `[stable: pure-Cz]` | Zero-allocation MQTT 3.1.1 client for IoT pub/sub (over `std.net`): `mqtt_connect`, `mqtt_publish`, `mqtt_subscribe`, `mqtt_ping`, `mqtt_disconnect`, `mqtt_parse_publish`. |
+| `std.web` | `[stable: pure-Cz]` | HTTP route table with `:param`/`*` matching & response builder (`WebRoute`, `WebRouter`): `web_router_init`, `web_route_add`, `web_match_pattern`, `web_router_dispatch`, `web_build_response`. |
+| `std.orm` | `[stable: pure-Cz]` | Parameterized SQL query builders & string escaping helpers: `orm_select_by_id`, `orm_insert_placeholders`, `orm_quote_sql_str`. |
 
 ---
 

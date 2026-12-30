@@ -967,6 +967,48 @@ void ir_optimize(IrModule *mod) {
     ir_optimize_ex(mod, 1u);
 }
 
+/* Lightweight static escape check (`--borrow-check`): flags returning a pointer to a local stack slot. */
+bool ir_borrow_check(const IrModule *mod, StrView source_text, DiagList *diags) {
+    if (!mod) return true;
+    bool ok = true;
+    for (uint32_t fi = 0; fi < mod->func_count; fi++) {
+        const IrFunc *fn = &mod->funcs[fi];
+        if (!fn->slots || fn->slot_count == 0u || fn->instr_count == 0u) continue;
+        bool *is_local_ptr = (bool *)calloc(fn->slot_count, sizeof(bool));
+        if (!is_local_ptr) continue;
+        for (int pass = 0; pass < 3; pass++) {
+            for (uint32_t i = 0; i < fn->instr_count; i++) {
+                const IrInstr *in = &fn->instrs[i];
+                if (in->op == IR_ADDR_OF && in->dst >= 0 && in->a >= 0 &&
+                    (uint32_t)in->dst < fn->slot_count && (uint32_t)in->a < fn->slot_count &&
+                    !fn->slots[in->a].is_param) {
+                    is_local_ptr[in->dst] = true;
+                } else if ((in->op == IR_COPY || in->op == IR_FIELD_PTR || in->op == IR_INDEX_PTR || in->op == IR_CAST) &&
+                           in->dst >= 0 && in->a >= 0 &&
+                           (uint32_t)in->dst < fn->slot_count && (uint32_t)in->a < fn->slot_count &&
+                           is_local_ptr[in->a]) {
+                    is_local_ptr[in->dst] = true;
+                }
+            }
+        }
+        for (uint32_t i = 0; i < fn->instr_count; i++) {
+            const IrInstr *in = &fn->instrs[i];
+            if (in->op == IR_RET && in->a >= 0 && (uint32_t)in->a < fn->slot_count &&
+                is_local_ptr[in->a] && fn->ret_type && type_is_ptr(fn->ret_type)) {
+                SourceSpan sp = { mod->source_file, in->line ? in->line : 1u, 1u, 0u, 1u };
+                if (diags) {
+                    diag_error(diags, 37, sp, source_text,
+                               "borrow-check: fungsi '%.*s' mengembalikan pointer ke slot stack lokal (dangling pointer)",
+                               (int)fn->name.len, fn->name.data);
+                }
+                ok = false;
+            }
+        }
+        free(is_local_ptr);
+    }
+    return ok;
+}
+
 static uint64_t str_fnv1a(StrView s) {
     uint64_t h = 14695981039346656037ULL;
     for (size_t i = 0; i < s.len; i++) {

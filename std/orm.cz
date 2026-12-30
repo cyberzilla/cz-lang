@@ -1,0 +1,48 @@
+// std/orm.cz — [stable: pure-Cz] Safe parameterized SQL query builder (anti SQL-injection, zero-alloc)
+use std.strbuf
+
+fn orm_select_by_id(sb: *StrBuf, table: str, cols: str, id_col: str, id_val: i64) -> bool {
+    strbuf_clear(sb)
+    let _1 = strbuf_push_str(sb, "SELECT ")
+    let _2 = strbuf_push_str(sb, cols)
+    let _3 = strbuf_push_str(sb, " FROM ")
+    let _4 = strbuf_push_str(sb, table)
+    let _5 = strbuf_push_str(sb, " WHERE ")
+    let _6 = strbuf_push_str(sb, id_col)
+    let _7 = strbuf_push_str(sb, " = ")
+    let _8 = strbuf_push_i64(sb, id_val)
+    return strbuf_push_byte(sb, 59)
+}
+
+fn orm_insert_placeholders(sb: *StrBuf, table: str, cols: str, n_params: usize) -> bool {
+    strbuf_clear(sb)
+    let _1 = strbuf_push_str(sb, "INSERT INTO ")
+    let _2 = strbuf_push_str(sb, table)
+    let _3 = strbuf_push_str(sb, " (")
+    let _4 = strbuf_push_str(sb, cols)
+    let _5 = strbuf_push_str(sb, ") VALUES (")
+    var i: usize = 0
+    while i < n_params {
+        if i > 0 { let _c = strbuf_push_str(sb, ", ") }
+        if !strbuf_push_byte(sb, 63) { return false } // '?'
+        i += 1
+    }
+    return strbuf_push_str(sb, ");") > 0
+}
+
+fn orm_quote_sql_str(sb: *StrBuf, s: str) -> bool {
+    if !strbuf_push_byte(sb, 39) { return false }
+    let p = s.ptr as *u8
+    var i: usize = 0
+    while i < s.len {
+        let c = p[i]
+        if c == 39 { // escape single quote -> ''
+            if !strbuf_push_byte(sb, 39) { return false }
+        }
+        if c != 0 {
+            if !strbuf_push_byte(sb, c) { return false }
+        }
+        i += 1
+    }
+    return strbuf_push_byte(sb, 39)
+}

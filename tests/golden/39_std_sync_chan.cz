@@ -1,0 +1,20 @@
+use std.sync
+
+fn main() -> i32 {
+    var buf: [4]i64 = [0; 4]
+    var ch = chan_i64_init(&buf[0], 4)
+    if !chan_i64_send(&ch, 10) { return 1 }
+    if !chan_i64_send(&ch, 20) { return 2 }
+    if !chan_i64_send(&ch, 30) { return 3 }
+    if !chan_i64_send(&ch, 40) { return 4 }
+    if chan_i64_send(&ch, 50) { return 5 } // full
+    var v: i64 = 0
+    if !chan_i64_recv(&ch, &v) || v != 10 { return 6 }
+    if !chan_i64_send(&ch, 50) { return 7 }
+    chan_i64_close(&ch)
+    if chan_i64_send(&ch, 60) { return 8 } // closed
+    var sum: i64 = 0
+    while chan_i64_recv(&ch, &v) { sum += v }
+    if sum != 140 { return 9 }
+    return 0
+}

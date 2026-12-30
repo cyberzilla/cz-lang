@@ -1,0 +1,99 @@
+// std/compress.cz — [stable: pure-Cz] Zero-CRT lossless RLE + DEFLATE-stored/zlib-adler32 codec (zero-alloc)
+
+fn adler32(data: *u8, len: usize) -> u32 {
+    var s1: u32 = 1
+    var s2: u32 = 0
+    var i: usize = 0
+    while i < len {
+        s1 = (s1 + (data[i] as u32)) % 65521
+        s2 = (s2 + s1) % 65521
+        i += 1
+    }
+    return (s2 << 16) | s1
+}
+
+// PackBits-style byte RLE (guaranteed worst-case size <= len + (len/127) + 2).
+fn rle_compress(src: *u8, len: usize, out: *u8, out_cap: usize) -> isize {
+    var i: usize = 0
+    var o: usize = 0
+    while i < len {
+        var run: usize = 1
+        while i + run < len && src[i + run] == src[i] && run < 127 {
+            run += 1
+        }
+        if run >= 3 {
+            if o + 2 > out_cap { return -1 }
+            out[o] = (0x80 | (run as u8)) as u8
+            out[o + 1] = src[i]
+            o += 2
+            i += run
+        } else {
+            let lit_start = i
+            var lit: usize = 0
+            while i < len && lit < 127 {
+                if i + 2 < len && src[i] == src[i + 1] && src[i] == src[i + 2] { break }
+                i += 1
+                lit += 1
+            }
+            if o + 1 + lit > out_cap { return -1 }
+            out[o] = lit as u8
+            o += 1
+            var k: usize = 0
+            while k < lit {
+                out[o + k] = src[lit_start + k]
+                k += 1
+            }
+            o += lit
+        }
+    }
+    return o as isize
+}
+
+fn rle_decompress(src: *u8, len: usize, out: *u8, out_cap: usize) -> isize {
+    var i: usize = 0
+    var o: usize = 0
+    while i < len {
+        let hdr = src[i]
+        i += 1
+        if (hdr & 0x80) != 0 {
+            let run = (hdr & 0x7F) as usize
+            if i >= len || o + run > out_cap { return -1 }
+            let val = src[i]
+            i += 1
+            var k: usize = 0
+            while k < run { out[o + k] = val; k += 1 }
+            o += run
+        } else {
+            let lit = hdr as usize
+            if i + lit > len || o + lit > out_cap { return -1 }
+            var k: usize = 0
+            while k < lit { out[o + k] = src[i + k]; k += 1 }
+            i += lit
+            o += lit
+        }
+    }
+    return o as isize
+}
+
+// Valid RFC 1950 zlib stream using uncompressed DEFLATE stored blocks (readable by Python zlib/gzip tools).
+fn zlib_store_encode(src: *u8, len: usize, out: *u8, out_cap: usize) -> isize {
+    if len > 65535 { return -1 }
+    if out_cap < len + 11 { return -1 }
+    out[0] = 0x78
+    out[1] = 0x01
+    out[2] = 0x01 // BFINAL=1, BTYPE=00 (stored)
+    out[3] = (len & 0xFF) as u8
+    out[4] = ((len >> 8) & 0xFF) as u8
+    let nlen = (len ^ 0xFFFF) as u32
+    out[5] = (nlen & 0xFF) as u8
+    out[6] = ((nlen >> 8) & 0xFF) as u8
+    var i: usize = 0
+    while i < len { out[7 + i] = src[i]; i += 1 }
+    let adl = adler32(src, len)
+    let o = 7 + len
+    out[o]     = ((adl >> 24) & 0xFF) as u8
+    out[o + 1] = ((adl >> 16) & 0xFF) as u8
+    out[o + 2] = ((adl >> 8) & 0xFF) as u8
+    out[o + 3] = (adl & 0xFF) as u8
+    return (o + 4) as isize
+}

@@ -832,6 +832,9 @@ static bool compile_internal(
         ir_optimize_ex(&ir, opts->opt_level);
         ir_shake_unused(&ir);
     }
+    if (opts->borrow_check) {
+        if (!ir_borrow_check(&ir, src_view, diags_out)) goto cleanup;
+    }
     if (opts->cmd != CMD_EMIT_ASM && ir.main_func_index >= 0 && ui_doc_ptr != NULL) {
         SourceSpan sp = { file_view, 1, 1, 0, 1 };
         diag_warn(diags_out, 105, sp, src_view,

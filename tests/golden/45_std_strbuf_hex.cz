@@ -1,0 +1,13 @@
+use std.strbuf
+
+fn main() -> i32 {
+    var b: [64]u8 = [0; 64]
+    var sb = strbuf_init(&b[0], 64)
+    let _1 = strbuf_push_str(&sb, "cz")
+    let _2 = strbuf_push_i64(&sb, -42)
+    let _3 = strbuf_push_str(&sb, ":")
+    let _4 = strbuf_push_hex_u8(&sb, 0xAF)
+    if sb.len != 8 { return 1 }
+    if b[0] != 99 || b[2] != 45 || b[5] != 58 || (b[6] != 97 && b[6] != 65) { return 2 }
+    return 0
+}

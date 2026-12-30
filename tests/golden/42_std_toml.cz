@@ -1,0 +1,11 @@
+use std.toml
+
+fn main() -> i32 {
+    let doc = "[package]\nname = \"cz-app\"\nversion = \"1.0.0\" # comment\n[build]\nopt = 2\n"
+    var buf: [64]u8 = [0; 64]
+    let n = toml_get_str(doc, "package", "name", &buf[0], 63)
+    if n != 6 || buf[0] != 99 || buf[5] != 112 { return 1 }
+    if toml_get_i64(doc, "build", "opt", -1) != 2 { return 2 }
+    if toml_get_i64(doc, "missing", "opt", 99) != 99 { return 3 }
+    return 0
+}

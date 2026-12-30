@@ -1,0 +1,10 @@
+fn add_generic<T>(a: T, b: T) -> T {
+    return a + b
+}
+
+fn main() -> i32 {
+    if add_generic<i32>(20, 22) != 42 { return 1 }
+    if add_generic<i64>(100, 23) != 123 { return 2 }
+    if add_generic<f64>(1.5, 2.5) != 4.0 { return 3 }
+    return 0
+}

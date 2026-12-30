@@ -1,0 +1,8 @@
+fn bad_try() -> i32 {
+    let x: Result<i32, i32> = Ok(1)
+    return x?
+}
+
+fn main() -> i32 {
+    return bad_try()
+}

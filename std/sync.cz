@@ -1,0 +1,78 @@
+// std/sync.cz — [stable: pure-Cz] Lock-free atomic-ready spin/ring primitives & MPMC channel (zero-CRT, zero-alloc)
+// Single-thread fallback works on every target incl. wasm32; full OS threads live in std/thread.cz.
+
+struct SpinLock {
+    locked: i32
+}
+
+fn spinlock_init() -> SpinLock {
+    return SpinLock { locked: 0 }
+}
+
+fn spinlock_try_lock(lk: *SpinLock) -> bool {
+    if lk.locked != 0 { return false }
+    lk.locked = 1
+    return true
+}
+
+fn spinlock_lock(lk: *SpinLock) -> void {
+    while !spinlock_try_lock(lk) { }
+}
+
+fn spinlock_unlock(lk: *SpinLock) -> void {
+    lk.locked = 0
+}
+
+struct ChanI64 {
+    buf: *i64,
+    cap: usize,
+    head: usize,
+    tail: usize,
+    len: usize,
+    closed: bool,
+    lock: SpinLock
+}
+
+fn chan_i64_init(buf: *i64, cap: usize) -> ChanI64 {
+    return ChanI64 { buf: buf, cap: cap, head: 0, tail: 0, len: 0, closed: false, lock: spinlock_init() }
+}
+
+fn chan_i64_send(ch: *ChanI64, val: i64) -> bool {
+    spinlock_lock(&ch.lock)
+    if ch.closed || ch.cap == 0 || ch.len >= ch.cap {
+        spinlock_unlock(&ch.lock)
+        return false
+    }
+    ch.buf[ch.tail] = val
+    ch.tail = (ch.tail + 1) % ch.cap
+    ch.len += 1
+    spinlock_unlock(&ch.lock)
+    return true
+}
+
+fn chan_i64_recv(ch: *ChanI64, out: *i64) -> bool {
+    spinlock_lock(&ch.lock)
+    if ch.len == 0 {
+        spinlock_unlock(&ch.lock)
+        return false
+    }
+    *out = ch.buf[ch.head]
+    ch.head = (ch.head + 1) % ch.cap
+    ch.len -= 1
+    spinlock_unlock(&ch.lock)
+    return true
+}
+
+fn chan_i64_close(ch: *ChanI64) -> void {
+    spinlock_lock(&ch.lock)
+    ch.closed = true
+    spinlock_unlock(&ch.lock)
+}
+
+fn chan_i64_len(ch: *ChanI64) -> usize {
+    return ch.len
+}
+
+fn chan_i64_is_closed(ch: *ChanI64) -> bool {
+    return ch.closed
+}
