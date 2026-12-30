@@ -1,7 +1,7 @@
 # Cz-lang Formal Specification (v0.1 – Phase 0 Foundation)
 
 - **Status:** Frozen for Phase 0 (reference for Phases 1–4 bootstrap implementation)
-- **Parent Blueprint:** [rencana_blueprint_cz_lang.md](../rencana_blueprint_cz_lang.md)
+- **Parent Blueprint:** [rencana_blueprint_cz_lang.md](https://github.com/cyberzilla/cz-lang/blob/main/rencana_blueprint_cz_lang.md)
 - **Bootstrap Host Language:** Pure C11/C17 (*zero-dependency*)
 - **Source Encoding:** UTF-8 without BOM, LF or CRLF line endings
 
@@ -43,7 +43,7 @@
   - Default inference: `i64` (signed) or adapted to explicit target type (`u32`, `u8`, etc.) with range validation in `sema` (`CZ028`).
 - **Float:** `3.14`, `1.0e-5`, `0.5_0`. Default inference: `f64`.
 - **String (`"..."`):** UTF-8; escapes `\n`, `\r`, `\t`, `\\`, `\"`, `\'`, `\0`, `\xHH`, `\u{HHHH}`.
-  - **Interpolation (Phase 2+):** `{expr}` inside strings splits into `TOK_STR_PART` tokens and embedded expressions. Literal braces are written `{{` and `}}`.
+  - **Interpolation (Phase 2+):** `{expr}` inside strings splits into `TOK_STR_PART` tokens and embedded expressions. Literal braces are written <code>&#123;&#123;</code> and <code>&#125;&#125;</code>.
 - **Char/Byte (`'a'`):** produces a Unicode scalar (`u32`) or `u8` depending on context/ASCII.
 - **Color Literal (`#RRGGBB` / `#RRGGBBAA`):** exclusive to `*.czi` lexical mode (avoids colliding with `#if` / `#elif` / `#endif` in `*.cz`).
   - In `*.cz`, `#` at line start is only valid for `#if`, `#elif`, `#else`, `#endif`.

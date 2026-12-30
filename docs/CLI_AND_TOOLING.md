@@ -103,7 +103,7 @@ utils = "./vendor/utils"
 
 - `cz lsp` implements a **JSON-RPC stdio** server supporting: `publishDiagnostics`, `completion`, `hover`, `definition`, `rename`, and `documentSymbol`.
 - Quick LSP self-check: `cz lsp --self-test`.
-- The VS Code extension in [`editors/vscode/`](../editors/vscode/) has **zero `npm` dependencies** (copy or symlink the folder into your VS Code extensions directory; set `cz.compilerPath` if `cz` is not on `PATH`).
+- The VS Code extension in [`editors/vscode/`](https://github.com/cyberzilla/cz-lang/tree/main/editors/vscode) has **zero `npm` dependencies** (copy or symlink the folder into your VS Code extensions directory; set `cz.compilerPath` if `cz` is not on `PATH`).
 - Editor commands: `Cz-lang: Run Current File`, `Build Current File`, `Format Current File`, `Live Preview`, `Open Form Designer`, and `Restart Language Server`.
 
 ## 7. Diagnostic Code Reference (`CZxxx`)

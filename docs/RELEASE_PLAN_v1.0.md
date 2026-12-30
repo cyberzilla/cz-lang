@@ -1,6 +1,6 @@
 # Cz-lang v1.0.0 — Release Readiness Plan (Archive)
 
-This document complements the blueprint [rencana_blueprint_cz_lang.md](../rencana_blueprint_cz_lang.md) with concrete exit criteria used to certify **Cz-lang v1.0.0** as ready for distribution and real-world developer use.
+This document complements the blueprint [rencana_blueprint_cz_lang.md](https://github.com/cyberzilla/cz-lang/blob/main/rencana_blueprint_cz_lang.md) with concrete exit criteria used to certify **Cz-lang v1.0.0** as ready for distribution and real-world developer use.
 
 ## Targets & Release Gate Criteria
 

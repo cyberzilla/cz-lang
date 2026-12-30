@@ -1,0 +1,170 @@
+<!doctype html>
+<html lang="{{ site.lang | default: 'en' }}" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{% if page.title and page.title != site.title %}{{ page.title }} · {{ site.title }}{% else %}{{ site.title }} — {{ site.cz_version }}{% endif %}</title>
+  <meta name="description" content="{{ page.description | default: site.description | escape }}">
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='0' y2='1'%3E%3Cstop offset='0' stop-color='%232563EB'/%3E%3Cstop offset='1' stop-color='%230F172A'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect x='1' y='1' width='30' height='30' rx='7' fill='url(%23g)' stroke='%2360A5FA' stroke-width='1.5'/%3E%3Ctext x='16' y='21' text-anchor='middle' font-family='ui-monospace,Consolas,monospace' font-size='14' font-weight='700' fill='%23F8FAFC'%3ECZ%3C/text%3E%3C/svg%3E">
+  <script>
+    (function () {
+      try {
+        var saved = localStorage.getItem("cz-wiki-theme");
+        var theme = saved || (window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark");
+        document.documentElement.setAttribute("data-theme", theme);
+      } catch (e) {}
+    })();
+  </script>
+  <link rel="stylesheet" href="{{ '/assets/css/style.css' | relative_url }}">
+</head>
+<body>
+  <a class="skip-link" href="#content">Skip to content</a>
+
+  <header class="topbar">
+    <div class="topbar-left">
+      <button type="button" class="icon-btn menu-btn" id="menu-toggle" aria-label="Toggle navigation" aria-controls="sidebar" aria-expanded="false">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 7h16M4 12h16M4 17h16"/></svg>
+      </button>
+      <a class="brand" href="{{ '/' | relative_url }}">
+        <svg class="brand-logo" width="28" height="28" viewBox="0 0 32 32" aria-hidden="true">
+          <defs>
+            <linearGradient id="czBadgeGrad" x1="0" y1="0" x2="0" y2="1">
+              <stop offset="0" stop-color="#2563EB"/>
+              <stop offset="1" stop-color="#0F172A"/>
+            </linearGradient>
+          </defs>
+          <rect x="1" y="1" width="30" height="30" rx="7" fill="url(#czBadgeGrad)" stroke="#60A5FA" stroke-width="1.5"/>
+          <text x="16" y="21" text-anchor="middle" font-family="ui-monospace, Consolas, monospace" font-size="13.5" font-weight="700" fill="#F8FAFC">CZ</text>
+        </svg>
+        <span class="brand-name">Cz-lang</span>
+        <span class="version-pill">{{ site.cz_version }}</span>
+      </a>
+    </div>
+
+    <div class="topbar-right">
+      <button type="button" class="icon-btn" id="theme-toggle" aria-label="Switch color theme" title="Switch light / dark theme">
+        <span class="theme-icon theme-icon-sun" aria-hidden="true">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41"/></svg>
+        </span>
+        <span class="theme-icon theme-icon-moon" aria-hidden="true">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
+        </span>
+      </button>
+      <a class="repo-link" href="{{ site.repo_url }}" rel="noopener noreferrer">
+        <svg width="17" height="17" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 2C6.48 2 2 6.58 2 12.23c0 4.52 2.87 8.35 6.84 9.7.5.1.68-.22.68-.49 0-.24-.01-1.04-.01-1.88-2.78.62-3.37-1.21-3.37-1.21-.45-1.18-1.11-1.5-1.11-1.5-.91-.64.07-.62.07-.62 1 .07 1.53 1.05 1.53 1.05.9 1.57 2.35 1.12 2.92.85.09-.66.35-1.12.64-1.37-2.22-.26-4.56-1.14-4.56-5.06 0-1.12.39-2.03 1.03-2.75-.1-.26-.45-1.3.1-2.71 0 0 .84-.28 2.75 1.05A9.3 9.3 0 0 1 12 6.96c.85 0 1.71.12 2.51.35 1.91-1.33 2.75-1.05 2.75-1.05.55 1.41.2 2.45.1 2.71.64.72 1.03 1.63 1.03 2.75 0 3.93-2.34 4.8-4.57 5.05.36.32.68.94.68 1.9 0 1.37-.01 2.48-.01 2.82 0 .27.18.6.69.49A10.22 10.22 0 0 0 22 12.23C22 6.58 17.52 2 12 2z"/></svg>
+        <span>GitHub</span>
+      </a>
+    </div>
+  </header>
+
+  <div class="sidebar-backdrop" id="sidebar-backdrop" hidden></div>
+
+  <div class="layout">
+    <aside class="sidebar" id="sidebar" aria-label="Wiki navigation">
+      <div class="sidebar-search">
+        <label class="sr-only" for="nav-filter">Filter wiki pages</label>
+        <input type="search" id="nav-filter" placeholder="Filter pages… (/)" autocomplete="off" spellcheck="false">
+      </div>
+
+      {% assign current_url = page.url %}
+      {% if current_url == "/index.html" %}{% assign current_url = "/" %}{% endif %}
+
+      <nav class="sidebar-nav" id="sidebar-nav">
+        {% for section in site.wiki_nav %}
+        <div class="nav-group">
+          <div class="nav-group-title">{{ section.group }}</div>
+          <ul>
+            {% for item in section.items %}
+            {% assign is_active = false %}
+            {% if current_url == item.url %}{% assign is_active = true %}{% endif %}
+            <li>
+              <a href="{{ item.url | relative_url }}"{% if is_active %} class="active" aria-current="page"{% endif %}>{{ item.title }}</a>
+            </li>
+            {% endfor %}
+          </ul>
+        </div>
+        {% endfor %}
+
+        <div class="nav-group nav-group-external">
+          <div class="nav-group-title">Project Links</div>
+          <ul>
+            {% for link in site.wiki_links %}
+            <li>
+              <a href="{{ link.url }}" rel="noopener noreferrer">{{ link.title }} <span class="ext-arrow" aria-hidden="true">↗</span></a>
+            </li>
+            {% endfor %}
+          </ul>
+        </div>
+      </nav>
+    </aside>
+
+    <main class="main" id="content">
+      <article class="wiki-content">
+        {{ content }}
+      </article>
+
+      {% assign flat_titles = "" | split: "" %}
+      {% assign flat_urls = "" | split: "" %}
+      {% for section in site.wiki_nav %}
+        {% for item in section.items %}
+          {% assign flat_titles = flat_titles | push: item.title %}
+          {% assign flat_urls = flat_urls | push: item.url %}
+        {% endfor %}
+      {% endfor %}
+
+      {% assign prev_title = nil %}
+      {% assign prev_url = nil %}
+      {% assign next_title = nil %}
+      {% assign next_url = nil %}
+      {% assign found_idx = -1 %}
+      {% assign last_idx = flat_urls.size | minus: 1 %}
+      {% for u in flat_urls %}
+        {% if u == current_url %}
+          {% assign found_idx = forloop.index0 %}
+        {% endif %}
+      {% endfor %}
+      {% if found_idx > 0 %}
+        {% assign p_i = found_idx | minus: 1 %}
+        {% assign prev_title = flat_titles[p_i] %}
+        {% assign prev_url = flat_urls[p_i] %}
+      {% endif %}
+      {% if found_idx >= 0 and found_idx < last_idx %}
+        {% assign n_i = found_idx | plus: 1 %}
+        {% assign next_title = flat_titles[n_i] %}
+        {% assign next_url = flat_urls[n_i] %}
+      {% endif %}
+
+      {% if prev_url or next_url %}
+      <nav class="pager" aria-label="Pagination">
+        {% if prev_url %}
+        <a class="pager-link pager-prev" href="{{ prev_url | relative_url }}">
+          <span class="pager-label">← Previous</span>
+          <span class="pager-title">{{ prev_title }}</span>
+        </a>
+        {% else %}
+        <span></span>
+        {% endif %}
+        {% if next_url %}
+        <a class="pager-link pager-next" href="{{ next_url | relative_url }}">
+          <span class="pager-label">Next →</span>
+          <span class="pager-title">{{ next_title }}</span>
+        </a>
+        {% endif %}
+      </nav>
+      {% endif %}
+
+      <footer class="wiki-footer">
+        <span>MIT License · Copyright (c) 2026 Abu Dzakiyyah</span>
+        <a href="{{ site.repo_url }}/edit/main/docs/{{ page.path }}" rel="noopener noreferrer">Edit this page on GitHub</a>
+      </footer>
+    </main>
+
+    <aside class="toc-rail" id="toc-rail" aria-label="On this page" hidden>
+      <div class="toc-title">On this page</div>
+      <nav id="toc-nav"></nav>
+    </aside>
+  </div>
+
+  <script src="{{ '/assets/js/wiki.js' | relative_url }}" defer></script>
+</body>
+</html>

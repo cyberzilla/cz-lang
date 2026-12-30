@@ -131,7 +131,7 @@ See [UI_AND_CZI.md](UI_AND_CZI.md) for details.
 | Windows debug build (PDB v7.0) | `cz build app.cz -g --out=build/app.exe` |
 | Custom exe icon & metadata | `cz build app.cz --app-name="Demo" --app-version=1.2.0.0 --company="Acme" --icon=app.ico` |
 | Run golden test suite | `cz test tests/golden` |
-| VS Code extension + LSP | Install from [`editors/vscode/`](../editors/vscode/) |
+| VS Code extension + LSP | Install from [`editors/vscode/`](https://github.com/cyberzilla/cz-lang/tree/main/editors/vscode) |
 
 See also: [CLI_AND_TOOLING.md](CLI_AND_TOOLING.md), [STDLIB.md](STDLIB.md), and [ARCHITECTURE_AND_FFI.md](ARCHITECTURE_AND_FFI.md).
 
