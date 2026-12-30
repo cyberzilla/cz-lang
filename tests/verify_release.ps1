@@ -3088,7 +3088,16 @@ foreach ($t70 in @('win-x64','win-x86')) {
     & $cz build $notesCli "--target=$t70" "--out=$ncExe"
     $ncOut = if (Test-Path $ncExe) { (& $ncExe | Out-String).Trim() } else { '' }
     & $cz build $notesGui "--target=$t70" "--out=$ngExe"
-    Assert-True ($LASTEXITCODE -eq 0 -and (Test-Path $ngExe) -and $ncOut -eq 'NOTES_OK:1,42,2') "v7.0 notes_app CLI+GUI on $t70 ('$ncOut')"
+    $guiLive = $false
+    if (Test-Path $ngExe) {
+        $gp = Start-Process -FilePath $ngExe -PassThru
+        Start-Sleep -Milliseconds 800
+        if (-not $gp.HasExited) {
+            $guiLive = ($gp.MainWindowTitle -eq 'Cz Notes & Inventory (v7.0)')
+            Stop-Process -Id $gp.Id -Force
+        }
+    }
+    Assert-True ($LASTEXITCODE -eq 0 -and $guiLive -and $ncOut -eq 'NOTES_OK:1,42,2') "v7.0 notes_app CLI+live GUI on $t70 ('$ncOut', live=$guiLive)"
 }
 if ($wsl) {
     foreach ($p70 in @(@('linux-x64',''), @('linux-x86','qemu-i386'), @('linux-arm64','qemu-aarch64'))) {
@@ -3100,7 +3109,68 @@ if ($wsl) {
         $c70 = if ($rn70) { "chmod +x '$wn70' && $rn70 '$wn70'" } else { "chmod +x '$wn70' && '$wn70'" }
         $ncOut = (& $wsl.Source -e bash -c $c70 2>&1 | Out-String).Trim()
         & $cz build $notesGui "--target=$t70" --ui=cairo "--out=$ngElf"
-        Assert-True ($LASTEXITCODE -eq 0 -and (Test-Path $ngElf) -and $ncOut -eq 'NOTES_OK:1,42,2') "v7.0 notes_app CLI+Cairo GUI on $t70 ('$ncOut')"
+        $wng70 = Convert-ToWslPath $ngElf
+        $ngChk = Join-Path $tmpDir 'v70_notes_chk.py'
+        @'
+import os, socket, struct, subprocess, sys, time
+def find_win(s, ra, parent, ww, wh, depth=0):
+    s.sendall(struct.pack("<BBHI", 15, 0, 2, parent)); rep = ra(32)
+    if rep[0] != 1: return None
+    nch = struct.unpack_from("<H", rep, 16)[0]
+    ch = struct.unpack(f"<{nch}I", ra(nch * 4)) if nch else ()
+    for wid in ch:
+        s.sendall(struct.pack("<BBHI", 14, 0, 2, wid)); gr = ra(32)
+        if gr[0] == 1 and struct.unpack_from("<HH", gr, 16) == (ww, wh): return wid
+    if depth < 3:
+        for wid in ch:
+            sub = find_win(s, ra, wid, ww, wh, depth + 1)
+            if sub: return sub
+    return None
+rn, path = sys.argv[1], sys.argv[2]
+os.chmod(path, 0o755)
+env = os.environ.copy(); env.setdefault("DISPLAY", ":0")
+p = subprocess.Popen(([rn, path] if rn != "native" else [path]), env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+ok = False
+try:
+    for _ in range(20):
+        time.sleep(0.25)
+        if p.poll() is not None: break
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); s.settimeout(2.0)
+        s.connect("/tmp/.X11-unix/X0")
+        s.sendall(struct.pack("<BBHHHHH", 0x6c, 0, 11, 0, 0, 0, 0))
+        def ra(n):
+            b = b""
+            while len(b) < n:
+                c = s.recv(n - len(b))
+                if not c: break
+                b += c
+            return b
+        hdr = ra(8); body = ra(struct.unpack_from("<H", hdr, 6)[0] * 4)
+        vlen = struct.unpack_from("<H", body, 16)[0]; nfmt = body[21]
+        root = struct.unpack_from("<I", body, 32 + ((vlen + 3) & ~3) + nfmt * 8)[0]
+        win = find_win(s, ra, root, 620, 500)
+        if win:
+            time.sleep(0.5)
+            s.sendall(struct.pack("<BBHIhhHHI", 73, 2, 5, win, 0, 0, 620, 500, 0xFFFFFFFF))
+            ir = ra(32)
+            if ir[0] == 1:
+                px = ra(struct.unpack_from("<I", ir, 4)[0] * 4)
+                cols = {px[o:o+3] for o in range(0, min(len(px) - 3, 620 * 500 * 4), 4)}
+                ok = len(cols) > 500
+            s.close(); break
+        s.close()
+finally:
+    if p.poll() is None:
+        p.terminate()
+        try: p.wait(timeout=2)
+        except subprocess.TimeoutExpired: p.kill()
+sys.exit(0 if ok else 1)
+'@ | Set-Content -Path $ngChk -Encoding utf8NoBOM
+        $wngChk = Convert-ToWslPath $ngChk
+        $rnArg = if ($rn70) { $rn70 } else { 'native' }
+        & $wsl.Source -e bash -c "python3 '$wngChk' '$rnArg' '$wng70'"
+        $ngLive = ($LASTEXITCODE -eq 0)
+        Assert-True ($ngLive -and $ncOut -eq 'NOTES_OK:1,42,2') "v7.0 notes_app CLI+live Cairo GUI on $t70 ('$ncOut', live=$ngLive)"
     }
 }
 

@@ -199,7 +199,3 @@ on NotesApp.btnExport.click {
 on NotesApp.btnInfo.click {
     dlg_info("Cz Notes v7.0", "Dibangun murni di Cz-lang (zero-CRT, std.result/vec/map/dialog/fs).")
 }
-
-fn main() -> i32 {
-    return 0
-}

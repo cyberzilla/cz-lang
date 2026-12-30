@@ -14,7 +14,8 @@ Rilis **Cz-lang v7.0.0 — Scroll, Native OS Dialogs (`std/dialog.cz`), PE `--di
 
 ### `v6.6.0` — Aplikasi Nyata Dogfooding ([`examples/notes_app/`](examples/notes_app/))
 - `main.czi` + `main.cz` + `test_cli.cz`: aplikasi **Cz Notes & Inventory** di atas `std.result`, `std.vec`, `std.map`, `std.strbuf`, `std.dialog`, dan `std.fs` (simpan/cari/hapus SKU, riwayat aksi, ekspor file, validasi input angka bulat).
-- **Bug nyata yang ditemukan saat dogfooding `notes_app`**: `std/result.cz` sebelumnya mendefinisikan `struct Result<T, E>` dan `struct Option<T>` yang **membayangi (shadow)** tipe built-in `Result<T, E>` / `Option<T>` (`Ok`/`Err`/`Some`/`None`) sehingga `use std.result` + `use std.fs` gagal di `sema`. Kedua definisi duplikat telah dihapus dari `std/result.cz` (disisakan helper konkret `ResultI64`, `OptionI64`, `ResultPtr`).
+- **Bug nyata #1 (dogfooding `notes_app`)**: `std/result.cz` sebelumnya mendefinisikan `struct Result<T, E>` dan `struct Option<T>` duplikat yang membayangi tipe built-in (`Ok`/`Err`/`Some`/`None`); telah dihapus (disisakan `ResultI64`, `OptionI64`, `ResultPtr`).
+- **Bug nyata #2 (uji buka GUI `notes_app`)**: adanya `fn main() -> i32 { return 0 }` di file aplikasi GUI membuat `_start` di `--direct` (`direct_pe64.c`/`direct_pe32.c`/`direct_elf_*.c`) memanggil `main()` lalu langsung keluar (`exit_code=0`) tanpa pernah memanggil `cz_ui_run()`. `fn main()` telah dihapus dari `examples/notes_app/main.cz` (sesuai konvensi `examples/ui_form/main.cz`) dan uji `verify_release.ps1` diperketat untuk memastikan jendela `Cz Notes & Inventory (v7.0)` benar-benar hidup & ter-render di kelima target native (`win-x64`, `win-x86`, `linux-x64`, `linux-x86`, `linux-arm64`).
 
 ### `v7.0.0` — Distribusi Terpadu
 - Bundling ekstensi VS Code (`editors/vscode/`) langsung ke dalam arsip rilis Windows & Linux (`package_release.ps1`, `package_linux.ps1`).
