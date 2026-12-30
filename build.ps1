@@ -48,7 +48,8 @@ $coreSources = @(
     'src/driver/design.c',
     'src/driver/lsp.c',
     'src/driver/fmt.c',
-    'src/driver/pkg.c'
+    'src/driver/pkg.c',
+    'src/driver/tools_extra.c'
 ) | ForEach-Object { Join-Path $root $_ }
 
 function Find-Zig {

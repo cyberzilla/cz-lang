@@ -17,6 +17,9 @@ cz fmt [file.cz|file.czi|dir] [--check]
 cz lsp [--self-test]
 cz pkg <list|add <name> (<path>|--git=<url> [--ref=<ref>])|fetch <name> --registry=<url_or_dir>|lock|verify> [--manifest=cz.toml]
 cz test [dir] [--opt=0|1]
+cz bench <file.cz> [--iters=N] [--warmup=W] [--opt=0|1|2|3] [--target=<t>]
+cz doc [file.cz|dir] [-o <out.md>|--out=<out.md>]
+cz bindgen-c <header.h> [--lib=<name>] [-o <out.cz>|--out=<out.cz>]
 cz --help | -h | help
 cz --version | -v
 ```
@@ -30,7 +33,8 @@ cz --version | -v
 | `--asm=auto\|nasm\|ml64` | `direct` | Select an external assembly backend (Windows/Linux x64/arm64 only). |
 | `--mode=cli\|gui` | auto | Automatically `gui` when `use ui` is present, otherwise `cli`. |
 | `--ui=wire\|cairo\|auto` | `wire` | Linux GUI renderer: zero-dep X11 wire protocol, anti-aliased Cairo, or auto-fallback. |
-| `--opt=0\|1` | `1` | `1` enables constant folding, dead-code elimination, *tree-shaking* (`ir_shake_unused`), and linear-scan register allocation. |
+| `--opt=0\|1\|2\|3\|s\|z` | `1` | `1` enables const-folding, copy-prop, BB-CSE, LICM, leaf inline, TCO, Mem2Reg, *tree-shaking*, and full linear-scan regalloc (`r8/r9/r11`, `xmm8–xmm15`). |
+| `--borrow-check` | off | Static escape/dangling-pointer (`CZ037`) and basic-block double-free (`CZ038`) verification. |
 | `--aslr` | off | Enable ASLR relocations on `win-x86` (`PE32`). |
 | `--debug` / `-g` | off | On `win-x64`: emit CodeView `RSDS` debug directory and write a matching-GUID **PDB v7.0 (MSF 7.00)** file. |
 | `--bindgen` | off | On `wasm32`: emit zero-dependency ES module `<out>.js` + TypeScript `<out>.d.ts` bindings (auto-marshal `bool`, `i64`/`u64` `bigint`, `str`, and `Uint8Array`, plus WASI/env stubs and `__cz_alloc` / `__cz_heap_reset`). |

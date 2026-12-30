@@ -2,6 +2,7 @@
 #include "driver/fmt.h"
 #include "driver/lsp.h"
 #include "driver/pkg.h"
+#include "driver/tools_extra.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -19,6 +20,9 @@ static void print_usage(void) {
     puts("  cz run [file.cz|file.czi|cz.toml] [opsi build]");
     puts("  cz emit-asm [file.cz|file.czi|cz.toml] [--target=win-x64|win-x86|linux-x64|linux-x86|linux-arm64] [--asm=auto|nasm|ml64] [--opt=0|1] [--out=<path>]");
     puts("  cz test [dir] [--opt=0|1]");
+    puts("  cz bench <file.cz> [--iters=N] [--warmup=W] [--opt=0|1|2|3] [--target=<t>]");
+    puts("  cz doc [file.cz|dir] [-o <out.md>|--out=<out.md>]");
+    puts("  cz bindgen-c <header.h> [--lib=<nama>] [-o <out.cz>|--out=<out.cz>]");
     puts("  cz --help | --version");
 }
 
@@ -68,6 +72,15 @@ int main(int argc, char **argv) {
     }
     if (strcmp(cmd, "pkg") == 0) {
         return driver_pkg(argc - 2, (const char *const *)(argv + 2));
+    }
+    if (strcmp(cmd, "doc") == 0) {
+        return driver_doc(argc - 2, (const char *const *)(argv + 2));
+    }
+    if (strcmp(cmd, "bench") == 0) {
+        return driver_bench(argc - 2, (const char *const *)(argv + 2));
+    }
+    if (strcmp(cmd, "bindgen-c") == 0) {
+        return driver_bindgen_c(argc - 2, (const char *const *)(argv + 2));
     }
     if (strcmp(cmd, "build") == 0)         opts.cmd = CMD_BUILD;
     else if (strcmp(cmd, "run") == 0)      opts.cmd = CMD_RUN;
