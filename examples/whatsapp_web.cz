@@ -1,0 +1,33 @@
+// examples/whatsapp_web.cz — Open WhatsApp Web in a native WebView / Chromium App Window
+// Build: cz build examples/whatsapp_web.cz --out=build/whatsapp_web.exe
+// Cross: cz build examples/whatsapp_web.cz --target=linux-x64 --out=build/whatsapp_web.elf
+use std.sys
+use std.webview
+
+fn main() -> i32 {
+    let url = "https://web.whatsapp.com"
+    let kind = wv_backend_kind()
+    var ver_buf: [64]u8 = [0; 64]
+    var path_buf: [512]u8 = [0; 512]
+    let vlen = wv_runtime_version(&ver_buf[0], 64)
+    let plen = wv_runtime_path(&path_buf[0], 512)
+    let ver_s = str{ ptr: &ver_buf[0] as ptr, len: vlen as usize }
+    let path_s = str{ ptr: &path_buf[0] as ptr, len: plen as usize }
+
+    sys.println("whatsapp_web.backend={kind} available={wv_is_available()}")
+    sys.println("whatsapp_web.version={ver_s}")
+    sys.println("whatsapp_web.path={path_s}")
+
+    if !wv_is_available() {
+        sys.println("No WebView runtime or Chromium-based browser found. Open: {url}")
+        return 1
+    }
+
+    let rc = wv_open_url("WhatsApp Web", url, 1200, 800)
+    if rc != 0 {
+        sys.println("Failed to launch WhatsApp Web window (rc={rc})")
+        return rc
+    }
+    sys.println("Launched WhatsApp Web window: {url}")
+    return 0
+}

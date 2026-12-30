@@ -192,7 +192,7 @@ on ToolWin.btnApply.click {
   - *Hardware & IoT (11):* `biometric`, `bt`, `camera`, `device`, `gpio`, `i2c`, `printer` (ESC/POS, ESC/P, ZPL, TSPL), `serial`, `spi`, `usb`, `wifi`
 - **`editors/vscode/`** — zero-`npm`-dependency VS Code extension (TextMate grammar, formatter, preview/design commands, stdio LSP client).
 - **`scripts/`** — portable release packaging automation (`package_release.ps1`, `package_linux.ps1`).
-- **`examples/`** — reference apps & demos (`hello.cz`, `serial_reader.cz`, `http_client.cz`, `http_server.cz`, `iot_gateway.cz`, `webview_demo.cz`, `ui_counter/`, `ui_form/`, `net_diag/`, `serial_monitor/`, `sci_calc/`, `notes_app/`, `web3_demo.cz`, `wasm_contract.cz`, `wasm_wasi.cz`, `crypto_barcode_demo.cz`).
+- **`examples/`** — reference apps & demos (`hello.cz`, `serial_reader.cz`, `http_client.cz`, `http_server.cz`, `iot_gateway.cz`, `webview_demo.cz`, `whatsapp_web.cz`, `ui_counter/`, `ui_form/`, `net_diag/`, `serial_monitor/`, `sci_calc/`, `notes_app/`, `web3_demo.cz`, `wasm_contract.cz`, `wasm_wasi.cz`, `crypto_barcode_demo.cz`).
 - **`tests/`** — C unit tests, per-phase E2E scripts, 3-stage bootstrap check, ARM64 suite, release verification, and `tests/golden/`.
 - **`rencana_blueprint_cz_lang.md`** — original architectural blueprint and phase checklist.
 
