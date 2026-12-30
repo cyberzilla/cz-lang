@@ -534,8 +534,38 @@ static void p32_emit_ui(DirectBin *c, X32FixList *fl, const DirectUiLayout *ul, 
     db_patch_here(c, cd1); db_patch_here(c, cbs); db_patch_here(c, csk1); db_patch_here(c, csk2); db_patch_here(c, csk3);
     db_bytes(c, "\x5E\x5B\x31\xC0\xC2\x10\x00", 7);
 
-    /* WM_TIMER (0x113) */
+    /* WM_KEYDOWN (0x100): VK_TAB focus cycling across input/textarea/list */
     db_patch_here(c, nw_ch);
+    db_bytes(c, "\x3D\x00\x01\x00\x00", 5); size_t nw_kd = db_jcc_rel32(c, 0x85);
+    db_bytes(c, "\x83\x7C\x24\x0C\x09", 5); size_t kd_nt = db_jcc_rel32(c, 0x85);
+    {
+        uint32_t f_ids[64], nf = 0;
+        for (uint32_t i = 0; i < ul->count && nf < 64u; i++) {
+            int k = ul->leaves[i].kind;
+            if (k == 5 || k == 9 || k == 11) f_ids[nf++] = i;
+        }
+        if (nf > 0) {
+            p32_mov_reg_sym(c, fl, 0, X32S_UI_FOCUS);
+            db_bytes(c, "\x8B\x10", 2);
+            size_t tdone[64];
+            for (uint32_t fi = 0; fi < nf; fi++) {
+                db_bytes(c, "\x81\xFA", 2); db_u32(c, f_ids[fi]);
+                size_t neq = db_jcc_rel32(c, 0x85);
+                db_bytes(c, "\xC7\x00", 2); db_u32(c, f_ids[(fi + 1u) % nf]);
+                tdone[fi] = db_jmp_rel32(c);
+                db_patch_here(c, neq);
+            }
+            db_bytes(c, "\xC7\x00", 2); db_u32(c, f_ids[0]);
+            for (uint32_t fi = 0; fi < nf; fi++) db_patch_here(c, tdone[fi]);
+            db_bytes(c, "\x6A\x01\x6A\x00\xFF\x74\x24\x0C", 8);
+            p32_call_siat(c, fl, P32I_INVALRC);
+        }
+    }
+    db_patch_here(c, kd_nt);
+    db_bytes(c, "\x31\xC0\xC2\x10\x00", 5);
+
+    /* WM_TIMER (0x113) */
+    db_patch_here(c, nw_kd);
     db_bytes(c, "\x3D\x13\x01\x00\x00", 5); size_t nw_def = db_jcc_rel32(c, 0x85);
     if (ul->timer_fn_idx >= 0) { db_u8(c, 0xE8u); x32_fix_push(fl, X32F_CALL_FN, c->len, 0, (uint32_t)ul->timer_fn_idx); db_u32(c, 0); }
     db_bytes(c, "\x31\xC0\xC2\x10\x00", 5);

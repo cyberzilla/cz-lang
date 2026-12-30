@@ -7,7 +7,7 @@ $wRoot = (& wsl -d Ubuntu wslpath -a ($root -replace '\\', '/')).Trim()
 
 # 1. linux-x64 (WSL gcc -Werror)
 $x64Name = "cz-lang-v$Version-linux-x64.tar.gz"
-& wsl -d Ubuntu bash -c "set -e && cd '$wRoot' && rm -rf /tmp/cz_pkg_x64 && mkdir -p /tmp/cz_pkg_x64/cz-lang-v$Version-linux-x64/bin && gcc -std=c11 -Wall -Wextra -Wpedantic -Werror -O2 -Isrc src/common/*.c src/frontend/*.c src/ir/*.c src/backend/*.c src/driver/*.c src/main.c -lm -o /tmp/cz_pkg_x64/cz-lang-v$Version-linux-x64/bin/cz && cp -r docs examples std pal README.md CHANGELOG.md LICENSE /tmp/cz_pkg_x64/cz-lang-v$Version-linux-x64/ && tar -czf '$wRoot/dist/$x64Name' -C /tmp/cz_pkg_x64 cz-lang-v$Version-linux-x64 && /tmp/cz_pkg_x64/cz-lang-v$Version-linux-x64/bin/cz --version && rm -rf /tmp/cz_pkg_x64"
+& wsl -d Ubuntu bash -c "set -e && cd '$wRoot' && rm -rf /tmp/cz_pkg_x64 && mkdir -p /tmp/cz_pkg_x64/cz-lang-v$Version-linux-x64/bin && gcc -std=c11 -Wall -Wextra -Wpedantic -Werror -O2 -Isrc src/common/*.c src/frontend/*.c src/ir/*.c src/backend/*.c src/driver/*.c src/main.c -lm -o /tmp/cz_pkg_x64/cz-lang-v$Version-linux-x64/bin/cz && cp -r docs editors examples std pal README.md CHANGELOG.md LICENSE /tmp/cz_pkg_x64/cz-lang-v$Version-linux-x64/ && tar -czf '$wRoot/dist/$x64Name' -C /tmp/cz_pkg_x64 cz-lang-v$Version-linux-x64 && /tmp/cz_pkg_x64/cz-lang-v$Version-linux-x64/bin/cz --version && rm -rf /tmp/cz_pkg_x64"
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 $x64Path = Join-Path $dist $x64Name
 $x64Hash = (Get-FileHash -Algorithm SHA256 $x64Path).Hash
@@ -32,7 +32,7 @@ $srcs = @(
 $arm64Bin = Join-Path $pkgDir 'bin/cz'
 & $zig cc -target aarch64-linux-musl -std=c11 -Wall -Wextra -Wpedantic -Werror -O2 -I (Join-Path $root 'src') @srcs -lm -o $arm64Bin
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-foreach ($item in @('docs','examples','std','pal','README.md','CHANGELOG.md','LICENSE')) {
+foreach ($item in @('docs','editors','examples','std','pal','README.md','CHANGELOG.md','LICENSE')) {
     Copy-Item -Recurse -Force (Join-Path $root $item) (Join-Path $pkgDir $item)
 }
 $wStage = (& wsl -d Ubuntu wslpath -a ($stageRoot -replace '\\', '/')).Trim()

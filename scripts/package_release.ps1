@@ -31,6 +31,7 @@ Copy-Item -Recurse (Join-Path $root 'std') (Join-Path $stageDir 'std')
 Copy-Item -Recurse (Join-Path $root 'pal') (Join-Path $stageDir 'pal')
 Copy-Item -Recurse (Join-Path $root 'docs') (Join-Path $stageDir 'docs')
 Copy-Item -Recurse (Join-Path $root 'examples') (Join-Path $stageDir 'examples')
+Copy-Item -Recurse (Join-Path $root 'editors') (Join-Path $stageDir 'editors')
 Copy-Item (Join-Path $root 'README.md') (Join-Path $stageDir 'README.md') -Force
 Copy-Item (Join-Path $root 'CHANGELOG.md') (Join-Path $stageDir 'CHANGELOG.md') -Force
 Copy-Item (Join-Path $root 'LICENSE') (Join-Path $stageDir 'LICENSE') -Force

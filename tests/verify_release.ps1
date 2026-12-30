@@ -2913,13 +2913,17 @@ fn main() -> i32 {
     let sd = map_str_del(&sm, "beta")
     let smap_ok = sd && (sm.len == 1) && (map_str_get_or(&sm, "alpha", -1) == 42) && (map_str_get_or(&sm, "beta", -1) == -1)
 
-    let rg: Result<i64, i32> = Result<i64, i32> { ok: true, value: 99, err: 0 }
-    let og: Option<i64> = Option<i64> { some: true, value: 55 }
+    let rg: Result<i64, i32> = Ok(99)
+    let og: Option<i64> = Some(55)
     let r1 = res_ok_i64(42)
     let r2 = res_err_i64(7)
     let o1 = opt_some_i64(12)
     let o2 = opt_none_i64()
-    let res_ok = rg.ok && (rg.value == 99) && og.some && (og.value == 55) &&
+    var rg_ok = false
+    match rg { Ok(v) => { rg_ok = (v == 99) } Err(_) => { rg_ok = false } }
+    var og_ok = false
+    match og { Some(v) => { og_ok = (v == 55) } None => { og_ok = false } }
+    let res_ok = rg_ok && og_ok &&
         res_is_ok_i64(r1) && res_is_err_i64(r2) &&
         (res_unwrap_or_i64(r1, 0) == 42) && (res_unwrap_or_i64(r2, 9) == 9) &&
         (opt_unwrap_or_i64(o1, 0) == 12) && (opt_unwrap_or_i64(o2, 5) == 5)
@@ -2974,7 +2978,7 @@ r3 = recv()
 send({'jsonrpc':'2.0','id':3,'method':'shutdown'})
 r4 = recv()
 p.wait(timeout=5)
-ok = (r1['result']['serverInfo']['version'] == '6.2.0' and r2['method'] == 'textDocument/publishDiagnostics' and 'calc' in json.dumps(r3) and r4['result'] is None)
+ok = (r1['result']['serverInfo']['version'] == '7.0.0' and r2['method'] == 'textDocument/publishDiagnostics' and 'calc' in json.dumps(r3) and r4['result'] is None)
 print('LSP_WIRE_OK' if ok else f'LSP_WIRE_FAIL:{r1},{r2},{r3},{r4}')
 " $cz | Out-String).Trim()
 Assert-True ($lspOut -eq 'LSP_WIRE_OK') "v6.2 live stdio JSON-RPC cz lsp round-trip ('$lspOut')"
@@ -3066,6 +3070,38 @@ sys.exit(0 if all_ok else 1)
     }
     $tabOut = (& $wsl.Source -e bash -c "python3 '$wt' '$($tPaths[0])' '$($tPaths[1])' '$($tPaths[2])'" | Out-String).Trim()
     Assert-True ($LASTEXITCODE -eq 0) "v6.3 live WSLg X0 Tab focus redraw across x64/x86/arm64 ('$tabOut')"
+
+    # v7.0 ELF32 DWARF v4 .debug_line verification (readelf --debug-dump=decodedline)
+    $d32 = Join-Path $tmpDir 'v70_dwarf_x86.elf'
+    & $cz build 'examples/hello.cz' --target=linux-x86 "--out=$d32"
+    $wd32 = Convert-ToWslPath $d32
+    $d32Out = (& $wsl.Source -e bash -c "readelf --debug-dump=decodedline '$wd32'" | Out-String)
+    Assert-True ($LASTEXITCODE -eq 0 -and $d32Out -match 'CU: hello\.cz' -and $d32Out -match '0x8049') "v7.0 linux-x86 ELF32 DWARF v4 .debug_line decoded by readelf"
+}
+
+# v7.0 notes_app dogfood (GUI build win-x64/win-x86/linux-x64/x86/arm64 + CLI logic across all 5 arches)
+$notesCli = Join-Path $root 'examples/notes_app/test_cli.cz'
+$notesGui = Join-Path $root 'examples/notes_app/main.cz'
+foreach ($t70 in @('win-x64','win-x86')) {
+    $ncExe = Join-Path $tmpDir "v70_notes_cli_$t70.exe"
+    $ngExe = Join-Path $tmpDir "v70_notes_gui_$t70.exe"
+    & $cz build $notesCli "--target=$t70" "--out=$ncExe"
+    $ncOut = if (Test-Path $ncExe) { (& $ncExe | Out-String).Trim() } else { '' }
+    & $cz build $notesGui "--target=$t70" "--out=$ngExe"
+    Assert-True ($LASTEXITCODE -eq 0 -and (Test-Path $ngExe) -and $ncOut -eq 'NOTES_OK:1,42,2') "v7.0 notes_app CLI+GUI on $t70 ('$ncOut')"
+}
+if ($wsl) {
+    foreach ($p70 in @(@('linux-x64',''), @('linux-x86','qemu-i386'), @('linux-arm64','qemu-aarch64'))) {
+        $t70 = $p70[0]; $rn70 = $p70[1]
+        $ncElf = Join-Path $tmpDir "v70_notes_cli_$t70.elf"
+        $ngElf = Join-Path $tmpDir "v70_notes_gui_$t70.elf"
+        & $cz build $notesCli "--target=$t70" "--out=$ncElf"
+        $wn70 = Convert-ToWslPath $ncElf
+        $c70 = if ($rn70) { "chmod +x '$wn70' && $rn70 '$wn70'" } else { "chmod +x '$wn70' && '$wn70'" }
+        $ncOut = (& $wsl.Source -e bash -c $c70 2>&1 | Out-String).Trim()
+        & $cz build $notesGui "--target=$t70" --ui=cairo "--out=$ngElf"
+        Assert-True ($LASTEXITCODE -eq 0 -and (Test-Path $ngElf) -and $ncOut -eq 'NOTES_OK:1,42,2') "v7.0 notes_app CLI+Cairo GUI on $t70 ('$ncOut')"
+    }
 }
 
 Write-Host "release_e2e tests: $pass passed, $fail failed"

@@ -1,16 +1,7 @@
 // std/result.cz — Tipe & helper error handling eksplisit (zero-allocation, zero-CRT)
 // Mengikuti konvensi Cz-lang: nilai error berupa kode i32 (0 = tidak ada error).
-
-struct Result<T, E> {
-    ok: bool,
-    value: T,
-    err: E
-}
-
-struct Option<T> {
-    some: bool,
-    value: T
-}
+// Catatan: `Result<T, E>` dan `Option<T>` adalah tipe built-in compiler (Ok/Err/Some/None),
+// sehingga modul ini menyediakan wrapper struct konkret `ResultI64`, `OptionI64`, dan `ResultPtr`.
 
 struct ResultI64 {
     ok: bool,

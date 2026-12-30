@@ -1,5 +1,28 @@
 # Changelog — Cz-lang
 
+## [7.0.0] - 2026-12-30
+
+Rilis **Cz-lang v7.0.0 — Scroll, Native OS Dialogs (`std/dialog.cz`), PE `--direct` `Tab` Focus, ELF32 DWARF v4 `.debug_line`, Real `notes_app` Dogfood & Bundled VS Code Extension**: menuntaskan seluruh item lokal dalam roadmap `v6.4 → v7.0`.
+
+### `v6.4.0` — UI Desktop Dewasa (`pal/win/cz_ui_win.c`, `std/dialog.cz`, `direct_pe64.c`, `direct_pe32.c`)
+- **Scroll & Scrollbar** di `pal/win/cz_ui_win.c`: `WM_MOUSEWHEEL` + auto-scroll pada navigasi panah `Up`/`Down` serta thumb scrollbar visual untuk `list` dan `textarea`.
+- **[`std/dialog.cz`](std/dialog.cz)** (43 → **44 modul embedded**): `dlg_msgbox`, `dlg_info`, `dlg_confirm`, `dlg_open_file`, `dlg_save_file` memakai Win32 UTF-16 `MessageBoxW` + `comdlg32.dll` (`GetOpenFileNameW`/`GetSaveFileNameW`, layout `OPENFILENAMEW` terverifikasi `152B` 64-bit / `88B` 32-bit), dengan fallback stdout bersih di Linux.
+- **Paritas `VK_TAB` di `--direct` Win32/Win64** (`direct_pe64.c`, `direct_pe32.c`): focus cycling across `input`/`textarea`/`list` dan mengabaikan control char `\t` di `WM_CHAR`.
+
+### `v6.5.0` — DWARF v4 `.debug_line` Penuh di Seluruh ELF (`direct_elf_x86.c`)
+- Menambahkan seksi `.debug_abbrev`, `.debug_info`, dan `.debug_line` (DWARF v4 32-bit addr) pada `linux-x86` sehingga kini **seluruh 3 target Linux (`x64`, `x86`, `arm64`)** memiliki pemetaan baris sumber yang valid di `readelf --debug-dump=decodedline` & GDB.
+
+### `v6.6.0` — Aplikasi Nyata Dogfooding ([`examples/notes_app/`](examples/notes_app/))
+- `main.czi` + `main.cz` + `test_cli.cz`: aplikasi **Cz Notes & Inventory** di atas `std.result`, `std.vec`, `std.map`, `std.strbuf`, `std.dialog`, dan `std.fs` (simpan/cari/hapus SKU, riwayat aksi, ekspor file, validasi input angka bulat).
+- **Bug nyata yang ditemukan saat dogfooding `notes_app`**: `std/result.cz` sebelumnya mendefinisikan `struct Result<T, E>` dan `struct Option<T>` yang **membayangi (shadow)** tipe built-in `Result<T, E>` / `Option<T>` (`Ok`/`Err`/`Some`/`None`) sehingga `use std.result` + `use std.fs` gagal di `sema`. Kedua definisi duplikat telah dihapus dari `std/result.cz` (disisakan helper konkret `ResultI64`, `OptionI64`, `ResultPtr`).
+
+### `v7.0.0` — Distribusi Terpadu
+- Bundling ekstensi VS Code (`editors/vscode/`) langsung ke dalam arsip rilis Windows & Linux (`package_release.ps1`, `package_linux.ps1`).
+- Penyelarasan versi `7.0.0` di `src/main.c`, `src/driver/lsp.c`, `editors/vscode/package.json`, `README.md`, dan `docs/GUIDE.md`.
+
+### Catatan Batasan Eksternal (Tetap Jujur)
+- Fitur yang membutuhkan integrasi skala besar / hardware di luar mesin lokal tetap berada di roadmap berikutnya: eksekusi live `win-arm64`, widget `table`/grid & `async` event-loop scheduler penuh, `cz pkg` berbasis URL/git registry, target macOS (Mach-O), CodeView/PDB native Windows, VM Windows 7 / hardware x86 32-bit / perangkat USB-IoT fisik, dan `git push` (remote belum dikonfigurasi).
+
 ## [6.3.0] - 2026-12-30
 
 Rilis **Cz-lang v6.3.0 — Desktop Keyboard Navigation, Clipboard & Linux Cairo `Tab` Focus**: meningkatkan kenyamanan interaksi keyboard harian di Windows (`cz_ui_win.c`, `cz preview`) dan Linux Cairo (`x64`/`x86`/`arm64`).

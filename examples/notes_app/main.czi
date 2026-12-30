@@ -1,0 +1,21 @@
+window NotesApp(title: "Cz Notes & Inventory (v7.0)", width: 620, height: 500, theme: dark) {
+    column(padding: 16, gap: 10) {
+        label(id: lblTitle, text: "Cz Notes & Inventory", size: 20, bold: true)
+        label(id: lblSub, text: "Dogfood: std.result + std.vec + std.map + std.dialog + std.fs + *.czi", size: 12, color: #94a3b8)
+        row(gap: 8) {
+            input(id: txtKey, text: "item-1", placeholder: "Kunci catatan / SKU...")
+            input(id: txtVal, text: "10", placeholder: "Jumlah / nilai...")
+            button(id: btnSave, text: "Simpan")
+            button(id: btnDel, text: "Hapus")
+        }
+        row(gap: 8) {
+            button(id: btnFind, text: "Cari SKU")
+            button(id: btnDemo, text: "Muat Demo")
+            button(id: btnExport, text: "Ekspor File")
+            button(id: btnInfo, text: "Info")
+        }
+        list(id: lstItems, text: "item-1 = 10|item-2 = 25|item-3 = 7", value: 0)
+        textarea(id: txtLog, text: "Catatan siap. Gunakan Tab / Enter / Scroll / Ctrl+C-V.")
+        label(id: lblStatus, text: "Status: 3 catatan aktif", size: 12, color: #38bdf8)
+    }
+}

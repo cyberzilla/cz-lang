@@ -926,6 +926,8 @@ static void emit_direct_ui_stubs(DirectBin *c, FixList *fixes, const DirectUiLay
     db_bytes(c, "\x81\xFA\x02\x01\x00\x00", 6);
     size_t wp_not_char = db_jcc_rel32(c, 0x85);
     db_bytes(c, "\x48\x83\xEC\x28", 4);
+    db_bytes(c, "\x41\x83\xF8\x09", 4); /* Ignore Tab control char */
+    size_t ch_ign_tab = db_jcc_rel32(c, 0x84);
     db_bytes(c, "\x48\x8D\x05", 3); fix_push(fixes, FIX_LEA_UI_FOCUS, c->len, c->len + 4u, 0, 0); db_u32(c, 0);
     db_bytes(c, "\x8B\x10", 2);                     /* mov edx, [rax] (focus_idx) */
     db_bytes(c, "\x85\xD2", 2);
@@ -969,6 +971,7 @@ static void emit_direct_ui_stubs(DirectBin *c, FixList *fixes, const DirectUiLay
     db_bytes(c, "\x31\xD2\x41\xB8\x01\x00\x00\x00", 8);
     db_call_iat_fix(c, fixes, SIAT_INVALIDATE_RECT);
     db_patch_here(c, ch_done1);
+    db_patch_here(c, ch_ign_tab);
     db_patch_here(c, ch_bs_skip);
     db_patch_here(c, ch_cr_full);
     db_patch_here(c, ch_skip2);
@@ -976,8 +979,44 @@ static void emit_direct_ui_stubs(DirectBin *c, FixList *fixes, const DirectUiLay
     db_patch_here(c, ch_skip4);
     db_bytes(c, "\x31\xC0\x48\x83\xC4\x28\xC3", 7);
 
-    /* WM_TIMER (0x0113) */
+    /* WM_KEYDOWN (0x0100): VK_TAB focus cycling across input/textarea/list */
     db_patch_here(c, wp_not_char);
+    db_bytes(c, "\x81\xFA\x00\x01\x00\x00", 6);
+    size_t wp_not_kd = db_jcc_rel32(c, 0x85);
+    db_bytes(c, "\x41\x83\xF8\x09", 4); /* r8d == VK_TAB */
+    size_t kd_not_tab = db_jcc_rel32(c, 0x85);
+    {
+        uint32_t f_ids[64], nf = 0;
+        for (uint32_t i = 0; i < ul->count && nf < 64u; i++) {
+            int k = ul->leaves[i].kind;
+            if (k == 5 || k == 9 || k == 11) f_ids[nf++] = i;
+        }
+        if (nf > 0) {
+            db_bytes(c, "\x48\x83\xEC\x28", 4);
+            db_bytes(c, "\x48\x8D\x05", 3); fix_push(fixes, FIX_LEA_UI_FOCUS, c->len, c->len + 4u, 0, 0); db_u32(c, 0);
+            db_bytes(c, "\x8B\x10", 2);
+            size_t tdone[64];
+            for (uint32_t fi = 0; fi < nf; fi++) {
+                db_bytes(c, "\x81\xFA", 2); db_u32(c, f_ids[fi]);
+                size_t neq = db_jcc_rel32(c, 0x85);
+                db_bytes(c, "\xC7\x00", 2); db_u32(c, f_ids[(fi + 1u) % nf]);
+                tdone[fi] = db_jmp_rel32(c);
+                db_patch_here(c, neq);
+            }
+            db_bytes(c, "\xC7\x00", 2); db_u32(c, f_ids[0]);
+            for (uint32_t fi = 0; fi < nf; fi++) db_patch_here(c, tdone[fi]);
+            db_bytes(c, "\x31\xD2\x41\xB8\x01\x00\x00\x00", 8);
+            db_call_iat_fix(c, fixes, SIAT_INVALIDATE_RECT);
+            db_bytes(c, "\x31\xC0\x48\x83\xC4\x28\xC3", 7);
+        } else {
+            db_bytes(c, "\x31\xC0\xC3", 3);
+        }
+    }
+    db_patch_here(c, kd_not_tab);
+    db_bytes(c, "\x31\xC0\xC3", 3);
+
+    /* WM_TIMER (0x0113) */
+    db_patch_here(c, wp_not_kd);
     db_bytes(c, "\x81\xFA\x13\x01\x00\x00", 6);
     size_t wp_def = db_jcc_rel32(c, 0x85);
     if (ul->timer_fn_idx >= 0) {

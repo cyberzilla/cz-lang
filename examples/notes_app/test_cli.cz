@@ -1,0 +1,52 @@
+// examples/notes_app/test_cli.cz — Verifikasi logika inti notes_app secara headless lintas semua target
+use std.sys
+use std.result
+use std.vec
+use std.map
+use std.strbuf
+use std.dialog
+
+fn parse_i64_basic(s: str) -> ResultI64 {
+    if s.len == 0 { return res_err_i64(1) }
+    let p = s.ptr as *u8
+    var i: usize = 0
+    var neg = false
+    if p[0] == 45 { neg = true; i = 1 }
+    if i >= s.len { return res_err_i64(2) }
+    var acc: i64 = 0
+    while i < s.len {
+        let ch = p[i]
+        if ch < 48 || ch > 57 { return res_err_i64(3) }
+        acc = acc * 10 + ((ch - 48) as i64)
+        i += 1
+    }
+    if neg { acc = 0 - acc }
+    return res_ok_i64(acc)
+}
+
+fn main() -> i32 {
+    var slots: [16]MapStrEntry = [MapStrEntry { hash: 0, key: "", val: 0, tag: 0 }; 16]
+    var m = map_str_init(&slots[0], 16)
+    var hbuf: [8]i64 = [0; 8]
+    var hist = vec_i64_init(&hbuf[0], 8)
+    let r1 = parse_i64_basic("42")
+    let r2 = parse_i64_basic("-7")
+    let r3 = parse_i64_basic("abc")
+    if res_is_err_i64(r1) || res_is_err_i64(r2) || res_is_ok_i64(r3) { return 1 }
+    map_str_set(&m, "baut-m6", res_unwrap_or_i64(r1, 0))
+    map_str_set(&m, "sensor", res_unwrap_or_i64(r2, 0))
+    vec_i64_push(&hist, res_unwrap_or_i64(r1, 0))
+    vec_i64_push(&hist, res_unwrap_or_i64(r2, 0))
+    map_str_del(&m, "sensor")
+    var out_buf: [128]u8 = [0; 128]
+    var sb = strbuf_init(&out_buf[0], 127)
+    strbuf_push_str(&sb, "NOTES_OK:")
+    strbuf_push_u64(&sb, m.len as u64)
+    strbuf_push_byte(&sb, 44)
+    strbuf_push_i64(&sb, map_str_get_or(&m, "baut-m6", -1))
+    strbuf_push_byte(&sb, 44)
+    strbuf_push_u64(&sb, hist.len as u64)
+    let s = str { ptr: &out_buf[0] as ptr, len: sb.len }
+    sys.println(s)
+    return 0
+}
