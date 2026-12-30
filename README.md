@@ -1,8 +1,8 @@
-# Cz-lang (`v7.6.0`)
+# Cz-lang (`v7.7.0`)
 
 **Cz-lang** is a self-contained, *zero-CRT* native systems programming language with built-in declarative desktop UI, **46 embedded standard library modules**, and a single-binary compiler that emits native executables directly — no external linker, assembler, LLVM, JVM, or garbage collector required.
 
-[![Release](https://img.shields.io/badge/release-v7.6.0-2563EB.svg)](https://github.com/cyberzilla/cz-lang/releases/tag/v7.6.0)
+[![Release](https://img.shields.io/badge/release-v7.7.0-2563EB.svg)](https://github.com/cyberzilla/cz-lang/releases/tag/v7.7.0)
 [![License: MIT](https://img.shields.io/badge/license-MIT-0F172A.svg)](LICENSE)
 [![Targets](https://img.shields.io/badge/targets-7_(PE64%20%7C%20PE32%20%7C%20ELF64%20%7C%20ELF32%20%7C%20Wasm32)-0D9488.svg)](#platform--target-matrix)
 
@@ -193,7 +193,7 @@ on ToolWin.btnApply.click {
   - *Hardware & IoT (11):* `biometric`, `bt`, `camera`, `device`, `gpio`, `i2c`, `printer` (ESC/POS, ESC/P, ZPL, TSPL), `serial`, `spi`, `usb`, `wifi`
 - **`editors/vscode/`** — zero-`npm`-dependency VS Code extension (TextMate grammar, formatter, preview/design commands, stdio LSP client).
 - **`scripts/`** — portable release packaging automation (`package_release.ps1`, `package_linux.ps1`).
-- **`examples/`** — reference apps & demos (`hello.cz`, `serial_reader.cz`, `http_client.cz`, `http_server.cz`, `iot_gateway.cz`, `webview_demo.cz`, `whatsapp_web.cz`, `ui_counter/`, `ui_form/`, `net_diag/`, `serial_monitor/`, `sci_calc/`, `notes_app/`, `web3_demo.cz`, `wasm_contract.cz`, `wasm_wasi.cz`, `wasm_bindgen_demo.cz`, `crypto_barcode_demo.cz`).
+- **`examples/`** — reference apps & demos (`hello.cz`, `serial_reader.cz`, `http_client.cz`, `http_server.cz`, `iot_gateway.cz`, `webview_demo.cz`, `whatsapp_web.cz`, `ui_counter/`, `ui_form/`, `net_diag/`, `serial_monitor/`, `sci_calc/`, `notes_app/`, `web3_demo.cz`, `wasm_contract.cz`, `wasm_wasi.cz`, `wasm_bindgen_demo.cz`, `wasm_rle_svg_demo.cz`, `crypto_barcode_demo.cz`).
 - **`tests/`** — C unit tests, per-phase E2E scripts, 3-stage bootstrap check, ARM64 suite, release verification, and `tests/golden/`.
 - **`rencana_blueprint_cz_lang.md`** — original architectural blueprint and phase checklist.
 
@@ -209,7 +209,7 @@ on ToolWin.btnApply.click {
 
 ---
 
-## Known Limitations (`v7.6.0`)
+## Known Limitations (`v7.7.0`)
 
 - `win-arm64` binaries are structurally validated (PE64 headers, IAT, `.rsrc`) but not yet live-executed; GUI mode is not yet supported on `win-arm64` (`CZ055`).
 - macOS (`Mach-O`) is not yet supported.

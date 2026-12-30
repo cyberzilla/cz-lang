@@ -1,5 +1,17 @@
 # Changelog — Cz-lang
 
+## [7.7.0] - 2026-12-30
+
+**Cz-lang v7.7.0 — `wasm32` Aggregate-Return Fix & Full `--bindgen` Parity (`initSync`, `str` Return, JSON & Host Stubs)**:
+- **Critical bug fix in [`src/backend/direct_wasm32.c`](src/backend/direct_wasm32.c)**: `IR_CALL` and `IR_EXTERN_CALL` now copy aggregate return values (`struct`, `str`, `enum`, `array`) from the returned pointer into the caller's own stack frame via a dedicated `tmp_local` slot instead of leaving the caller reading uninitialized memory or an aliased popped callee frame (previously broke `var sb = strbuf_init(...)` and `str`-returning calls on `wasm32`).
+- **Completed `--bindgen` ergonomics in [`src/backend/direct_wasm32_bindgen.c`](src/backend/direct_wasm32_bindgen.c)**:
+  - Added synchronous **`initSync(source, imports?)`** alongside async `init()`.
+  - Functions returning `str` now automatically decode `{ ptr, len }` into native JS `string` values (`.d.ts` return type is `string`).
+  - Added `readJson<T>()`, `writeJson()`, and zero-copy `viewBytes(ptr, len)` helpers.
+  - Auto-wires default stubs for custom `extern "env"` imports (including `cz_env_now` and `cz_env_host`).
+- **New example**: [`examples/wasm_rle_svg_demo.cz`](examples/wasm_rle_svg_demo.cz) (`14,120 B` `.wasm`, `6,117 B` `.js`, `2,425 B` `.d.ts`) — exercises `engine_version()`, `is_eval_only()`, `inspect_license()`, `activate_license()`, `clear_license()`, and horizontal RLE RGBA → SVG `vectorize_rgba()` using `std.json` and `std.strbuf`.
+- **Tests**: added `v7.7.0` `wasm_rle_svg_demo.cz` `initSync` + `str` return + `std.strbuf` + `std.json` verification to [`tests/verify_release.ps1`](tests/verify_release.ps1).
+
 ## [7.6.0] - 2026-12-30
 
 **Cz-lang v7.6.0 — Built-in Zero-Dependency `wasm32` `--bindgen` (JS ES Module + TypeScript `.d.ts`)**:

@@ -3800,6 +3800,30 @@ $v76Run = if ($v76OkFiles -and (Get-Command node -ErrorAction SilentlyContinue))
 } else { '' }
 Assert-True ($v76OkFiles -and $v76DtsTxt.Contains('str_len_sum(a0: string, a1: string): number;') -and $v76Run -eq '42|1025|true|false|7|100|42|42|64|true|21') "v7.6.0 wasm32 --bindgen JS + d.ts + __cz_alloc + memory.grow ('$v76Run')"
 
+# v7.7.0: wasm32 aggregate-return fix (strbuf_init + str return) + initSync + wasm_rle_svg_demo.cz
+$v77Wasm = Join-Path $tmpDir 'v77_svg.wasm'
+$v77Js   = Join-Path $tmpDir 'v77_svg.js'
+& $cz build (Join-Path $root 'examples\wasm_rle_svg_demo.cz') --target=wasm32 --bindgen "--out=$v77Wasm"
+$v77DtsTxt = if (Test-Path (Join-Path $tmpDir 'v77_svg.d.ts')) { Get-Content (Join-Path $tmpDir 'v77_svg.d.ts') -Raw } else { '' }
+$v77Run = if ((Test-Path $v77Wasm) -and (Test-Path $v77Js) -and (Get-Command node -ErrorAction SilentlyContinue)) {
+    $v77Mjs = Join-Path $tmpDir 'v77_chk.mjs'
+    $v77JsUrl = ([Uri]$v77Js).AbsoluteUri
+    @"
+import fs from 'node:fs';
+import { initSync } from '$v77JsUrl';
+const cz = initSync(fs.readFileSync(process.argv[2]));
+const W = 8, H = 4;
+const rgba = new Uint8Array(W * H * 4);
+for (let i = 0; i < W * H; i++) { rgba[i*4]=37; rgba[i*4+1]=99; rgba[i*4+2]=235; rgba[i*4+3]=255; }
+const outPtr = cz.alloc(65536, 8);
+const svg = cz.vectorize_rgba(rgba, rgba.length, W, H, JSON.stringify({ alpha_threshold: 128, color_precision: 6 }), outPtr, 65536);
+const lic = JSON.parse(cz.inspect_license());
+console.log([cz.engine_version(), cz.is_eval_only(), lic.code, svg.startsWith('<svg') && svg.endsWith('</svg>'), svg.includes('#2662EA'), svg.includes('width="8"')].join('|'));
+"@ | Set-Content -Path $v77Mjs -Encoding utf8NoBOM
+    (& node $v77Mjs $v77Wasm 2>&1 | Out-String).Trim()
+} else { '' }
+Assert-True ($v77DtsTxt.Contains('export function initSync(') -and $v77DtsTxt.Contains('engine_version(): string;') -and $v77Run -eq '1.0.0-cz|true|E00|true|true|true') "v7.7.0 wasm32 initSync + aggregate return + str return + wasm_rle_svg_demo ('$v77Run')"
+
 Write-Host "release_e2e tests: $pass passed, $fail failed"
 if ($fail -ne 0) { exit 1 }
 exit 0

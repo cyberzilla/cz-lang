@@ -122,7 +122,7 @@ The Cz-lang compiler subset written in Cz-lang itself (`compiler/cz_bootstrap.cz
 
 ## 7. Current Platform Limitations & Open Areas
 
-For transparency, the following items are outside local verification scope as of `v7.6.0`:
+For transparency, the following items are outside local verification scope as of `v7.7.0`:
 
 - **`win-arm64`**: PE64 headers, IAT, and `.rsrc` are structurally validated, not yet live-executed (GUI mode not yet implemented: `CZ055`).
 - **macOS (`Mach-O`)**: not yet supported.

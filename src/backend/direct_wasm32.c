@@ -163,6 +163,7 @@ static bool w_emit_func_body(
     uint32_t nslots = fn->slot_count;
     uint32_t pc_local = nslots;
     uint32_t fp_local = nslots + 1u;
+    uint32_t tmp_local = nslots + 2u;
 
     /* Assign linear-memory frame offsets for aggregate/address-taken slots. */
     uint32_t *slot_mem = (uint32_t *)calloc(nslots ? nslots : 1u, sizeof(uint32_t));
@@ -203,13 +204,14 @@ static bool w_emit_func_body(
     /* Declare locals beyond params: remaining slots + pc(i32) + fp(i32). */
     uint32_t extra_slots = nslots > fn->param_count ? (nslots - fn->param_count) : 0u;
     DirectBin locals; memset(&locals, 0, sizeof(locals));
-    uint32_t local_groups = extra_slots + 2u;
+    uint32_t local_groups = extra_slots + 3u;
     w_uleb(&locals, local_groups);
     for (uint32_t s = fn->param_count; s < nslots; s++) {
         w_uleb(&locals, 1); db_u8(&locals, w_valtype(fn->slots[s].type));
     }
     w_uleb(&locals, 1); db_u8(&locals, 0x7Fu); /* pc */
     w_uleb(&locals, 1); db_u8(&locals, 0x7Fu); /* fp */
+    w_uleb(&locals, 1); db_u8(&locals, 0x7Fu); /* tmp ptr for aggregate return copy */
 
     /* Function prologue: allocate frame from global[0] (stack pointer) if frame_sz > 0 */
     if (frame_sz > 0) {
@@ -561,7 +563,21 @@ static bool w_emit_func_body(
                 }
                 db_u8(&body, 0x10u); w_uleb(&body, imp_count + in->sym_index);
                 if (callee->ret_type && callee->ret_type->kind != TY_VOID && in->dst >= 0) {
-                    w_write_slot(&ctx, (uint32_t)in->dst, w_valtype(callee->ret_type));
+                    if (w_is_agg(callee->ret_type) && slot_mem[in->dst] != UINT32_MAX) {
+                        uint32_t rsz = w_type_size(callee->ret_type);
+                        w_local_set(&body, tmp_local);
+                        for (uint32_t o = 0; o < rsz; o++) {
+                            w_emit_slot_addr(&body, fp_local, slot_mem[in->dst] + o);
+                            w_local_get(&body, tmp_local);
+                            if (o > 0) { w_i32_const(&body, (int32_t)o); db_u8(&body, 0x6Au); }
+                            db_u8(&body, 0x2Du); w_uleb(&body, 0); w_uleb(&body, 0);
+                            db_u8(&body, 0x3Au); w_uleb(&body, 0); w_uleb(&body, 0);
+                        }
+                        w_emit_slot_addr(&body, fp_local, slot_mem[in->dst]);
+                        w_local_set(&body, (uint32_t)in->dst);
+                    } else {
+                        w_write_slot(&ctx, (uint32_t)in->dst, w_valtype(callee->ret_type));
+                    }
                 }
                 break;
             }
@@ -594,7 +610,21 @@ static bool w_emit_func_body(
                 }
                 db_u8(&body, 0x10u); w_uleb(&body, mapped);
                 if (ext->ret_type && ext->ret_type->kind != TY_VOID && in->dst >= 0) {
-                    w_write_slot(&ctx, (uint32_t)in->dst, w_valtype(ext->ret_type));
+                    if (w_is_agg(ext->ret_type) && slot_mem[in->dst] != UINT32_MAX) {
+                        uint32_t rsz = w_type_size(ext->ret_type);
+                        w_local_set(&body, tmp_local);
+                        for (uint32_t o = 0; o < rsz; o++) {
+                            w_emit_slot_addr(&body, fp_local, slot_mem[in->dst] + o);
+                            w_local_get(&body, tmp_local);
+                            if (o > 0) { w_i32_const(&body, (int32_t)o); db_u8(&body, 0x6Au); }
+                            db_u8(&body, 0x2Du); w_uleb(&body, 0); w_uleb(&body, 0);
+                            db_u8(&body, 0x3Au); w_uleb(&body, 0); w_uleb(&body, 0);
+                        }
+                        w_emit_slot_addr(&body, fp_local, slot_mem[in->dst]);
+                        w_local_set(&body, (uint32_t)in->dst);
+                    } else {
+                        w_write_slot(&ctx, (uint32_t)in->dst, w_valtype(ext->ret_type));
+                    }
                 }
                 break;
             }

@@ -1,6 +1,6 @@
 # Cz-lang Language Reference (`*.cz`)
 
-This reference documents the complete syntax, type system, scoping rules, and modern language features of **Cz-lang** as implemented by compiler **`v7.6.0`**. For the initial formal EBNF grammar, see [SPEC_v0.1.md](SPEC_v0.1.md).
+This reference documents the complete syntax, type system, scoping rules, and modern language features of **Cz-lang** as implemented by compiler **`v7.7.0`**. For the initial formal EBNF grammar, see [SPEC_v0.1.md](SPEC_v0.1.md).
 
 ---
 

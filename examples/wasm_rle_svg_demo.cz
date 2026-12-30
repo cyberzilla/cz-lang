@@ -1,0 +1,103 @@
+// examples/wasm_rle_svg_demo.cz — Cz-lang WASM contract & horizontal RLE RGBA-to-SVG demo
+// Build: cz build examples/wasm_rle_svg_demo.cz --target=wasm32 --bindgen --out=build/wasm_rle_svg_demo.wasm
+// Zero Rust, zero serde-wasm-bindgen, zero npm!
+use std.strbuf
+use std.json
+
+extern "env" fn cz_env_now() -> f64
+
+fn engine_version() -> str {
+    return "1.0.0-cz"
+}
+
+fn is_eval_only() -> bool {
+    return true
+}
+
+fn inspect_license() -> str {
+    let _now = cz_env_now()
+    return "{{\"valid\":false,\"mode\":\"evaluation\",\"code\":\"E00\"}}"
+}
+
+fn activate_license(serial: str) -> str {
+    let _s = serial
+    return inspect_license()
+}
+
+fn clear_license() -> void {
+    return
+}
+
+fn rle_quantize_ch(v: u8, shift: u32) -> u8 {
+    if shift == 0 { return v }
+    let m = ((v as u32) >> shift) << shift
+    var r = m + (1 << (shift - 1))
+    if r > 255 { r = 255 }
+    return r as u8
+}
+
+fn vectorize_rgba(data: *u8, len: u32, width: u32, height: u32, config_json: str, out_buf: *u8, out_cap: u32) -> str {
+    let need = (width as usize) * (height as usize) * 4
+    if width == 0 || height == 0 || (len as usize) < need || out_cap < 64 {
+        return "{{\"error\":\"invalid_dimensions\"}}"
+    }
+    var alpha_thr: i64 = json_get_i64(config_json, "alpha_threshold", 128)
+    if alpha_thr < 0 { alpha_thr = 0 }
+    if alpha_thr > 255 { alpha_thr = 255 }
+    var prec: i64 = json_get_i64(config_json, "color_precision", 6)
+    if prec < 1 { prec = 1 }
+    if prec > 8 { prec = 8 }
+    let shift = (8 - prec) as u32
+
+    var sb = strbuf_init(out_buf, out_cap as usize)
+    let _h1 = strbuf_push_str(&sb, "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 ")
+    let _h2 = strbuf_push_u64(&sb, width as u64)
+    let _h3 = strbuf_push_str(&sb, " ")
+    let _h4 = strbuf_push_u64(&sb, height as u64)
+    let _h5 = strbuf_push_str(&sb, "\">")
+
+    var y: u32 = 0
+    while y < height {
+        var x: u32 = 0
+        while x < width {
+            let p = ((y as usize) * (width as usize) + (x as usize)) * 4
+            let a = data[p + 3]
+            if (a as i64) < alpha_thr {
+                x += 1
+                continue
+            }
+            let r = rle_quantize_ch(data[p], shift)
+            let g = rle_quantize_ch(data[p + 1], shift)
+            let b = rle_quantize_ch(data[p + 2], shift)
+            var run: u32 = 1
+            while (x + run) < width {
+                let p2 = p + ((run as usize) * 4)
+                let a2 = data[p2 + 3]
+                if (a2 as i64) < alpha_thr { break }
+                if rle_quantize_ch(data[p2], shift) != r { break }
+                if rle_quantize_ch(data[p2 + 1], shift) != g { break }
+                if rle_quantize_ch(data[p2 + 2], shift) != b { break }
+                run += 1
+            }
+            let _p1 = strbuf_push_str(&sb, "<rect x=\"")
+            let _p2 = strbuf_push_u64(&sb, x as u64)
+            let _p3 = strbuf_push_str(&sb, "\" y=\"")
+            let _p4 = strbuf_push_u64(&sb, y as u64)
+            let _p5 = strbuf_push_str(&sb, "\" width=\"")
+            let _p6 = strbuf_push_u64(&sb, run as u64)
+            let _p7 = strbuf_push_str(&sb, "\" height=\"1\" fill=\"#")
+            let _r = strbuf_push_hex_u8(&sb, r)
+            let _g = strbuf_push_hex_u8(&sb, g)
+            let _b = strbuf_push_hex_u8(&sb, b)
+            let _p8 = strbuf_push_str(&sb, "\"/>")
+            x += run
+        }
+        y += 1
+    }
+    let _f1 = strbuf_push_str(&sb, "</svg>")
+    return str{ ptr: out_buf as ptr, len: sb.len }
+}
+
+fn main() -> i32 {
+    return 0
+}
