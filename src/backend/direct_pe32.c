@@ -575,6 +575,12 @@ static void p32_emit_ui(DirectBin *c, X32FixList *fl, const DirectUiLayout *ul, 
     db_bytes(c, "\x31\xC0\xC2\x10\x00", 5);
 
     db_patch_here(c, nw_def);
+    if (!(cz_win_effective_flags(ul->win_flags) & CZ_WF_CLOSE)) {
+        db_bytes(c, "\x83\xF8\x10", 3); /* cmp eax, WM_CLOSE */
+        size_t ncl32 = db_jcc_rel32(c, 0x85);
+        db_bytes(c, "\x31\xC0\xC2\x10\x00", 5);
+        db_patch_here(c, ncl32);
+    }
     db_bytes(c, "\xFF\x25", 2); x32_fix_push(fl, X32F_CALL_EXT, c->len, 0, p32_tag(P32I_DEFWP)); db_u32(c, 0);
 
     /* ui_run() */
@@ -603,9 +609,11 @@ static void p32_emit_ui(DirectBin *c, X32FixList *fl, const DirectUiLayout *ul, 
     db_bytes(c, "\x8B\x85", 2); db_u32(c, (uint32_t)-144);
     db_bytes(c, "\x8D\x4B\x14\x51\x6A\x02\x6A\x01\x68\x00\x00\x50\x41\x50", 14); p32_call_siat(c, fl, P32I_GP_FONT);
     db_patch_here(c, fsk);
+    unsigned int win_style = 0x00CF0000u, win_exstyle = 0u, win_cls_extra = 0u;
+    cz_win_to_win32_styles(ul->win_flags, &win_style, &win_exstyle, &win_cls_extra);
     /* Zero WNDCLASSEXA(48B) at [ebp-76] */
     db_bytes(c, "\x8D\x7D\xB4\xB9\x0C\x00\x00\x00\x31\xC0\xF3\xAB", 12);
-    db_bytes(c, "\xC7\x45\xB4\x30\x00\x00\x00\xC7\x45\xB8\x03\x00\x00\x00", 14);
+    db_bytes(c, "\xC7\x45\xB4\x30\x00\x00\x00\xC7\x45\xB8", 10); db_u32(c, 3u | win_cls_extra);
     p32_mov_reg_sym(c, fl, 0, X32S_UI_WNDPROC); db_bytes(c, "\x89\x45\xBC", 3);
     db_bytes(c, "\x6A\x00", 2); p32_call_siat(c, fl, P32I_GMHA);
     db_bytes(c, "\x89\x45\xC8\x89\x85", 5); db_u32(c, (uint32_t)-148);
@@ -638,8 +646,9 @@ static void p32_emit_ui(DirectBin *c, X32FixList *fl, const DirectUiLayout *ul, 
     db_bytes(c, "\x6A\x00\x6A\x00", 4);
     db_u8(c, 0x68u); db_u32(c, (uint32_t)ul->height);
     db_u8(c, 0x68u); db_u32(c, (uint32_t)ul->width);
-    db_bytes(c, "\x68\x00\x00\x00\x80\x68\x00\x00\x00\x80\x68\x00\x00\xCF\x00", 15);
-    p32_push_sym(c, fl, X32S_UI_TITLE); p32_push_sym(c, fl, X32S_UI_CLS); db_bytes(c, "\x6A\x00", 2);
+    db_bytes(c, "\x68\x00\x00\x00\x80\x68\x00\x00\x00\x80\x68", 11); db_u32(c, win_style);
+    p32_push_sym(c, fl, X32S_UI_TITLE); p32_push_sym(c, fl, X32S_UI_CLS);
+    db_u8(c, 0x68u); db_u32(c, win_exstyle);
     p32_call_siat(c, fl, P32I_CRWIN);
     db_bytes(c, "\x89\x03", 2); /* hwnd=eax */
     db_bytes(c, "\x8B\x85", 2); db_u32(c, (uint32_t)-152); db_bytes(c, "\x85\xC0", 2); size_t i32b = db_jcc_rel32(c, 0x84);

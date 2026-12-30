@@ -1,4 +1,4 @@
-# Panduan Praktis Cz-lang (`v7.3.1`)
+# Panduan Praktis Cz-lang (`v7.4.0`)
 
 Panduan ringkas untuk mulai menulis, menguji, dan mendistribusikan aplikasi **Cz-lang** (`*.cz` untuk logika, `*.czi` untuk antarmuka deklaratif).
 
@@ -104,3 +104,4 @@ Seluruh modul di-*tree-shake* saat build sehingga biner `hello.cz` tetap `~2 KB`
 - **Golden test**: `cz test tests/golden`.
 - **Debug address**: file `<out>.cz.map` (PE64/PE32) dan seksi `.symtab`/`.debug_line` DWARF v4 (ELF64/ELF32).
 - **Metadata & ikon aplikasi**: otomatis tertanam (Windows `.rsrc` icon/version/manifest + Linux `_NET_WM_ICON`/`.desktop`/`.svg`); dapat dikustomisasi lewat `--app-name=`, `--app-version=`, `--company=`, `--icon=file.ico`, atau dimatikan lewat `--no-rsrc` (CLI kembali `2 KB`). Di `cz.toml`: `name`, `version`, `company`, `icon`, `rsrc = false`.
+- **Gaya title bar & tombol window (`*.czi`)**: properti `style` (`"normal"`, `"fixed_dialog"`/`"fixed"`, `"dialog"`, `"resize_dialog"`, `"tool"`/`"toolbox"`, `"frameless"`) serta override `resize`, `minimize`, `maximize`, `close`, dan `topmost` (`true`/`false`). Contoh: `window Tool(title: "Inspector", width: 300, height: 400, style: "tool", close: false, topmost: true)`.

@@ -542,7 +542,7 @@ static void lsp_handle_message(LspState *st, const char *json, bool send_io, Str
             "\"definitionProvider\":true,"
             "\"renameProvider\":true,"
             "\"documentSymbolProvider\":true},"
-            "\"serverInfo\":{\"name\":\"cz-lsp\",\"version\":\"7.3.1\"}}}",
+            "\"serverInfo\":{\"name\":\"cz-lsp\",\"version\":\"7.4.0\"}}}",
             has_id ? req_id : 1);
     } else if (strcmp(method, "shutdown") == 0) {
         st->shutdown_seen = true;

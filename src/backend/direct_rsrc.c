@@ -138,7 +138,7 @@ static void vs_push_string(DirectBin *b, const char *key, const char *val) {
 
 /* Parse "a.b.c.d" version string into MS/LS DWORDs and normalized string. */
 static void rsrc_parse_version(const char *ver, char norm[32], uint32_t *out_ms, uint32_t *out_ls) {
-    unsigned parts[4] = { 7u, 3u, 1u, 0u };
+    unsigned parts[4] = { 7u, 4u, 0u, 0u };
     if (ver && ver[0] != '\0') {
         parts[0] = parts[1] = parts[2] = parts[3] = 0u;
         const char *p = ver;

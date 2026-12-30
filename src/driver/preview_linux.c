@@ -69,6 +69,7 @@ typedef struct LpProg {
     bool has_ui;
     char title[LP_TEXT_CAP];
     int32_t width, height, dark_theme, on_load_fn_idx, on_timer_fn_idx, tick_ms;
+    uint32_t win_flags;
     LpNode *nodes; int32_t node_count, node_cap;
     uint8_t *global_mem; size_t *global_offs;
     char *fmt_buf; size_t fmt_pos, fmt_cap;
@@ -315,6 +316,18 @@ static LpProg *lp_load(const char *path, int opt_level, DiagList *diags) {
             if ((pr = czi_find_prop(wd->props, wd->prop_count, "height")) && pr->int_val > 80) p->height = (int32_t)pr->int_val;
             if ((pr = czi_find_prop(wd->props, wd->prop_count, "tick")) && pr->int_val >= 16) p->tick_ms = (int32_t)pr->int_val;
             if ((pr = czi_find_prop(wd->props, wd->prop_count, "theme")) && str_eq_cstr(pr->str_val, "light")) p->dark_theme = 0;
+            {
+                unsigned int wf = CZ_WF_DEFAULT;
+                if ((pr = czi_find_prop(wd->props, wd->prop_count, "style")) && (pr->kind == CZI_VAL_STRING || pr->kind == CZI_VAL_IDENT)) {
+                    wf = cz_win_flags_from_style(cz_win_style_from_str(pr->str_val.data, pr->str_val.len));
+                }
+                if ((pr = czi_find_prop(wd->props, wd->prop_count, "resize")) && pr->kind == CZI_VAL_BOOL) { if (pr->bool_val) wf |= CZ_WF_RESIZE; else wf &= ~CZ_WF_RESIZE; }
+                if ((pr = czi_find_prop(wd->props, wd->prop_count, "minimize")) && pr->kind == CZI_VAL_BOOL) { if (pr->bool_val) wf |= CZ_WF_MINIMIZE; else wf &= ~CZ_WF_MINIMIZE; }
+                if ((pr = czi_find_prop(wd->props, wd->prop_count, "maximize")) && pr->kind == CZI_VAL_BOOL) { if (pr->bool_val) wf |= CZ_WF_MAXIMIZE; else wf &= ~CZ_WF_MAXIMIZE; }
+                if ((pr = czi_find_prop(wd->props, wd->prop_count, "close")) && pr->kind == CZI_VAL_BOOL) { if (pr->bool_val) wf |= CZ_WF_CLOSE; else wf &= ~CZ_WF_CLOSE; }
+                if ((pr = czi_find_prop(wd->props, wd->prop_count, "topmost")) && pr->kind == CZI_VAL_BOOL) { if (pr->bool_val) wf |= CZ_WF_TOPMOST; else wf &= ~CZ_WF_TOPMOST; }
+                p->win_flags = wf;
+            }
             for (size_t c = 0; c < wd->child_count; c++) lp_flatten_czi(p, wd->children[c], -1);
             break;
         }
@@ -923,6 +936,7 @@ static int lp_run_cairo_gui(LpCtx *ctx) {
         uint32_t px[32 * 32];
         cz_ui_fill_default_icon32(px);
         cz_cairo_set_window_icon(&ca, dpy, win, px);
+        cz_cairo_apply_window_hints(&ca, dpy, win, prog->win_flags, ctx->win_w, ctx->win_h);
     }
     unsigned long wm_del = ca.XInternAtom(dpy, "WM_DELETE_WINDOW", 0);
     ca.XSetWMProtocols(dpy, win, &wm_del, 1);
@@ -953,7 +967,9 @@ static int lp_run_cairo_gui(LpCtx *ctx) {
                 ca.xlib_surface_set_size(surf, ctx->win_w, ctx->win_h);
                 lp_relayout(ctx); lp_cairo_paint(&ca, cr, ctx); ca.surface_flush(surf);
             }
-        } else if (ev.type == CZ_X_CLIENT_MESSAGE && (unsigned long)ev.cli.l[0] == wm_del) { break; }
+        } else if (ev.type == CZ_X_CLIENT_MESSAGE && (unsigned long)ev.cli.l[0] == wm_del) {
+            if (cz_win_effective_flags(prog->win_flags) & CZ_WF_CLOSE) break;
+        }
         else if (ev.type == CZ_X_MOTION_NOTIFY) {
             int32_t mx = ev.key.x, my = ev.key.y;
             if (ctx->drag_slider >= 0) {
@@ -1159,6 +1175,55 @@ int driver_preview(const BuildOptions *opts, const char *input_path) {
             for (int i = 0; i < 32 * 32; i++) lpx_u32(req + 32u + (size_t)i * 4u, px[i]);
             (void)lpx_wr(ctx.fd, req, sizeof(req));
         }
+        unsigned int wf = cz_win_effective_flags(prog->win_flags);
+        if (wf != CZ_WF_DEFAULT) {
+            unsigned int funcs = 0u, decor = 0u, st = cz_win_get_style(wf);
+            cz_win_to_motif_hints(wf, &funcs, &decor);
+            uint32_t m_atom = lpx_atom(&ctx, "_MOTIF_WM_HINTS");
+            if (m_atom) {
+                uint8_t mr[24u + 20u]; memset(mr, 0, sizeof(mr));
+                mr[0] = 18; lpx_u16(mr + 2, (uint16_t)(sizeof(mr) / 4u));
+                lpx_u32(mr + 4, ctx.win_id); lpx_u32(mr + 8, m_atom); lpx_u32(mr + 12, m_atom);
+                mr[16] = 32; lpx_u32(mr + 20, 5u);
+                lpx_u32(mr + 24, 3u); lpx_u32(mr + 28, funcs); lpx_u32(mr + 32, decor);
+                (void)lpx_wr(ctx.fd, mr, sizeof(mr));
+            }
+            if (!(wf & CZ_WF_RESIZE)) {
+                uint32_t nh = lpx_atom(&ctx, "WM_NORMAL_HINTS"), sh = lpx_atom(&ctx, "WM_SIZE_HINTS");
+                if (nh && sh) {
+                    uint8_t sr[24u + 72u]; memset(sr, 0, sizeof(sr));
+                    sr[0] = 18; lpx_u16(sr + 2, (uint16_t)(sizeof(sr) / 4u));
+                    lpx_u32(sr + 4, ctx.win_id); lpx_u32(sr + 8, nh); lpx_u32(sr + 12, sh);
+                    sr[16] = 32; lpx_u32(sr + 20, 18u);
+                    lpx_u32(sr + 24, 16u | 32u);
+                    lpx_u32(sr + 24u + 20u, (uint32_t)ctx.win_w); lpx_u32(sr + 24u + 24u, (uint32_t)ctx.win_h);
+                    lpx_u32(sr + 24u + 28u, (uint32_t)ctx.win_w); lpx_u32(sr + 24u + 32u, (uint32_t)ctx.win_h);
+                    (void)lpx_wr(ctx.fd, sr, sizeof(sr));
+                }
+            }
+            if (st == CZ_WIN_STYLE_FIXED_DIALOG || st == CZ_WIN_STYLE_DIALOG ||
+                st == CZ_WIN_STYLE_RESIZE_DIALOG || st == CZ_WIN_STYLE_TOOL) {
+                uint32_t wt = lpx_atom(&ctx, "_NET_WM_WINDOW_TYPE");
+                uint32_t wv = lpx_atom(&ctx, (st == CZ_WIN_STYLE_TOOL) ? "_NET_WM_WINDOW_TYPE_UTILITY" : "_NET_WM_WINDOW_TYPE_DIALOG");
+                if (wt && wv) {
+                    uint8_t wr[28]; memset(wr, 0, sizeof(wr));
+                    wr[0] = 18; lpx_u16(wr + 2, 7u);
+                    lpx_u32(wr + 4, ctx.win_id); lpx_u32(wr + 8, wt); lpx_u32(wr + 12, 4u);
+                    wr[16] = 32; lpx_u32(wr + 20, 1u); lpx_u32(wr + 24, wv);
+                    (void)lpx_wr(ctx.fd, wr, sizeof(wr));
+                }
+            }
+            if (wf & CZ_WF_TOPMOST) {
+                uint32_t ws = lpx_atom(&ctx, "_NET_WM_STATE"), wv = lpx_atom(&ctx, "_NET_WM_STATE_ABOVE");
+                if (ws && wv) {
+                    uint8_t wr[28]; memset(wr, 0, sizeof(wr));
+                    wr[0] = 18; lpx_u16(wr + 2, 7u);
+                    lpx_u32(wr + 4, ctx.win_id); lpx_u32(wr + 8, ws); lpx_u32(wr + 12, 4u);
+                    wr[16] = 32; lpx_u32(wr + 20, 1u); lpx_u32(wr + 24, wv);
+                    (void)lpx_wr(ctx.fd, wr, sizeof(wr));
+                }
+            }
+        }
     }
     if (ctx.max_kc > ctx.min_kc) {
         uint8_t km[8] = { 101, 0, 2, 0, ctx.min_kc, (uint8_t)(ctx.max_kc - ctx.min_kc + 1u), 0, 0 };
@@ -1192,7 +1257,9 @@ int driver_preview(const BuildOptions *opts, const char *input_path) {
         uint8_t ty = ev[0] & 0x7Fu;
         if (ty == 12) lp_paint(&ctx);
         else if (ty == 22) { ctx.win_w = (int32_t)lpx_g16(ev + 20); ctx.win_h = (int32_t)lpx_g16(ev + 22); lp_relayout(&ctx); lp_paint(&ctx); }
-        else if (ty == 33 && lpx_g32(ev + 12) == ctx.wm_del) break;
+        else if (ty == 33 && lpx_g32(ev + 12) == ctx.wm_del) {
+            if (cz_win_effective_flags(prog->win_flags) & CZ_WF_CLOSE) break;
+        }
         else if (ty == 6 && ctx.drag_slider >= 0) {
             int32_t mx = (int16_t)lpx_g16(ev + 24); LpRect r = prog->nodes[ctx.drag_slider].rect;
             int32_t tw = (r.right - r.left) - 12;

@@ -72,7 +72,7 @@ typedef struct CzUiWindowDesc {
     CzUiCallback on_load;   /* NULL if unbound */
     const CzUiNodeDesc *nodes;
     int32_t node_count;
-    int32_t pad1;
+    uint32_t win_flags;     /* 0 = legacy default normal window; else CZ_WF_* bitmask */
 } CzUiWindowDesc;
 
 _Static_assert(sizeof(CzUiNodeDesc) == 48u, "CzUiNodeDesc layout mismatch");
@@ -875,6 +875,10 @@ static LRESULT CALLBACK cz_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
 
+        case WM_CLOSE:
+            if (g_win && !(cz_win_effective_flags(g_win->win_flags) & CZ_WF_CLOSE)) return 0;
+            break;
+
         case WM_DESTROY:
             if (g_timer_cb) KillTimer(hwnd, 42u);
             PostQuitMessage(0);
@@ -971,7 +975,9 @@ int32_t cz_ui_run(const CzUiWindowDesc *desc) {
     WNDCLASSEXW wc;
     cz_zero_bytes(&wc, sizeof(wc));
     wc.cbSize = sizeof(wc);
-    wc.style = CS_HREDRAW | CS_VREDRAW;
+    unsigned int win_style = WS_OVERLAPPEDWINDOW, win_exstyle = 0u, win_cls_extra = 0u;
+    cz_win_to_win32_styles(desc->win_flags, &win_style, &win_exstyle, &win_cls_extra);
+    wc.style = CS_HREDRAW | CS_VREDRAW | win_cls_extra;
     wc.lpfnWndProc = cz_wnd_proc;
     wc.hInstance = hinst;
     wc.hIcon = icon_big;
@@ -987,18 +993,22 @@ int32_t cz_ui_run(const CzUiWindowDesc *desc) {
     int32_t h = desc->height > 80 ? desc->height : 260;
 
     RECT wr = { 0, 0, w, h };
-    AdjustWindowRect(&wr, WS_OVERLAPPEDWINDOW, FALSE);
+    AdjustWindowRectEx(&wr, (DWORD)win_style, FALSE, (DWORD)win_exstyle);
 
     g_hwnd = CreateWindowExW(
-        0,
+        (DWORD)win_exstyle,
         L"CzLangNativeWindow",
         wtitle,
-        WS_OVERLAPPEDWINDOW,
+        (DWORD)win_style,
         CW_USEDEFAULT, CW_USEDEFAULT,
         wr.right - wr.left, wr.bottom - wr.top,
         NULL, NULL, hinst, NULL
     );
     if (!g_hwnd) return 2;
+    if (!(cz_win_effective_flags(desc->win_flags) & CZ_WF_CLOSE)) {
+        HMENU sm = GetSystemMenu(g_hwnd, FALSE);
+        if (sm) EnableMenuItem(sm, SC_CLOSE, MF_BYCOMMAND | MF_GRAYED);
+    }
     if (icon_big) SendMessageW(g_hwnd, WM_SETICON, ICON_BIG, (LPARAM)icon_big);
     if (icon_sm)  SendMessageW(g_hwnd, WM_SETICON, ICON_SMALL, (LPARAM)icon_sm);
 

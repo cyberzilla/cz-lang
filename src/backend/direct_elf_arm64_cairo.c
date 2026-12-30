@@ -626,6 +626,56 @@ void a64_emit_lx_cairo_ui_stubs(
     a64_movz(c, 7, 2u + 32u * 32u, 0);
     a64c_call(c, fl, CX_CHANGE_PROPERTY);
 
+    /* Apply window chrome hints (_MOTIF_WM_HINTS, WM_NORMAL_HINTS, _NET_WM_WINDOW_TYPE, _NET_WM_STATE_ABOVE) */
+    {
+        unsigned int wf = cz_win_effective_flags(ul->win_flags);
+        unsigned int st = cz_win_get_style(wf);
+        if (wf != CZ_WF_DEFAULT) {
+            a64c_mov_reg(c, 0, 19); a64c_adr_ro(c, fl, 1, lay->off_motif_atom); a64_movz(c, 2, 0, 0);
+            a64c_call(c, fl, CX_INTERN_ATOM); a64c_mov_reg(c, 24, 0);
+            a64c_mov_reg(c, 0, 19); a64_i(c, 0xF94006E1u);
+            a64c_mov_reg(c, 2, 24); a64c_mov_reg(c, 3, 24);
+            a64_movz(c, 4, 32, 0); a64_movz(c, 5, 0, 0);
+            a64c_adr_ro(c, fl, 6, lay->off_motif_data64);
+            a64_movz(c, 7, 5, 0);
+            a64c_call(c, fl, CX_CHANGE_PROPERTY);
+        }
+        if (!(wf & CZ_WF_RESIZE)) {
+            a64c_mov_reg(c, 0, 19); a64c_adr_ro(c, fl, 1, lay->off_wm_normal_hints); a64_movz(c, 2, 0, 0);
+            a64c_call(c, fl, CX_INTERN_ATOM); a64c_mov_reg(c, 24, 0);
+            a64c_mov_reg(c, 0, 19); a64c_adr_ro(c, fl, 1, lay->off_wm_size_hints); a64_movz(c, 2, 0, 0);
+            a64c_call(c, fl, CX_INTERN_ATOM); a64c_mov_reg(c, 25, 0);
+            a64c_mov_reg(c, 0, 19); a64_i(c, 0xF94006E1u);
+            a64c_mov_reg(c, 2, 24); a64c_mov_reg(c, 3, 25);
+            a64_movz(c, 4, 32, 0); a64_movz(c, 5, 0, 0);
+            a64c_adr_ro(c, fl, 6, lay->off_size_data64);
+            a64_movz(c, 7, 18, 0);
+            a64c_call(c, fl, CX_CHANGE_PROPERTY);
+        }
+        if (st == CZ_WIN_STYLE_FIXED_DIALOG || st == CZ_WIN_STYLE_DIALOG || st == CZ_WIN_STYLE_RESIZE_DIALOG || st == CZ_WIN_STYLE_TOOL) {
+            a64c_mov_reg(c, 0, 19); a64c_adr_ro(c, fl, 1, lay->off_win_type); a64_movz(c, 2, 0, 0);
+            a64c_call(c, fl, CX_INTERN_ATOM); a64c_mov_reg(c, 24, 0);
+            a64c_mov_reg(c, 0, 19); a64c_adr_ro(c, fl, 1, lay->off_win_type_val); a64_movz(c, 2, 0, 0);
+            a64c_call(c, fl, CX_INTERN_ATOM); a64_i(c, 0xF9000BE0u);
+            a64c_mov_reg(c, 0, 19); a64_i(c, 0xF94006E1u);
+            a64c_mov_reg(c, 2, 24); a64_movz(c, 3, 4, 0);
+            a64_movz(c, 4, 32, 0); a64_movz(c, 5, 0, 0);
+            a64c_add_imm(c, 6, 31, 16); a64_movz(c, 7, 1, 0);
+            a64c_call(c, fl, CX_CHANGE_PROPERTY);
+        }
+        if (wf & CZ_WF_TOPMOST) {
+            a64c_mov_reg(c, 0, 19); a64c_adr_ro(c, fl, 1, lay->off_win_state); a64_movz(c, 2, 0, 0);
+            a64c_call(c, fl, CX_INTERN_ATOM); a64c_mov_reg(c, 24, 0);
+            a64c_mov_reg(c, 0, 19); a64c_adr_ro(c, fl, 1, lay->off_win_state_above); a64_movz(c, 2, 0, 0);
+            a64c_call(c, fl, CX_INTERN_ATOM); a64_i(c, 0xF9000BE0u);
+            a64c_mov_reg(c, 0, 19); a64_i(c, 0xF94006E1u);
+            a64c_mov_reg(c, 2, 24); a64_movz(c, 3, 4, 0);
+            a64_movz(c, 4, 32, 0); a64_movz(c, 5, 0, 0);
+            a64c_add_imm(c, 6, 31, 16); a64_movz(c, 7, 1, 0);
+            a64c_call(c, fl, CX_CHANGE_PROPERTY);
+        }
+    }
+
     /* Unpack ui_init_strs -> ui_texts[i * 512] */
     a64c_adr_sym(c, fl, 9, A64S_UI_INIT_STRS);
     a64c_adr_sym(c, fl, 10, A64S_UI_TEXTS);
@@ -695,7 +745,7 @@ void a64_emit_lx_cairo_ui_stubs(
     a64_patch_cb(c, nc, c->len);
     a64_i(c, 0x7100853Fu); size_t nm = a64c_bcond_ph(c, 1u); /* ClientMessage=33 */
     a64_i(c, 0xF9401FE9u); a64_i(c, 0xF9401AEAu); a64_i(c, 0xEB0A013Fu);
-    size_t bye = a64c_bcond_ph(c, 0u); a64c_b_to(c, evl);
+    size_t bye = (cz_win_effective_flags(ul->win_flags) & CZ_WF_CLOSE) ? a64c_bcond_ph(c, 0u) : 0u; a64c_b_to(c, evl);
 
     a64_patch_cb(c, nm, c->len);
     a64_i(c, 0x7100153Fu); size_t nbr = a64c_bcond_ph(c, 1u); /* ButtonRelease=5 */
@@ -812,7 +862,7 @@ void a64_emit_lx_cairo_ui_stubs(
     a64_patch_cb(c, klo, c->len); a64_patch_cb(c, khi, c->len); a64_patch_cb(c, kfl, c->len);
     a64_patch_cb(c, nkp, c->len); a64c_b_to(c, evl);
 
-    a64_patch_cb(c, bye, c->len);
+    if (bye != 0u) a64_patch_cb(c, bye, c->len);
     if (ul->timer_fn_idx >= 0) a64_patch_cb(c, pt_err, c->len);
     a64_i(c, 0xF9400EE0u); a64c_call(c, fl, CA_DESTROY);
     a64_i(c, 0xF9400AE0u); a64c_call(c, fl, CA_SURF_DESTROY);

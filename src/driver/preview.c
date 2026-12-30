@@ -117,6 +117,7 @@ typedef struct PvProgram {
     int32_t width;
     int32_t height;
     int32_t dark_theme;
+    uint32_t win_flags;
     int32_t on_load_fn_idx;
     int32_t on_timer_fn_idx;
     int32_t tick_ms;
@@ -605,6 +606,18 @@ static PvProgram *pv_load_program(const char *input_path, int opt_level, DiagLis
             if ((pr = czi_find_prop(wd->props, wd->prop_count, "height")) != NULL && pr->int_val > 80)  p->height = (int32_t)pr->int_val;
             if ((pr = czi_find_prop(wd->props, wd->prop_count, "tick")) != NULL && pr->int_val >= 16)   p->tick_ms = (int32_t)pr->int_val;
             if ((pr = czi_find_prop(wd->props, wd->prop_count, "theme")) != NULL && str_eq_cstr(pr->str_val, "light")) p->dark_theme = 0;
+            {
+                unsigned int wf = CZ_WF_DEFAULT;
+                if ((pr = czi_find_prop(wd->props, wd->prop_count, "style")) != NULL && (pr->kind == CZI_VAL_STRING || pr->kind == CZI_VAL_IDENT)) {
+                    wf = cz_win_flags_from_style(cz_win_style_from_str(pr->str_val.data, pr->str_val.len));
+                }
+                if ((pr = czi_find_prop(wd->props, wd->prop_count, "resize")) != NULL && pr->kind == CZI_VAL_BOOL) { if (pr->bool_val) wf |= CZ_WF_RESIZE; else wf &= ~CZ_WF_RESIZE; }
+                if ((pr = czi_find_prop(wd->props, wd->prop_count, "minimize")) != NULL && pr->kind == CZI_VAL_BOOL) { if (pr->bool_val) wf |= CZ_WF_MINIMIZE; else wf &= ~CZ_WF_MINIMIZE; }
+                if ((pr = czi_find_prop(wd->props, wd->prop_count, "maximize")) != NULL && pr->kind == CZI_VAL_BOOL) { if (pr->bool_val) wf |= CZ_WF_MAXIMIZE; else wf &= ~CZ_WF_MAXIMIZE; }
+                if ((pr = czi_find_prop(wd->props, wd->prop_count, "close")) != NULL && pr->kind == CZI_VAL_BOOL) { if (pr->bool_val) wf |= CZ_WF_CLOSE; else wf &= ~CZ_WF_CLOSE; }
+                if ((pr = czi_find_prop(wd->props, wd->prop_count, "topmost")) != NULL && pr->kind == CZI_VAL_BOOL) { if (pr->bool_val) wf |= CZ_WF_TOPMOST; else wf &= ~CZ_WF_TOPMOST; }
+                p->win_flags = wf;
+            }
             for (size_t c = 0; c < wd->child_count; c++) {
                 pv_flatten_czi_node(p, wd->children[c], -1);
             }
@@ -1754,6 +1767,9 @@ static LRESULT CALLBACK pv_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 }
             }
             return 0;
+        case WM_CLOSE:
+            if (ctx->prog && !(cz_win_effective_flags(ctx->prog->win_flags) & CZ_WF_CLOSE)) return 0;
+            break;
         case WM_DESTROY:
             KillTimer(hwnd, PV_TIMER_ID);
             KillTimer(hwnd, 2);
@@ -1861,10 +1877,12 @@ int driver_preview(const BuildOptions *opts, const char *input_path) {
         }
         if (hcol) DeleteObject(hcol);
     }
+    unsigned int pv_style = WS_OVERLAPPEDWINDOW, pv_exstyle = 0u, pv_cls_extra = 0u;
+    cz_win_to_win32_styles(prog->win_flags, &pv_style, &pv_exstyle, &pv_cls_extra);
     WNDCLASSEXW wc;
     memset(&wc, 0, sizeof(wc));
     wc.cbSize = sizeof(wc);
-    wc.style = CS_HREDRAW | CS_VREDRAW;
+    wc.style = CS_HREDRAW | CS_VREDRAW | pv_cls_extra;
     wc.lpfnWndProc = pv_wnd_proc;
     wc.hInstance = hinst;
     wc.hIcon = hicon;
@@ -1874,9 +1892,9 @@ int driver_preview(const BuildOptions *opts, const char *input_path) {
     RegisterClassExW(&wc);
 
     RECT wr = { 0, 0, prog->width, prog->height };
-    AdjustWindowRect(&wr, WS_OVERLAPPEDWINDOW, FALSE);
+    AdjustWindowRectEx(&wr, (DWORD)pv_style, FALSE, (DWORD)pv_exstyle);
     ctx.hwnd = CreateWindowExW(
-        0, L"CzLangLivePreviewWindow", L"Cz-lang Live Preview", WS_OVERLAPPEDWINDOW,
+        (DWORD)pv_exstyle, L"CzLangLivePreviewWindow", L"Cz-lang Live Preview", (DWORD)pv_style,
         CW_USEDEFAULT, CW_USEDEFAULT, wr.right - wr.left, wr.bottom - wr.top,
         NULL, NULL, hinst, NULL
     );
@@ -1885,6 +1903,10 @@ int driver_preview(const BuildOptions *opts, const char *input_path) {
         pv_program_destroy(prog);
         g_pv = NULL;
         return 2;
+    }
+    if (!(cz_win_effective_flags(prog->win_flags) & CZ_WF_CLOSE)) {
+        HMENU sm = GetSystemMenu(ctx.hwnd, FALSE);
+        if (sm) EnableMenuItem(sm, SC_CLOSE, MF_BYCOMMAND | MF_GRAYED);
     }
     if (hicon) {
         SendMessageW(ctx.hwnd, WM_SETICON, ICON_BIG, (LPARAM)hicon);

@@ -1,4 +1,5 @@
 #include "direct_internal.h"
+#include "../common/ui_theme.h"
 
 
 static const uint8_t X64_RA_ENC[5] = { 3u, 12u, 13u, 14u, 15u }; /* rbx, r12-r15 */
@@ -1500,6 +1501,28 @@ bool build_direct_ui_layout(const IrModule *mod, DirectUiLayout *ul) {
     if ((p = czi_find_prop(win->props, win->prop_count, "height")) && p->kind == CZI_VAL_INT) ul->height = (int32_t)p->int_val;
     if ((p = czi_find_prop(win->props, win->prop_count, "theme")) && str_eq_cstr(p->str_val, "light")) ul->dark = 0;
     if ((p = czi_find_prop(win->props, win->prop_count, "tick")) && p->kind == CZI_VAL_INT && p->int_val >= 16) ul->tick_ms = (int32_t)p->int_val;
+    {
+        unsigned int wf = CZ_WF_DEFAULT;
+        if ((p = czi_find_prop(win->props, win->prop_count, "style")) && (p->kind == CZI_VAL_STRING || p->kind == CZI_VAL_IDENT)) {
+            wf = cz_win_flags_from_style(cz_win_style_from_str(p->str_val.data, p->str_val.len));
+        }
+        if ((p = czi_find_prop(win->props, win->prop_count, "resize")) && p->kind == CZI_VAL_BOOL) {
+            if (p->bool_val) wf |= CZ_WF_RESIZE; else wf &= ~CZ_WF_RESIZE;
+        }
+        if ((p = czi_find_prop(win->props, win->prop_count, "minimize")) && p->kind == CZI_VAL_BOOL) {
+            if (p->bool_val) wf |= CZ_WF_MINIMIZE; else wf &= ~CZ_WF_MINIMIZE;
+        }
+        if ((p = czi_find_prop(win->props, win->prop_count, "maximize")) && p->kind == CZI_VAL_BOOL) {
+            if (p->bool_val) wf |= CZ_WF_MAXIMIZE; else wf &= ~CZ_WF_MAXIMIZE;
+        }
+        if ((p = czi_find_prop(win->props, win->prop_count, "close")) && p->kind == CZI_VAL_BOOL) {
+            if (p->bool_val) wf |= CZ_WF_CLOSE; else wf &= ~CZ_WF_CLOSE;
+        }
+        if ((p = czi_find_prop(win->props, win->prop_count, "topmost")) && p->kind == CZI_VAL_BOOL) {
+            if (p->bool_val) wf |= CZ_WF_TOPMOST; else wf &= ~CZ_WF_TOPMOST;
+        }
+        ul->win_flags = wf;
+    }
     ul->load_fn_idx = find_ui_event_fn(mod, -1);
     ul->timer_fn_idx = find_ui_event_fn(mod, -2);
 

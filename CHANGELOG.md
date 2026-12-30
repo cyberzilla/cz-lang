@@ -1,5 +1,14 @@
 # Changelog — Cz-lang
 
+## [7.4.0] - 2026-12-30
+
+Rilis **Cz-lang v7.4.0 — Gaya Title Bar, Jenis Window & Kontrol Tombol Min/Max/Close (Windows & Linux)**:
+- **Sumber tunggal `CZ_WF_*` di `src/common/ui_theme.h`**: mendukung properti deklaratif `window(...)` di `*.czi`:
+  - `style`: `"normal"`, `"fixed"`/`"fixed_dialog"`, `"dialog"`, `"resize_dialog"`/`"sizable_dialog"`, `"tool"`/`"toolbox"`, `"frameless"`/`"none"`.
+  - Override boolean per tombol & perilaku: `resize`, `minimize`, `maximize`, `close`, `topmost`.
+- **Windows** (`direct_pe64.c`, `direct_pe32.c`, `pal/win/cz_ui_win.c`, `emit_x64_win.c`, `src/driver/preview.c`): memetakan gaya ke `WS_CAPTION`/`WS_SYSMENU`/`WS_THICKFRAME`/`WS_MINIMIZEBOX`/`WS_MAXIMIZEBOX`/`WS_POPUP`, `WS_EX_DLGMODALFRAME`, `WS_EX_TOOLWINDOW`, `WS_EX_TOPMOST`, `AdjustWindowRectEx`, `CS_NOCLOSE`, `EnableMenuItem(SC_CLOSE, MF_GRAYED)`, serta guard `WM_CLOSE`. Field `pad1` pada `CzUiWindowDesc` diubah menjadi `win_flags` tanpa mengubah ABI (`sizeof == 48 B`).
+- **Linux** (`src/driver/ui_cairo_linux.h`, `src/driver/preview_linux.c`, `direct_elf_x64_cairo.c`, `direct_elf_x86_cairo.c`, `direct_elf_arm64_cairo.c`): mengirim `_MOTIF_WM_HINTS`, `WM_NORMAL_HINTS` (min=max saat `resize: false`), `_NET_WM_WINDOW_TYPE` (`DIALOG`/`UTILITY`), `_NET_WM_STATE_ABOVE` (saat `topmost: true`), serta mengabaikan `WM_DELETE_WINDOW` saat `close: false`.
+
 ## [7.3.1] - 2026-12-30
 
 Rilis perbaikan **Cz-lang v7.3.1 — Ikon Title Bar & Taskbar (Windows & Linux)**:

@@ -1,4 +1,5 @@
 #include "backend.h"
+#include "../common/ui_theme.h"
 #include "regalloc.h"
 
 #include <stdio.h>
@@ -1127,6 +1128,16 @@ static void emit_ui_descriptors(StrBuf *out, const IrModule *mod, const Win64Dia
     int32_t width = (wp && wp->kind == CZI_VAL_INT) ? (int32_t)wp->int_val : 400;
     int32_t height = (hp && hp->kind == CZI_VAL_INT) ? (int32_t)hp->int_val : 260;
     int32_t dark = (th && str_eq_cstr(th->str_val, "light")) ? 0 : 1;
+    unsigned int wf = CZ_WF_DEFAULT;
+    const CziProp *wp2;
+    if ((wp2 = czi_find_prop(win->props, win->prop_count, "style")) && (wp2->kind == CZI_VAL_STRING || wp2->kind == CZI_VAL_IDENT)) {
+        wf = cz_win_flags_from_style(cz_win_style_from_str(wp2->str_val.data, wp2->str_val.len));
+    }
+    if ((wp2 = czi_find_prop(win->props, win->prop_count, "resize")) && wp2->kind == CZI_VAL_BOOL) { if (wp2->bool_val) wf |= CZ_WF_RESIZE; else wf &= ~CZ_WF_RESIZE; }
+    if ((wp2 = czi_find_prop(win->props, win->prop_count, "minimize")) && wp2->kind == CZI_VAL_BOOL) { if (wp2->bool_val) wf |= CZ_WF_MINIMIZE; else wf &= ~CZ_WF_MINIMIZE; }
+    if ((wp2 = czi_find_prop(win->props, win->prop_count, "maximize")) && wp2->kind == CZI_VAL_BOOL) { if (wp2->bool_val) wf |= CZ_WF_MAXIMIZE; else wf &= ~CZ_WF_MAXIMIZE; }
+    if ((wp2 = czi_find_prop(win->props, win->prop_count, "close")) && wp2->kind == CZI_VAL_BOOL) { if (wp2->bool_val) wf |= CZ_WF_CLOSE; else wf &= ~CZ_WF_CLOSE; }
+    if ((wp2 = czi_find_prop(win->props, win->prop_count, "topmost")) && wp2->kind == CZI_VAL_BOOL) { if (wp2->bool_val) wf |= CZ_WF_TOPMOST; else wf &= ~CZ_WF_TOPMOST; }
 
     strbuf_push_cstr(out, d->is_masm ? ".const\n" : "section .rdata\n");
     emit_c_bytes_label(out, "cz_ui_title_0", title);
@@ -1177,7 +1188,7 @@ static void emit_ui_descriptors(StrBuf *out, const IrModule *mod, const Win64Dia
     else               strbuf_push_cstr(out, "    dq 0\n");
     if (ncount > 0)    strbuf_push_cstr(out, "    dq cz_ui_nodes_0\n");
     else               strbuf_push_cstr(out, "    dq 0\n");
-    strbuf_push_fmt(out, "    dd %zu, 0\n\n", ncount);
+    strbuf_push_fmt(out, "    dd %zu, %u\n\n", ncount, wf);
 
     free(nodes);
 }

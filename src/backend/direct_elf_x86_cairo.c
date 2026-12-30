@@ -624,6 +624,59 @@ void e32_emit_lx_cairo_ui_stubs(
     db_bytes(c, "\x89\x44\x24\x18\xC7\x44\x24\x1C", 8); db_u32(c, 2u + 32u * 32u);
     c32_call(c, fl, CX_CHANGE_PROPERTY);
 
+    /* Apply window chrome hints (_MOTIF_WM_HINTS, WM_NORMAL_HINTS, _NET_WM_WINDOW_TYPE, _NET_WM_STATE_ABOVE) */
+    {
+        unsigned int wf = cz_win_effective_flags(ul->win_flags);
+        unsigned int st = cz_win_get_style(wf);
+        if (wf != CZ_WF_DEFAULT) {
+            db_bytes(c, "\x89\x1C\x24", 3); c32_mov_reg_ro(c, fl, 0u, lay->off_motif_atom);
+            db_bytes(c, "\x89\x44\x24\x04\xC7\x44\x24\x08\x00\x00\x00\x00", 12);
+            c32_call(c, fl, CX_INTERN_ATOM); db_bytes(c, "\x89\x45\xE0", 3);
+            db_bytes(c, "\x89\x1C\x24\x8B\x4E\x04\x89\x4C\x24\x04\x8B\x4D\xE0\x89\x4C\x24\x08\x89\x4C\x24\x0C", 21);
+            db_bytes(c, "\xC7\x44\x24\x10\x20\x00\x00\x00\xC7\x44\x24\x14\x00\x00\x00\x00", 16);
+            c32_mov_reg_ro(c, fl, 0u, lay->off_motif_data32);
+            db_bytes(c, "\x89\x44\x24\x18\xC7\x44\x24\x1C\x05\x00\x00\x00", 12);
+            c32_call(c, fl, CX_CHANGE_PROPERTY);
+        }
+        if (!(wf & CZ_WF_RESIZE)) {
+            db_bytes(c, "\x89\x1C\x24", 3); c32_mov_reg_ro(c, fl, 0u, lay->off_wm_normal_hints);
+            db_bytes(c, "\x89\x44\x24\x04\xC7\x44\x24\x08\x00\x00\x00\x00", 12);
+            c32_call(c, fl, CX_INTERN_ATOM); db_bytes(c, "\x89\x45\xE0", 3);
+            db_bytes(c, "\x89\x1C\x24", 3); c32_mov_reg_ro(c, fl, 0u, lay->off_wm_size_hints);
+            db_bytes(c, "\x89\x44\x24\x04\xC7\x44\x24\x08\x00\x00\x00\x00", 12);
+            c32_call(c, fl, CX_INTERN_ATOM);
+            db_bytes(c, "\x89\x1C\x24\x8B\x4E\x04\x89\x4C\x24\x04\x8B\x4D\xE0\x89\x4C\x24\x08\x89\x44\x24\x0C", 21);
+            db_bytes(c, "\xC7\x44\x24\x10\x20\x00\x00\x00\xC7\x44\x24\x14\x00\x00\x00\x00", 16);
+            c32_mov_reg_ro(c, fl, 0u, lay->off_size_data32);
+            db_bytes(c, "\x89\x44\x24\x18\xC7\x44\x24\x1C\x12\x00\x00\x00", 12);
+            c32_call(c, fl, CX_CHANGE_PROPERTY);
+        }
+        if (st == CZ_WIN_STYLE_FIXED_DIALOG || st == CZ_WIN_STYLE_DIALOG || st == CZ_WIN_STYLE_RESIZE_DIALOG || st == CZ_WIN_STYLE_TOOL) {
+            db_bytes(c, "\x89\x1C\x24", 3); c32_mov_reg_ro(c, fl, 0u, lay->off_win_type);
+            db_bytes(c, "\x89\x44\x24\x04\xC7\x44\x24\x08\x00\x00\x00\x00", 12);
+            c32_call(c, fl, CX_INTERN_ATOM); db_bytes(c, "\x89\x45\xE0", 3);
+            db_bytes(c, "\x89\x1C\x24", 3); c32_mov_reg_ro(c, fl, 0u, lay->off_win_type_val);
+            db_bytes(c, "\x89\x44\x24\x04\xC7\x44\x24\x08\x00\x00\x00\x00", 12);
+            c32_call(c, fl, CX_INTERN_ATOM); db_bytes(c, "\x89\x45\xE4", 3);
+            db_bytes(c, "\x89\x1C\x24\x8B\x4E\x04\x89\x4C\x24\x04\x8B\x4D\xE0\x89\x4C\x24\x08", 17);
+            db_bytes(c, "\xC7\x44\x24\x0C\x04\x00\x00\x00\xC7\x44\x24\x10\x20\x00\x00\x00\xC7\x44\x24\x14\x00\x00\x00\x00", 24);
+            db_bytes(c, "\x8D\x45\xE4\x89\x44\x24\x18\xC7\x44\x24\x1C\x01\x00\x00\x00", 15);
+            c32_call(c, fl, CX_CHANGE_PROPERTY);
+        }
+        if (wf & CZ_WF_TOPMOST) {
+            db_bytes(c, "\x89\x1C\x24", 3); c32_mov_reg_ro(c, fl, 0u, lay->off_win_state);
+            db_bytes(c, "\x89\x44\x24\x04\xC7\x44\x24\x08\x00\x00\x00\x00", 12);
+            c32_call(c, fl, CX_INTERN_ATOM); db_bytes(c, "\x89\x45\xE0", 3);
+            db_bytes(c, "\x89\x1C\x24", 3); c32_mov_reg_ro(c, fl, 0u, lay->off_win_state_above);
+            db_bytes(c, "\x89\x44\x24\x04\xC7\x44\x24\x08\x00\x00\x00\x00", 12);
+            c32_call(c, fl, CX_INTERN_ATOM); db_bytes(c, "\x89\x45\xE4", 3);
+            db_bytes(c, "\x89\x1C\x24\x8B\x4E\x04\x89\x4C\x24\x04\x8B\x4D\xE0\x89\x4C\x24\x08", 17);
+            db_bytes(c, "\xC7\x44\x24\x0C\x04\x00\x00\x00\xC7\x44\x24\x10\x20\x00\x00\x00\xC7\x44\x24\x14\x00\x00\x00\x00", 24);
+            db_bytes(c, "\x8D\x45\xE4\x89\x44\x24\x18\xC7\x44\x24\x1C\x01\x00\x00\x00", 15);
+            c32_call(c, fl, CX_CHANGE_PROPERTY);
+        }
+    }
+
     /* Unpack ui_init_strs -> ui_texts[i * 512] */
     c32_mov_reg_sym(c, fl, 0u, X32S_UI_INIT_STRS);
     c32_mov_reg_sym(c, fl, 7u, X32S_UI_TEXTS);
@@ -694,7 +747,7 @@ void e32_emit_lx_cairo_ui_stubs(
     db_patch_here(c, nc);
     db_bytes(c, "\x83\xF8\x21", 3); size_t nm = db_jcc_rel32(c, 0x85);
     db_bytes(c, "\x8B\x85", 2); db_u32(c, (uint32_t)(-108 + 28));
-    db_bytes(c, "\x3B\x46\x20", 3); size_t bye = db_jcc_rel32(c, 0x84);
+    db_bytes(c, "\x3B\x46\x20", 3); size_t bye = (cz_win_effective_flags(ul->win_flags) & CZ_WF_CLOSE) ? db_jcc_rel32(c, 0x84) : 0u;
     db_jmp_to(c, evl);
 
     /* ButtonRelease (5): x@+32, y@+36 on ILP32 */
@@ -811,7 +864,7 @@ void e32_emit_lx_cairo_ui_stubs(
     db_patch_here(c, klo); db_patch_here(c, khi); db_patch_here(c, kfl); db_patch_here(c, nkp);
     db_jmp_to(c, evl);
 
-    db_patch_here(c, bye);
+    if (bye != 0u) db_patch_here(c, bye);
     if (ul->timer_fn_idx >= 0) db_patch_here(c, pt_err);
     db_bytes(c, "\x8B\x46\x0C\x89\x04\x24", 6); c32_call(c, fl, CA_DESTROY);
     db_bytes(c, "\x8B\x46\x08\x89\x04\x24", 6); c32_call(c, fl, CA_SURF_DESTROY);

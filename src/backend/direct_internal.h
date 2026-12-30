@@ -102,6 +102,7 @@ typedef struct DirectUiLayout {
     int32_t width;
     int32_t height;
     int32_t dark;
+    uint32_t win_flags;
     int32_t load_fn_idx;
     int32_t timer_fn_idx;
     int32_t tick_ms;
@@ -188,6 +189,18 @@ typedef struct CairoRoLayout {
     uint32_t off_cardinal;
     uint32_t off_icon_data32;
     uint32_t off_icon_data64;
+    uint32_t off_motif_atom;
+    uint32_t off_wm_normal_hints;
+    uint32_t off_wm_size_hints;
+    uint32_t off_atom_type;
+    uint32_t off_win_type;
+    uint32_t off_win_type_val;
+    uint32_t off_win_state;
+    uint32_t off_win_state_above;
+    uint32_t off_motif_data32;
+    uint32_t off_motif_data64;
+    uint32_t off_size_data32;
+    uint32_t off_size_data64;
     uint32_t off_x11_syms;
     uint32_t off_cairo_syms;
     uint32_t x11_sym_count;

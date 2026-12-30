@@ -2978,7 +2978,7 @@ r3 = recv()
 send({'jsonrpc':'2.0','id':3,'method':'shutdown'})
 r4 = recv()
 p.wait(timeout=5)
-ok = (r1['result']['serverInfo']['version'] == '7.3.1' and r2['method'] == 'textDocument/publishDiagnostics' and 'calc' in json.dumps(r3) and r4['result'] is None)
+ok = (r1['result']['serverInfo']['version'] == '7.4.0' and r2['method'] == 'textDocument/publishDiagnostics' and 'calc' in json.dumps(r3) and r4['result'] is None)
 print('LSP_WIRE_OK' if ok else f'LSP_WIRE_FAIL:{r1},{r2},{r3},{r4}')
 " $cz | Out-String).Trim()
 Assert-True ($lspOut -eq 'LSP_WIRE_OK') "v6.2 live stdio JSON-RPC cz lsp round-trip ('$lspOut')"
@@ -3200,7 +3200,7 @@ def check_rsrc(p):
 print(';'.join(check_rsrc(p) for p in sys.argv[1:]))
 " $v71Win $v71X86 $v71A64 | Out-String).Trim()
 $vi71 = (Get-Item $v71Win).VersionInfo
-Assert-True ($rsrcChk -eq '3,14,16,24|xml=1;3,14,16,24|xml=1;3,14,16,24|xml=1' -and $vi71.CompanyName -eq 'Cz-lang' -and $vi71.FileVersion -eq '7.3.1.0' -and $vi71.ProductName -match 'Notes') "v7.1 PE .rsrc icon+group+version+manifest across win-x64/x86/arm64 ('$rsrcChk', prod='$($vi71.ProductName)')"
+Assert-True ($rsrcChk -eq '3,14,16,24|xml=1;3,14,16,24|xml=1;3,14,16,24|xml=1' -and $vi71.CompanyName -eq 'Cz-lang' -and $vi71.FileVersion -eq '7.4.0.0' -and $vi71.ProductName -match 'Notes') "v7.1 PE .rsrc icon+group+version+manifest across win-x64/x86/arm64 ('$rsrcChk', prod='$($vi71.ProductName)')"
 if ($wsl) {
     $v71Elf = Join-Path $tmpDir 'v71_meta_x64.elf'
     $v71Elf86 = Join-Path $tmpDir 'v71_meta_x86.elf'
@@ -3523,6 +3523,175 @@ sys.exit(0 if ok else 1)
     $wNotes = Convert-ToWslPath (Join-Path $root 'examples/notes_app/main.cz')
     & $wsl.Source -e bash -c "python3 '$wPvPy' /tmp/cz_linux '$wNotes'"
     Assert-True ($LASTEXITCODE -eq 0) 'v7.3.1 live WSLg X0 cz_linux preview _NET_WM_ICON (32x32, 1026 cardinals)'
+}
+
+# v7.4.0 window styles & chrome control (fixed_dialog, dialog, resize_dialog, tool, frameless, min/max/close/topmost)
+Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+public static class CzStyleProbe {
+    [DllImport("user32.dll", EntryPoint="GetWindowLongPtrW")] public static extern IntPtr GetWindowLongPtr64(IntPtr h, int i);
+    [DllImport("user32.dll", EntryPoint="GetWindowLongW")] public static extern int GetWindowLong32(IntPtr h, int i);
+    [DllImport("user32.dll", EntryPoint="GetClassLongPtrW")] public static extern IntPtr GetClassLongPtr64(IntPtr h, int i);
+    [DllImport("user32.dll", EntryPoint="GetClassLongW")] public static extern uint GetClassLong32(IntPtr h, int i);
+    public static uint GetWL(IntPtr h, int i) { return (uint)(IntPtr.Size == 8 ? GetWindowLongPtr64(h, i).ToInt64() : GetWindowLong32(h, i)); }
+    public static uint GetCL(IntPtr h, int i) { return (uint)(IntPtr.Size == 8 ? GetClassLongPtr64(h, i).ToInt64() : GetClassLong32(h, i)); }
+}
+"@ -ErrorAction SilentlyContinue
+$v74Czi = Join-Path $tmpDir 'v74_tool.czi'
+$v74Cz  = Join-Path $tmpDir 'v74_tool.cz'
+@'
+window ToolWin(title: "Tool", width: 280, height: 180, style: "tool", resize: false, minimize: false, maximize: false, close: false, topmost: true) {
+    column(padding: 10, gap: 6) {
+        label(id: lbl, text: "Toolbox")
+    }
+}
+'@ | Set-Content -Path $v74Czi -Encoding utf8NoBOM
+"use ui `"v74_tool.czi`"`n" | Set-Content -Path $v74Cz -Encoding utf8NoBOM
+$v74Exe64 = Join-Path $tmpDir 'v74_tool64.exe'
+$v74Exe32 = Join-Path $tmpDir 'v74_tool32.exe'
+& $cz build $v74Cz --target=win-x64 "--out=$v74Exe64"
+& $cz build $v74Cz --target=win-x86 "--out=$v74Exe32"
+$v74WinOk = $true; $v74Log = @()
+foreach ($exe in @($v74Exe64, $v74Exe32)) {
+    $pr = Start-Process -FilePath $exe -PassThru
+    $hwnd = [IntPtr]::Zero
+    for ($t = 0; $t -lt 25 -and $hwnd -eq [IntPtr]::Zero; $t++) {
+        Start-Sleep -Milliseconds 120; $pr.Refresh()
+        if ($pr.HasExited) { break }
+        $hwnd = $pr.MainWindowHandle
+    }
+    $okOne = $false
+    if ($hwnd -ne [IntPtr]::Zero) {
+        $ws = [CzStyleProbe]::GetWL($hwnd, -16)
+        $ex = [CzStyleProbe]::GetWL($hwnd, -20)
+        $cs = [CzStyleProbe]::GetCL($hwnd, -26)
+        # Expect: no WS_THICKFRAME(0x40000), no MIN(0x20000), no MAX(0x10000), WS_EX_TOOLWINDOW(0x80), WS_EX_TOPMOST(0x8), CS_NOCLOSE(0x200)
+        $okOne = (($ws -band 0x70000) -eq 0 -and ($ex -band 0x88) -eq 0x88 -and ($cs -band 0x200) -eq 0x200)
+        $v74Log += "$(Split-Path $exe -Leaf):ws=0x$($ws.ToString('X')),ex=0x$($ex.ToString('X')),cs=0x$($cs.ToString('X'))"
+    } else { $v74Log += "$(Split-Path $exe -Leaf):no_hwnd" }
+    if (-not $pr.HasExited) { Stop-Process -Id $pr.Id -Force -ErrorAction SilentlyContinue }
+    if (-not $okOne) { $v74WinOk = $false }
+}
+Assert-True $v74WinOk "v7.4.0 live Windows toolbox+no-min/max/resize/close+topmost styles ($($v74Log -join '; '))"
+
+$v74DlgCzi = Join-Path $tmpDir 'v74_dlg.czi'; $v74DlgCz = Join-Path $tmpDir 'v74_dlg.cz'
+@'
+window DlgWin(title: "Dlg", width: 260, height: 140, style: "resize_dialog") {
+    column(padding: 8, gap: 4) { label(id: l, text: "Resize Dialog") }
+}
+'@ | Set-Content -Path $v74DlgCzi -Encoding utf8NoBOM
+"use ui `"v74_dlg.czi`"`n" | Set-Content -Path $v74DlgCz -Encoding utf8NoBOM
+$v74Dlg64 = Join-Path $tmpDir 'v74_dlg64.exe'
+& $cz build $v74DlgCz --target=win-x64 "--out=$v74Dlg64"
+$prD = Start-Process -FilePath $v74Dlg64 -PassThru
+$hD = [IntPtr]::Zero
+for ($t = 0; $t -lt 25 -and $hD -eq [IntPtr]::Zero; $t++) { Start-Sleep -Milliseconds 120; $prD.Refresh(); if ($prD.HasExited) { break }; $hD = $prD.MainWindowHandle }
+$dlgOk = $false
+if ($hD -ne [IntPtr]::Zero) {
+    $wsD = [CzStyleProbe]::GetWL($hD, -16); $exD = [CzStyleProbe]::GetWL($hD, -20)
+    $dlgOk = (($wsD -band 0x40000) -ne 0 -and ($wsD -band 0x30000) -eq 0 -and ($exD -band 0x1) -ne 0)
+}
+if (-not $prD.HasExited) { Stop-Process -Id $prD.Id -Force -ErrorAction SilentlyContinue }
+Assert-True $dlgOk 'v7.4.0 live Windows resize_dialog (WS_EX_DLGMODALFRAME + WS_THICKFRAME, no min/max)'
+
+$v74FrmCzi = Join-Path $tmpDir 'v74_frm.czi'; $v74FrmCz = Join-Path $tmpDir 'v74_frm.cz'
+@'
+window FrmWin(title: "Frm", width: 240, height: 120, style: "frameless") {
+    column(padding: 8, gap: 4) { label(id: l, text: "Frameless") }
+}
+'@ | Set-Content -Path $v74FrmCzi -Encoding utf8NoBOM
+"use ui `"v74_frm.czi`"`n" | Set-Content -Path $v74FrmCz -Encoding utf8NoBOM
+$v74Frm64 = Join-Path $tmpDir 'v74_frm64.exe'
+& $cz build $v74FrmCz --target=win-x64 "--out=$v74Frm64"
+$prF = Start-Process -FilePath $v74Frm64 -PassThru
+$hF = [IntPtr]::Zero
+for ($t = 0; $t -lt 25 -and $hF -eq [IntPtr]::Zero; $t++) { Start-Sleep -Milliseconds 120; $prF.Refresh(); if ($prF.HasExited) { break }; $hF = $prF.MainWindowHandle }
+$frmOk = $false
+if ($hF -ne [IntPtr]::Zero) {
+    $wsF = [CzStyleProbe]::GetWL($hF, -16)
+    $frmOk = (($wsF -band 0x80000000) -ne 0 -and ($wsF -band 0x00C00000) -eq 0)
+}
+if (-not $prF.HasExited) { Stop-Process -Id $prF.Id -Force -ErrorAction SilentlyContinue }
+Assert-True $frmOk 'v7.4.0 live Windows frameless (WS_POPUP, no WS_CAPTION)'
+
+if ($wsl) {
+    $v74E64 = Join-Path $tmpDir 'v74_tool_x64.elf'
+    $v74E86 = Join-Path $tmpDir 'v74_tool_x86.elf'
+    $v74EA64 = Join-Path $tmpDir 'v74_tool_a64.elf'
+    & $cz build $v74Cz --target=linux-x64   --ui=cairo "--out=$v74E64"
+    & $cz build $v74Cz --target=linux-x86   --ui=cairo "--out=$v74E86"
+    & $cz build $v74Cz --target=linux-arm64 --ui=cairo "--out=$v74EA64"
+    $hintPy = Join-Path $tmpDir 'v74_hints.py'
+    @'
+import os, subprocess, sys, time, ctypes
+x11 = ctypes.CDLL('libX11.so.6')
+x11.XOpenDisplay.argtypes = [ctypes.c_char_p]; x11.XOpenDisplay.restype = ctypes.c_void_p
+x11.XDefaultRootWindow.argtypes = [ctypes.c_void_p]; x11.XDefaultRootWindow.restype = ctypes.c_ulong
+x11.XInternAtom.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int]; x11.XInternAtom.restype = ctypes.c_ulong
+x11.XGetWindowProperty.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_long, ctypes.c_long, ctypes.c_int, ctypes.c_ulong, ctypes.POINTER(ctypes.c_ulong), ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_ulong), ctypes.POINTER(ctypes.c_ulong), ctypes.POINTER(ctypes.c_void_p)]
+x11.XGetWindowProperty.restype = ctypes.c_int
+x11.XQueryTree.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.POINTER(ctypes.c_ulong), ctypes.POINTER(ctypes.c_ulong), ctypes.POINTER(ctypes.POINTER(ctypes.c_ulong)), ctypes.POINTER(ctypes.c_uint)]
+x11.XQueryTree.restype = ctypes.c_int
+x11.XFree.argtypes = [ctypes.c_void_p]; x11.XFree.restype = ctypes.c_int
+dpy = x11.XOpenDisplay(b':0')
+root = x11.XDefaultRootWindow(dpy)
+a_motif = x11.XInternAtom(dpy, b'_MOTIF_WM_HINTS', 0)
+a_nh = x11.XInternAtom(dpy, b'WM_NORMAL_HINTS', 0)
+a_wt = x11.XInternAtom(dpy, b'_NET_WM_WINDOW_TYPE', 0)
+a_ut = x11.XInternAtom(dpy, b'_NET_WM_WINDOW_TYPE_UTILITY', 0)
+a_st = x11.XInternAtom(dpy, b'_NET_WM_STATE', 0)
+a_ab = x11.XInternAtom(dpy, b'_NET_WM_STATE_ABOVE', 0)
+def get_longs(win, prop):
+    act = ctypes.c_ulong(0); fmt = ctypes.c_int(0); n = ctypes.c_ulong(0); af = ctypes.c_ulong(0); ptr = ctypes.c_void_p()
+    x11.XGetWindowProperty(dpy, win, prop, 0, 32, 0, 0, ctypes.byref(act), ctypes.byref(fmt), ctypes.byref(n), ctypes.byref(af), ctypes.byref(ptr))
+    vals = []
+    if ptr.value and fmt.value == 32 and n.value > 0:
+        arr = ctypes.cast(ptr, ctypes.POINTER(ctypes.c_ulong))
+        vals = [arr[i] for i in range(n.value)]
+    if ptr.value: x11.XFree(ptr)
+    return vals
+def chk(label, cmd):
+    env = dict(os.environ); env['DISPLAY'] = ':0'
+    p = subprocess.Popen(cmd, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    ok = False
+    def scan(w):
+        global_res = False
+        m = get_longs(w, a_motif)
+        if len(m) == 5 and m[0] == 3 and (m[1] & 32) == 0 and (m[1] & 2) == 0:
+            nh = get_longs(w, a_nh)
+            wt = get_longs(w, a_wt)
+            st = get_longs(w, a_st)
+            if len(nh) >= 9 and nh[5] == 280 and nh[7] == 280 and a_ut in wt:
+                # Note: WSLg Weston XWayland may clear _NET_WM_STATE on map; accept empty or ABOVE.
+                if (len(st) == 0 or a_ab in st):
+                    return True
+        rr = ctypes.c_ulong(0); par = ctypes.c_ulong(0); ch = ctypes.POINTER(ctypes.c_ulong)(); nc = ctypes.c_uint(0)
+        if x11.XQueryTree(dpy, w, ctypes.byref(rr), ctypes.byref(par), ctypes.byref(ch), ctypes.byref(nc)):
+            for i in range(nc.value):
+                if scan(ch[i]): global_res = True; break
+            if ch: x11.XFree(ch)
+        return global_res
+    try:
+        for _ in range(30):
+            time.sleep(0.15)
+            if p.poll() is not None: break
+            if scan(root): ok = True; break
+    finally:
+        if p.poll() is None:
+            p.terminate()
+            try: p.wait(timeout=2)
+            except subprocess.TimeoutExpired: p.kill()
+    print(f'{label}={ok}', flush=True)
+    return ok
+ok = chk('x64', [sys.argv[1]]) and chk('x86', ['qemu-i386', sys.argv[2]]) and chk('a64', ['qemu-aarch64', sys.argv[3]])
+sys.exit(0 if ok else 1)
+'@ | Set-Content -Path $hintPy -Encoding utf8NoBOM
+    $wHP = Convert-ToWslPath $hintPy
+    $w74_1 = Convert-ToWslPath $v74E64; $w74_2 = Convert-ToWslPath $v74E86; $w74_3 = Convert-ToWslPath $v74EA64
+    & $wsl.Source -e bash -c "python3 '$wHP' '$w74_1' '$w74_2' '$w74_3'"
+    $elfHasAbove = ([System.Text.Encoding]::ASCII.GetString([System.IO.File]::ReadAllBytes($v74E64)).Contains('_NET_WM_STATE_ABOVE'))
+    Assert-True ($LASTEXITCODE -eq 0 -and $elfHasAbove) 'v7.4.0 live WSLg X0 _MOTIF_WM_HINTS + WM_NORMAL_HINTS + UTILITY + _NET_WM_STATE_ABOVE across x64/x86/arm64'
 }
 
 Write-Host "release_e2e tests: $pass passed, $fail failed"

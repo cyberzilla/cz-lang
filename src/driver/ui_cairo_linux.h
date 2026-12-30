@@ -299,5 +299,48 @@ static inline void cz_cairo_set_window_icon(const CzCairoApi *c, void *dpy, unsi
                              (const unsigned char *)icon_data, 2 + 32 * 32);
 }
 
+static inline void cz_cairo_apply_window_hints(const CzCairoApi *c, void *dpy, unsigned long win,
+                                               unsigned int raw_flags, int w, int h) {
+    if (!c || !c->XChangeProperty || !c->XInternAtom || !dpy || !win) return;
+    unsigned int f = cz_win_effective_flags(raw_flags);
+    if (f == CZ_WF_DEFAULT) return;
+    unsigned int st = cz_win_get_style(f);
+    unsigned int funcs = 0u, decor = 0u;
+    cz_win_to_motif_hints(f, &funcs, &decor);
+    unsigned long motif = c->XInternAtom(dpy, "_MOTIF_WM_HINTS", 0);
+    if (motif) {
+        unsigned long mdata[5] = { 3ul /* FUNCTIONS | DECORATIONS */, funcs, decor, 0ul, 0ul };
+        (void)c->XChangeProperty(dpy, win, motif, motif, 32, 0, (const unsigned char *)mdata, 5);
+    }
+    if (!(f & CZ_WF_RESIZE) && w > 0 && h > 0) {
+        unsigned long nh = c->XInternAtom(dpy, "WM_NORMAL_HINTS", 0);
+        unsigned long sh = c->XInternAtom(dpy, "WM_SIZE_HINTS", 0);
+        if (nh && sh) {
+            unsigned long sdata[18];
+            memset(sdata, 0, sizeof(sdata));
+            sdata[0] = 16ul | 32ul; /* PMinSize | PMaxSize */
+            sdata[5] = (unsigned long)w; sdata[6] = (unsigned long)h;
+            sdata[7] = (unsigned long)w; sdata[8] = (unsigned long)h;
+            (void)c->XChangeProperty(dpy, win, nh, sh, 32, 0, (const unsigned char *)sdata, 18);
+        }
+    }
+    unsigned long atom_t = c->XInternAtom(dpy, "ATOM", 0);
+    if (atom_t && (st == CZ_WIN_STYLE_FIXED_DIALOG || st == CZ_WIN_STYLE_DIALOG ||
+                   st == CZ_WIN_STYLE_RESIZE_DIALOG || st == CZ_WIN_STYLE_TOOL)) {
+        unsigned long wt = c->XInternAtom(dpy, "_NET_WM_WINDOW_TYPE", 0);
+        unsigned long wv = c->XInternAtom(dpy, (st == CZ_WIN_STYLE_TOOL) ? "_NET_WM_WINDOW_TYPE_UTILITY" : "_NET_WM_WINDOW_TYPE_DIALOG", 0);
+        if (wt && wv) {
+            (void)c->XChangeProperty(dpy, win, wt, atom_t, 32, 0, (const unsigned char *)&wv, 1);
+        }
+    }
+    if (atom_t && (f & CZ_WF_TOPMOST)) {
+        unsigned long ws = c->XInternAtom(dpy, "_NET_WM_STATE", 0);
+        unsigned long wv = c->XInternAtom(dpy, "_NET_WM_STATE_ABOVE", 0);
+        if (ws && wv) {
+            (void)c->XChangeProperty(dpy, win, ws, atom_t, 32, 0, (const unsigned char *)&wv, 1);
+        }
+    }
+}
+
 #endif /* !_WIN32 */
 #endif /* CZ_DRIVER_UI_CAIRO_LINUX_H */

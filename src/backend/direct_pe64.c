@@ -1078,8 +1078,14 @@ static void emit_direct_ui_stubs(DirectBin *c, FixList *fixes, const DirectUiLay
         db_bytes(c, "\x31\xC0\xC3", 3);
     }
 
-    /* default -> DefWindowProcA */
+    /* default -> DefWindowProcA (block WM_CLOSE when close: false) */
     db_patch_here(c, wp_def);
+    if (!(cz_win_effective_flags(ul->win_flags) & CZ_WF_CLOSE)) {
+        db_bytes(c, "\x83\xFA\x10", 3); /* cmp edx, WM_CLOSE */
+        size_t not_cl = db_jcc_rel32(c, 0x85);
+        db_bytes(c, "\x31\xC0\xC3", 3);
+        db_patch_here(c, not_cl);
+    }
     db_bytes(c, "\xFF\x25", 2);
     fix_push(fixes, FIX_CALL_SYS_IAT, c->len, c->len + 4u, 0, SIAT_DEF_WINDOW_PROC_A);
     db_u32(c, 0);
@@ -1140,8 +1146,10 @@ static void emit_direct_ui_stubs(DirectBin *c, FixList *fixes, const DirectUiLay
     for (int z = 0; z < 10; z++) {
         db_bytes(c, "\x48\x89\x85", 3); db_u32(c, (uint32_t)(-80 + z * 8));
     }
+    unsigned int win_style = 0x00CF0000u, win_exstyle = 0u, win_cls_extra = 0u;
+    cz_win_to_win32_styles(ul->win_flags, &win_style, &win_exstyle, &win_cls_extra);
     db_bytes(c, "\xC7\x85", 2); db_u32(c, (uint32_t)-80); db_u32(c, 80u); /* cbSize */
-    db_bytes(c, "\xC7\x85", 2); db_u32(c, (uint32_t)-76); db_u32(c, 3u);  /* style */
+    db_bytes(c, "\xC7\x85", 2); db_u32(c, (uint32_t)-76); db_u32(c, 3u | win_cls_extra); /* style (+CS_NOCLOSE) */
     db_bytes(c, "\x48\x8D\x05", 3); fix_push(fixes, FIX_LEA_UI_WNDPROC, c->len, c->len + 4u, 0, 0); db_u32(c, 0);
     db_bytes(c, "\x48\x89\x85", 3); db_u32(c, (uint32_t)-72);
     db_bytes(c, "\x31\xC9", 2);
@@ -1169,11 +1177,11 @@ static void emit_direct_ui_stubs(DirectBin *c, FixList *fixes, const DirectUiLay
     db_bytes(c, "\x48\x89\x85", 3); db_u32(c, (uint32_t)-16);
     db_bytes(c, "\x48\x8D\x8D", 3); db_u32(c, (uint32_t)-80);
     db_call_iat_fix(c, fixes, SIAT_REGISTER_CLASS_EX_A);
-    /* CreateWindowExA(0, cls, title, 0x00CF0000, CW_USEDEFAULT, CW_USEDEFAULT, w, h, 0, 0, hInst, 0) */
-    db_bytes(c, "\x31\xC9", 2);
+    /* CreateWindowExA(exstyle, cls, title, style, CW_USEDEFAULT, CW_USEDEFAULT, w, h, 0, 0, hInst, 0) */
+    db_u8(c, 0xB9); db_u32(c, win_exstyle);
     db_bytes(c, "\x48\x8D\x15", 3); fix_push(fixes, FIX_LEA_UI_CLS, c->len, c->len + 4u, 0, 0); db_u32(c, 0);
     db_bytes(c, "\x4C\x8D\x05", 3); fix_push(fixes, FIX_LEA_UI_TITLE, c->len, c->len + 4u, 0, 0); db_u32(c, 0);
-    db_bytes(c, "\x41\xB9\x00\x00\xCF\x00", 6);
+    db_bytes(c, "\x41\xB9", 2); db_u32(c, win_style);
     db_bytes(c, "\xC7\x44\x24\x20", 4); db_u32(c, 0x80000000u);
     db_bytes(c, "\xC7\x44\x24\x28", 4); db_u32(c, 0x80000000u);
     db_bytes(c, "\xC7\x44\x24\x30", 4); db_u32(c, (uint32_t)ul->width);
