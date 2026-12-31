@@ -1,0 +1,292 @@
+// examples/cursor_fx/math3d.cz — Fast pure-Cz 3D math, 22-deg isometric projection, root transform & two-bone IK
+use std.math
+
+const FX_PI: f64 = 3.141592653589793
+const FX_TAU: f64 = 6.283185307179586
+const CAT_DEG: f64 = 0.017453292519943295
+const CAT_SIN_EL: f64 = 0.374606593415912  // sin(22 deg)
+const CAT_COS_EL: f64 = 0.9271838545667874 // cos(22 deg)
+const CAT_PERSP_W: f64 = 0.54336634        // sin(22 deg)^0.62
+
+struct Vec3 { x: f64, y: f64, z: f64 }
+struct IsoPt { x: f64, y: f64, depth: f64 }
+struct Rgb { r: i32, g: i32, b: i32 }
+
+fn fx_sqrt(x: f64) -> f64 {
+    if x <= 0.0 { return 0.0 }
+    var y = x
+    let py = (&y) as *u64
+    *py = 0x1FF8000000000000 + (*py >> 1)
+    y = 0.5 * (y + (x / y))
+    y = 0.5 * (y + (x / y))
+    y = 0.5 * (y + (x / y))
+    return y
+}
+
+fn fx_wrap_angle(a_in: f64) -> f64 {
+    var a = a_in
+    while a > FX_PI { a -= FX_TAU }
+    while a < -FX_PI { a += FX_TAU }
+    return a
+}
+
+fn fx_sin(x_in: f64) -> f64 {
+    var x = fx_wrap_angle(x_in)
+    var sgn = 1.0
+    if x < 0.0 { x = -x; sgn = -1.0 }
+    if x > FX_PI * 0.5 { x = FX_PI - x }
+    let x2 = x * x
+    let p = x * (1.0 - x2 * (0.16666666666666666 - x2 * (0.008333333333333333 - x2 * 0.0001984126984126984)))
+    return sgn * p
+}
+
+fn fx_cos(x: f64) -> f64 {
+    return fx_sin(x + FX_PI * 0.5)
+}
+
+fn fx_atan_unit(z: f64) -> f64 {
+    // Accurate polynomial for |z| <= 1 (max error < 0.0003 rad)
+    let az = abs_f64(z)
+    let r = z * (0.999866 - az * az * (0.3302995 - az * az * (0.180141 - az * az * (0.085133 - az * az * 0.0208351))))
+    return r
+}
+
+fn fx_atan2(y: f64, x: f64) -> f64 {
+    if x == 0.0 {
+        if y > 0.0 { return FX_PI * 0.5 }
+        if y < 0.0 { return -FX_PI * 0.5 }
+        return 0.0
+    }
+    let ax = abs_f64(x)
+    let ay = abs_f64(y)
+    var r = 0.0
+    if ax >= ay {
+        r = fx_atan_unit(y / x)
+        if x < 0.0 {
+            if y >= 0.0 { r += FX_PI } else { r -= FX_PI }
+        }
+    } else {
+        r = fx_atan_unit(x / y)
+        if y > 0.0 { r = FX_PI * 0.5 - r }
+        else { r = -FX_PI * 0.5 - r }
+    }
+    return r
+}
+
+fn fx_tanh(x: f64) -> f64 {
+    if x > 3.5 { return 1.0 }
+    if x < -3.5 { return -1.0 }
+    let x2 = x * x
+    return x * (27.0 + x2) / (27.0 + 9.0 * x2)
+}
+
+fn fx_exp_neg(x_in: f64) -> f64 {
+    if x_in <= 0.0 { return 1.0 }
+    if x_in > 12.0 { return 0.0 }
+    // (1 + x/8)^8 rational approx
+    let t = 1.0 + x_in * 0.125
+    let t2 = t * t
+    let t4 = t2 * t2
+    return 1.0 / (t4 * t4)
+}
+
+fn fx_pow_pos(base: f64, exp: f64) -> f64 {
+    // Fast approximations for common exponents used in gait curves
+    if base <= 0.0 { return 0.0 }
+    if exp == 2.0 { return base * base }
+    if exp == 1.5 { return base * fx_sqrt(base) }
+    if exp == 0.5 { return fx_sqrt(base) }
+    if exp == 1.25 { return base * fx_sqrt(fx_sqrt(base)) }
+    if exp == 0.75 { return fx_sqrt(base) * fx_sqrt(fx_sqrt(base)) }
+    if exp == 0.85 { return base * (1.0 - 0.15 * (1.0 - base)) }
+    return base
+}
+
+fn fx_smoothstep(e0: f64, e1: f64, x: f64) -> f64 {
+    var den = e1 - e0
+    if den < 0.000001 && den > -0.000001 {
+        if x >= e0 { return 1.0 }
+        return 0.0
+    }
+    let t = clamp_f64((x - e0) / den, 0.0, 1.0)
+    return t * t * (3.0 - 2.0 * t)
+}
+
+fn fx_pulse_bump(q: f64, center: f64, width: f64) -> f64 {
+    let d = (q - center) / width
+    if d <= -1.0 || d >= 1.0 { return 0.0 }
+    let c = fx_cos(d * FX_PI * 0.5)
+    return c * c
+}
+
+fn fx_smin(a: f64, b: f64, k: f64) -> f64 {
+    if k <= 0.0001 { return min_f64(a, b) }
+    let h = clamp_f64(0.5 + 0.5 * (b - a) / k, 0.0, 1.0)
+    return lerp_f64(b, a, h) - k * h * (1.0 - h)
+}
+
+fn fx_mix_rgb(a: Rgb, b: Rgb, t_in: f64) -> Rgb {
+    let t = clamp_f64(t_in, 0.0, 1.0)
+    return Rgb {
+        r: (a.r as f64 + (b.r - a.r) as f64 * t) as i32,
+        g: (a.g as f64 + (b.g - a.g) as f64 * t) as i32,
+        b: (a.b as f64 + (b.b - a.b) as f64 * t) as i32
+    }
+}
+
+fn fx_frac01(x: f64) -> f64 {
+    var r = x - (x as i64) as f64
+    if r < 0.0 { r += 1.0 }
+    return r
+}
+
+fn v3_add(a: Vec3, b: Vec3, s: f64) -> Vec3 {
+    return Vec3 { x: a.x + b.x * s, y: a.y + b.y * s, z: a.z + b.z * s }
+}
+
+fn v3_sub(a: Vec3, b: Vec3) -> Vec3 {
+    return Vec3 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z }
+}
+
+fn v3_dot(a: Vec3, b: Vec3) -> f64 {
+    return a.x * b.x + a.y * b.y + a.z * b.z
+}
+
+fn v3_len(v: Vec3) -> f64 {
+    return fx_sqrt(v.x * v.x + v.y * v.y + v.z * v.z)
+}
+
+fn v3_norm(v: Vec3, fb: Vec3) -> Vec3 {
+    let d = v3_len(v)
+    if d > 0.000001 { return Vec3 { x: v.x / d, y: v.y / d, z: v.z / d } }
+    return fb
+}
+
+fn v3_lerp(a: Vec3, b: Vec3, t: f64) -> Vec3 {
+    return Vec3 {
+        x: lerp_f64(a.x, b.x, t),
+        y: lerp_f64(a.y, b.y, t),
+        z: lerp_f64(a.z, b.z, t)
+    }
+}
+
+fn v3_cross(a: Vec3, b: Vec3) -> Vec3 {
+    return Vec3 {
+        x: a.y * b.z - a.z * b.y,
+        y: a.z * b.x - a.x * b.z,
+        z: a.x * b.y - a.y * b.x
+    }
+}
+
+fn v3_quad(a: Vec3, b: Vec3, c: Vec3, t: f64) -> Vec3 {
+    let k = 1.0 - t
+    let k2 = k * k
+    let kt2 = 2.0 * k * t
+    let t2 = t * t
+    return Vec3 {
+        x: a.x * k2 + b.x * kt2 + c.x * t2,
+        y: a.y * k2 + b.y * kt2 + c.y * t2,
+        z: a.z * k2 + b.z * kt2 + c.z * t2
+    }
+}
+
+fn v3_rot_axis(v: Vec3, axis: Vec3, angle: f64) -> Vec3 {
+    let c = fx_cos(angle)
+    let s = fx_sin(angle)
+    let d = v3_dot(v, axis) * (1.0 - c)
+    let cr = v3_cross(axis, v)
+    return Vec3 {
+        x: v.x * c + cr.x * s + axis.x * d,
+        y: v.y * c + cr.y * s + axis.y * d,
+        z: v.z * c + cr.z * s + axis.z * d
+    }
+}
+
+fn project_iso(p: Vec3) -> IsoPt {
+    return IsoPt {
+        x: p.x,
+        y: p.z * CAT_SIN_EL - p.y * CAT_COS_EL,
+        depth: p.z * CAT_COS_EL + p.y * CAT_SIN_EL
+    }
+}
+
+struct RootTf {
+    x: f64, y: f64, z: f64,
+    piv: f64, sq: f64, inv_sq: f64,
+    cy: f64, sy: f64,
+    cp: f64, sp: f64,
+    cr: f64, sr: f64,
+    lift: f64
+}
+
+fn make_root_tf(x: f64, y: f64, z: f64, yaw: f64, pitch: f64, roll: f64, piv: f64, squash_in: f64) -> RootTf {
+    let sq = clamp_f64(squash_in, 0.4, 2.0)
+    return RootTf {
+        x: x, y: y, z: z,
+        piv: piv, sq: sq, inv_sq: 1.0 / fx_sqrt(sq),
+        cy: fx_cos(yaw), sy: fx_sin(yaw),
+        cp: fx_cos(pitch), sp: fx_sin(pitch),
+        cr: fx_cos(roll), sr: fx_sin(roll),
+        lift: 0.0
+    }
+}
+
+fn tf_rot(tf: *RootTf, lx: f64, ly: f64, lz: f64) -> Vec3 {
+    let rx = lx * tf.cr - ly * tf.sr
+    let ry = lx * tf.sr + ly * tf.cr
+    let py = ry * tf.cp - lz * tf.sp
+    let pz = ry * tf.sp + lz * tf.cp
+    return Vec3 {
+        x: rx * tf.cy + pz * tf.sy,
+        y: py,
+        z: -rx * tf.sy + pz * tf.cy
+    }
+}
+
+fn tf_dir(tf: *RootTf, v: Vec3) -> Vec3 {
+    return tf_rot(tf, v.x, v.y, v.z)
+}
+
+fn tf_pt(tf: *RootTf, v: Vec3) -> Vec3 {
+    let r = tf_rot(tf, v.x * tf.inv_sq, v.y * tf.sq - tf.piv, v.z * tf.inv_sq)
+    return Vec3 {
+        x: r.x + tf.x,
+        y: r.y + tf.piv + tf.y + tf.lift,
+        z: r.z + tf.z
+    }
+}
+
+struct IkOut { knee: Vec3, paw: Vec3 }
+
+fn solve_two_bone_ik(hip: Vec3, target: Vec3, l1_in: f64, l2_in: f64, pole_hint: Vec3) -> IkOut {
+    var l1 = l1_in
+    var l2 = l2_in
+    var delta = v3_sub(target, hip)
+    var dist = v3_len(delta)
+    let max_reach = (l1 + l2) * 0.985
+    var paw = target
+    if dist > max_reach {
+        var ratio = dist / max_reach
+        if ratio > 1.7 { ratio = 1.7 }
+        l1 = l1 * ratio
+        l2 = l2 * ratio
+        if dist > max_reach * 1.7 {
+            paw = v3_add(hip, delta, (max_reach * 1.7) / dist)
+            delta = v3_sub(paw, hip)
+            dist = v3_len(delta)
+        }
+    }
+    let dir = v3_norm(delta, Vec3 { x: 0.0, y: -1.0, z: 0.0 })
+    let eff_d = max_f64(dist, abs_f64(l1 - l2) + 0.5)
+    var bend_axis = v3_add(pole_hint, dir, -v3_dot(pole_hint, dir))
+    if v3_len(bend_axis) < 0.05 {
+        bend_axis = v3_add(Vec3 { x: 0.0, y: 1.0, z: 0.0 }, dir, -dir.y)
+    }
+    bend_axis = v3_norm(bend_axis, Vec3 { x: 0.0, y: 1.0, z: 0.0 })
+    let cos_law = clamp_f64((l1 * l1 - l2 * l2 + eff_d * eff_d) / (2.0 * eff_d), -l1, l1)
+    let bend_h = fx_sqrt(max_f64(0.0, l1 * l1 - cos_law * cos_law))
+    return IkOut {
+        knee: v3_add(v3_add(hip, dir, cos_law), bend_axis, bend_h),
+        paw: paw
+    }
+}

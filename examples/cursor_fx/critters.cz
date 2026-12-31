@@ -1,0 +1,555 @@
+// examples/cursor_fx/critters.cz — Procedural Desktop Critters for Autonomous Cat Play
+// Pure Cz-lang, zero external assets: Cockroach (scuttling 6-leg), Butterfly (3 palettes, flapping wings), Red Laser Dot.
+use math3d
+use raster
+
+const CRITTER_NONE: i32 = 0
+const CRITTER_ROACH: i32 = 1
+const CRITTER_BUTTERFLY: i32 = 2
+const CRITTER_LASER: i32 = 3
+
+struct Critter {
+    kind: i32,
+    x: f64, y: f64,
+    vx: f64, vy: f64,
+    z: f64,         // height above floor (butterfly hovers!)
+    yaw: f64,
+    phase: f64,     // leg scuttle / wing flap phase
+    timer: f64,     // lifetime remaining (s)
+    state_t: f64,   // pause/dart timer
+    dodges: i32,    // playful escape count before getting caught
+    variant: i32,   // butterfly color palette (0=Monarch, 1=Morpho, 2=Swallowtail)
+    caught: bool
+}
+
+fn critter_empty() -> Critter {
+    return Critter {
+        kind: CRITTER_NONE, x: 0.0, y: 0.0, vx: 0.0, vy: 0.0, z: 0.0,
+        yaw: 0.0, phase: 0.0, timer: 0.0, state_t: 0.0,
+        dodges: 0, variant: 0, caught: false
+    }
+}
+
+fn draw_roach(c: *Canvas, cr: *Critter, sc: f64) -> void {
+    let fx = fx_cos(cr.yaw); let fy = fx_sin(cr.yaw)
+    let rx = -fy; let ry = fx
+    let cx = cr.x; let cy = cr.y
+    let s = max_f64(0.65, sc * 0.95)
+
+    // Soft ground shadow
+    draw_ellipse_fill(c, cx, cy + 2.0 * s, 9.5 * s, 4.5 * s, Rgb { r: 15, g: 23, b: 42 }, 0.24)
+
+    // 6 scuttling articulated legs
+    let leg_col = Rgb { r: 46, g: 27, b: 18 }
+    let offsets: [3]f64 = [-4.2, 0.2, 4.0]
+    var li: usize = 0
+    while li < 3 {
+        let base_f = offsets[li] * s
+        let alt = fx_sin(cr.phase * 18.0 + (li as f64) * 2.1) * 2.6 * s
+        var side_i: i32 = 0
+        while side_i < 2 {
+            var sgn = 1.0
+            var swing = alt
+            if side_i == 1 { sgn = -1.0; swing = -alt }
+            let x0 = cx + fx * base_f + rx * sgn * 3.0 * s
+            let y0 = cy + fy * base_f + ry * sgn * 3.0 * s
+            let x1 = cx + fx * (base_f + swing * 0.6) + rx * sgn * 8.2 * s
+            let y1 = cy + fy * (base_f + swing * 0.6) + ry * sgn * 8.2 * s
+            draw_capsule_tapered(c, x0, y0, 0.85 * s, x1, y1, 0.55 * s, leg_col, 0.96)
+            side_i += 1
+        }
+        li += 1
+    }
+
+    // 2 waving antennae sweeping ahead
+    let ant_w = fx_sin(cr.phase * 9.0) * 2.2 * s
+    var ai: i32 = 0
+    while ai < 2 {
+        var sgn = 1.0
+        if ai == 1 { sgn = -1.0 }
+        let hx = cx + fx * 6.4 * s + rx * sgn * 1.4 * s
+        let hy = cy + fy * 6.4 * s + ry * sgn * 1.4 * s
+        let tx = cx + fx * 13.8 * s + rx * (sgn * 5.8 * s + ant_w * 0.6)
+        let ty = cy + fy * 13.8 * s + ry * (sgn * 5.8 * s + ant_w * 0.6)
+        draw_capsule_tapered(c, hx, hy, 0.55 * s, tx, ty, 0.35 * s, Rgb { r: 70, g: 40, b: 26 }, 0.9)
+        ai += 1
+    }
+
+    // Glossy chestnut abdomen + darker pronotum shield (with subtle warm rim so visible on dark wallpapers)
+    let ax0 = cx - fx * 5.2 * s; let ay0 = cy - fy * 5.2 * s
+    let ax1 = cx + fx * 4.2 * s; let ay1 = cy + fy * 4.2 * s
+    draw_capsule_tapered(c, ax0, ay0, 5.2 * s, ax1, ay1, 4.5 * s, Rgb { r: 210, g: 185, b: 165 }, 0.45)
+    draw_capsule_tapered(c, ax0, ay0, 4.8 * s, ax1, ay1, 4.1 * s, Rgb { r: 24, g: 14, b: 10 }, 1.0)
+    draw_capsule_tapered(c, ax0, ay0, 3.9 * s, ax1, ay1, 3.3 * s, Rgb { r: 112, g: 60, b: 32 }, 1.0)
+    // Specular shell highlight + dark head shield
+    let hx_c = cx + fx * 4.6 * s; let hy_c = cy + fy * 4.6 * s
+    draw_disc(c, hx_c, hy_c, 2.7 * s, Rgb { r: 52, g: 28, b: 16 }, 1.0)
+    draw_disc(c, cx - fx * 1.2 * s - rx * 1.2 * s, cy - fy * 1.2 * s - ry * 1.2 * s, 1.5 * s, Rgb { r: 168, g: 108, b: 68 }, 0.62)
+}
+
+fn draw_butterfly(c: *Canvas, cr: *Critter, sc: f64) -> void {
+    let s = max_f64(0.75, sc * 1.05)
+    let bx = cr.x
+    let by = cr.y - cr.z * s
+
+    // Ground shadow stays on floor directly beneath butterfly so height reads effortlessly
+    let sh_a = clamp_f64(0.22 - cr.z * 0.002, 0.07, 0.22)
+    draw_ellipse_fill(c, cr.x, cr.y + 2.0 * s, 7.2 * s, 3.0 * s, Rgb { r: 15, g: 23, b: 42 }, sh_a)
+
+    // 3 vibrant butterfly colorways
+    var w_main = Rgb { r: 251, g: 146, b: 60 }   // Monarch orange
+    var w_tip  = Rgb { r: 254, g: 215, b: 170 }
+    if cr.variant == 1 {
+        w_main = Rgb { r: 56, g: 189, b: 248 }   // Morpho blue
+        w_tip  = Rgb { r: 186, g: 230, b: 253 }
+    } else if cr.variant == 2 {
+        w_main = Rgb { r: 250, g: 204, b: 21 }   // Swallowtail yellow
+        w_tip  = Rgb { r: 254, g: 249, b: 195 }
+    }
+    let ink = Rgb { r: 30, g: 27, b: 24 }
+
+    // Foreshortened flapping wings opening symmetrically out from body center!
+    let flap = 0.25 + 0.75 * abs_f64(fx_cos(cr.phase * 11.5))
+    let dir_x = fx_cos(cr.yaw)
+    let lean = clamp_f64(dir_x * 0.22, -0.22, 0.22)
+    let bx_u = lean; let by_u = -1.0       // body axis (upward)
+    let wx_r = 1.0;  let wy_r = lean * 0.6 // wing span axis (outward left/right)
+
+    // Lower hindwings first so larger forewings overlap cleanly on top
+    var si: i32 = 0
+    while si < 2 {
+        var sgn = 1.0
+        if si == 1 { sgn = -1.0 }
+        let sp = sgn * flap * s
+        let hwx = bx + wx_r * sp * 5.2 - bx_u * 2.6 * s
+        let hwy = by + wy_r * sp * 5.2 - by_u * 2.6 * s
+        let hr = max_f64(1.9, 3.5 * s)
+        draw_ellipse_bordered(c, hwx, hwy, hr * (0.45 + 0.55 * flap), hr * 0.92, w_main, ink, 0.95 * s, 0.97)
+        si += 1
+    }
+    si = 0
+    while si < 2 {
+        var sgn = 1.0
+        if si == 1 { sgn = -1.0 }
+        let sp = sgn * flap * s
+        let fwx = bx + wx_r * sp * 7.2 + bx_u * 2.2 * s
+        let fwy = by + wy_r * sp * 7.2 + by_u * 2.2 * s
+        let fr = max_f64(2.4, 4.7 * s)
+        draw_ellipse_bordered(c, fwx, fwy, fr * (0.50 + 0.62 * flap), fr * 0.92, w_main, ink, 1.0 * s, 0.99)
+        draw_disc(c, fwx + wx_r * sp * 1.9, fwy - 0.9 * s, fr * 0.34, w_tip, 0.92)
+        si += 1
+    }
+
+    // Crisp central body + delicate outward antennae
+    let tail_x = bx - bx_u * 4.4 * s; let tail_y = by - by_u * 4.4 * s
+    let head_x = bx + bx_u * 3.8 * s; let head_y = by + by_u * 3.8 * s
+    draw_capsule_tapered(c, tail_x, tail_y, 1.05 * s, head_x, head_y, 1.25 * s, ink, 1.0)
+    draw_capsule_tapered(c, head_x, head_y, 0.38 * s, head_x - 2.6 * s, head_y - 4.4 * s, 0.28 * s, ink, 0.92)
+    draw_capsule_tapered(c, head_x, head_y, 0.38 * s, head_x + 2.6 * s, head_y - 4.4 * s, 0.28 * s, ink, 0.92)
+}
+
+fn draw_laser_dot(c: *Canvas, cr: *Critter, sc: f64) -> void {
+    let s = max_f64(0.75, sc)
+    let pulse = 0.88 + 0.12 * fx_sin(cr.phase * 16.0)
+    draw_disc(c, cr.x, cr.y, 10.5 * s * pulse, Rgb { r: 239, g: 68, b: 68 }, 0.22)
+    draw_disc(c, cr.x, cr.y, 6.2 * s * pulse, Rgb { r: 248, g: 113, b: 113 }, 0.55)
+    draw_disc(c, cr.x, cr.y, 3.3 * s, Rgb { r: 254, g: 226, b: 226 }, 0.98)
+}
+
+fn critter_render(c: *Canvas, cr: *Critter, sc: f64) -> void {
+    if cr.kind == CRITTER_ROACH { draw_roach(c, cr, sc) }
+    else if cr.kind == CRITTER_BUTTERFLY { draw_butterfly(c, cr, sc) }
+    else if cr.kind == CRITTER_LASER { draw_laser_dot(c, cr, sc) }
+}
+
+// ---------- Persistent Desktop Props: Poop Piles, Smooth AA Smears, Yarn Ball, Food Bowl ----------
+const MAX_POOPS: usize = 12
+const MAX_SMEARS: usize = 128
+
+struct PoopPile {
+    active: bool,
+    x: f64, y: f64,
+    phase: f64,
+    coils: i32
+}
+
+struct PoopSmear {
+    active: bool,
+    x0: f64, y0: f64,
+    x1: f64, y1: f64,
+    w: f64,
+    seed: f64,
+    bx0: i32, by0: i32, bx1: i32, by1: i32
+}
+
+struct YarnBall {
+    active: bool,
+    x: f64, y: f64,
+    vx: f64, vy: f64,
+    rot: f64,
+    color_idx: i32,
+    hits_left: i32
+}
+
+struct FoodBowl {
+    active: bool,
+    x: f64, y: f64,
+    food: f64,      // 1.0 = full kibble mound, 0.0 = empty clean bowl
+    pour_t: f64,    // >0 while pouring kibble animation plays (1.65s -> 0.0)
+    pour_phase: f64
+}
+
+fn poop_empty() -> PoopPile {
+    return PoopPile { active: false, x: 0.0, y: 0.0, phase: 0.0, coils: 0 }
+}
+
+fn smear_empty() -> PoopSmear {
+    return PoopSmear { active: false, x0: 0.0, y0: 0.0, x1: 0.0, y1: 0.0, w: 6.0, seed: 0.0, bx0: 0, by0: 0, bx1: -1, by1: -1 }
+}
+
+fn yarn_empty() -> YarnBall {
+    return YarnBall { active: false, x: 0.0, y: 0.0, vx: 0.0, vy: 0.0, rot: 0.0, color_idx: 0, hits_left: 0 }
+}
+
+fn bowl_empty() -> FoodBowl {
+    return FoodBowl { active: false, x: 0.0, y: 0.0, food: 0.0, pour_t: 0.0, pour_phase: 0.0 }
+}
+
+fn draw_poop_smear(c: *Canvas, sm: *PoopSmear, sc: f64) -> void {
+    if !sm.active { return }
+    let s = max_f64(0.7, sc)
+    let dark = Rgb { r: 62, g: 34, b: 18 }
+    let mid = Rgb { r: 109, g: 64, b: 36 }
+    let smudge = Rgb { r: 146, g: 94, b: 52 }
+    let rw = sm.w * s
+    // Fast silky anti-aliased smear brush: 2 feathered capsules + 1 soft micro-splatter (~2.5x faster!)
+    let dx = sm.x1 - sm.x0; let dy = sm.y1 - sm.y0
+    let dl = max_f64(1.0, fx_sqrt(dx * dx + dy * dy))
+    let nx = -dy / dl; let ny = dx / dl
+    let j1 = fx_sin(sm.seed * 4.7) * rw * 0.34
+    let j2 = fx_cos(sm.seed * 6.3) * rw * 0.42
+
+    draw_capsule_soft_aa(c, sm.x0, sm.y0, rw * 1.12, sm.x1, sm.y1, rw * 0.98, dark, 0.32)
+    draw_capsule_soft_aa(c, sm.x0 + nx * j1 * 0.22, sm.y0 + ny * j1 * 0.22, rw * 0.72, sm.x1 - nx * j1 * 0.14, sm.y1 - ny * j1 * 0.14, rw * 0.64, mid, 0.62)
+    let sx1 = sm.x0 + dx * 0.45 + nx * (j2 * 1.85)
+    let sy1 = sm.y0 + dy * 0.45 + ny * (j2 * 1.85)
+    draw_disc_soft(c, sx1, sy1, max_f64(1.3, rw * 0.30), smudge, 0.52)
+}
+
+fn draw_poop_pile(c: *Canvas, p: *PoopPile, sc: f64) -> void {
+    if !p.active { return }
+    let s = max_f64(0.70, sc * 0.96)
+    let x = p.x; let y = p.y
+    let n_coils = max_i64(1, min_i64(3, p.coils as i64)) as i32
+    let white = Rgb { r: 246, g: 246, b: 243 }
+    let dark = Rgb { r: 58, g: 34, b: 20 }
+    let mid = Rgb { r: 109, g: 64, b: 36 }
+    let hi = Rgb { r: 162, g: 108, b: 68 }
+
+    // Ground shadow
+    draw_ellipse_fill(c, x, y + 3.0 * s, (7.8 + (n_coils as f64) * 1.25) * s, 4.4 * s, Rgb { r: 15, g: 23, b: 42 }, 0.25)
+
+    // Vinyl white outer silhouette matching current coil stage (1 -> 2 -> 3 coils!)
+    draw_ellipse_fill(c, x, y, 10.6 * s, 5.2 * s, white, 0.95)
+    if n_coils >= 2 { draw_ellipse_fill(c, x, y - 4.4 * s, 8.2 * s, 4.4 * s, white, 0.95) }
+    if n_coils >= 3 { draw_disc(c, x + 0.4 * s, y - 8.6 * s, 4.4 * s, white, 0.95) }
+
+    // Bottom, middle, and cute curled peak coils
+    draw_ellipse_bordered(c, x, y, 8.6 * s, 3.6 * s, mid, dark, 1.0 * s, 1.0)
+    draw_disc(c, x - 3.0 * s, y - 0.8 * s, 1.45 * s, hi, 0.72)
+    if n_coils >= 2 {
+        draw_ellipse_bordered(c, x, y - 4.4 * s, 6.2 * s, 3.0 * s, mid, dark, 0.95 * s, 1.0)
+        draw_disc(c, x - 2.1 * s, y - 5.2 * s, 1.15 * s, hi, 0.75)
+    }
+    if n_coils >= 3 {
+        draw_ellipse_bordered(c, x + 0.2 * s, y - 8.0 * s, 3.1 * s, 2.5 * s, mid, dark, 0.85 * s, 1.0)
+        draw_capsule_tapered(c, x + 0.3 * s, y - 9.0 * s, 1.7 * s, x + 2.0 * s, y - 12.2 * s, 0.65 * s, mid, 1.0)
+        // Animated tiny wavy stink lines floating above finished pile
+        let st_col = Rgb { r: 163, g: 230, b: 53 }
+        var si: i32 = 0
+        while si < 2 {
+            var ox = -4.2 * s
+            if si == 1 { ox = 4.2 * s }
+            let rise = (p.phase * 1.1 + (si as f64) * 0.5)
+            let frac = rise - ((rise as i64) as f64)
+            let base_y = y - 13.5 * s - frac * 7.5 * s
+            let sw = fx_sin(p.phase * 5.2 + (si as f64) * 2.2) * 1.7 * s
+            let a = fx_sin(frac * FX_PI) * 0.72
+            draw_capsule_tapered(c, x + ox + sw, base_y, 0.65 * s, x + ox - sw, base_y - 5.2 * s, 0.45 * s, st_col, a)
+            si += 1
+        }
+    }
+}
+
+fn draw_poop_extrude(c: *Canvas, ax: f64, ay: f64, back_dx: f64, back_dy: f64, amt: f64, sc: f64) -> void {
+    if amt <= 0.03 { return }
+    let s = max_f64(0.70, sc * 0.96)
+    let out_len = (1.6 + amt * 6.4) * s
+    let drop_len = (0.8 + amt * 4.4) * s
+    let rw = (2.1 + amt * 0.95) * s
+    let white = Rgb { r: 246, g: 246, b: 243 }
+    let dark = Rgb { r: 58, g: 34, b: 20 }
+    let mid = Rgb { r: 109, g: 64, b: 36 }
+    let hi = Rgb { r: 162, g: 108, b: 68 }
+    let ex_x = ax + back_dx * out_len
+    let ex_y = ay + back_dy * out_len + drop_len
+    draw_capsule_tapered(c, ax, ay, rw + 1.5 * s, ex_x, ex_y, rw * 0.78 + 1.5 * s, white, 0.96)
+    draw_capsule_tapered(c, ax, ay, rw + 0.55 * s, ex_x, ex_y, rw * 0.78 + 0.55 * s, dark, 1.0)
+    draw_capsule_tapered(c, ax, ay, rw * 0.92, ex_x, ex_y, rw * 0.70, mid, 1.0)
+    draw_disc(c, lerp_f64(ax, ex_x, 0.55) - rw * 0.25, lerp_f64(ay, ex_y, 0.55) - rw * 0.15, max_f64(0.7, rw * 0.28), hi, 0.75)
+}
+
+fn draw_poop_drop(c: *Canvas, x: f64, floor_y: f64, h: f64, sc: f64, stretch: f64) -> void {
+    let s = max_f64(0.70, sc * 0.96)
+    let py = floor_y - h
+    let white = Rgb { r: 246, g: 246, b: 243 }
+    let dark = Rgb { r: 58, g: 34, b: 20 }
+    let mid = Rgb { r: 109, g: 64, b: 36 }
+    let hi = Rgb { r: 162, g: 108, b: 68 }
+    let sh_a = clamp_f64(0.24 - h * 0.008, 0.08, 0.24)
+    draw_ellipse_fill(c, x, floor_y + 2.2 * s, (4.8 + max_f64(0.0, 1.0 - h * 0.05) * 1.4) * s, 2.2 * s, Rgb { r: 15, g: 23, b: 42 }, sh_a)
+    let rx = (3.8 - stretch * 0.6) * s
+    let ry = (3.2 + stretch * 1.8) * s
+    draw_ellipse_fill(c, x, py, rx + 1.5 * s, ry + 1.5 * s, white, 0.96)
+    draw_ellipse_bordered(c, x, py, rx, ry, mid, dark, 0.85 * s, 1.0)
+    draw_disc(c, x - rx * 0.34, py - ry * 0.25, max_f64(0.7, rx * 0.30), hi, 0.75)
+}
+
+fn draw_strain_fx(c: *Canvas, hx: f64, hy: f64, sc: f64, intensity: f64, phase: f64) -> void {
+    if intensity <= 0.25 { return }
+    let s = max_f64(0.70, sc * 0.98)
+    let a = clamp_f64((intensity - 0.25) / 0.55, 0.0, 1.0)
+    let drop_y = hy + (1.0 - a) * -2.0 * s + fx_sin(phase * 10.0) * 1.4 * s
+    let white = Rgb { r: 246, g: 246, b: 243 }
+    let sweat = Rgb { r: 56, g: 189, b: 248 }
+    let sweat_dk = Rgb { r: 2, g: 132, b: 199 }
+    // Cute comic strain sweat drop next to forehead
+    draw_capsule_tapered(c, hx, drop_y - 3.6 * s, 1.8 * s, hx, drop_y + 1.2 * s, 3.0 * s, white, a * 0.95)
+    draw_capsule_tapered(c, hx, drop_y - 2.8 * s, 1.1 * s, hx, drop_y + 1.0 * s, 2.2 * s, sweat_dk, a * 0.95)
+    draw_capsule_tapered(c, hx, drop_y - 2.0 * s, 0.8 * s, hx, drop_y + 0.8 * s, 1.55 * s, sweat, a * 0.95)
+    // Two crisp pulsing effort ticks radiating slightly outward
+    let tick_col = Rgb { r: 251, g: 191, b: 36 }
+    let tk = 3.5 * s + intensity * 2.2 * s
+    draw_capsule_tapered(c, hx + 4.8 * s, drop_y - 4.0 * s, 1.0 * s, hx + 4.8 * s + tk, drop_y - 6.6 * s, 0.55 * s, tick_col, a * 0.9)
+    draw_capsule_tapered(c, hx + 5.8 * s, drop_y - 0.6 * s, 1.0 * s, hx + 5.8 * s + tk, drop_y - 0.8 * s, 0.55 * s, tick_col, a * 0.9)
+}
+
+fn draw_yarn_ball(c: *Canvas, yb: *YarnBall, sc: f64) -> void {
+    if !yb.active { return }
+    let s = max_f64(0.75, sc * 1.05)
+    let x = yb.x; let y = yb.y - 8.5 * s
+    let r = 10.2 * s
+
+    var main_c = Rgb { r: 225, g: 29, b: 72 }    // Rose crimson yarn
+    var stripe_c = Rgb { r: 253, g: 164, b: 175 }
+    var dark_c = Rgb { r: 136, g: 19, b: 55 }
+    if yb.color_idx == 1 {
+        main_c = Rgb { r: 14, g: 165, b: 233 }    // Sky teal yarn
+        stripe_c = Rgb { r: 186, g: 230, b: 253 }
+        dark_c = Rgb { r: 7, g: 89, b: 133 }
+    } else if yb.color_idx == 2 {
+        main_c = Rgb { r: 245, g: 158, b: 11 }    // Warm amber yarn
+        stripe_c = Rgb { r: 254, g: 240, b: 138 }
+        dark_c = Rgb { r: 146, g: 64, b: 14 }
+    }
+    let white = Rgb { r: 246, g: 246, b: 243 }
+
+    // Soft ground shadow
+    draw_ellipse_fill(c, yb.x, yb.y + 2.5 * s, r * 1.12, r * 0.42, Rgb { r: 15, g: 23, b: 42 }, 0.25)
+
+    // Loose gently curled trailing yarn tail
+    var tx_dir = -1.0
+    if yb.vx < -5.0 { tx_dir = 1.0 }
+    var p0x = x + tx_dir * r * 0.65; var p0y = y + r * 0.62
+    var si_t: i32 = 0
+    while si_t < 5 {
+        let u = ((si_t + 1) as f64) / 5.0
+        let nx = x + tx_dir * (r * 0.65 + u * 13.5 * s)
+        let ny = yb.y + 1.2 * s - fx_sin(u * 4.5 + yb.rot * 1.5) * 3.0 * s
+        draw_capsule_tapered(c, p0x, p0y, 1.9 * s, nx, ny, 1.7 * s, white, 0.92)
+        draw_capsule_tapered(c, p0x, p0y, 1.05 * s, nx, ny, 0.95 * s, main_c, 1.0)
+        p0x = nx; p0y = ny
+        si_t += 1
+    }
+
+    // Vinyl white border + core yarn sphere
+    draw_disc(c, x, y, r + 2.0 * s, white, 1.0)
+    draw_disc(c, x, y, r, dark_c, 1.0)
+    draw_disc(c, x, y, r - 0.9 * s, main_c, 1.0)
+
+    // 4 overlapping curved wrapped wool bands (reads unmistakably as a ball of yarn!)
+    let c_r = fx_cos(yb.rot); let s_r = fx_sin(yb.rot)
+    var bi: i32 = 0
+    while bi < 4 {
+        let b_ang = yb.rot + (bi as f64) * 1.15
+        let ax_x = fx_cos(b_ang); let ax_y = fx_sin(b_ang)
+        let ox = -ax_y; let oy = ax_x
+        var col = stripe_c
+        if (bi & 1) == 1 { col = dark_c }
+        var band_k: i32 = -1
+        while band_k <= 1 {
+            let off = (band_k as f64) * r * 0.34
+            let half = fx_sqrt(max_f64(0.0, r * r - off * off)) * 0.86
+            let bx0 = x + ox * off - ax_x * half; let by0 = y + oy * off - ax_y * half
+            let bx1 = x + ox * off + ax_x * half; let by1 = y + oy * off + ax_y * half
+            let mid_x = x + ox * (off + 1.8 * s); let mid_y = y + oy * (off + 1.8 * s)
+            draw_capsule_tapered(c, bx0, by0, 0.72 * s, mid_x, mid_y, 0.85 * s, col, 0.72)
+            draw_capsule_tapered(c, mid_x, mid_y, 0.85 * s, bx1, by1, 0.72 * s, col, 0.72)
+            band_k += 1
+        }
+        bi += 1
+    }
+    let _cr = c_r; let _sr = s_r
+    draw_disc(c, x - 3.2 * s, y - 3.4 * s, 2.3 * s, white, 0.45)
+}
+
+fn draw_food_bowl_back(c: *Canvas, b: *FoodBowl, sc: f64) -> void {
+    if !b.active { return }
+    let s = max_f64(0.75, sc * 1.05)
+    let x = b.x; let y = b.y
+    let white = Rgb { r: 246, g: 246, b: 243 }
+    let bowl_c = Rgb { r: 56, g: 189, b: 248 }
+    let bowl_dk = Rgb { r: 2, g: 132, b: 199 }
+    let rim_c = Rgb { r: 240, g: 249, b: 255 }
+    let inner_c = Rgb { r: 30, g: 41, b: 59 }
+    let kibble_c = Rgb { r: 161, g: 98, b: 48 }
+    let kibble_dk = Rgb { r: 92, g: 52, b: 24 }
+    let kibble_hi = Rgb { r: 217, g: 155, b: 82 }
+
+    // Ground shadow + white backing
+    draw_ellipse_fill(c, x, y + 3.8 * s, 20.5 * s, 7.6 * s, Rgb { r: 15, g: 23, b: 42 }, 0.25)
+    draw_ellipse_fill(c, x, y, 19.8 * s, 8.2 * s, white, 1.0)
+    draw_ellipse_fill(c, x, y - 4.2 * s, 19.2 * s, 8.8 * s, white, 1.0)
+    draw_ellipse_fill(c, x, y - 8.2 * s, 18.2 * s, 8.2 * s, white, 1.0)
+
+    // Full ceramic base & back rim behind cat head
+    draw_ellipse_bordered(c, x, y, 17.6 * s, 6.2 * s, bowl_c, bowl_dk, 1.0 * s, 1.0)
+    var row_i: i32 = 0
+    while row_i < 6 {
+        let u = (row_i as f64) / 5.0
+        let ry_b = y - u * 8.0 * s
+        let rw_b = lerp_f64(17.5, 16.0, u) * s
+        draw_ellipse_bordered(c, x, ry_b, rw_b, lerp_f64(6.0, 5.6, u) * s, bowl_c, bowl_dk, 0.75 * s, 1.0)
+        row_i += 1
+    }
+    draw_ellipse_bordered(c, x, y - 8.2 * s, 14.6 * s, 5.6 * s, inner_c, rim_c, 1.85 * s, 1.0)
+    // Subtle fish-bone emblem on the front ceramic wall so bowl looks charming even when idle!
+    draw_ellipse_fill(c, x, y + 1.2 * s, 2.8 * s, 1.3 * s, rim_c, 0.94)
+    draw_disc(c, x - 3.6 * s, y + 1.2 * s, 0.95 * s, rim_c, 0.94)
+    draw_disc(c, x + 3.6 * s, y + 1.2 * s, 0.95 * s, rim_c, 0.94)
+
+    // Dynamic mound of crunchy golden-brown kibble pellets inside the bowl
+    let lv = clamp_f64(b.food, 0.0, 1.0)
+    if lv > 0.04 {
+        let count = 3 + ((lv * 8.0) as i32)
+        let offsets_x: [11]f64 = [0.0, -5.0, 5.0, -9.2, 9.2, -2.5, 2.8, -6.4, 6.2, -1.0, 1.8]
+        let offsets_y: [11]f64 = [-1.4, -0.5, -0.5, 0.4, 0.5, -3.2, -3.0, -2.0, -1.8, -4.6, 1.4]
+        var ki: i32 = 0
+        while ki < count && ki < 11 {
+            let ku = ki as usize
+            let px = x + offsets_x[ku] * s * (0.6 + 0.4 * lv)
+            let py = y - 7.4 * s + offsets_y[ku] * s * lv
+            draw_ellipse_bordered(c, px, py, 3.0 * s, 2.1 * s, kibble_c, kibble_dk, 0.65 * s, 1.0)
+            draw_disc(c, px - 0.8 * s, py - 0.5 * s, 0.75 * s, kibble_hi, 0.7)
+            ki += 1
+        }
+    }
+}
+
+fn draw_food_bowl_front(c: *Canvas, b: *FoodBowl, sc: f64) -> void {
+    if !b.active { return }
+    let s = max_f64(0.75, sc * 1.05)
+    let x = b.x; let y = b.y
+    let bowl_c = Rgb { r: 56, g: 189, b: 248 }
+    let bowl_dk = Rgb { r: 2, g: 132, b: 199 }
+    let rim_c = Rgb { r: 240, g: 249, b: 255 }
+    // Flat elliptical front lip band (matches exact width/height of the bowl wall so zero ring overhang!)
+    var row_i: i32 = 0
+    while row_i < 5 {
+        let u = (row_i as f64) / 4.0
+        let ry_f = y - u * 7.6 * s
+        let rx_f = lerp_f64(17.5, 16.0, u) * s
+        let ry_r = lerp_f64(6.0, 5.6, u) * s
+        // Sample lower front arc (0.20 .. PI - 0.20) only
+        var k: i32 = 0
+        var prev_x = x + fx_cos(0.18) * rx_f
+        var prev_y = ry_f + fx_sin(0.18) * ry_r
+        while k < 10 {
+            k += 1
+            let a = lerp_f64(0.18, FX_PI - 0.18, (k as f64) / 10.0)
+            let nx = x + fx_cos(a) * rx_f
+            let ny = ry_f + fx_sin(a) * ry_r
+            var col = bowl_c
+            var th = 1.6 * s
+            if row_i == 4 { col = rim_c; th = 1.15 * s }
+            else if row_i == 0 { col = bowl_dk; th = 1.15 * s }
+            draw_capsule_tapered(c, prev_x, prev_y, th, nx, ny, th, col, 1.0)
+            prev_x = nx; prev_y = ny
+        }
+        row_i += 1
+    }
+    // Cute cream fish-bone emblem cleanly on lower front wall
+    draw_ellipse_fill(c, x, y + 1.2 * s, 2.8 * s, 1.3 * s, rim_c, 0.96)
+    draw_disc(c, x - 3.6 * s, y + 1.2 * s, 0.95 * s, rim_c, 0.96)
+    draw_disc(c, x + 3.6 * s, y + 1.2 * s, 0.95 * s, rim_c, 0.96)
+}
+
+fn draw_food_bowl(c: *Canvas, b: *FoodBowl, sc: f64) -> void {
+    draw_food_bowl_back(c, b, sc)
+    draw_food_bowl_front(c, b, sc)
+}
+
+// Animated tilted kibble bag/scoop pouring golden pellets down into the bowl!
+fn draw_food_pour(c: *Canvas, b: *FoodBowl, sc: f64) -> void {
+    if !b.active || b.pour_t <= 0.01 { return }
+    let s = max_f64(0.75, sc * 1.05)
+    let x = b.x; let y = b.y
+    let fade = min_f64(1.0, b.pour_t / 0.30)
+    let enter = clamp_f64((1.65 - b.pour_t) / 0.18, 0.0, 1.0)
+    let a = fade * enter
+    let shake_x = fx_sin(b.pour_phase * 28.0) * 1.8 * s
+    let shake_y = fx_cos(b.pour_phase * 22.0) * 1.4 * s
+    let lift = (1.0 - fade) * 18.0 * s
+
+    // Spout tip above bowl center; bag tilts diagonally upward-right
+    let sp_x = x + 10.0 * s + shake_x
+    let sp_y = y - 34.0 * s + shake_y - lift
+    let top_x = sp_x + 19.0 * s
+    let top_y = sp_y - 16.0 * s
+
+    // Pouring stream of tumbling kibble pellets (drawn first behind bag spout)
+    let kibble_c = Rgb { r: 161, g: 98, b: 48 }
+    let kibble_dk = Rgb { r: 92, g: 52, b: 24 }
+    let kibble_hi = Rgb { r: 217, g: 155, b: 82 }
+    var pi: i32 = 0
+    while pi < 7 {
+        let raw = b.pour_phase * 3.8 + (pi as f64) * 0.143
+        let u = raw - ((raw as i64) as f64)
+        let drift = fx_sin((pi as f64) * 2.3 + b.pour_phase * 8.0) * 3.2 * s * u
+        let px = lerp_f64(sp_x - 2.0 * s, x + drift, u * 0.85)
+        // Gravity curve into bowl opening (y - 9*s)
+        let py = lerp_f64(sp_y + 2.0 * s, y - 9.0 * s, u * u)
+        let pa = a * fx_smoothstep(0.0, 0.12, u) * fx_smoothstep(1.0, 0.84, u)
+        if pa > 0.04 {
+            draw_ellipse_bordered(c, px, py, 2.7 * s, 2.0 * s, kibble_c, kibble_dk, 0.6 * s, pa)
+            draw_disc(c, px - 0.7 * s, py - 0.5 * s, 0.65 * s, kibble_hi, pa * 0.75)
+        }
+        pi += 1
+    }
+
+    // Vinyl white silhouette around tilted coral-amber cat food pouch
+    let white = Rgb { r: 246, g: 246, b: 243 }
+    let bag_c = Rgb { r: 249, g: 115, b: 22 }
+    let bag_dk = Rgb { r: 194, g: 65, b: 12 }
+    let label_c = Rgb { r: 254, g: 243, b: 199 }
+    draw_capsule_tapered(c, sp_x, sp_y, 8.8 * s, top_x, top_y, 12.6 * s, white, a)
+    draw_capsule_tapered(c, sp_x, sp_y, 6.8 * s, top_x, top_y, 10.6 * s, bag_dk, a)
+    draw_capsule_tapered(c, sp_x, sp_y, 5.8 * s, top_x, top_y, 9.4 * s, bag_c, a)
+    // Cream label band & cute little kibble emblem on pouch
+    let mx = lerp_f64(sp_x, top_x, 0.52)
+    let my = lerp_f64(sp_y, top_y, 0.52)
+    draw_capsule_tapered(c, lerp_f64(sp_x, top_x, 0.34), lerp_f64(sp_y, top_y, 0.34), 6.2 * s, lerp_f64(sp_x, top_x, 0.70), lerp_f64(sp_y, top_y, 0.70), 7.6 * s, label_c, a * 0.96)
+    draw_disc(c, mx, my, 2.2 * s, kibble_c, a * 0.95)
+    // Dark spout opening facing the bowl
+    draw_ellipse_fill(c, sp_x - 1.5 * s, sp_y + 1.5 * s, 4.4 * s, 2.8 * s, Rgb { r: 67, g: 20, b: 7 }, a * 0.95)
+}

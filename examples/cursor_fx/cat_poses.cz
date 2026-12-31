@@ -1,0 +1,398 @@
+// examples/cursor_fx/cat_poses.cz — Exact cat poses, gaits & Hermite keyframe clips ported from czWelcome
+use std.math
+use math3d
+
+const PAW_HIT_PHASE: f64 = 0.4
+const PAW_SLAM_Z: f64 = 40.0
+const PAW_SLAM_X: f64 = 5.0
+const LIE_DOWN_SIT_AT: f64 = 0.38
+const LIE_DOWN_DURATION_SEC: f64 = 2.05
+
+struct CatLegPose { x: f64, y: f64, z: f64, curl: f64 }
+struct CatEarPose { pitch: f64, splay: f64 }
+
+struct CatRigPose {
+    rx: f64, ry: f64, rz: f64,
+    ryaw: f64, rpitch: f64, rroll: f64,
+    piv_y: f64, squash: f64,
+    px: f64, py: f64, pz: f64, proll: f64,
+    cx: f64, cy: f64, cz: f64, croll: f64,
+    hx: f64, hy: f64, hz: f64, hyaw: f64, hpitch: f64, hroll: f64,
+    ear_l: CatEarPose,
+    ear_r: CatEarPose,
+    fl: CatLegPose,
+    fr: CatLegPose,
+    bl: CatLegPose,
+    br: CatLegPose,
+    tlift: f64, tside: f64, tcurl_up: f64, tcurl_side: f64,
+    twave: f64, tphase: f64, tground: f64,
+    eye_open: f64, look_x: f64, look_y: f64,
+    eye_happy: f64, eye_dizzy: f64, eye_phase: f64,
+    mouth_open: f64,
+    sh_alpha: f64, sh_scale: f64
+}
+
+fn cat_default_pose() -> CatRigPose {
+    return CatRigPose {
+        rx: 0.0, ry: 0.0, rz: 0.0, ryaw: 0.0, rpitch: 0.0, rroll: 0.0, piv_y: 22.0, squash: 1.0,
+        px: 0.0, py: 28.0, pz: -15.0, proll: 0.0,
+        cx: 0.0, cy: 29.0, cz: 13.0, croll: 0.0,
+        hx: 0.0, hy: 52.0, hz: 22.0, hyaw: 0.0, hpitch: 0.0, hroll: 0.0,
+        ear_l: CatEarPose { pitch: 0.0, splay: 0.0 },
+        ear_r: CatEarPose { pitch: 0.0, splay: 0.0 },
+        fl: CatLegPose { x: 8.8, y: 0.0, z: 16.0, curl: 0.0 },
+        fr: CatLegPose { x: -8.8, y: 0.0, z: 16.0, curl: 0.0 },
+        bl: CatLegPose { x: 9.0, y: 0.0, z: -15.0, curl: 0.0 },
+        br: CatLegPose { x: -9.0, y: 0.0, z: -15.0, curl: 0.0 },
+        tlift: 40.0 * CAT_DEG, tside: 0.0, tcurl_up: 52.0 * CAT_DEG, tcurl_side: 0.0,
+        twave: 0.0, tphase: 0.0, tground: 0.0,
+        eye_open: 1.0, look_x: 0.0, look_y: 0.0, eye_happy: 0.0, eye_dizzy: 0.0, eye_phase: 0.0,
+        mouth_open: 0.0,
+        sh_alpha: 1.0, sh_scale: 1.0
+    }
+}
+
+fn lerp_ang(a: f64, b: f64, t: f64) -> f64 {
+    return fx_wrap_angle(a + fx_wrap_angle(b - a) * t)
+}
+
+fn cat_blend_pose(a: CatRigPose, b: CatRigPose, t_in: f64) -> CatRigPose {
+    let t = clamp_f64(t_in, 0.0, 1.0)
+    return CatRigPose {
+        rx: lerp_f64(a.rx, b.rx, t), ry: lerp_f64(a.ry, b.ry, t), rz: lerp_f64(a.rz, b.rz, t),
+        ryaw: lerp_ang(a.ryaw, b.ryaw, t), rpitch: lerp_ang(a.rpitch, b.rpitch, t), rroll: lerp_ang(a.rroll, b.rroll, t),
+        piv_y: lerp_f64(a.piv_y, b.piv_y, t), squash: lerp_f64(a.squash, b.squash, t),
+        px: lerp_f64(a.px, b.px, t), py: lerp_f64(a.py, b.py, t), pz: lerp_f64(a.pz, b.pz, t), proll: lerp_ang(a.proll, b.proll, t),
+        cx: lerp_f64(a.cx, b.cx, t), cy: lerp_f64(a.cy, b.cy, t), cz: lerp_f64(a.cz, b.cz, t), croll: lerp_ang(a.croll, b.croll, t),
+        hx: lerp_f64(a.hx, b.hx, t), hy: lerp_f64(a.hy, b.hy, t), hz: lerp_f64(a.hz, b.hz, t),
+        hyaw: lerp_ang(a.hyaw, b.hyaw, t), hpitch: lerp_ang(a.hpitch, b.hpitch, t), hroll: lerp_ang(a.hroll, b.hroll, t),
+        ear_l: CatEarPose { pitch: lerp_ang(a.ear_l.pitch, b.ear_l.pitch, t), splay: lerp_ang(a.ear_l.splay, b.ear_l.splay, t) },
+        ear_r: CatEarPose { pitch: lerp_ang(a.ear_r.pitch, b.ear_r.pitch, t), splay: lerp_ang(a.ear_r.splay, b.ear_r.splay, t) },
+        fl: CatLegPose { x: lerp_f64(a.fl.x, b.fl.x, t), y: lerp_f64(a.fl.y, b.fl.y, t), z: lerp_f64(a.fl.z, b.fl.z, t), curl: lerp_f64(a.fl.curl, b.fl.curl, t) },
+        fr: CatLegPose { x: lerp_f64(a.fr.x, b.fr.x, t), y: lerp_f64(a.fr.y, b.fr.y, t), z: lerp_f64(a.fr.z, b.fr.z, t), curl: lerp_f64(a.fr.curl, b.fr.curl, t) },
+        bl: CatLegPose { x: lerp_f64(a.bl.x, b.bl.x, t), y: lerp_f64(a.bl.y, b.bl.y, t), z: lerp_f64(a.bl.z, b.bl.z, t), curl: lerp_f64(a.bl.curl, b.bl.curl, t) },
+        br: CatLegPose { x: lerp_f64(a.br.x, b.br.x, t), y: lerp_f64(a.br.y, b.br.y, t), z: lerp_f64(a.br.z, b.br.z, t), curl: lerp_f64(a.br.curl, b.br.curl, t) },
+        tlift: lerp_ang(a.tlift, b.tlift, t), tside: lerp_ang(a.tside, b.tside, t),
+        tcurl_up: lerp_ang(a.tcurl_up, b.tcurl_up, t), tcurl_side: lerp_ang(a.tcurl_side, b.tcurl_side, t),
+        twave: lerp_f64(a.twave, b.twave, t), tphase: lerp_f64(a.tphase, b.tphase, t), tground: lerp_f64(a.tground, b.tground, t),
+        eye_open: lerp_f64(a.eye_open, b.eye_open, t), look_x: lerp_f64(a.look_x, b.look_x, t), look_y: lerp_f64(a.look_y, b.look_y, t),
+        eye_happy: lerp_f64(a.eye_happy, b.eye_happy, t), eye_dizzy: lerp_f64(a.eye_dizzy, b.eye_dizzy, t), eye_phase: lerp_f64(a.eye_phase, b.eye_phase, t),
+        mouth_open: lerp_f64(a.mouth_open, b.mouth_open, t),
+        sh_alpha: lerp_f64(a.sh_alpha, b.sh_alpha, t), sh_scale: lerp_f64(a.sh_scale, b.sh_scale, t)
+    }
+}
+
+fn cat_mirror_lr(p_in: CatRigPose) -> CatRigPose {
+    var p = p_in
+    p.rx = -p.rx; p.ryaw = -p.ryaw; p.rroll = -p.rroll
+    p.px = -p.px; p.proll = -p.proll
+    p.cx = -p.cx; p.croll = -p.croll
+    p.hx = -p.hx; p.hyaw = -p.hyaw; p.hroll = -p.hroll
+    let el = p.ear_l; let er = p.ear_r
+    p.ear_l = CatEarPose { pitch: er.pitch, splay: -er.splay }
+    p.ear_r = CatEarPose { pitch: el.pitch, splay: -el.splay }
+    let old_fl = p.fl; let old_fr = p.fr
+    let old_bl = p.bl; let old_br = p.br
+    p.fl = CatLegPose { x: -old_fr.x, y: old_fr.y, z: old_fr.z, curl: old_fr.curl }
+    p.fr = CatLegPose { x: -old_fl.x, y: old_fl.y, z: old_fl.z, curl: old_fl.curl }
+    p.bl = CatLegPose { x: -old_br.x, y: old_br.y, z: old_br.z, curl: old_br.curl }
+    p.br = CatLegPose { x: -old_bl.x, y: old_bl.y, z: old_bl.z, curl: old_bl.curl }
+    p.tside = -p.tside; p.tcurl_side = -p.tcurl_side
+    p.look_x = -p.look_x
+    return p
+}
+
+struct GaitFoot { z: f64, y: f64, curl: f64, swing: f64 }
+
+fn sample_gait_foot(phase: f64, stride: f64, duty: f64, lift: f64) -> GaitFoot {
+    let q = fx_frac01(phase)
+    let half = (stride * duty) * 0.5
+    if q < duty {
+        return GaitFoot { z: half - stride * q, y: 0.0, curl: 0.0, swing: 0.0 }
+    }
+    let u = (q - duty) / (1.0 - duty)
+    let slope = -stride * (1.0 - duty)
+    let u2 = u * u; let u3 = u2 * u
+    let z = (2.0 * u3 - 3.0 * u2 + 1.0) * (-half) + (u3 - 2.0 * u2 + u) * slope + (3.0 * u2 - 2.0 * u3) * half + (u3 - u2) * slope
+    let su = fx_sin(FX_PI * fx_pow_pos(u, 0.85))
+    let y = lift * fx_pow_pos(max_f64(0.0, su), 1.25)
+    let sc = fx_sin(FX_PI * fx_pow_pos(u, 0.75))
+    let curl = sc * sc
+    return GaitFoot { z: z, y: y, curl: curl, swing: fx_sin(FX_PI * u) }
+}
+
+// 4-beat calm cat walk (BL=0, FL=0.25, BR=0.5, FR=0.75, high '?' tail).
+fn build_walk_pose(cycle: f64) -> CatRigPose {
+    var p = cat_default_pose()
+    let g_bl = sample_gait_foot(cycle - 0.00, 40.0, 0.62, 9.0)
+    let g_fl = sample_gait_foot(cycle - 0.25, 40.0, 0.62, 10.5)
+    let g_br = sample_gait_foot(cycle - 0.50, 40.0, 0.62, 9.0)
+    let g_fr = sample_gait_foot(cycle - 0.75, 40.0, 0.62, 10.5)
+    p.bl = CatLegPose { x:  (8.6 - 1.4 * g_bl.swing), y: g_bl.y, z: -15.0 + g_bl.z, curl: 0.8 * g_bl.curl }
+    p.fl = CatLegPose { x:  (8.6 - 1.4 * g_fl.swing), y: g_fl.y, z:  16.0 + g_fl.z, curl: 0.8 * g_fl.curl }
+    p.br = CatLegPose { x: -(8.6 - 1.4 * g_br.swing), y: g_br.y, z: -15.0 + g_br.z, curl: 0.8 * g_br.curl }
+    p.fr = CatLegPose { x: -(8.6 - 1.4 * g_fr.swing), y: g_fr.y, z:  16.0 + g_fr.z, curl: 0.8 * g_fr.curl }
+
+    p.py = 27.4 + 1.3 * fx_cos(2.0 * FX_TAU * cycle - 0.62)
+    p.cy = 29.0 + 1.3 * fx_cos(2.0 * FX_TAU * cycle - 1.12)
+    p.px = 1.6 * fx_cos(FX_TAU * cycle - 0.31)
+    p.cx = 1.4 * fx_cos(FX_TAU * cycle - 0.56)
+    p.proll = 6.0 * CAT_DEG * fx_cos(FX_TAU * cycle - 0.31)
+    p.croll = 5.0 * CAT_DEG * fx_cos(FX_TAU * cycle - 0.56)
+    p.hy = 52.0 + 1.2 * fx_cos(2.0 * FX_TAU * cycle - 1.28)
+    p.hz = 24.5 + 0.8 * fx_cos(2.0 * FX_TAU * cycle - 0.30)
+    p.hx = 1.0 * fx_cos(FX_TAU * cycle - 0.62)
+    p.hpitch = 3.0 * CAT_DEG + 2.2 * CAT_DEG * fx_cos(2.0 * FX_TAU * cycle - 0.20)
+    p.hroll = -2.0 * CAT_DEG * fx_cos(FX_TAU * cycle - 0.60)
+    let ep = 5.0 * CAT_DEG + 3.0 * CAT_DEG * fx_cos(2.0 * FX_TAU * cycle - 0.45)
+    p.ear_l = CatEarPose { pitch: ep, splay: 0.0 }
+    p.ear_r = CatEarPose { pitch: ep, splay: 0.0 }
+    p.tlift = 48.0 * CAT_DEG + 4.0 * CAT_DEG * fx_cos(FX_TAU * cycle - 0.80)
+    p.tcurl_up = 62.0 * CAT_DEG + 9.0 * CAT_DEG * fx_cos(FX_TAU * cycle - 1.05)
+    p.tside = 12.0 * CAT_DEG * fx_cos(FX_TAU * cycle - 0.45)
+    p.tcurl_side = 30.0 * CAT_DEG * fx_cos(FX_TAU * cycle - 0.68)
+    return p
+}
+
+// Asymmetric fast cat gallop (BL=0, BR=0.07, FR=0.43, FL=0.51, airborne suspension, S-wave tail).
+fn build_gallop_pose(cycle: f64) -> CatRigPose {
+    var p = cat_default_pose()
+    let flex = fx_cos(FX_TAU * (cycle - 0.36))
+    let air = 0.5 + 0.5 * fx_cos(2.0 * FX_TAU * (cycle - 0.37))
+
+    let g_bl = sample_gait_foot(cycle - 0.00, 100.0, 0.27, 12.0)
+    let g_br = sample_gait_foot(cycle - 0.07, 100.0, 0.27, 12.0)
+    let g_fr = sample_gait_foot(cycle - 0.43, 100.0, 0.27, 13.0)
+    let g_fl = sample_gait_foot(cycle - 0.51, 100.0, 0.27, 13.0)
+    p.bl = CatLegPose { x:  9.0, y: g_bl.y, z: -16.0 + g_bl.z, curl: 0.9 * g_bl.curl }
+    p.br = CatLegPose { x: -9.0, y: g_br.y, z: -16.0 + g_br.z, curl: 0.9 * g_br.curl }
+    p.fr = CatLegPose { x: -7.5, y: g_fr.y, z:  22.0 + g_fr.z, curl: 0.9 * g_fr.curl }
+    p.fl = CatLegPose { x:  7.5, y: g_fl.y, z:  22.0 + g_fl.z, curl: 0.9 * g_fl.curl }
+
+    p.py = 26.0 + 4.0 * air + 4.5 * fx_cos(FX_TAU * (cycle - 0.86))
+    p.cy = 27.0 + 4.0 * air + 4.0 * fx_cos(FX_TAU * (cycle - 0.30))
+    p.pz = -16.0 - 4.5 * flex
+    p.cz = 14.0 + 5.0 * flex
+    p.hy = 47.0 + 4.0 * air + 2.6 * flex
+    p.hz = 27.0 + 5.0 * flex
+    p.hpitch = 7.0 * CAT_DEG - 6.0 * CAT_DEG * fx_cos(FX_TAU * (cycle - 0.42))
+    let ep = 18.0 * CAT_DEG + 7.0 * CAT_DEG * fx_cos(FX_TAU * (cycle - 0.62))
+    p.ear_l = CatEarPose { pitch: ep, splay: 6.0 * CAT_DEG }
+    p.ear_r = CatEarPose { pitch: ep, splay: 6.0 * CAT_DEG }
+    p.tlift = 20.0 * CAT_DEG + 13.0 * CAT_DEG * fx_cos(FX_TAU * (cycle - 0.16))
+    p.tcurl_up = 12.0 * CAT_DEG + 28.0 * CAT_DEG * fx_cos(FX_TAU * (cycle - 0.42))
+    p.tside = 5.0 * CAT_DEG * fx_sin(FX_TAU * cycle)
+    p.tcurl_side = 10.0 * CAT_DEG * fx_sin(FX_TAU * (cycle - 0.15))
+    p.twave = 0.12
+    p.tphase = -FX_TAU * cycle
+    p.sh_scale = 1.0 - 0.12 * air
+    p.sh_alpha = 1.0 - 0.18 * air
+    return p
+}
+
+fn cat_sit_pose() -> CatRigPose {
+    var p = cat_default_pose()
+    p.px = 0.0; p.py = 14.0; p.pz = -6.0
+    p.cx = 0.0; p.cy = 33.0; p.cz = 3.5
+    p.hx = 0.0; p.hy = 62.5; p.hz = 12.0; p.hyaw = 0.47; p.hpitch = -0.04; p.hroll = 0.15
+    p.fl = CatLegPose { x:  7.5, y: 0.0, z: 18.0, curl: 0.0 }
+    p.fr = CatLegPose { x: -7.5, y: 0.0, z: 18.0, curl: 0.0 }
+    p.bl = CatLegPose { x:  16.0, y: 0.0, z: 8.0, curl: 0.0 }
+    p.br = CatLegPose { x: -16.0, y: 0.0, z: 8.0, curl: 0.0 }
+    p.tlift = 0.0; p.tside = 2.35; p.tcurl_up = 0.0; p.tcurl_side = -2.1; p.tground = 1.0
+    return p
+}
+
+fn cat_sleep_pose() -> CatRigPose {
+    var p = cat_default_pose()
+    p.px = 6.0; p.py = 12.0; p.pz = -15.0
+    p.cx = -2.0; p.cy = 12.0; p.cz = 5.0
+    p.hx = 4.0; p.hy = 14.0; p.hz = 22.0; p.hyaw = 52.0 * CAT_DEG; p.hpitch = 10.0 * CAT_DEG; p.hroll = 14.0 * CAT_DEG
+    p.ear_l = CatEarPose { pitch: 8.0 * CAT_DEG, splay: 6.0 * CAT_DEG }
+    p.ear_r = CatEarPose { pitch: 8.0 * CAT_DEG, splay: 4.0 * CAT_DEG }
+    p.fl = CatLegPose { x: 13.0, y: 0.0, z: 9.0, curl: 1.0 }
+    p.fr = CatLegPose { x: -4.0, y: 0.0, z: 16.0, curl: 1.0 }
+    p.bl = CatLegPose { x: 17.0, y: 0.0, z: 1.0, curl: 0.6 }
+    p.br = CatLegPose { x: -9.0, y: 0.0, z: -10.0, curl: 0.6 }
+    p.tlift = -10.0 * CAT_DEG; p.tside = 84.0 * CAT_DEG; p.tcurl_up = 0.0; p.tcurl_side = 140.0 * CAT_DEG; p.tground = 1.0
+    p.eye_open = 0.0
+    p.sh_scale = 1.05
+    return p
+}
+
+// 2.05s lie-down sequence: stand -> sit (0.26) -> settle+blink (0.36) -> crouch (0.58) -> curl (0.78) -> squash (0.90) -> sleep (1.0)
+fn sample_cat_lie_down_pose(phase: f64) -> CatRigPose {
+    let q = clamp_f64(phase, 0.0, 1.0)
+    let f0 = cat_default_pose()
+    var f_sit = cat_sit_pose(); f_sit.eye_open = 1.0; f_sit.hpitch = 3.0 * CAT_DEG
+    var f_settle = f_sit; f_settle.hy = 61.0
+    var f_crouch = cat_sit_pose()
+    f_crouch.py = 11.0; f_crouch.pz = -12.0; f_crouch.cy = 12.0; f_crouch.cz = 6.0
+    f_crouch.hy = 32.0; f_crouch.hz = 16.0; f_crouch.hpitch = 6.0 * CAT_DEG; f_crouch.hyaw = 8.0 * CAT_DEG
+    f_crouch.fl = CatLegPose { x: 8.0, y: 0.0, z: 24.0, curl: 0.0 }
+    f_crouch.fr = CatLegPose { x: -8.0, y: 0.0, z: 24.0, curl: 0.0 }
+    f_crouch.bl = CatLegPose { x: 13.0, y: 0.0, z: -5.0, curl: 0.0 }
+    f_crouch.br = CatLegPose { x: -12.0, y: 0.0, z: -6.0, curl: 0.0 }
+    f_crouch.tside = 112.0 * CAT_DEG; f_crouch.tcurl_side = 0.0; f_crouch.eye_open = 0.78
+    var f_curl = cat_sleep_pose()
+    f_curl.py = 13.0; f_curl.cy = 13.0
+    f_curl.hy = 22.0; f_curl.hx = 5.0; f_curl.hz = 21.0; f_curl.hyaw = 36.0 * CAT_DEG; f_curl.hroll = 5.0 * CAT_DEG; f_curl.hpitch = 2.0 * CAT_DEG
+    f_curl.fl.z = 19.0; f_curl.fl.curl = 0.6; f_curl.fr.z = 19.0; f_curl.fr.curl = 0.6
+    f_curl.tcurl_side = 100.0 * CAT_DEG; f_curl.eye_open = 0.08
+    var f_squash = cat_sleep_pose(); f_squash.squash = 0.95; f_squash.hy = 13.2
+    let f_sleep = cat_sleep_pose()
+
+    var p = f0
+    if q < 0.26 { p = cat_blend_pose(f0, f_sit, fx_smoothstep(0.0, 0.26, q)) }
+    else if q < 0.36 { p = cat_blend_pose(f_sit, f_settle, fx_smoothstep(0.26, 0.36, q)) }
+    else if q < 0.58 { p = cat_blend_pose(f_settle, f_crouch, fx_smoothstep(0.36, 0.58, q)) }
+    else if q < 0.78 { p = cat_blend_pose(f_crouch, f_curl, fx_smoothstep(0.58, 0.78, q)) }
+    else if q < 0.90 { p = cat_blend_pose(f_curl, f_squash, fx_smoothstep(0.78, 0.90, q)) }
+    else { p = cat_blend_pose(f_squash, f_sleep, fx_smoothstep(0.90, 1.0, q)) }
+
+    p.eye_open = p.eye_open * (1.0 - fx_pulse_bump(q, 0.33, 0.045))
+    p.bl.y += 3.5 * fx_pulse_bump(q, 0.12, 0.07)
+    p.br.y += 3.5 * fx_pulse_bump(q, 0.19, 0.07)
+    p.fl.y += 3.0 * fx_pulse_bump(q, 0.43, 0.05)
+    p.fr.y += 3.0 * fx_pulse_bump(q, 0.50, 0.05)
+    return p
+}
+
+// Click Paw Slam: kind = 0 (left), 1 (right), 2 (both paws pounce slam!)
+fn sample_paw_slam_pose(kind: i32, q_in: f64, facing_yaw: f64) -> CatRigPose {
+    let q = clamp_f64(q_in, 0.0, 1.0)
+    let base = cat_default_pose()
+    if kind == 2 {
+        var crouch = base
+        crouch.py = 22.0; crouch.pz = -15.0; crouch.cy = 25.0; crouch.cz = 9.0
+        crouch.hy = 46.0; crouch.hz = 19.0; crouch.hpitch = 6.0 * CAT_DEG
+        crouch.ear_l = CatEarPose { pitch: 8.0 * CAT_DEG, splay: 0.0 }
+        crouch.ear_r = CatEarPose { pitch: 8.0 * CAT_DEG, splay: 0.0 }
+        crouch.fl = CatLegPose { x: 11.0, y: 4.0, z: 19.0, curl: 0.5 }
+        crouch.fr = CatLegPose { x: -11.0, y: 4.0, z: 19.0, curl: 0.5 }
+        var pounce = base
+        pounce.py = 21.0; pounce.pz = -13.0; pounce.cy = 43.0; pounce.cz = 0.0
+        pounce.hy = 65.0; pounce.hz = 6.0; pounce.hpitch = -4.0 * CAT_DEG
+        pounce.ear_l = CatEarPose { pitch: 10.0 * CAT_DEG, splay: 8.0 * CAT_DEG }
+        pounce.ear_r = CatEarPose { pitch: 10.0 * CAT_DEG, splay: 8.0 * CAT_DEG }
+        pounce.tlift = 25.0 * CAT_DEG; pounce.tcurl_up = 50.0 * CAT_DEG; pounce.eye_open = 1.12
+        pounce.fl = CatLegPose { x: 39.0, y: 58.0, z: 9.0, curl: 0.1 }
+        pounce.fr = CatLegPose { x: -39.0, y: 58.0, z: 9.0, curl: 0.1 }
+        var slam = base
+        slam.py = 28.0; slam.pz = -11.0; slam.cy = 19.5; slam.cz = 18.0
+        slam.hy = 37.0; slam.hz = 26.0; slam.hpitch = 16.0 * CAT_DEG
+        slam.ear_l = CatEarPose { pitch: 28.0 * CAT_DEG, splay: 10.0 * CAT_DEG }
+        slam.ear_r = CatEarPose { pitch: 28.0 * CAT_DEG, splay: 10.0 * CAT_DEG }
+        slam.tlift = 72.0 * CAT_DEG
+        slam.fl = CatLegPose { x: 7.5, y: 0.0, z: PAW_SLAM_Z, curl: 0.0 }
+        slam.fr = CatLegPose { x: -7.5, y: 0.0, z: PAW_SLAM_Z, curl: 0.0 }
+        var hold = slam; hold.cy = 18.6; hold.hy = 35.5
+        var rec = base; rec.cy = 28.0; rec.cz = 14.5; rec.hy = 50.0; rec.hz = 23.5; rec.hpitch = 4.0 * CAT_DEG
+        rec.fl = CatLegPose { x: 9.5, y: 6.0, z: 25.0, curl: 0.5 }
+        rec.fr = CatLegPose { x: -9.5, y: 6.0, z: 25.0, curl: 0.5 }
+        var out = base
+        if q < 0.07 { out = cat_blend_pose(base, crouch, fx_smoothstep(0.0, 0.07, q)) }
+        else if q < 0.27 { out = cat_blend_pose(crouch, pounce, fx_smoothstep(0.07, 0.27, q)) }
+        else if q < PAW_HIT_PHASE { out = cat_blend_pose(pounce, slam, fx_smoothstep(0.27, PAW_HIT_PHASE, q)) }
+        else if q < 0.56 { out = cat_blend_pose(slam, hold, fx_smoothstep(PAW_HIT_PHASE, 0.56, q)) }
+        else if q < 0.78 { out = cat_blend_pose(hold, rec, fx_smoothstep(0.56, 0.78, q)) }
+        else { out = cat_blend_pose(rec, base, fx_smoothstep(0.78, 1.0, q)) }
+        let twist = -38.0 * CAT_DEG * fx_sin(facing_yaw) * fx_smoothstep(0.04, 0.24, q) * (1.0 - fx_smoothstep(0.28, PAW_HIT_PHASE, q))
+        out.ryaw = fx_wrap_angle(out.ryaw + twist)
+        return out
+    }
+
+    var side = 1.0
+    if kind == 1 { side = -1.0 }
+    var wind = base
+    wind.ryaw = 20.0 * CAT_DEG
+    wind.py = 21.0; wind.pz = -14.0; wind.cx = -4.0; wind.cy = 36.0; wind.cz = 5.0; wind.croll = 10.0 * CAT_DEG
+    wind.hx = -9.0; wind.hy = 57.0; wind.hz = 11.0; wind.hyaw = 3.0 * CAT_DEG; wind.hpitch = 2.0 * CAT_DEG; wind.hroll = -15.0 * CAT_DEG
+    wind.fl = CatLegPose { x: 34.0, y: 52.0, z: 16.0, curl: 0.12 }
+    wind.fr.z = 16.0
+    wind.ear_l = CatEarPose { pitch: 10.0 * CAT_DEG, splay: 0.0 }
+    wind.ear_r = CatEarPose { pitch: 10.0 * CAT_DEG, splay: 0.0 }
+    wind.tside = -10.0 * CAT_DEG; wind.tcurl_side = -24.0 * CAT_DEG
+    var hit = base
+    hit.px = 0.0; hit.py = 26.5; hit.pz = -12.0; hit.cx = 2.0; hit.cy = 20.5; hit.cz = 18.0; hit.croll = 7.0 * CAT_DEG
+    hit.hx = 0.0; hit.hy = 39.0; hit.hz = 25.0; hit.hyaw = 6.0 * CAT_DEG; hit.hpitch = 14.0 * CAT_DEG; hit.hroll = 5.0 * CAT_DEG
+    hit.fl = CatLegPose { x: PAW_SLAM_X, y: 0.0, z: PAW_SLAM_Z, curl: 0.0 }
+    hit.fr.z = 16.0
+    hit.ear_l = CatEarPose { pitch: 24.0 * CAT_DEG, splay: 6.0 * CAT_DEG }
+    hit.ear_r = CatEarPose { pitch: 24.0 * CAT_DEG, splay: 6.0 * CAT_DEG }
+    hit.tlift = 60.0 * CAT_DEG; hit.tside = 4.0 * CAT_DEG; hit.tcurl_side = 4.0 * CAT_DEG
+    var hold = hit; hold.cy = 19.8; hold.hy = 38.0; hold.fl.z = PAW_SLAM_Z + 0.6
+    var rec = base; rec.cy = 28.0; rec.cz = 14.5; rec.hy = 50.0; rec.hz = 23.5; rec.hpitch = 4.0 * CAT_DEG
+    rec.fl = CatLegPose { x: 9.0, y: 7.0, z: 25.0, curl: 0.5 }
+    var out = base
+    if q < 0.24 { out = cat_blend_pose(base, wind, fx_smoothstep(0.0, 0.24, q)) }
+    else if q < PAW_HIT_PHASE { out = cat_blend_pose(wind, hit, fx_smoothstep(0.24, PAW_HIT_PHASE, q)) }
+    else if q < 0.55 { out = cat_blend_pose(hit, hold, fx_smoothstep(PAW_HIT_PHASE, 0.55, q)) }
+    else if q < 0.76 { out = cat_blend_pose(hold, rec, fx_smoothstep(0.55, 0.76, q)) }
+    else { out = cat_blend_pose(rec, base, fx_smoothstep(0.76, 1.0, q)) }
+    if side < 0.0 { return cat_mirror_lr(out) }
+    return out
+}
+
+fn cat_stretch_pose(head_yaw: f64) -> CatRigPose {
+    var p = cat_default_pose()
+    p.px = 0.0; p.py = 32.0; p.pz = -18.0
+    p.cx = 0.0; p.cy = 13.0; p.cz = 7.0
+    p.hx = 0.0; p.hy = 27.0; p.hz = 21.0; p.hyaw = head_yaw * 0.4; p.hpitch = -8.0 * CAT_DEG
+    p.fl = CatLegPose { x: 11.0, y: 0.0, z: 38.0, curl: 0.0 }
+    p.fr = CatLegPose { x: -11.0, y: 0.0, z: 38.0, curl: 0.0 }
+    p.bl = CatLegPose { x: 11.0, y: 0.0, z: -18.0, curl: 0.0 }
+    p.br = CatLegPose { x: -11.0, y: 0.0, z: -18.0, curl: 0.0 }
+    p.ear_l = CatEarPose { pitch: 13.0 * CAT_DEG, splay: 10.0 * CAT_DEG }
+    p.ear_r = CatEarPose { pitch: 13.0 * CAT_DEG, splay: 10.0 * CAT_DEG }
+    p.tlift = 88.0 * CAT_DEG; p.tcurl_up = 55.0 * CAT_DEG
+    return p
+}
+
+fn cat_happy_wiggle_pose(now_ms: f64) -> CatRigPose {
+    let wig = fx_sin(now_ms * 0.036)
+    var p = cat_default_pose()
+    p.px = wig * 1.8; p.py = 18.0; p.pz = -9.0; p.proll = wig * 0.08
+    p.cx = wig * 2.2; p.cy = 34.0; p.cz = 5.0; p.croll = wig * 0.12
+    p.hx = wig * 2.0; p.hy = 54.0; p.hz = 14.0; p.hpitch = -4.0 * CAT_DEG; p.hroll = wig * 0.16
+    p.fl = CatLegPose { x: 9.0, y: 20.0, z: 12.0, curl: 0.4 }
+    p.fr = CatLegPose { x: -9.0, y: 20.0, z: 12.0, curl: 0.4 }
+    p.bl = CatLegPose { x: 9.0, y: 0.0, z: -6.0, curl: 0.0 }
+    p.br = CatLegPose { x: -9.0, y: 0.0, z: -6.0, curl: 0.0 }
+    p.eye_happy = 1.0
+    return p
+}
+
+fn cat_dizzy_pose(now_ms: f64) -> CatRigPose {
+    let wob = fx_sin(now_ms * 0.022)
+    var p = cat_default_pose()
+    p.px = wob * 2.0; p.py = 15.0; p.pz = -16.0; p.proll = FX_PI
+    p.cx = -wob * 2.0; p.cy = 16.0; p.cz = 12.0; p.croll = FX_PI
+    p.hx = wob * 2.0; p.hy = 27.0; p.hz = 25.0; p.hpitch = -26.0 * CAT_DEG; p.hroll = FX_PI + wob * 0.15
+    p.fl = CatLegPose { x: 10.0 + wob * 2.0, y: 38.0, z: 12.0, curl: 0.45 }
+    p.fr = CatLegPose { x: -10.0 - wob * 2.0, y: 38.0, z: 12.0, curl: 0.45 }
+    p.bl = CatLegPose { x: 11.0 - wob * 2.0, y: 36.0, z: -15.0, curl: 0.45 }
+    p.br = CatLegPose { x: -11.0 + wob * 2.0, y: 36.0, z: -15.0, curl: 0.45 }
+    p.tlift = -12.0 * CAT_DEG; p.tside = 40.0 * CAT_DEG; p.tcurl_side = 90.0 * CAT_DEG; p.tground = 1.0
+    p.eye_dizzy = 1.0; p.eye_phase = now_ms * 0.014
+    return p
+}
+
+fn cat_roll_ball_pose(roll_phase: f64) -> CatRigPose {
+    let c = FX_TAU * roll_phase
+    let a = fx_pow_pos(0.5 + 0.5 * fx_cos(c - 130.0 * CAT_DEG), 1.5)
+    var p = cat_default_pose()
+    p.px = 0.0; p.py = 19.0; p.pz = -8.0
+    p.cx = 0.0; p.cy = 24.0; p.cz = 1.0
+    p.hx = 0.0; p.hy = 22.0; p.hz = 11.0; p.hpitch = 26.0 * CAT_DEG
+    p.fl = CatLegPose { x: 7.0, y: 3.0, z: 6.0, curl: 1.0 }
+    p.fr = CatLegPose { x: -7.0, y: 3.0, z: 6.0, curl: 1.0 }
+    p.bl = CatLegPose { x: 9.0, y: 2.0, z: -2.0, curl: 1.0 }
+    p.br = CatLegPose { x: -9.0, y: 2.0, z: -2.0, curl: 1.0 }
+    p.tlift = -105.0 * CAT_DEG; p.tcurl_up = -110.0 * CAT_DEG
+    let ep = (8.0 + 38.0 * a) * CAT_DEG
+    p.ear_l = CatEarPose { pitch: ep, splay: 0.0 }
+    p.ear_r = CatEarPose { pitch: ep, splay: 0.0 }
+    p.sh_scale = 1.0 - 0.06 * a
+    return p
+}

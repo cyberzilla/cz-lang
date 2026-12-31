@@ -1,0 +1,474 @@
+// examples/cursor_fx/raster.cz — Premultiplied BGRA dirty-rect software rasterizer + comic thought bubble font
+use std.math
+use math3d
+
+struct Canvas {
+    pixels: *u32,
+    w: i32,
+    h: i32,
+    dirty: bool,
+    dx0: i32,
+    dy0: i32,
+    dx1: i32,
+    dy1: i32,
+    clip_on: bool,
+    cx0: i32,
+    cy0: i32,
+    cx1: i32,
+    cy1: i32
+}
+
+fn canvas_set_clip(c: *Canvas, x0: i32, y0: i32, x1: i32, y1: i32) -> void {
+    c.clip_on = true
+    c.cx0 = max_i64(0, x0 as i64) as i32
+    c.cy0 = max_i64(0, y0 as i64) as i32
+    c.cx1 = min_i64((c.w - 1) as i64, x1 as i64) as i32
+    c.cy1 = min_i64((c.h - 1) as i64, y1 as i64) as i32
+}
+
+fn canvas_clear_clip(c: *Canvas) -> void {
+    c.clip_on = false
+}
+
+fn canvas_clear_rect(c: *Canvas, x0_in: i32, y0_in: i32, x1_in: i32, y1_in: i32) -> void {
+    let x0 = max_i64(0, x0_in as i64) as i32
+    let y0 = max_i64(0, y0_in as i64) as i32
+    let x1 = min_i64((c.w - 1) as i64, x1_in as i64) as i32
+    let y1 = min_i64((c.h - 1) as i64, y1_in as i64) as i32
+    if x0 > x1 || y0 > y1 { return }
+    var y = y0
+    while y <= y1 {
+        let row = y * c.w
+        var x = x0
+        while x <= x1 {
+            c.pixels[(row + x) as usize] = 0
+            x += 1
+        }
+        y += 1
+    }
+}
+
+fn canvas_mark_dirty(c: *Canvas, x0_in: i32, y0_in: i32, x1_in: i32, y1_in: i32) -> void {
+    var x0 = x0_in; var y0 = y0_in; var x1 = x1_in; var y1 = y1_in
+    if c.clip_on {
+        if x0 < c.cx0 { x0 = c.cx0 }
+        if y0 < c.cy0 { y0 = c.cy0 }
+        if x1 > c.cx1 { x1 = c.cx1 }
+        if y1 > c.cy1 { y1 = c.cy1 }
+    }
+    if x0 < 0 { x0 = 0 }
+    if y0 < 0 { y0 = 0 }
+    if x1 >= c.w { x1 = c.w - 1 }
+    if y1 >= c.h { y1 = c.h - 1 }
+    if x0 > x1 || y0 > y1 { return }
+    if !c.dirty {
+        c.dirty = true
+        c.dx0 = x0; c.dy0 = y0; c.dx1 = x1; c.dy1 = y1
+    } else {
+        if x0 < c.dx0 { c.dx0 = x0 }
+        if y0 < c.dy0 { c.dy0 = y0 }
+        if x1 > c.dx1 { c.dx1 = x1 }
+        if y1 > c.dy1 { c.dy1 = y1 }
+    }
+}
+
+fn canvas_clear_dirty(c: *Canvas) -> void {
+    if !c.dirty { return }
+    var y = c.dy0
+    while y <= c.dy1 {
+        let row = y * c.w
+        var x = c.dx0
+        while x <= c.dx1 {
+            c.pixels[(row + x) as usize] = 0
+            x += 1
+        }
+        y += 1
+    }
+    c.dirty = false
+    c.dx0 = 0; c.dy0 = 0; c.dx1 = -1; c.dy1 = -1
+}
+
+fn canvas_blend_px(c: *Canvas, x: i32, y: i32, sr: i32, sg: i32, sb: i32, sa_in: i32) -> void {
+    if x < 0 || y < 0 || x >= c.w || y >= c.h { return }
+    if c.clip_on && (x < c.cx0 || y < c.cy0 || x > c.cx1 || y > c.cy1) { return }
+    let sa = clamp_i64(sa_in as i64, 0, 255) as i32
+    if sa <= 0 { return }
+    let idx = (y * c.w + x) as usize
+    let spr = (clamp_i64(sr as i64, 0, 255) as i32 * sa) / 255
+    let spg = (clamp_i64(sg as i64, 0, 255) as i32 * sa) / 255
+    let spb = (clamp_i64(sb as i64, 0, 255) as i32 * sa) / 255
+    if sa >= 255 {
+        c.pixels[idx] = ((255 as u32) << 24) | ((spr as u32) << 16) | ((spg as u32) << 8) | (spb as u32)
+        return
+    }
+    let dst = c.pixels[idx]
+    if dst == 0 {
+        c.pixels[idx] = ((sa as u32) << 24) | ((spr as u32) << 16) | ((spg as u32) << 8) | (spb as u32)
+        return
+    }
+    let inv = 255 - sa
+    let da = ((dst >> 24) & 0xFF) as i32
+    let dr = ((dst >> 16) & 0xFF) as i32
+    let dg = ((dst >> 8) & 0xFF) as i32
+    let db = (dst & 0xFF) as i32
+    let oa = sa + (da * inv) / 255
+    var or_ = spr + (dr * inv) / 255
+    var og = spg + (dg * inv) / 255
+    var ob = spb + (db * inv) / 255
+    if or_ > oa { or_ = oa }
+    if og > oa { og = oa }
+    if ob > oa { ob = oa }
+    c.pixels[idx] = ((oa as u32) << 24) | ((or_ as u32) << 16) | ((og as u32) << 8) | (ob as u32)
+}
+
+fn draw_disc(c: *Canvas, cx: f64, cy: f64, rad: f64, col: Rgb, alpha: f64) -> void {
+    if rad <= 0.1 || alpha <= 0.002 { return }
+    let x0 = (cx - rad - 1.5) as i32; let y0 = (cy - rad - 1.5) as i32
+    let x1 = (cx + rad + 1.5) as i32; let y1 = (cy + rad + 1.5) as i32
+    canvas_mark_dirty(c, x0, y0, x1, y1)
+    let xs = max_i64(0, x0 as i64) as i32; let xe = min_i64((c.w - 1) as i64, x1 as i64) as i32
+    let ys = max_i64(0, y0 as i64) as i32; let ye = min_i64((c.h - 1) as i64, y1 as i64) as i32
+    var xs_c = xs; var xe_c = xe; var ys_c = ys; var ye_c = ye
+    if c.clip_on {
+        if xs_c < c.cx0 { xs_c = c.cx0 }
+        if xe_c > c.cx1 { xe_c = c.cx1 }
+        if ys_c < c.cy0 { ys_c = c.cy0 }
+        if ye_c > c.cy1 { ye_c = c.cy1 }
+        if xs_c > xe_c || ys_c > ye_c { return }
+    }
+    let aa_max = alpha * 255.0
+    var y = ys_c
+    while y <= ye_c {
+        let dy = (y as f64) + 0.5 - cy
+        var x = xs_c
+        while x <= xe_c {
+            let dx = (x as f64) + 0.5 - cx
+            let d = fx_sqrt(dx * dx + dy * dy) - rad
+            if d < 1.0 {
+                canvas_blend_px(c, x, y, col.r, col.g, col.b, (clamp_f64(1.0 - d, 0.0, 1.0) * aa_max) as i32)
+            }
+            x += 1
+        }
+        y += 1
+    }
+}
+
+fn draw_disc_soft(c: *Canvas, cx: f64, cy: f64, rad: f64, col: Rgb, alpha: f64) -> void {
+    if rad <= 0.2 || alpha <= 0.002 { return }
+    let x0 = (cx - rad - 1.5) as i32; let y0 = (cy - rad - 1.5) as i32
+    let x1 = (cx + rad + 1.5) as i32; let y1 = (cy + rad + 1.5) as i32
+    canvas_mark_dirty(c, x0, y0, x1, y1)
+    var xs = max_i64(0, x0 as i64) as i32; var xe = min_i64((c.w - 1) as i64, x1 as i64) as i32
+    var ys = max_i64(0, y0 as i64) as i32; var ye = min_i64((c.h - 1) as i64, y1 as i64) as i32
+    if c.clip_on {
+        if xs < c.cx0 { xs = c.cx0 }
+        if xe > c.cx1 { xe = c.cx1 }
+        if ys < c.cy0 { ys = c.cy0 }
+        if ye > c.cy1 { ye = c.cy1 }
+        if xs > xe || ys > ye { return }
+    }
+    let r_out = rad + 1.0
+    let r_out2 = r_out * r_out
+    let r_in = rad * 0.25
+    let inv_band = 1.0 / max_f64(0.001, r_out - r_in)
+    let aa_max = alpha * 255.0
+    var y = ys
+    while y <= ye {
+        let dy = (y as f64) + 0.5 - cy
+        let dy2 = dy * dy
+        var x = xs
+        while x <= xe {
+            let dx = (x as f64) + 0.5 - cx
+            let d2 = dx * dx + dy2
+            if d2 < r_out2 {
+                let d = fx_sqrt(d2)
+                let t = clamp_f64((r_out - d) * inv_band, 0.0, 1.0)
+                let cov = t * t * (3.0 - 2.0 * t)
+                canvas_blend_px(c, x, y, col.r, col.g, col.b, (cov * aa_max) as i32)
+            }
+            x += 1
+        }
+        y += 1
+    }
+}
+
+fn draw_capsule_soft_aa(c: *Canvas, x0: f64, y0: f64, r0: f64, x1: f64, y1: f64, r1: f64, col: Rgb, alpha: f64) -> void {
+    if alpha <= 0.002 { return }
+    let rmax = max_f64(r0, r1) + 2.0
+    let bx0 = (min_f64(x0, x1) - rmax) as i32; let by0 = (min_f64(y0, y1) - rmax) as i32
+    let bx1 = (max_f64(x0, x1) + rmax) as i32; let by1 = (max_f64(y0, y1) + rmax) as i32
+    canvas_mark_dirty(c, bx0, by0, bx1, by1)
+    var xs = max_i64(0, bx0 as i64) as i32; var xe = min_i64((c.w - 1) as i64, bx1 as i64) as i32
+    var ys = max_i64(0, by0 as i64) as i32; var ye = min_i64((c.h - 1) as i64, by1 as i64) as i32
+    if c.clip_on {
+        if xs < c.cx0 { xs = c.cx0 }
+        if xe > c.cx1 { xe = c.cx1 }
+        if ys < c.cy0 { ys = c.cy0 }
+        if ye > c.cy1 { ye = c.cy1 }
+        if xs > xe || ys > ye { return }
+    }
+    let pax = x1 - x0; let pay = y1 - y0
+    let denom = pax * pax + pay * pay
+    var inv_denom = 0.0
+    if denom > 0.0001 { inv_denom = 1.0 / denom }
+    let r_hi = max_f64(r0, r1) + 1.2
+    let r_hi2 = r_hi * r_hi
+    let aa_max = alpha * 255.0
+    var y = ys
+    while y <= ye {
+        let py = (y as f64) + 0.5 - y0
+        var x = xs
+        while x <= xe {
+            let px = (x as f64) + 0.5 - x0
+            var t = 0.0
+            if inv_denom > 0.0 { t = clamp_f64((px * pax + py * pay) * inv_denom, 0.0, 1.0) }
+            let dx = px - pax * t; let dy = py - pay * t
+            let d2 = dx * dx + dy * dy
+            if d2 < r_hi2 {
+                let r_cur = r0 + (r1 - r0) * t
+                let r_out = r_cur + 1.2
+                if d2 < r_out * r_out {
+                    let d = fx_sqrt(d2)
+                    let r_in = r_cur * 0.25
+                    let u = clamp_f64((r_out - d) / max_f64(0.001, r_out - r_in), 0.0, 1.0)
+                    let cov = u * u * (3.0 - 2.0 * u)
+                    canvas_blend_px(c, x, y, col.r, col.g, col.b, (cov * aa_max) as i32)
+                }
+            }
+            x += 1
+        }
+        y += 1
+    }
+}
+
+fn draw_ellipse_fill(c: *Canvas, cx: f64, cy: f64, rx: f64, ry: f64, col: Rgb, alpha: f64) -> void {
+    if rx <= 0.2 || ry <= 0.2 || alpha <= 0.002 { return }
+    let x0 = (cx - rx - 1.5) as i32; let y0 = (cy - ry - 1.5) as i32
+    let x1 = (cx + rx + 1.5) as i32; let y1 = (cy + ry + 1.5) as i32
+    canvas_mark_dirty(c, x0, y0, x1, y1)
+    let xs = max_i64(0, x0 as i64) as i32; let xe = min_i64((c.w - 1) as i64, x1 as i64) as i32
+    let ys = max_i64(0, y0 as i64) as i32; let ye = min_i64((c.h - 1) as i64, y1 as i64) as i32
+    var xs_e = xs; var xe_e = xe; var ys_e = ys; var ye_e = ye
+    if c.clip_on {
+        if xs_e < c.cx0 { xs_e = c.cx0 }
+        if xe_e > c.cx1 { xe_e = c.cx1 }
+        if ys_e < c.cy0 { ys_e = c.cy0 }
+        if ye_e > c.cy1 { ye_e = c.cy1 }
+        if xs_e > xe_e || ys_e > ye_e { return }
+    }
+    let mmin = min_f64(rx, ry)
+    let aa_max = alpha * 255.0
+    var y = ys_e
+    while y <= ye_e {
+        let ny = ((y as f64) + 0.5 - cy) / ry
+        var x = xs_e
+        while x <= xe_e {
+            let nx = ((x as f64) + 0.5 - cx) / rx
+            let d = (fx_sqrt(nx * nx + ny * ny) - 1.0) * mmin
+            if d < 1.0 {
+                canvas_blend_px(c, x, y, col.r, col.g, col.b, (clamp_f64(1.0 - d, 0.0, 1.0) * aa_max) as i32)
+            }
+            x += 1
+        }
+        y += 1
+    }
+}
+
+fn draw_ellipse_bordered(c: *Canvas, cx: f64, cy: f64, rx: f64, ry: f64, fill: Rgb, border: Rgb, bw: f64, alpha: f64) -> void {
+    draw_ellipse_fill(c, cx, cy, rx + bw, ry + bw, border, alpha)
+    draw_ellipse_fill(c, cx, cy, rx, ry, fill, alpha)
+}
+
+fn draw_capsule_tapered(c: *Canvas, x0: f64, y0: f64, r0: f64, x1: f64, y1: f64, r1: f64, col: Rgb, alpha: f64) -> void {
+    if alpha <= 0.002 { return }
+    let rmax = max_f64(r0, r1) + 1.5
+    let bx0 = (min_f64(x0, x1) - rmax) as i32; let by0 = (min_f64(y0, y1) - rmax) as i32
+    let bx1 = (max_f64(x0, x1) + rmax) as i32; let by1 = (max_f64(y0, y1) + rmax) as i32
+    canvas_mark_dirty(c, bx0, by0, bx1, by1)
+    let xs = max_i64(0, bx0 as i64) as i32; let xe = min_i64((c.w - 1) as i64, bx1 as i64) as i32
+    let ys = max_i64(0, by0 as i64) as i32; let ye = min_i64((c.h - 1) as i64, by1 as i64) as i32
+    var xs_p = xs; var xe_p = xe; var ys_p = ys; var ye_p = ye
+    if c.clip_on {
+        if xs_p < c.cx0 { xs_p = c.cx0 }
+        if xe_p > c.cx1 { xe_p = c.cx1 }
+        if ys_p < c.cy0 { ys_p = c.cy0 }
+        if ye_p > c.cy1 { ye_p = c.cy1 }
+        if xs_p > xe_p || ys_p > ye_p { return }
+    }
+    let pax = x1 - x0; let pay = y1 - y0
+    let denom = pax * pax + pay * pay
+    let aa_max = alpha * 255.0
+    var y = ys_p
+    while y <= ye_p {
+        let py = (y as f64) + 0.5 - y0
+        var x = xs_p
+        while x <= xe_p {
+            let px = (x as f64) + 0.5 - x0
+            var t = 0.0
+            if denom > 0.0001 { t = clamp_f64((px * pax + py * pay) / denom, 0.0, 1.0) }
+            let dx = px - pax * t; let dy = py - pay * t
+            let d = fx_sqrt(dx * dx + dy * dy) - lerp_f64(r0, r1, t)
+            if d < 1.0 {
+                canvas_blend_px(c, x, y, col.r, col.g, col.b, (clamp_f64(1.0 - d, 0.0, 1.0) * aa_max) as i32)
+            }
+            x += 1
+        }
+        y += 1
+    }
+}
+
+fn draw_arc_stroke(c: *Canvas, cx: f64, cy: f64, rad: f64, a0: f64, a1: f64, thick: f64, col: Rgb, alpha: f64) -> void {
+    var i: i32 = 0
+    let segs: i32 = 8
+    var px = cx + fx_cos(a0) * rad
+    var py = cy + fx_sin(a0) * rad
+    while i < segs {
+        i += 1
+        let t = (i as f64) / (segs as f64)
+        let a = lerp_f64(a0, a1, t)
+        let nx = cx + fx_cos(a) * rad
+        let ny = cy + fx_sin(a) * rad
+        draw_capsule_tapered(c, px, py, thick * 0.5, nx, ny, thick * 0.5, col, alpha)
+        px = nx; py = ny
+    }
+}
+
+fn draw_star4(c: *Canvas, cx: f64, cy: f64, outer_r: f64, col: Rgb, alpha: f64) -> void {
+    if outer_r <= 0.8 || alpha <= 0.002 { return }
+    let pad = outer_r + 1.5
+    let x0 = (cx - pad) as i32; let y0 = (cy - pad) as i32
+    let x1 = (cx + pad) as i32; let y1 = (cy + pad) as i32
+    canvas_mark_dirty(c, x0, y0, x1, y1)
+    let xs = max_i64(0, x0 as i64) as i32; let xe = min_i64((c.w - 1) as i64, x1 as i64) as i32
+    let ys = max_i64(0, y0 as i64) as i32; let ye = min_i64((c.h - 1) as i64, y1 as i64) as i32
+    var xs_s = xs; var xe_s = xe; var ys_s = ys; var ye_s = ye
+    if c.clip_on {
+        if xs_s < c.cx0 { xs_s = c.cx0 }
+        if xe_s > c.cx1 { xe_s = c.cx1 }
+        if ys_s < c.cy0 { ys_s = c.cy0 }
+        if ye_s > c.cy1 { ye_s = c.cy1 }
+        if xs_s > xe_s || ys_s > ye_s { return }
+    }
+    let inv = 1.0 / outer_r
+    let aa_max = alpha * 255.0
+    var y = ys_s
+    while y <= ye_s {
+        let ay = abs_f64((y as f64) + 0.5 - cy) * inv
+        var x = xs_s
+        while x <= xe_s {
+            let ax = abs_f64((x as f64) + 0.5 - cx) * inv
+            let d = (ax + ay) + 1.85 * min_f64(ax, ay) - 1.0
+            let soft = clamp_f64(1.0 - d * outer_r * 0.45, 0.0, 1.0)
+            if soft > 0.01 {
+                canvas_blend_px(c, x, y, col.r, col.g, col.b, (soft * aa_max) as i32)
+            }
+            x += 1
+        }
+        y += 1
+    }
+}
+
+fn draw_heart(c: *Canvas, cx: f64, cy: f64, sz: f64, col: Rgb, alpha: f64) -> void {
+    if sz <= 1.0 || alpha <= 0.002 { return }
+    let l = sz * 0.34
+    draw_disc(c, cx - l, cy - l * 0.35, sz * 0.36, col, alpha)
+    draw_disc(c, cx + l, cy - l * 0.35, sz * 0.36, col, alpha)
+    draw_capsule_tapered(c, cx - l * 1.15, cy - l * 0.1, sz * 0.24, cx, cy + sz * 0.72, 0.8, col, alpha)
+    draw_capsule_tapered(c, cx + l * 1.15, cy - l * 0.1, sz * 0.24, cx, cy + sz * 0.72, 0.8, col, alpha)
+}
+
+fn draw_z_glyph(c: *Canvas, cx: f64, cy: f64, sz: f64, col: Rgb, alpha: f64) -> void {
+    let h = sz * 0.5
+    let th = max_f64(0.95, sz * 0.16)
+    draw_capsule_tapered(c, cx - h, cy - h, th, cx + h, cy - h, th, col, alpha)
+    draw_capsule_tapered(c, cx + h, cy - h, th, cx - h, cy + h, th, col, alpha)
+    draw_capsule_tapered(c, cx - h, cy + h, th, cx + h, cy + h, th, col, alpha)
+}
+
+// Vector comic "MEOW!" thought bubble (superellipse pill + 2 trailing bubbles, zero font dependency).
+fn draw_meow_bubble(c: *Canvas, head_x: f64, top_y: f64, mix_amt: f64, alpha_in: f64) -> void {
+    if mix_amt <= 0.12 { return }
+    let pop = 0.78 + 0.22 * mix_amt
+    let a = clamp_f64(mix_amt * 1.15, 0.0, 1.0) * alpha_in
+    let rx = 38.0 * pop
+    let ry = 13.5 * pop
+    var bx = clamp_f64(head_x - 8.0, rx + 8.0, (c.w as f64) - rx - 8.0)
+    var by = max_f64(ry + 8.0, top_y - 24.0 * pop - mix_amt * 4.0)
+    let dot1_y = by + ry + 4.5 * pop
+    let dot2_y = dot1_y + 7.2 * pop
+    let dot_x = lerp_f64(head_x, bx, 0.55)
+    let white = Rgb { r: 255, g: 255, b: 255 }
+    let ink = Rgb { r: 24, g: 24, b: 27 }
+
+    draw_ellipse_bordered(c, lerp_f64(head_x, dot_x, 0.35), dot2_y, 2.3 * pop, 1.9 * pop, white, ink, 1.6, a)
+    draw_ellipse_bordered(c, dot_x, dot1_y, 3.6 * pop, 2.8 * pop, white, ink, 1.8, a)
+
+    // Superellipse pill (n ~ 2.5 matching czWelcome)
+    let pad = 3.0
+    let x0 = (bx - rx - pad) as i32; let y0 = (by - ry - pad) as i32
+    let x1 = (bx + rx + pad) as i32; let y1 = (by + ry + pad) as i32
+    canvas_mark_dirty(c, x0, y0, x1, y1)
+    let xs = max_i64(0, x0 as i64) as i32; let xe = min_i64((c.w - 1) as i64, x1 as i64) as i32
+    let ys = max_i64(0, y0 as i64) as i32; let ye = min_i64((c.h - 1) as i64, y1 as i64) as i32
+    var xs_m = xs; var xe_m = xe; var ys_m = ys; var ye_m = ye
+    if c.clip_on {
+        if xs_m < c.cx0 { xs_m = c.cx0 }
+        if xe_m > c.cx1 { xe_m = c.cx1 }
+        if ys_m < c.cy0 { ys_m = c.cy0 }
+        if ye_m > c.cy1 { ye_m = c.cy1 }
+        if xs_m > xe_m || ys_m > ye_m { return }
+    }
+    var y = ys_m
+    while y <= ye_m {
+        let ny = abs_f64(((y as f64) + 0.5 - by) / ry)
+        let ny25 = ny * ny * fx_sqrt(ny)
+        var x = xs_m
+        while x <= xe_m {
+            let nx = abs_f64(((x as f64) + 0.5 - bx) / rx)
+            let nx25 = nx * nx * fx_sqrt(nx)
+            let v = nx25 + ny25
+            if v < 1.24 {
+                if v < 0.90 {
+                    canvas_blend_px(c, x, y, 255, 255, 255, (a * 255.0) as i32)
+                } else if v < 1.12 {
+                    canvas_blend_px(c, x, y, 24, 24, 27, (a * 255.0) as i32)
+                } else {
+                    let edge = clamp_f64((1.24 - v) / 0.12, 0.0, 1.0)
+                    canvas_blend_px(c, x, y, 24, 24, 27, (edge * a * 255.0) as i32)
+                }
+            }
+            x += 1
+        }
+        y += 1
+    }
+
+    // Bold vector strokes for "MEOW!" centered inside pill
+    let th = 1.05 * pop
+    let h = 5.4 * pop
+    let cy = by + 0.4 * pop
+    // M
+    var lx = bx - 22.0 * pop
+    draw_capsule_tapered(c, lx - 3.6 * pop, cy + h, th, lx - 3.6 * pop, cy - h, th, ink, a)
+    draw_capsule_tapered(c, lx - 3.6 * pop, cy - h, th, lx, cy + 0.5 * pop, th, ink, a)
+    draw_capsule_tapered(c, lx, cy + 0.5 * pop, th, lx + 3.6 * pop, cy - h, th, ink, a)
+    draw_capsule_tapered(c, lx + 3.6 * pop, cy - h, th, lx + 3.6 * pop, cy + h, th, ink, a)
+    // E
+    lx = bx - 10.5 * pop
+    draw_capsule_tapered(c, lx - 3.0 * pop, cy - h, th, lx - 3.0 * pop, cy + h, th, ink, a)
+    draw_capsule_tapered(c, lx - 3.0 * pop, cy - h, th, lx + 2.8 * pop, cy - h, th, ink, a)
+    draw_capsule_tapered(c, lx - 3.0 * pop, cy, th, lx + 2.0 * pop, cy, th, ink, a)
+    draw_capsule_tapered(c, lx - 3.0 * pop, cy + h, th, lx + 2.8 * pop, cy + h, th, ink, a)
+    // O
+    lx = bx + 0.5 * pop
+    draw_ellipse_bordered(c, lx, cy, 2.9 * pop, 4.1 * pop, white, ink, 1.85 * pop, a)
+    // W
+    lx = bx + 12.2 * pop
+    draw_capsule_tapered(c, lx - 4.0 * pop, cy - h, th, lx - 2.2 * pop, cy + h, th, ink, a)
+    draw_capsule_tapered(c, lx - 2.2 * pop, cy + h, th, lx, cy - 0.8 * pop, th, ink, a)
+    draw_capsule_tapered(c, lx, cy - 0.8 * pop, th, lx + 2.2 * pop, cy + h, th, ink, a)
+    draw_capsule_tapered(c, lx + 2.2 * pop, cy + h, th, lx + 4.0 * pop, cy - h, th, ink, a)
+    // !
+    lx = bx + 21.5 * pop
+    draw_capsule_tapered(c, lx, cy - h, th, lx, cy + h * 0.35, th, ink, a)
+    draw_disc(c, lx, cy + h * 0.9, th * 1.1, ink, a)
+}

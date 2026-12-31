@@ -1,0 +1,922 @@
+// examples/cursor_fx/main.cz — Standalone Pure-Cz 3D Cat Cursor Companion (All 5 coats & 14+ actions!)
+// ZERO Edge/WebView2, ZERO external assets, ZERO CRT.
+//
+// All 5 Cat Coats (Ctrl+Shift+C):
+//   0: Black (Void Black + golden eyes)
+//   1: Tuxedo (black + white bib/muzzle/paws + green eyes + pink nose)
+//   2: Calico (cream + ginger & espresso patches + amber eyes + pink nose)
+//   3: Orange Tabby (terracotta stripes + cream eyes + pink inner ears)
+//   4: Accent (amber theme tint #f59e0b + dark stripes)
+//
+// All Cat Actions (automatic organic cycle + interactive mouse + Ctrl+Shift+A demo cycle):
+//   walk (4-beat), run/gallop (asymmetric + airborne), chase-tail (360° spin), meow (+ comic bubble),
+//   shake/happy wiggle (+ wiggle arcs & hearts), stretch (play bow), drag, turn-to-rest,
+//   2.05s lie-down Hermite transition, sleep (+ paired z/Z), wakeHop,
+//   paw slam swat (L/R/both click + impact rays + 3-hit queue), scroll 3D somersault roll,
+//   and dizzy belly-up (+ spiral eyes & 3 orbiting stars when mouse shakes fast)!
+//
+// Hotkeys:
+//   Ctrl+Shift+C : Cycle 5 cat coats
+//   Ctrl+Shift+A : Trigger next cat action immediately
+//   Ctrl+Shift+Q : Exit cleanly (or right-click / double-click System Tray icon)
+//
+// Build:
+//   .\build\cz.exe build examples/cursor_fx/main.cz --mode=gui --app-name="Cz Cat Companion" -o build/cursor_fx.exe
+use std.sys
+use math3d
+use raster
+use cat_poses
+use cat_render
+use critters
+use cat_engine
+
+#if target.os == "windows"
+const WS_POPUP: u32 = 0x80000000
+const WS_VISIBLE: u32 = 0x10000000
+const WS_EX_TOPMOST: u32 = 0x00000008
+const WS_EX_TOOLWINDOW: u32 = 0x00000080
+const WS_EX_TRANSPARENT: u32 = 0x00000020
+const WS_EX_LAYERED: u32 = 0x00080000
+const WS_EX_NOACTIVATE: u32 = 0x08000000
+
+const ULW_ALPHA: u32 = 0x00000002
+const PM_REMOVE: u32 = 0x0001
+const WM_QUIT: u32 = 0x0012
+const WM_DESTROY: u32 = 0x0002
+const WM_LBUTTONDOWN: u32 = 0x0201
+const WM_LBUTTONUP: u32 = 0x0202
+const WM_RBUTTONDOWN: u32 = 0x0204
+const WM_MOUSEWHEEL: u32 = 0x020A
+const WM_NULL: u32 = 0x0000
+const WM_LBUTTONDBLCLK: u32 = 0x0203
+const WM_RBUTTONUP: u32 = 0x0205
+const WM_TRAY_ICON: u32 = 0x8001
+const WH_MOUSE_LL: i32 = 14
+
+const MF_STRING: u32 = 0x0000
+const MF_GRAYED: u32 = 0x0001
+const MF_CHECKED: u32 = 0x0008
+const MF_SEPARATOR: u32 = 0x0800
+const TPM_RIGHTBUTTON: u32 = 0x0002
+const TPM_BOTTOMALIGN: u32 = 0x0020
+const TPM_NONOTIFY: u32 = 0x0080
+const TPM_RETURNCMD: u32 = 0x0100
+
+const ID_TRAY_COAT_BASE: i32 = 1001
+const ID_TRAY_FREE_TOGGLE: i32 = 1008
+const ID_TRAY_POOP_TOGGLE: i32 = 1009
+const ID_TRAY_NEXT_ACTION: i32 = 1010
+const ID_TRAY_SPAWN_BUTTERFLY: i32 = 1011
+const ID_TRAY_SPAWN_ROACH: i32 = 1012
+const ID_TRAY_SPAWN_LASER: i32 = 1013
+const ID_TRAY_SPAWN_YARN: i32 = 1014
+const ID_TRAY_SPAWN_BOWL: i32 = 1015
+const ID_TRAY_DROP_POOP: i32 = 1016
+const ID_TRAY_CLEAN_POOPS: i32 = 1017
+const ID_TRAY_SIDE_ROLL: i32 = 1018
+const ID_TRAY_EXIT: i32 = 1099
+
+const VK_F: i32 = 0x46
+
+const NIM_ADD: u32 = 0
+const NIM_DELETE: u32 = 2
+const NIF_MESSAGE: u32 = 1
+const NIF_ICON: u32 = 2
+const NIF_TIP: u32 = 4
+const IDI_APPLICATION: usize = 32512
+
+const VK_SHIFT: i32 = 0x10
+const VK_CONTROL: i32 = 0x11
+const VK_A: i32 = 0x41
+const VK_C: i32 = 0x43
+const VK_Q: i32 = 0x51
+const VK_LBUTTON: i32 = 0x01
+const GWL_EXSTYLE: i32 = -20
+const SM_CXSCREEN: i32 = 0
+const SM_CYSCREEN: i32 = 1
+
+extern "kernel32.dll" fn GetModuleHandleA(name: ptr) -> ptr
+extern "kernel32.dll" fn GetCommandLineA() -> ptr
+extern "kernel32.dll" fn GetTickCount64() -> u64
+extern "kernel32.dll" fn Sleep(ms: u32) -> void
+extern "user32.dll" fn RegisterClassA(wc: ptr) -> u16
+extern "user32.dll" fn CreateWindowExA(
+    ex_style: u32, cls: ptr, title: ptr, style: u32,
+    x: i32, y: i32, w: i32, h: i32,
+    parent: ptr, menu: ptr, hinst: ptr, param: ptr
+) -> ptr
+extern "user32.dll" fn DestroyWindow(hwnd: ptr) -> bool
+extern "user32.dll" fn DefWindowProcA(hwnd: ptr, msg: u32, wp: usize, lp: isize) -> isize
+extern "user32.dll" fn PeekMessageA(msg: ptr, hwnd: ptr, mn: u32, mx: u32, rem: u32) -> bool
+extern "user32.dll" fn TranslateMessage(msg: ptr) -> bool
+extern "user32.dll" fn DispatchMessageA(msg: ptr) -> isize
+extern "user32.dll" fn PostQuitMessage(code: i32) -> void
+extern "user32.dll" fn PostMessageA(hwnd: ptr, msg: u32, wp: usize, lp: isize) -> bool
+extern "user32.dll" fn SetForegroundWindow(hwnd: ptr) -> bool
+extern "user32.dll" fn GetWindowLongA(hwnd: ptr, idx: i32) -> i32
+extern "user32.dll" fn SetWindowLongA(hwnd: ptr, idx: i32, val: i32) -> i32
+extern "user32.dll" fn SetCapture(hwnd: ptr) -> ptr
+extern "user32.dll" fn ReleaseCapture() -> bool
+extern "user32.dll" fn CreatePopupMenu() -> ptr
+extern "user32.dll" fn AppendMenuA(hmenu: ptr, flags: u32, id_new: usize, new_item: ptr) -> bool
+extern "user32.dll" fn TrackPopupMenu(hmenu: ptr, flags: u32, x: i32, y: i32, reserved: i32, hwnd: ptr, rect: ptr) -> i32
+extern "user32.dll" fn DestroyMenu(hmenu: ptr) -> bool
+extern "user32.dll" fn GetCursorPos(pt: ptr) -> bool
+extern "user32.dll" fn GetSystemMetrics(idx: i32) -> i32
+extern "user32.dll" fn GetAsyncKeyState(vk: i32) -> i16
+extern "user32.dll" fn GetDC(hwnd: ptr) -> ptr
+extern "user32.dll" fn ReleaseDC(hwnd: ptr, hdc: ptr) -> i32
+extern "user32.dll" fn LoadIconA(hinst: ptr, name: ptr) -> ptr
+extern "user32.dll" fn UpdateLayeredWindowIndirect(hwnd: ptr, info: ptr) -> bool
+extern "user32.dll" fn SetWindowsHookExA(id_hook: i32, lpfn: ptr, hmod: ptr, thread_id: u32) -> ptr
+extern "user32.dll" fn UnhookWindowsHookEx(hhk: ptr) -> bool
+extern "user32.dll" fn CallNextHookEx(hhk: ptr, code: i32, wp: usize, lp: isize) -> isize
+extern "gdi32.dll" fn CreateCompatibleDC(hdc: ptr) -> ptr
+extern "gdi32.dll" fn DeleteDC(hdc: ptr) -> bool
+extern "gdi32.dll" fn CreateDIBSection(hdc: ptr, bmi: ptr, usage: u32, bits: *ptr, sec: ptr, off: u32) -> ptr
+extern "gdi32.dll" fn SelectObject(hdc: ptr, obj: ptr) -> ptr
+extern "gdi32.dll" fn DeleteObject(obj: ptr) -> bool
+extern "shell32.dll" fn Shell_NotifyIconA(msg: u32, data: ptr) -> bool
+extern "winmm.dll" fn timeBeginPeriod(period: u32) -> u32
+extern "winmm.dll" fn timeEndPeriod(period: u32) -> u32
+
+struct PointI32 { x: i32, y: i32 }
+struct SizeI32 { cx: i32, cy: i32 }
+struct RectI32 { left: i32, top: i32, right: i32, bottom: i32 }
+
+struct WndClassA {
+    style: u32, lpfn_wnd_proc: ptr, cb_cls_extra: i32, cb_wnd_extra: i32,
+    h_instance: ptr, h_icon: ptr, h_cursor: ptr, h_br_background: ptr,
+    lpsz_menu_name: ptr, lpsz_class_name: ptr
+}
+
+struct BitmapInfoHeader {
+    bi_size: u32, bi_width: i32, bi_height: i32, bi_planes: u16, bi_bit_count: u16,
+    bi_compression: u32, bi_size_image: u32, bi_x_pels: i32, bi_y_pels: i32,
+    bi_clr_used: u32, bi_clr_important: u32
+}
+
+struct UlwInfo {
+    cb_size: u32, hdc_dst: ptr, pt_dst: ptr, psize: ptr, hdc_src: ptr,
+    pt_src: ptr, cr_key: u32, pblend: ptr, dw_flags: u32, prc_dirty: ptr
+}
+
+struct MsLlHook {
+    pt_x: i32, pt_y: i32, mouse_data: u32, flags: u32, time: u32
+}
+
+state g_running: i32 = 1
+state g_cur_coat: i32 = 0
+state g_cur_free: i32 = 1
+state g_cur_poop: i32 = 1
+state g_tray_coat_req: i32 = -1
+state g_tray_free_req: i32 = -1
+state g_tray_poop_req: i32 = -1
+state g_tray_action_req: i32 = 0
+state g_tray_spawn_req: i32 = 0
+state g_menu_open: i32 = 0
+state g_prop_interactive: i32 = 0
+state g_prop_lbtn_down_seq: i32 = 0
+state g_prop_lbtn_up_seq: i32 = 0
+state g_prop_rbtn_seq: i32 = 0
+state g_prop_evt_x: i32 = 0
+state g_prop_evt_y: i32 = 0
+state g_click_seq: i32 = 0
+state g_click_kind: i32 = 0
+state g_click_x: i32 = 0
+state g_click_y: i32 = 0
+state g_scroll_seq: i32 = 0
+state g_scroll_delta: i32 = 0
+
+fn cat_show_tray_menu(hwnd: ptr) -> void {
+    let menu = CreatePopupMenu()
+    if menu == null { return }
+    let cur = atomic_load_i32(&g_cur_coat)
+    var f0 = MF_STRING; if cur == CAT_COAT_BLACK { f0 = f0 | MF_CHECKED }
+    var f1 = MF_STRING; if cur == CAT_COAT_TUXEDO { f1 = f1 | MF_CHECKED }
+    var f2 = MF_STRING; if cur == CAT_COAT_CALICO { f2 = f2 | MF_CHECKED }
+    var f3 = MF_STRING; if cur == CAT_COAT_ORANGE { f3 = f3 | MF_CHECKED }
+    var f4 = MF_STRING; if cur == CAT_COAT_ACCENT { f4 = f4 | MF_CHECKED }
+    let _a0 = AppendMenuA(menu, f0, (ID_TRAY_COAT_BASE + CAT_COAT_BLACK) as usize, "Black".ptr as ptr)
+    let _a1 = AppendMenuA(menu, f1, (ID_TRAY_COAT_BASE + CAT_COAT_TUXEDO) as usize, "Tuxedo".ptr as ptr)
+    let _a2 = AppendMenuA(menu, f2, (ID_TRAY_COAT_BASE + CAT_COAT_CALICO) as usize, "Calico".ptr as ptr)
+    let _a3 = AppendMenuA(menu, f3, (ID_TRAY_COAT_BASE + CAT_COAT_ORANGE) as usize, "Orange Tabby".ptr as ptr)
+    let _a4 = AppendMenuA(menu, f4, (ID_TRAY_COAT_BASE + CAT_COAT_ACCENT) as usize, "Accent".ptr as ptr)
+    let _s1 = AppendMenuA(menu, MF_SEPARATOR, 0, null)
+    var ff = MF_STRING
+    if atomic_load_i32(&g_cur_free) != 0 { ff = ff | MF_CHECKED }
+    let poop_on = atomic_load_i32(&g_cur_poop) != 0
+    var fp_tog = MF_STRING
+    if poop_on { fp_tog = fp_tog | MF_CHECKED }
+    var fp_drop = MF_STRING
+    if !poop_on { fp_drop = fp_drop | MF_GRAYED }
+    let _af = AppendMenuA(menu, ff, ID_TRAY_FREE_TOGGLE as usize, "Free Action (Auto Roam)".ptr as ptr)
+    let _apt = AppendMenuA(menu, fp_tog, ID_TRAY_POOP_TOGGLE as usize, "Enable Poop".ptr as ptr)
+    let _aa = AppendMenuA(menu, MF_STRING, ID_TRAY_NEXT_ACTION as usize, "Next Action".ptr as ptr)
+    let _ab = AppendMenuA(menu, MF_STRING, ID_TRAY_SPAWN_BUTTERFLY as usize, "Spawn Butterfly".ptr as ptr)
+    let _ar = AppendMenuA(menu, MF_STRING, ID_TRAY_SPAWN_ROACH as usize, "Spawn Cockroach".ptr as ptr)
+    let _al = AppendMenuA(menu, MF_STRING, ID_TRAY_SPAWN_LASER as usize, "Spawn Laser Dot".ptr as ptr)
+    let _ay = AppendMenuA(menu, MF_STRING, ID_TRAY_SPAWN_YARN as usize, "Spawn Yarn Ball".ptr as ptr)
+    let _afw = AppendMenuA(menu, MF_STRING, ID_TRAY_SPAWN_BOWL as usize, "Spawn / Refill Bowl".ptr as ptr)
+    let _asr = AppendMenuA(menu, MF_STRING, ID_TRAY_SIDE_ROLL as usize, "Side Barrel Roll".ptr as ptr)
+    let _ap = AppendMenuA(menu, fp_drop, ID_TRAY_DROP_POOP as usize, "Drop Poop Now".ptr as ptr)
+    let _ac = AppendMenuA(menu, MF_STRING, ID_TRAY_CLEAN_POOPS as usize, "Clean Poops & Smears".ptr as ptr)
+    let _s2 = AppendMenuA(menu, MF_SEPARATOR, 0, null)
+    let _aq = AppendMenuA(menu, MF_STRING, ID_TRAY_EXIT as usize, "Exit".ptr as ptr)
+
+    var pt = PointI32 { x: 0, y: 0 }
+    let _gp = GetCursorPos(&pt as ptr)
+    let _fg = SetForegroundWindow(hwnd)
+    atomic_store_i32(&g_menu_open, 1)
+    let cmd = TrackPopupMenu(menu, TPM_RIGHTBUTTON | TPM_BOTTOMALIGN | TPM_NONOTIFY | TPM_RETURNCMD, pt.x, pt.y, 0, hwnd, null)
+    atomic_store_i32(&g_menu_open, 0)
+    let _pm = PostMessageA(hwnd, WM_NULL, 0, 0)
+    let _dm = DestroyMenu(menu)
+
+    if cmd >= ID_TRAY_COAT_BASE && cmd < ID_TRAY_COAT_BASE + CAT_COAT_COUNT {
+        atomic_store_i32(&g_tray_coat_req, cmd - ID_TRAY_COAT_BASE)
+    } else if cmd == ID_TRAY_FREE_TOGGLE {
+        if atomic_load_i32(&g_cur_free) != 0 { atomic_store_i32(&g_tray_free_req, 0) }
+        else { atomic_store_i32(&g_tray_free_req, 1) }
+    } else if cmd == ID_TRAY_POOP_TOGGLE {
+        if atomic_load_i32(&g_cur_poop) != 0 { atomic_store_i32(&g_tray_poop_req, 0) }
+        else { atomic_store_i32(&g_tray_poop_req, 1) }
+    } else if cmd == ID_TRAY_NEXT_ACTION {
+        atomic_store_i32(&g_tray_action_req, 1)
+    } else if cmd == ID_TRAY_SPAWN_BUTTERFLY {
+        atomic_store_i32(&g_tray_spawn_req, CRITTER_BUTTERFLY)
+    } else if cmd == ID_TRAY_SPAWN_ROACH {
+        atomic_store_i32(&g_tray_spawn_req, CRITTER_ROACH)
+    } else if cmd == ID_TRAY_SPAWN_LASER {
+        atomic_store_i32(&g_tray_spawn_req, CRITTER_LASER)
+    } else if cmd == ID_TRAY_SPAWN_YARN {
+        atomic_store_i32(&g_tray_spawn_req, 10)
+    } else if cmd == ID_TRAY_SPAWN_BOWL {
+        atomic_store_i32(&g_tray_spawn_req, 11)
+    } else if cmd == ID_TRAY_DROP_POOP {
+        atomic_store_i32(&g_tray_spawn_req, 12)
+    } else if cmd == ID_TRAY_CLEAN_POOPS {
+        atomic_store_i32(&g_tray_spawn_req, 13)
+    } else if cmd == ID_TRAY_SIDE_ROLL {
+        atomic_store_i32(&g_tray_spawn_req, 14)
+    } else if cmd == ID_TRAY_EXIT {
+        g_running = 0
+        PostQuitMessage(0)
+    }
+}
+
+fn cat_wndproc(hwnd: ptr, msg: u32, wp: usize, lp: isize) -> isize {
+    if msg == WM_LBUTTONDOWN {
+        let mut_x = (lp & 0xFFFF) as i16
+        let mut_y = ((lp >> 16) & 0xFFFF) as i16
+        atomic_store_i32(&g_prop_evt_x, mut_x as i32)
+        atomic_store_i32(&g_prop_evt_y, mut_y as i32)
+        let _s = atomic_faa_i32(&g_prop_lbtn_down_seq, 1)
+        let _cap = SetCapture(hwnd)
+        return 0
+    }
+    if msg == WM_LBUTTONUP {
+        let _rc = ReleaseCapture()
+        let _s = atomic_faa_i32(&g_prop_lbtn_up_seq, 1)
+        return 0
+    }
+    if msg == WM_RBUTTONDOWN {
+        let rx = (lp & 0xFFFF) as i16
+        let ry = ((lp >> 16) & 0xFFFF) as i16
+        atomic_store_i32(&g_prop_evt_x, rx as i32)
+        atomic_store_i32(&g_prop_evt_y, ry as i32)
+        let _s = atomic_faa_i32(&g_prop_rbtn_seq, 1)
+        return 0
+    }
+    if msg == WM_TRAY_ICON {
+        let ev = (lp & 0xFFFF) as u32
+        if ev == WM_RBUTTONUP || ev == WM_LBUTTONUP {
+            cat_show_tray_menu(hwnd)
+            return 0
+        }
+        if ev == WM_LBUTTONDBLCLK {
+            g_running = 0
+            PostQuitMessage(0)
+            return 0
+        }
+        return 0
+    }
+    if msg == WM_DESTROY {
+        g_running = 0
+        PostQuitMessage(0)
+        return 0
+    }
+    return DefWindowProcA(hwnd, msg, wp, lp)
+}
+
+fn cat_mouse_hook(n_code: i32, wp: usize, lp: isize) -> isize {
+    if n_code >= 0 && atomic_load_i32(&g_menu_open) == 0 && atomic_load_i32(&g_prop_interactive) == 0 {
+        let m = wp as u32
+        let ms = lp as *MsLlHook
+        if m == WM_LBUTTONDOWN || m == WM_RBUTTONDOWN {
+            var k: i32 = 0
+            if m == WM_RBUTTONDOWN { k = 1 }
+            // Shift+click triggers double-paw pounce slam!
+            if (GetAsyncKeyState(VK_SHIFT) as i32) < 0 { k = 2 }
+            atomic_store_i32(&g_click_kind, k)
+            atomic_store_i32(&g_click_x, ms.pt_x)
+            atomic_store_i32(&g_click_y, ms.pt_y)
+            let _s = atomic_faa_i32(&g_click_seq, 1)
+        } else if m == WM_MOUSEWHEEL {
+            let delta = ((ms.mouse_data >> 16) as i16) as i32
+            let _sd = atomic_faa_i32(&g_scroll_delta, delta)
+            let _ss = atomic_faa_i32(&g_scroll_seq, 1)
+        }
+    }
+    return CallNextHookEx(null, n_code, wp, lp)
+}
+
+fn cstr_contains(hay: *u8, needle: str) -> bool {
+    if (hay as usize) == 0 || needle.len == 0 { return false }
+    var i: usize = 0
+    while hay[i] != 0 {
+        var j: usize = 0
+        while j < needle.len && hay[i + j] == needle.ptr[j] { j += 1 }
+        if j == needle.len { return true }
+        i += 1
+    }
+    return false
+}
+
+fn cat_tray_init(buf: *u8, hwnd: ptr, hicon: ptr) -> void {
+    var i: usize = 0
+    while i < 528 { buf[i] = 0; i += 1 }
+    let p_sz = buf as *u32; *p_sz = 528
+    let p_hwnd = ((buf as usize) + 8) as *ptr; *p_hwnd = hwnd
+    let p_uid = ((buf as usize) + 16) as *u32; *p_uid = 1
+    let p_flags = ((buf as usize) + 20) as *u32; *p_flags = NIF_MESSAGE | NIF_ICON | NIF_TIP
+    let p_cb = ((buf as usize) + 24) as *u32; *p_cb = WM_TRAY_ICON
+    let p_icon = ((buf as usize) + 32) as *ptr; *p_icon = hicon
+    let tip = "Cz Cat | Click Tray for colors | Q Exit"
+    let p_tip = ((buf as usize) + 40) as *u8
+    var j: usize = 0
+    while j < tip.len && j < 63 { p_tip[j] = tip.ptr[j]; j += 1 }
+    p_tip[j] = 0
+}
+
+fn union_rect(a: *RectI32, x0: i32, y0: i32, x1: i32, y1: i32, w: i32, h: i32) -> void {
+    var lx = x0; var ty = y0; var rx = x1 + 1; var by = y1 + 1
+    if lx < 0 { lx = 0 }
+    if ty < 0 { ty = 0 }
+    if rx > w { rx = w }
+    if by > h { by = h }
+    if lx >= rx || ty >= by { return }
+    if a.right <= a.left {
+        a.left = lx; a.top = ty; a.right = rx; a.bottom = by
+    } else {
+        if lx < a.left { a.left = lx }
+        if ty < a.top { a.top = ty }
+        if rx > a.right { a.right = rx }
+        if by > a.bottom { a.bottom = by }
+    }
+}
+
+fn dirty_list_add(
+    x0s: *i32, y0s: *i32, x1s: *i32, y1s: *i32, pris: *i32,
+    cnt: *usize, r: RectI32, pri: i32
+) -> void {
+    if r.right <= r.left || r.bottom <= r.top { return }
+    var nx0 = r.left; var ny0 = r.top; var nx1 = r.right - 1; var ny1 = r.bottom - 1
+    var npri = pri
+    var merged = true
+    while merged {
+        merged = false
+        var i: usize = 0
+        while i < *cnt {
+            if !(nx1 + 6 < x0s[i] || nx0 - 6 > x1s[i] || ny1 + 6 < y0s[i] || ny0 - 6 > y1s[i]) {
+                if x0s[i] < nx0 { nx0 = x0s[i] }
+                if y0s[i] < ny0 { ny0 = y0s[i] }
+                if x1s[i] > nx1 { nx1 = x1s[i] }
+                if y1s[i] > ny1 { ny1 = y1s[i] }
+                if pris[i] > npri { npri = pris[i] }
+                // Swap-remove i so remaining rects stay packed & strictly pairwise disjoint
+                let last = *cnt - 1
+                if i < last {
+                    x0s[i] = x0s[last]; y0s[i] = y0s[last]
+                    x1s[i] = x1s[last]; y1s[i] = y1s[last]
+                    pris[i] = pris[last]
+                }
+                *cnt = last
+                merged = true
+                break
+            }
+            i += 1
+        }
+    }
+    if *cnt < 16 {
+        let k = *cnt
+        x0s[k] = nx0; y0s[k] = ny0; x1s[k] = nx1; y1s[k] = ny1; pris[k] = npri
+        *cnt = k + 1
+    } else {
+        if nx0 < x0s[0] { x0s[0] = nx0 }
+        if ny0 < y0s[0] { y0s[0] = ny0 }
+        if nx1 > x1s[0] { x1s[0] = nx1 }
+        if ny1 > y1s[0] { y1s[0] = ny1 }
+        if npri > pris[0] { pris[0] = npri }
+    }
+}
+
+fn main() -> i32 {
+    let cmdline = GetCommandLineA() as *u8
+    let smoke = cstr_contains(cmdline, "--smoke-test")
+    let no_poop = cstr_contains(cmdline, "--no-poop")
+    let hinst = GetModuleHandleA(null)
+    let cls_name = "CzCatCompanionClass"
+    let hicon = LoadIconA(null, IDI_APPLICATION as ptr)
+    var wc = WndClassA {
+        style: 0, lpfn_wnd_proc: fn_addr(cat_wndproc),
+        cb_cls_extra: 0, cb_wnd_extra: 0, h_instance: hinst, h_icon: hicon,
+        h_cursor: null, h_br_background: null, lpsz_menu_name: null, lpsz_class_name: cls_name.ptr as ptr
+    }
+    if RegisterClassA(&wc as ptr) == 0 { return 1 }
+
+    var scr_w = GetSystemMetrics(SM_CXSCREEN)
+    var scr_h = GetSystemMetrics(SM_CYSCREEN)
+    if scr_w < 320 { scr_w = 1280 }
+    if scr_h < 240 { scr_h = 720 }
+    if smoke { scr_w = 400; scr_h = 300 }
+
+    let ex_style = WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE
+    let hwnd = CreateWindowExA(
+        ex_style, cls_name.ptr as ptr, "Cz Cat Companion".ptr as ptr,
+        WS_POPUP | WS_VISIBLE, 0, 0, scr_w, scr_h, null, null, hinst, null
+    )
+    if hwnd == null { return 2 }
+
+    let hdc_screen = GetDC(null)
+    let hdc_mem = CreateCompatibleDC(hdc_screen)
+    var bmi = BitmapInfoHeader {
+        bi_size: 40, bi_width: scr_w, bi_height: -scr_h, bi_planes: 1, bi_bit_count: 32,
+        bi_compression: 0, bi_size_image: 0, bi_x_pels: 0, bi_y_pels: 0, bi_clr_used: 0, bi_clr_important: 0
+    }
+    var bits: ptr = null
+    let hbm = CreateDIBSection(hdc_screen, &bmi as ptr, 0, &bits, null, 0)
+    if hbm == null || bits == null {
+        let _d1 = DeleteDC(hdc_mem); let _r1 = ReleaseDC(null, hdc_screen); let _w1 = DestroyWindow(hwnd)
+        return 3
+    }
+    let old_bm = SelectObject(hdc_mem, hbm)
+    var canvas = Canvas { pixels: bits as *u32, w: scr_w, h: scr_h, dirty: false, dx0: 0, dy0: 0, dx1: -1, dy1: -1, clip_on: false, cx0: 0, cy0: 0, cx1: -1, cy1: -1 }
+
+    var cur = PointI32 { x: scr_w / 2, y: scr_h / 2 }
+    let _gc = GetCursorPos(&cur as ptr)
+    let cat_scale = 0.88
+    let now0 = GetTickCount64() as f64
+    var eng = eng_init((scr_w / 2 - 40) as f64, (scr_h / 2 + 20) as f64, now0)
+    if no_poop {
+        eng.poop_enabled = false
+        atomic_store_i32(&g_cur_poop, 0)
+    }
+    if !smoke {
+        eng.rng = eng.rng ^ (((now0 as u32) * 2654435761) ^ ((cur.x as u32) << 16) ^ (cur.y as u32))
+    }
+    eng.scr_w = scr_w as f64
+    eng.scr_h = scr_h as f64
+
+    var h_hook: ptr = null
+    var tray_buf: [528]u8 = [0; 528]
+    var tray_added = false
+    if !smoke {
+        h_hook = SetWindowsHookExA(WH_MOUSE_LL, fn_addr(cat_mouse_hook), hinst, 0)
+        cat_tray_init(&tray_buf[0], hwnd, hicon)
+        tray_added = Shell_NotifyIconA(NIM_ADD, &tray_buf[0] as ptr)
+    }
+
+    var pt_dst = PointI32 { x: 0, y: 0 }
+    var pt_src = PointI32 { x: 0, y: 0 }
+    var win_sz = SizeI32 { cx: scr_w, cy: scr_h }
+    var blend: u32 = 0x01FF0000
+    var dirty_rc = RectI32 { left: 0, top: 0, right: scr_w, bottom: scr_h }
+    var ulw = UlwInfo {
+        cb_size: 80, hdc_dst: hdc_screen, pt_dst: &pt_dst as ptr, psize: &win_sz as ptr,
+        hdc_src: hdc_mem, pt_src: &pt_src as ptr, cr_key: 0, pblend: &blend as ptr,
+        dw_flags: ULW_ALPHA, prc_dirty: &dirty_rc as ptr
+    }
+
+    if smoke {
+        if abs_f64(fx_sqrt(16.0) - 4.0) > 0.0001 || abs_f64(fx_atan2(1.0, 1.0) - 0.785398) > 0.005 {
+            return 6
+        }
+        var t: f64 = 1000.0
+        var coat: i32 = 0
+        while coat < CAT_COAT_COUNT {
+            canvas_clear_dirty(&canvas)
+            eng.coat = coat
+            eng_trigger_idle_action(&eng, t, IDLE_MEOW)
+            eng_step_and_render(&eng, &canvas, 200.0, 150.0, false, t + 400.0, 0.016, cat_scale)
+            var nz: i64 = 0
+            var k: usize = 0
+            let lim = (scr_w * scr_h) as usize
+            while k < lim { if canvas.pixels[k] != 0 { nz += 1 }; k += 1 }
+            if nz < 1500 { return 10 + coat }
+            dirty_rc = RectI32 { left: canvas.dx0, top: canvas.dy0, right: canvas.dx1 + 1, bottom: canvas.dy1 + 1 }
+            if !UpdateLayeredWindowIndirect(hwnd, &ulw as ptr) { return 20 + coat }
+            coat += 1
+            t += 500.0
+        }
+        // Exercise ALL 9 demo actions (chase-tail, meow, shake, stretch, sit/sleep, swat-L, swat-both, dizzy, roll)
+        eng.free_mode = false
+        var ai: i32 = 0
+        while ai < 9 {
+            canvas_clear_dirty(&canvas)
+            eng_trigger_next_demo_action(&eng, t, cat_scale)
+            eng_step_and_render(&eng, &canvas, 240.0, 160.0, false, t + 250.0, 0.016, cat_scale)
+            dirty_rc = RectI32 { left: canvas.dx0, top: canvas.dy0, right: canvas.dx1 + 1, bottom: canvas.dy1 + 1 }
+            if !UpdateLayeredWindowIndirect(hwnd, &ulw as ptr) { return 30 + ai }
+            ai += 1
+            t += 500.0
+        }
+        // Exercise Free Action autonomous mode + all 3 critters (roach, butterfly, laser)
+        eng.free_mode = true
+        var ci: i32 = 1
+        while ci <= 3 {
+            canvas_clear_dirty(&canvas)
+            eng_spawn_critter(&eng, ci, t, cat_scale)
+            eng_step_and_render(&eng, &canvas, 240.0, 160.0, false, t + 32.0, 0.016, cat_scale)
+            dirty_rc = RectI32 { left: canvas.dx0, top: canvas.dy0, right: canvas.dx1 + 1, bottom: canvas.dy1 + 1 }
+            if !UpdateLayeredWindowIndirect(hwnd, &ulw as ptr) { return 40 + ci }
+            ci += 1
+            t += 120.0
+        }
+        let _s = SelectObject(hdc_mem, old_bm); let _o = DeleteObject(hbm)
+        let _d = DeleteDC(hdc_mem); let _r = ReleaseDC(null, hdc_screen); let _w = DestroyWindow(hwnd)
+        return 0
+    }
+
+    var msg_buf: [48]u8 = [0; 48]
+    var last_ms = now0
+    var last_cseq = atomic_load_i32(&g_click_seq)
+    var last_sseq = atomic_load_i32(&g_scroll_seq)
+    var last_pdn = atomic_load_i32(&g_prop_lbtn_down_seq)
+    var last_pup = atomic_load_i32(&g_prop_lbtn_up_seq)
+    var last_prb = atomic_load_i32(&g_prop_rbtn_seq)
+    var click_thru_on = true
+    var prev_c_dn = false
+    var prev_a_dn = false
+    var prev_f_dn = false
+    var prev_cat_rc = RectI32 { left: 0, top: 0, right: 0, bottom: 0 }
+    var prev_bowl_rc = RectI32 { left: 0, top: 0, right: 0, bottom: 0 }
+    var prev_yarn_rc = RectI32 { left: 0, top: 0, right: 0, bottom: 0 }
+    var prev_crit_rc = RectI32 { left: 0, top: 0, right: 0, bottom: 0 }
+    var dl_x0: [16]i32 = [0; 16]
+    var dl_y0: [16]i32 = [0; 16]
+    var dl_x1: [16]i32 = [-1; 16]
+    var dl_y1: [16]i32 = [-1; 16]
+    var dl_pri: [16]i32 = [0; 16]
+    var last_bowl_x: f64 = -9999.0; var last_bowl_y: f64 = -9999.0; var last_bowl_food: f64 = -1.0; var last_bowl_pour = false
+    var last_yarn_x: f64 = -9999.0; var last_yarn_y: f64 = -9999.0; var last_yarn_rot: f64 = -1.0
+    var last_cat_ms = now0
+    var hi_res_timer = false
+    var stink_tick: f64 = 0.0
+    eng.live_split_mode = true
+    eng_step_state(&eng, cur.x as f64, cur.y as f64, false, now0, 0.016, cat_scale)
+
+    while g_running != 0 {
+        while PeekMessageA(&msg_buf[0] as ptr, null, 0, 0, PM_REMOVE) {
+            let m_id = *(((&msg_buf[0] as usize) + 8) as *u32)
+            if m_id == WM_QUIT { g_running = 0 }
+            else {
+                let _tm = TranslateMessage(&msg_buf[0] as ptr)
+                let _dm = DispatchMessageA(&msg_buf[0] as ptr)
+            }
+        }
+        if g_running == 0 { break }
+
+        let now_ms = GetTickCount64() as f64
+        let dt = clamp_f64((now_ms - last_ms) * 0.001, 0.008, 0.035)
+        last_ms = now_ms
+
+        let ctrl_dn = (GetAsyncKeyState(VK_CONTROL) as i32) < 0
+        let shift_dn = (GetAsyncKeyState(VK_SHIFT) as i32) < 0
+        let q_dn = (GetAsyncKeyState(VK_Q) as i32) < 0
+        let c_dn = (GetAsyncKeyState(VK_C) as i32) < 0
+        let a_dn = (GetAsyncKeyState(VK_A) as i32) < 0
+        let f_dn = (GetAsyncKeyState(VK_F) as i32) < 0
+        let lbtn_dn = (GetAsyncKeyState(VK_LBUTTON) as i32) < 0
+        if ctrl_dn && shift_dn && q_dn { break }
+        if ctrl_dn && shift_dn && c_dn && !prev_c_dn { eng.coat = (eng.coat + 1) % CAT_COAT_COUNT }
+        if ctrl_dn && shift_dn && f_dn && !prev_f_dn {
+            eng.free_mode = !eng.free_mode
+            if eng.free_mode { eng.free_act = FREE_NONE } else { eng.critter.kind = CRITTER_NONE }
+        }
+        if ctrl_dn && shift_dn && a_dn && !prev_a_dn {
+            if eng.free_mode { eng_pick_next_free_act(&eng, now_ms, cat_scale) }
+            else { eng_trigger_next_demo_action(&eng, now_ms, cat_scale) }
+        }
+        let req_coat = atomic_cas_i32(&g_tray_coat_req, atomic_load_i32(&g_tray_coat_req), -1)
+        if req_coat >= 0 && req_coat < CAT_COAT_COUNT { eng.coat = req_coat }
+        let req_free = atomic_cas_i32(&g_tray_free_req, atomic_load_i32(&g_tray_free_req), -1)
+        if req_free == 0 { eng.free_mode = false; eng.critter.kind = CRITTER_NONE }
+        else if req_free == 1 { eng.free_mode = true; eng.free_act = FREE_NONE }
+        let req_poop = atomic_cas_i32(&g_tray_poop_req, atomic_load_i32(&g_tray_poop_req), -1)
+        if req_poop == 0 { eng_set_poop_enabled(&eng, false, now_ms, cat_scale) }
+        else if req_poop == 1 { eng_set_poop_enabled(&eng, true, now_ms, cat_scale) }
+        if atomic_cas_i32(&g_tray_action_req, 1, 0) == 1 {
+            if eng.free_mode { eng_pick_next_free_act(&eng, now_ms, cat_scale) }
+            else { eng_trigger_next_demo_action(&eng, now_ms, cat_scale) }
+        }
+        let req_spawn = atomic_cas_i32(&g_tray_spawn_req, atomic_load_i32(&g_tray_spawn_req), 0)
+        if req_spawn >= 1 && req_spawn <= 3 {
+            eng.free_mode = true
+            eng_spawn_critter(&eng, req_spawn, now_ms, cat_scale)
+        } else if req_spawn == 10 {
+            eng.free_mode = true
+            eng_spawn_yarn(&eng, now_ms, cat_scale)
+        } else if req_spawn == 11 {
+            eng.free_mode = true
+            eng_spawn_bowl(&eng, now_ms, cat_scale)
+        } else if req_spawn == 12 {
+            if eng.poop_enabled {
+                eng.free_mode = true
+                eng_trigger_poop(&eng, now_ms, cat_scale)
+            }
+        } else if req_spawn == 13 {
+            eng_clean_poops(&eng, cat_scale)
+        } else if req_spawn == 14 {
+            eng.free_mode = true
+            eng_trigger_side_roll(&eng, now_ms)
+        }
+        atomic_store_i32(&g_cur_coat, eng.coat)
+        if eng.free_mode { atomic_store_i32(&g_cur_free, 1) } else { atomic_store_i32(&g_cur_free, 0) }
+        if eng.poop_enabled { atomic_store_i32(&g_cur_poop, 1) } else { atomic_store_i32(&g_cur_poop, 0) }
+        prev_c_dn = ctrl_dn && shift_dn && c_dn
+        prev_a_dn = ctrl_dn && shift_dn && a_dn
+        prev_f_dn = ctrl_dn && shift_dn && f_dn
+
+        let cur_cseq = atomic_load_i32(&g_click_seq)
+        if cur_cseq != last_cseq {
+            last_cseq = cur_cseq
+            let ck = atomic_load_i32(&g_click_kind)
+            let cx_p = atomic_load_i32(&g_click_x) as f64
+            let cy_p = atomic_load_i32(&g_click_y) as f64
+            eng_on_click(&eng, cx_p, cy_p, now_ms, ck)
+        }
+        let cur_sseq = atomic_load_i32(&g_scroll_seq)
+        if cur_sseq != last_sseq {
+            last_sseq = cur_sseq
+            let sd = atomic_cas_i32(&g_scroll_delta, atomic_load_i32(&g_scroll_delta), 0) as f64
+            if abs_f64(sd) > 0.5 { eng_on_scroll(&eng, sd, now_ms) }
+        }
+
+        let _cp = GetCursorPos(&cur as ptr)
+        let px = cur.x as f64; let py = cur.y as f64
+
+        // Handle interactive dragging of Food Bowl / Poop (smear!) and right-click delete Poop
+        let cur_pdn = atomic_load_i32(&g_prop_lbtn_down_seq)
+        if cur_pdn != last_pdn {
+            last_pdn = cur_pdn
+            let dx_p = atomic_load_i32(&g_prop_evt_x) as f64
+            let dy_p = atomic_load_i32(&g_prop_evt_y) as f64
+            let _started = eng_begin_drag_prop(&eng, dx_p, dy_p, cat_scale)
+        }
+        let cur_pup = atomic_load_i32(&g_prop_lbtn_up_seq)
+        if cur_pup != last_pup {
+            last_pup = cur_pup
+            eng_end_drag_prop(&eng)
+        }
+        if eng.drag_prop != 0 {
+            if !lbtn_dn {
+                eng_end_drag_prop(&eng)
+            } else {
+                eng_update_drag_prop(&eng, px, py, cat_scale)
+            }
+        }
+        let cur_prb = atomic_load_i32(&g_prop_rbtn_seq)
+        if cur_prb != last_prb {
+            last_prb = cur_prb
+            let rx_p = atomic_load_i32(&g_prop_evt_x) as f64
+            let ry_p = atomic_load_i32(&g_prop_evt_y) as f64
+            let _del = eng_delete_poop_at(&eng, rx_p, ry_p, cat_scale)
+        }
+
+        // Toggle WS_EX_TRANSPARENT off only while hovering Food Bowl / Poop / Smear or dragging!
+        // Everywhere else on the desktop remains 100% click-through!
+        let want_interact = eng_hit_any_prop(&eng, px, py, cat_scale)
+        if want_interact || eng.drag_prop != 0 {
+            eng.prop_cooldown_until = now_ms + 1200.0
+            eng.shake_energy = 0.0
+            eng.prev_dx = 0.0; eng.prev_dy = 0.0
+        }
+        if want_interact {
+            atomic_store_i32(&g_prop_interactive, 1)
+            if click_thru_on {
+                let st = GetWindowLongA(hwnd, GWL_EXSTYLE)
+                let _swl = SetWindowLongA(hwnd, GWL_EXSTYLE, st & (-(WS_EX_TRANSPARENT as i32) - 1))
+                click_thru_on = false
+            }
+        } else {
+            atomic_store_i32(&g_prop_interactive, 0)
+            if !click_thru_on {
+                let st = GetWindowLongA(hwnd, GWL_EXSTYLE)
+                let _swl = SetWindowLongA(hwnd, GWL_EXSTYLE, st | (WS_EX_TRANSPARENT as i32))
+                click_thru_on = true
+            }
+        }
+
+        eng_on_move(&eng, px, py, now_ms, cat_scale)
+
+        // Dynamic 1ms Win32 timer ONLY while actively dragging bowl/poop (250+ Hz follow, 0% extra idle cost!)
+        let dragging = eng.drag_prop != 0
+        if dragging && !hi_res_timer {
+            let _tb = timeBeginPeriod(1)
+            hi_res_timer = true
+        } else if !dragging && hi_res_timer {
+            let _te = timeEndPeriod(1)
+            hi_res_timer = false
+        }
+
+        // Unified Disjoint Dirty-Rect Compositor (ZERO flicker, ZERO clipped bowls, ZERO sliced cats, 250+ Hz drag!)
+        // Every disjoint rect is cleared and re-rendered with ALL intersecting layers in strict global Z-order!
+        var dl_cnt: usize = 0
+        var di_p: usize = 0
+        var ci_m: usize = 0
+        var new_cat_rc = prev_cat_rc
+        var new_bowl_rc = RectI32 { left: 0, top: 0, right: 0, bottom: 0 }
+        var new_yarn_rc = RectI32 { left: 0, top: 0, right: 0, bottom: 0 }
+        var new_crit_rc = RectI32 { left: 0, top: 0, right: 0, bottom: 0 }
+        let bs_rc = max_f64(0.75, cat_scale * 1.05)
+
+        // Compute exact bounding boxes for Bowl, Yarn, and Critter
+        let bowl_pouring = eng.bowl.active && eng.bowl.pour_t > 0.01
+        if eng.bowl.active {
+            var btop = 24.0 * bs_rc
+            if bowl_pouring { btop = 92.0 * bs_rc }
+            var bx0 = (eng.bowl.x - 28.0 * bs_rc) as i32
+            var by0 = (eng.bowl.y - btop) as i32
+            var bx1 = (eng.bowl.x + 56.0 * bs_rc) as i32
+            var by1 = (eng.bowl.y + 18.0 * bs_rc) as i32
+            if bx0 < 0 { bx0 = 0 }
+            if by0 < 0 { by0 = 0 }
+            if bx1 >= scr_w { bx1 = scr_w - 1 }
+            if by1 >= scr_h { by1 = scr_h - 1 }
+            if bx0 <= bx1 && by0 <= by1 { new_bowl_rc = RectI32 { left: bx0, top: by0, right: bx1 + 1, bottom: by1 + 1 } }
+        }
+        if eng.yarn.active {
+            var yx0 = (eng.yarn.x - 36.0 * bs_rc) as i32
+            var yy0 = (eng.yarn.y - 28.0 * bs_rc) as i32
+            var yx1 = (eng.yarn.x + 36.0 * bs_rc) as i32
+            var yy1 = (eng.yarn.y + 18.0 * bs_rc) as i32
+            if yx0 < 0 { yx0 = 0 }
+            if yy0 < 0 { yy0 = 0 }
+            if yx1 >= scr_w { yx1 = scr_w - 1 }
+            if yy1 >= scr_h { yy1 = scr_h - 1 }
+            if yx0 <= yx1 && yy0 <= yy1 { new_yarn_rc = RectI32 { left: yx0, top: yy0, right: yx1 + 1, bottom: yy1 + 1 } }
+        }
+        if eng.critter.kind != CRITTER_NONE {
+            var kx0 = (eng.critter.x - 32.0 * cat_scale) as i32
+            var ky0 = (eng.critter.y - 68.0 * cat_scale) as i32
+            var kx1 = (eng.critter.x + 32.0 * cat_scale) as i32
+            var ky1 = (eng.critter.y + 22.0 * cat_scale) as i32
+            if kx0 < 0 { kx0 = 0 }
+            if ky0 < 0 { ky0 = 0 }
+            if kx1 >= scr_w { kx1 = scr_w - 1 }
+            if ky1 >= scr_h { ky1 = scr_h - 1 }
+            if kx0 <= kx1 && ky0 <= ky1 { new_crit_rc = RectI32 { left: kx0, top: ky0, right: kx1 + 1, bottom: ky1 + 1 } }
+        }
+
+        // Advance simulation at ~60 Hz while dragging (never blocks bowl/poop following cursor at 250+ Hz!)
+        let cat_due = !dragging || (now_ms - last_cat_ms >= 16.0)
+        if cat_due {
+            let cat_dt = clamp_f64((now_ms - last_cat_ms) * 0.001, 0.008, 0.035)
+            last_cat_ms = now_ms
+            eng_step_state(&eng, px, py, lbtn_dn && eng.drag_prop == 0, now_ms, cat_dt, cat_scale)
+            var cx0 = eng.cat_box_x0; var cy0 = eng.cat_box_y0
+            var cx1 = eng.cat_box_x1; var cy1 = eng.cat_box_y1
+            if cx0 < 0 { cx0 = 0 }
+            if cy0 < 0 { cy0 = 0 }
+            if cx1 >= scr_w { cx1 = scr_w - 1 }
+            if cy1 >= scr_h { cy1 = scr_h - 1 }
+            if cx0 <= cx1 && cy0 <= cy1 { new_cat_rc = RectI32 { left: cx0, top: cy0, right: cx1 + 1, bottom: cy1 + 1 } }
+            dirty_list_add(&dl_x0[0], &dl_y0[0], &dl_x1[0], &dl_y1[0], &dl_pri[0], &dl_cnt, prev_cat_rc, 0)
+            dirty_list_add(&dl_x0[0], &dl_y0[0], &dl_x1[0], &dl_y1[0], &dl_pri[0], &dl_cnt, new_cat_rc, 1)
+            prev_cat_rc = new_cat_rc
+        }
+
+        // Queue prop dirty rects (poop drag, smears, deletions) — priority 1 draws new poop before old erase!
+        if eng.prop_dirty {
+            di_p = 0
+            while di_p < eng.pd_cnt {
+                var px0 = max_i64(0, eng.pd_x0[di_p] as i64) as i32
+                var py0 = max_i64(0, eng.pd_y0[di_p] as i64) as i32
+                var px1 = min_i64((scr_w - 1) as i64, eng.pd_x1[di_p] as i64) as i32
+                var py1 = min_i64((scr_h - 1) as i64, eng.pd_y1[di_p] as i64) as i32
+                if px0 <= px1 && py0 <= py1 {
+                    var pri_p: i32 = 1
+                    if eng.drag_prop == 2 && eng.drag_poop_idx < MAX_POOPS && eng.poops[eng.drag_poop_idx].active {
+                        let ppx = eng.poops[eng.drag_poop_idx].x as i32
+                        let ppy = eng.poops[eng.drag_poop_idx].y as i32
+                        if ppx < px0 || ppx > px1 || ppy < py0 || ppy > py1 { pri_p = 0 }
+                    }
+                    dirty_list_add(&dl_x0[0], &dl_y0[0], &dl_x1[0], &dl_y1[0], &dl_pri[0], &dl_cnt, RectI32 { left: px0, top: py0, right: px1 + 1, bottom: py1 + 1 }, pri_p)
+                }
+                di_p += 1
+            }
+            eng_clear_prop_dirty(&eng)
+        }
+
+        // Queue Bowl old + new ONLY if moved/changed/poured/toggled
+        let bowl_changed = (
+            prev_bowl_rc.left != new_bowl_rc.left || prev_bowl_rc.top != new_bowl_rc.top ||
+            prev_bowl_rc.right != new_bowl_rc.right || prev_bowl_rc.bottom != new_bowl_rc.bottom ||
+            abs_f64(eng.bowl.x - last_bowl_x) > 0.3 ||
+            abs_f64(eng.bowl.y - last_bowl_y) > 0.3 ||
+            abs_f64(eng.bowl.food - last_bowl_food) > 0.01 ||
+            bowl_pouring || last_bowl_pour
+        )
+        if bowl_changed {
+            dirty_list_add(&dl_x0[0], &dl_y0[0], &dl_x1[0], &dl_y1[0], &dl_pri[0], &dl_cnt, prev_bowl_rc, 0)
+            dirty_list_add(&dl_x0[0], &dl_y0[0], &dl_x1[0], &dl_y1[0], &dl_pri[0], &dl_cnt, new_bowl_rc, 1)
+            prev_bowl_rc = new_bowl_rc
+            last_bowl_x = eng.bowl.x; last_bowl_y = eng.bowl.y; last_bowl_food = eng.bowl.food; last_bowl_pour = bowl_pouring
+        }
+
+        // Queue Yarn old + new ONLY if moved/rotated/toggled
+        let yarn_changed = (
+            prev_yarn_rc.left != new_yarn_rc.left || prev_yarn_rc.top != new_yarn_rc.top ||
+            prev_yarn_rc.right != new_yarn_rc.right || prev_yarn_rc.bottom != new_yarn_rc.bottom ||
+            abs_f64(eng.yarn.x - last_yarn_x) > 0.3 ||
+            abs_f64(eng.yarn.y - last_yarn_y) > 0.3 ||
+            abs_f64(eng.yarn.rot - last_yarn_rot) > 0.01
+        )
+        if yarn_changed {
+            dirty_list_add(&dl_x0[0], &dl_y0[0], &dl_x1[0], &dl_y1[0], &dl_pri[0], &dl_cnt, prev_yarn_rc, 0)
+            dirty_list_add(&dl_x0[0], &dl_y0[0], &dl_x1[0], &dl_y1[0], &dl_pri[0], &dl_cnt, new_yarn_rc, 1)
+            prev_yarn_rc = new_yarn_rc
+            last_yarn_x = eng.yarn.x; last_yarn_y = eng.yarn.y; last_yarn_rot = eng.yarn.rot
+        }
+
+        // Queue Critter old + new (critters animate every cat tick when active)
+        if (cat_due && eng.critter.kind != CRITTER_NONE) || prev_crit_rc.right != new_crit_rc.right || prev_crit_rc.left != new_crit_rc.left {
+            dirty_list_add(&dl_x0[0], &dl_y0[0], &dl_x1[0], &dl_y1[0], &dl_pri[0], &dl_cnt, prev_crit_rc, 0)
+            dirty_list_add(&dl_x0[0], &dl_y0[0], &dl_x1[0], &dl_y1[0], &dl_pri[0], &dl_cnt, new_crit_rc, 1)
+            prev_crit_rc = new_crit_rc
+        }
+
+        // Gentle 8 Hz stink-wisp refresh when NOT dragging
+        if !dragging {
+            stink_tick += dt
+            if stink_tick >= 0.125 {
+                stink_tick = 0.0
+                var pi_s: usize = 0
+                while pi_s < MAX_POOPS {
+                    if eng.poops[pi_s].active && eng.poops[pi_s].coils >= 3 {
+                        let sx0 = max_i64(0, (eng.poops[pi_s].x - 22.0 * cat_scale) as i64) as i32
+                        let sy0 = max_i64(0, (eng.poops[pi_s].y - 32.0 * cat_scale) as i64) as i32
+                        let sx1 = min_i64((scr_w - 1) as i64, (eng.poops[pi_s].x + 22.0 * cat_scale) as i64) as i32
+                        let sy1 = min_i64((scr_h - 1) as i64, (eng.poops[pi_s].y + 12.0 * cat_scale) as i64) as i32
+                        dirty_list_add(&dl_x0[0], &dl_y0[0], &dl_x1[0], &dl_y1[0], &dl_pri[0], &dl_cnt, RectI32 { left: sx0, top: sy0, right: sx1 + 1, bottom: sy1 + 1 }, 0)
+                    }
+                    pi_s += 1
+                }
+            }
+        }
+
+        // Pass 1: Clear & re-render ALL disjoint dirty rects in strict global Z-order FIRST (draw new -> erase old)!
+        // Pass 2: Upload priority==1 (new positions) FIRST, then priority==0 (erased trails), so moved props NEVER flash absent!
+        if dl_cnt > 0 {
+            var r_pass: i32 = 1
+            while r_pass >= 0 {
+                ci_m = 0
+                while ci_m < dl_cnt {
+                    if dl_pri[ci_m] == r_pass {
+                        let rx0 = dl_x0[ci_m]; let ry0 = dl_y0[ci_m]
+                        let rx1 = dl_x1[ci_m]; let ry1 = dl_y1[ci_m]
+                        if rx0 <= rx1 && ry0 <= ry1 {
+                            canvas_clear_rect(&canvas, rx0, ry0, rx1, ry1)
+                            eng_render_scene_in_rect(&eng, &canvas, rx0, ry0, rx1, ry1, now_ms, cat_scale)
+                            dirty_rc = RectI32 { left: rx0, top: ry0, right: rx1 + 1, bottom: ry1 + 1 }
+                            let _u = UpdateLayeredWindowIndirect(hwnd, &ulw as ptr)
+                        }
+                    }
+                    ci_m += 1
+                }
+                r_pass -= 1
+            }
+        }
+
+        if !dragging {
+            Sleep(16)
+        } else {
+            Sleep(1)
+        }
+    }
+
+    if hi_res_timer { let _te_end = timeEndPeriod(1) }
+
+    if h_hook != null { let _uh = UnhookWindowsHookEx(h_hook) }
+    if tray_added { let _td = Shell_NotifyIconA(NIM_DELETE, &tray_buf[0] as ptr) }
+    let _s = SelectObject(hdc_mem, old_bm); let _o = DeleteObject(hbm)
+    let _d = DeleteDC(hdc_mem); let _r = ReleaseDC(null, hdc_screen); let _w = DestroyWindow(hwnd)
+    return 0
+}
+#else
+fn main() -> i32 {
+    println("examples/cursor_fx: Pure-Cz 3D Vinyl Cat Companion (run on Windows x64).")
+    return 0
+}
+#endif

@@ -1,0 +1,571 @@
+// examples/cursor_cat/main.cz — Viral Desktop Cat Cursor Follower (Oneko-style zero-CRT Win32 pet)
+//
+// Features (Windows 7-11):
+//   - Per-pixel alpha transparent layered window (click-through, always-on-top, tool window)
+//   - Crisp 16x16 pixel-art cat scaled 4x (64x64) with soft translucent ground shadow
+//   - Smooth cursor chasing with automatic left/right mirroring
+//   - Animated states: RUN (2 frames), SIT, BLINK, SLEEP (2 frames with floating z/Z bubbles)
+//   - Exit via right-click / double-click on system tray icon, OR global hotkey Ctrl+Shift+Q
+//   - Pass `--smoke-test` to verify layered window, sprites, and state machine headlessly and exit 0
+//
+// Build (zero-CRT standalone GUI .exe, no external assets):
+//   .\build\cz.exe build examples/cursor_cat/main.cz --mode=gui --app-name="Cursor Cat" -o build/cursor_cat.exe
+//
+// Run:
+//   .\build\cursor_cat.exe
+
+use std.sys
+
+#if target.os == "windows"
+const WS_POPUP: u32 = 0x80000000
+const WS_VISIBLE: u32 = 0x10000000
+const WS_EX_TOPMOST: u32 = 0x00000008
+const WS_EX_TOOLWINDOW: u32 = 0x00000080
+const WS_EX_TRANSPARENT: u32 = 0x00000020
+const WS_EX_LAYERED: u32 = 0x00080000
+const WS_EX_NOACTIVATE: u32 = 0x08000000
+
+const ULW_ALPHA: u32 = 0x00000002
+const PM_REMOVE: u32 = 0x0001
+const WM_QUIT: u32 = 0x0012
+const WM_DESTROY: u32 = 0x0002
+const WM_LBUTTONDBLCLK: u32 = 0x0203
+const WM_RBUTTONUP: u32 = 0x0205
+const WM_TRAY_ICON: u32 = 0x8001
+
+const NIM_ADD: u32 = 0x00000000
+const NIM_DELETE: u32 = 0x00000002
+const NIF_MESSAGE: u32 = 0x00000001
+const NIF_ICON: u32 = 0x00000002
+const NIF_TIP: u32 = 0x00000004
+const IDI_APPLICATION: usize = 32512
+
+const VK_SHIFT: i32 = 0x10
+const VK_CONTROL: i32 = 0x11
+const VK_Q: i32 = 0x51
+
+const SPRITE_SZ: i32 = 16
+const SCALE: i32 = 4
+const WIN_SZ: i32 = 64 // SPRITE_SZ * SCALE
+
+const STATE_SIT: i32 = 0
+const STATE_BLINK: i32 = 1
+const STATE_RUN0: i32 = 2
+const STATE_RUN1: i32 = 3
+const STATE_SLEEP0: i32 = 4
+const STATE_SLEEP1: i32 = 5
+
+extern "kernel32.dll" fn GetModuleHandleA(name: ptr) -> ptr
+extern "kernel32.dll" fn GetCommandLineA() -> ptr
+extern "kernel32.dll" fn Sleep(ms: u32) -> void
+extern "user32.dll" fn RegisterClassA(wc: ptr) -> u16
+extern "user32.dll" fn CreateWindowExA(
+    ex_style: u32, cls: ptr, title: ptr, style: u32,
+    x: i32, y: i32, w: i32, h: i32,
+    parent: ptr, menu: ptr, hinst: ptr, param: ptr
+) -> ptr
+extern "user32.dll" fn DestroyWindow(hwnd: ptr) -> bool
+extern "user32.dll" fn DefWindowProcA(hwnd: ptr, msg: u32, wp: usize, lp: isize) -> isize
+extern "user32.dll" fn PeekMessageA(msg: ptr, hwnd: ptr, mn: u32, mx: u32, rem: u32) -> bool
+extern "user32.dll" fn TranslateMessage(msg: ptr) -> bool
+extern "user32.dll" fn DispatchMessageA(msg: ptr) -> isize
+extern "user32.dll" fn PostQuitMessage(code: i32) -> void
+extern "user32.dll" fn GetCursorPos(pt: ptr) -> bool
+extern "user32.dll" fn GetAsyncKeyState(vk: i32) -> i16
+extern "user32.dll" fn GetDC(hwnd: ptr) -> ptr
+extern "user32.dll" fn ReleaseDC(hwnd: ptr, hdc: ptr) -> i32
+extern "user32.dll" fn LoadIconA(hinst: ptr, name: ptr) -> ptr
+extern "user32.dll" fn UpdateLayeredWindow(
+    hwnd: ptr, hdc_dst: ptr, pt_dst: ptr, size: ptr,
+    hdc_src: ptr, pt_src: ptr, cr_key: u32, blend: ptr, flags: u32
+) -> bool
+extern "gdi32.dll" fn CreateCompatibleDC(hdc: ptr) -> ptr
+extern "gdi32.dll" fn DeleteDC(hdc: ptr) -> bool
+extern "gdi32.dll" fn CreateDIBSection(hdc: ptr, bmi: ptr, usage: u32, bits: *ptr, sec: ptr, off: u32) -> ptr
+extern "gdi32.dll" fn SelectObject(hdc: ptr, obj: ptr) -> ptr
+extern "gdi32.dll" fn DeleteObject(obj: ptr) -> bool
+extern "shell32.dll" fn Shell_NotifyIconA(msg: u32, data: ptr) -> bool
+
+struct PointI32 {
+    x: i32,
+    y: i32
+}
+
+struct SizeI32 {
+    cx: i32,
+    cy: i32
+}
+
+struct WndClassA {
+    style: u32,
+    lpfn_wnd_proc: ptr,
+    cb_cls_extra: i32,
+    cb_wnd_extra: i32,
+    h_instance: ptr,
+    h_icon: ptr,
+    h_cursor: ptr,
+    h_br_background: ptr,
+    lpsz_menu_name: ptr,
+    lpsz_class_name: ptr
+}
+
+struct BitmapInfoHeader {
+    bi_size: u32,
+    bi_width: i32,
+    bi_height: i32,
+    bi_planes: u16,
+    bi_bit_count: u16,
+    bi_compression: u32,
+    bi_size_image: u32,
+    bi_x_pels: i32,
+    bi_y_pels: i32,
+    bi_clr_used: u32,
+    bi_clr_important: u32
+}
+
+state g_running: i32 = 1
+
+fn cat_wndproc(hwnd: ptr, msg: u32, wp: usize, lp: isize) -> isize {
+    if msg == WM_TRAY_ICON {
+        let ev = (lp & 0xFFFF) as u32
+        if ev == WM_RBUTTONUP || ev == WM_LBUTTONDBLCLK {
+            g_running = 0
+            PostQuitMessage(0)
+            return 0
+        }
+        return 0
+    }
+    if msg == WM_DESTROY {
+        g_running = 0
+        PostQuitMessage(0)
+        return 0
+    }
+    return DefWindowProcA(hwnd, msg, wp, lp)
+}
+
+fn cstr_contains(hay: *u8, needle: str) -> bool {
+    if (hay as usize) == 0 || needle.len == 0 { return false }
+    var i: usize = 0
+    while hay[i] != 0 {
+        var j: usize = 0
+        while j < needle.len && hay[i + j] == needle.ptr[j] {
+            j += 1
+        }
+        if j == needle.len { return true }
+        i += 1
+    }
+    return false
+}
+
+// Premultiplied BGRA color palette (customize here for black/orange/calico cats!).
+fn cat_color(ch: u8) -> u32 {
+    if ch == 75 { return 0xFF1E1B2E } // 'K' dark outline
+    if ch == 87 { return 0xFFFFF8EE } // 'W' warm white fur
+    if ch == 83 { return 0xFFDAD1C6 } // 'S' soft cream shadow
+    if ch == 80 { return 0xFFF472B6 } // 'P' pink inner ear / nose
+    if ch == 69 { return 0xFF111827 } // 'E' eye pupil
+    if ch == 72 { return 0xFFFFFFFF } // 'H' eye sparkle glint
+    if ch == 66 { return 0xFFFDA4AF } // 'B' rosy blush cheek
+    if ch == 90 { return 0xFF60A5FA } // 'Z' sleep bubble blue
+    if ch == 79 { return 0xFFF59E0B } // 'O' tabby orange spot
+    return 0x00000000                 // '.' transparent
+}
+
+fn cat_blit_row(pixels: *u32, sy: i32, row: str, flip_x: bool) -> void {
+    var sx: i32 = 0
+    while sx < SPRITE_SZ && (sx as usize) < row.len {
+        let ch = row.ptr[sx as usize]
+        let col = cat_color(ch)
+        if col != 0 {
+            var dx = sx
+            if flip_x { dx = (SPRITE_SZ - 1) - sx }
+            var py: i32 = 0
+            while py < SCALE {
+                let y = sy * SCALE + py
+                var px: i32 = 0
+                while px < SCALE {
+                    let x = dx * SCALE + px
+                    pixels[(y * WIN_SZ + x) as usize] = col
+                    px += 1
+                }
+                py += 1
+            }
+        }
+        sx += 1
+    }
+}
+
+fn cat_clear_and_shadow(pixels: *u32, state_id: i32) -> void {
+    let total = (WIN_SZ * WIN_SZ) as usize
+    var i: usize = 0
+    while i < total {
+        pixels[i] = 0
+        i += 1
+    }
+    // Soft oval ground shadow (premultiplied black, alpha = 68/255).
+    var rx: i32 = 18
+    if state_id == STATE_SLEEP0 || state_id == STATE_SLEEP1 { rx = 22 }
+    var y: i32 = 54
+    while y <= 61 {
+        let dy = y - 57
+        var x: i32 = 32 - rx
+        while x <= 32 + rx {
+            let dx = x - 32
+            if (dx * dx * 16 + dy * dy * rx * rx) <= (rx * rx * 16) {
+                pixels[(y * WIN_SZ + x) as usize] = 0x44000000
+            }
+            x += 1
+        }
+        y += 1
+    }
+}
+
+fn cat_draw_frame(pixels: *u32, frame: i32, flip_x: bool) -> void {
+    cat_clear_and_shadow(pixels, frame)
+    if frame == STATE_SIT {
+        cat_blit_row(pixels, 0,  "................", flip_x)
+        cat_blit_row(pixels, 1,  "..KK......KK....", flip_x)
+        cat_blit_row(pixels, 2,  ".KPKK....KKPK...", flip_x)
+        cat_blit_row(pixels, 3,  ".KPWKKKKKKWPK...", flip_x)
+        cat_blit_row(pixels, 4,  ".KWWWWOWWWWWK...", flip_x)
+        cat_blit_row(pixels, 5,  ".KWWHEWWWEHWK...", flip_x)
+        cat_blit_row(pixels, 6,  ".KWBEEWPWEEBWK..", flip_x)
+        cat_blit_row(pixels, 7,  "..KWWWWWWWWK.KK.", flip_x)
+        cat_blit_row(pixels, 8,  "...KKWWWWKK.KWWK", flip_x)
+        cat_blit_row(pixels, 9,  "..KWWWWWWWWK.KWK", flip_x)
+        cat_blit_row(pixels, 10, ".KWWWSWWWWWKKWK.", flip_x)
+        cat_blit_row(pixels, 11, ".KWWWWWWWWWWWK..", flip_x)
+        cat_blit_row(pixels, 12, ".KWSWWSWWSWWK...", flip_x)
+        cat_blit_row(pixels, 13, "..KKWWK..KWWK...", flip_x)
+        cat_blit_row(pixels, 14, "....KK....KK....", flip_x)
+        cat_blit_row(pixels, 15, "................", flip_x)
+        return
+    }
+    if frame == STATE_BLINK {
+        cat_blit_row(pixels, 0,  "................", flip_x)
+        cat_blit_row(pixels, 1,  "..KK......KK....", flip_x)
+        cat_blit_row(pixels, 2,  ".KPKK....KKPK...", flip_x)
+        cat_blit_row(pixels, 3,  ".KPWKKKKKKWPK...", flip_x)
+        cat_blit_row(pixels, 4,  ".KWWWWOWWWWWK...", flip_x)
+        cat_blit_row(pixels, 5,  ".KWWWWWWWWWWK...", flip_x)
+        cat_blit_row(pixels, 6,  ".KWBEKWPWKEBWK..", flip_x)
+        cat_blit_row(pixels, 7,  "..KWWWWWWWWK..KK", flip_x)
+        cat_blit_row(pixels, 8,  "...KKWWWWKK..KWK", flip_x)
+        cat_blit_row(pixels, 9,  "..KWWWWWWWWKKWK.", flip_x)
+        cat_blit_row(pixels, 10, ".KWWWSWWWWWKK...", flip_x)
+        cat_blit_row(pixels, 11, ".KWWWWWWWWWWWK..", flip_x)
+        cat_blit_row(pixels, 12, ".KWSWWSWWSWWK...", flip_x)
+        cat_blit_row(pixels, 13, "..KKWWK..KWWK...", flip_x)
+        cat_blit_row(pixels, 14, "....KK....KK....", flip_x)
+        cat_blit_row(pixels, 15, "................", flip_x)
+        return
+    }
+    if frame == STATE_RUN0 {
+        cat_blit_row(pixels, 0,  "................", flip_x)
+        cat_blit_row(pixels, 1,  ".........KK..KK.", flip_x)
+        cat_blit_row(pixels, 2,  "........KPKKKPK.", flip_x)
+        cat_blit_row(pixels, 3,  "........KWWOWWWK", flip_x)
+        cat_blit_row(pixels, 4,  "KK......KWWWEHWK", flip_x)
+        cat_blit_row(pixels, 5,  "KWK....KWWWWWBPK", flip_x)
+        cat_blit_row(pixels, 6,  ".KWKKKKWWWWWWWWK", flip_x)
+        cat_blit_row(pixels, 7,  "..KWWWWWWWWWWWKK", flip_x)
+        cat_blit_row(pixels, 8,  "..KWWOOWWWWSWK..", flip_x)
+        cat_blit_row(pixels, 9,  "..KWWWWWWWWWWK..", flip_x)
+        cat_blit_row(pixels, 10, ".KWWKKWWWWKKWWK.", flip_x)
+        cat_blit_row(pixels, 11, "KWWK..KKKK..KWWK", flip_x)
+        cat_blit_row(pixels, 12, "KPK..........KPK", flip_x)
+        cat_blit_row(pixels, 13, ".K............K.", flip_x)
+        cat_blit_row(pixels, 14, "................", flip_x)
+        cat_blit_row(pixels, 15, "................", flip_x)
+        return
+    }
+    if frame == STATE_RUN1 {
+        cat_blit_row(pixels, 0,  "................", flip_x)
+        cat_blit_row(pixels, 1,  "................", flip_x)
+        cat_blit_row(pixels, 2,  ".........KK..KK.", flip_x)
+        cat_blit_row(pixels, 3,  "........KPKKKPK.", flip_x)
+        cat_blit_row(pixels, 4,  ".KK.....KWWOWWWK", flip_x)
+        cat_blit_row(pixels, 5,  "KWWK...KWWWEHWK.", flip_x)
+        cat_blit_row(pixels, 6,  ".KWKKKKWWWWWBPK.", flip_x)
+        cat_blit_row(pixels, 7,  "..KWWWWWWWWWWWWK", flip_x)
+        cat_blit_row(pixels, 8,  "..KWWOOWWWWSWWK.", flip_x)
+        cat_blit_row(pixels, 9,  "...KWWWWWWWWWK..", flip_x)
+        cat_blit_row(pixels, 10, "...KWWWWWWWWWK..", flip_x)
+        cat_blit_row(pixels, 11, "....KWWK.KWWK...", flip_x)
+        cat_blit_row(pixels, 12, "....KPK...KPK...", flip_x)
+        cat_blit_row(pixels, 13, ".....K.....K....", flip_x)
+        cat_blit_row(pixels, 14, "................", flip_x)
+        cat_blit_row(pixels, 15, "................", flip_x)
+        return
+    }
+    if frame == STATE_SLEEP0 {
+        cat_blit_row(pixels, 0,  "................", flip_x)
+        cat_blit_row(pixels, 1,  "............ZZ..", flip_x)
+        cat_blit_row(pixels, 2,  ".............Z..", flip_x)
+        cat_blit_row(pixels, 3,  "............ZZ..", flip_x)
+        cat_blit_row(pixels, 4,  "................", flip_x)
+        cat_blit_row(pixels, 5,  "................", flip_x)
+        cat_blit_row(pixels, 6,  "..KK...KKKK.....", flip_x)
+        cat_blit_row(pixels, 7,  ".KPKKKKWWWWKK...", flip_x)
+        cat_blit_row(pixels, 8,  ".KWWWWWWWOOWWK..", flip_x)
+        cat_blit_row(pixels, 9,  ".KWKWWKWWWWWWWK.", flip_x)
+        cat_blit_row(pixels, 10, ".KWWPWWWWWWSSWK.", flip_x)
+        cat_blit_row(pixels, 11, ".KWWWWWWWWWWWSK.", flip_x)
+        cat_blit_row(pixels, 12, "..KWSWWWWWSWWK..", flip_x)
+        cat_blit_row(pixels, 13, "...KKKKKKKKKK...", flip_x)
+        cat_blit_row(pixels, 14, "................", flip_x)
+        cat_blit_row(pixels, 15, "................", flip_x)
+        return
+    }
+    // STATE_SLEEP1
+    cat_blit_row(pixels, 0,  ".............ZZZ", flip_x)
+    cat_blit_row(pixels, 1,  "..............Z.", flip_x)
+    cat_blit_row(pixels, 2,  ".............ZZZ", flip_x)
+    cat_blit_row(pixels, 3,  "..........ZZ....", flip_x)
+    cat_blit_row(pixels, 4,  "...........Z....", flip_x)
+    cat_blit_row(pixels, 5,  "................", flip_x)
+    cat_blit_row(pixels, 6,  "................", flip_x)
+    cat_blit_row(pixels, 7,  "..KK...KKKKK....", flip_x)
+    cat_blit_row(pixels, 8,  ".KPKKKKWWWWWK...", flip_x)
+    cat_blit_row(pixels, 9,  ".KWWWWWWWOOWWK..", flip_x)
+    cat_blit_row(pixels, 10, ".KWKWWKWWWWWWWK.", flip_x)
+    cat_blit_row(pixels, 11, ".KWWPWWWWWWSSWK.", flip_x)
+    cat_blit_row(pixels, 12, "..KWSWWWWWSWWK..", flip_x)
+    cat_blit_row(pixels, 13, "...KKKKKKKKKK...", flip_x)
+    cat_blit_row(pixels, 14, "................", flip_x)
+    cat_blit_row(pixels, 15, "................", flip_x)
+}
+
+fn cat_tray_init(buf: *u8, hwnd: ptr, hicon: ptr) -> void {
+    var i: usize = 0
+    while i < 528 { buf[i] = 0; i += 1 }
+    // Verified Win64 NOTIFYICONDATAA layout: size=528, hWnd=8, uID=16, uFlags=20, uCB=24, hIcon=32, szTip=40
+    let p_sz = buf as *u32
+    *p_sz = 528
+    let p_hwnd = ((buf as usize) + 8) as *ptr
+    *p_hwnd = hwnd
+    let p_uid = ((buf as usize) + 16) as *u32
+    *p_uid = 1
+    let p_flags = ((buf as usize) + 20) as *u32
+    *p_flags = NIF_MESSAGE | NIF_ICON | NIF_TIP
+    let p_cb = ((buf as usize) + 24) as *u32
+    *p_cb = WM_TRAY_ICON
+    let p_icon = ((buf as usize) + 32) as *ptr
+    *p_icon = hicon
+    let tip = "Cursor Cat (Right-click or Ctrl+Shift+Q to exit)"
+    let p_tip = ((buf as usize) + 40) as *u8
+    var j: usize = 0
+    while j < tip.len && j < 63 {
+        p_tip[j] = tip.ptr[j]
+        j += 1
+    }
+    p_tip[j] = 0
+}
+
+fn cat_isqrt(n: i64) -> i64 {
+    if n <= 0 { return 0 }
+    var x = n
+    var y = (x + 1) / 2
+    while y < x {
+        x = y
+        y = (x + n / x) / 2
+    }
+    return x
+}
+
+fn cat_step_state(dist: i64, idle_ticks: i32, anim_tick: i32) -> i32 {
+    if dist > 26 {
+        if ((anim_tick / 6) & 1) == 0 { return STATE_RUN0 }
+        return STATE_RUN1
+    }
+    if idle_ticks > 180 { // ~3s at 60 FPS
+        if ((anim_tick / 28) & 1) == 0 { return STATE_SLEEP0 }
+        return STATE_SLEEP1
+    }
+    if (idle_ticks % 160) > 148 {
+        return STATE_BLINK
+    }
+    return STATE_SIT
+}
+
+fn main() -> i32 {
+    let cmd = GetCommandLineA() as *u8
+    let smoke = cstr_contains(cmd, "--smoke-test")
+
+    let hinst = GetModuleHandleA(null)
+    let cls_name = "CzCursorCatClass"
+    let hicon = LoadIconA(null, IDI_APPLICATION as ptr)
+    var wc = WndClassA {
+        style: 0,
+        lpfn_wnd_proc: fn_addr(cat_wndproc),
+        cb_cls_extra: 0,
+        cb_wnd_extra: 0,
+        h_instance: hinst,
+        h_icon: hicon,
+        h_cursor: null,
+        h_br_background: null,
+        lpsz_menu_name: null,
+        lpsz_class_name: cls_name.ptr as ptr
+    }
+    let atom = RegisterClassA(&wc as ptr)
+    if atom == 0 { return 1 }
+
+    var cur = PointI32 { x: 400, y: 300 }
+    let _g = GetCursorPos(&cur as ptr)
+    var cat_x = cur.x + 28
+    var cat_y = cur.y + 18
+
+    let ex_style = WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE
+    let hwnd = CreateWindowExA(
+        ex_style, cls_name.ptr as ptr, "Cursor Cat".ptr as ptr,
+        WS_POPUP | WS_VISIBLE,
+        cat_x - 32, cat_y - 44, WIN_SZ, WIN_SZ,
+        null, null, hinst, null
+    )
+    if hwnd == null { return 2 }
+
+    let hdc_screen = GetDC(null)
+    let hdc_mem = CreateCompatibleDC(hdc_screen)
+    var bmi = BitmapInfoHeader {
+        bi_size: 40,
+        bi_width: WIN_SZ,
+        bi_height: -WIN_SZ,
+        bi_planes: 1,
+        bi_bit_count: 32,
+        bi_compression: 0,
+        bi_size_image: 0,
+        bi_x_pels: 0,
+        bi_y_pels: 0,
+        bi_clr_used: 0,
+        bi_clr_important: 0
+    }
+    var bits: ptr = null
+    let hbm = CreateDIBSection(hdc_screen, &bmi as ptr, 0, &bits, null, 0)
+    if hbm == null || bits == null {
+        let _d1 = DeleteDC(hdc_mem)
+        let _r1 = ReleaseDC(null, hdc_screen)
+        let _w1 = DestroyWindow(hwnd)
+        return 3
+    }
+    let old_bm = SelectObject(hdc_mem, hbm)
+    let pixels = bits as *u32
+
+    var tray_buf: [528]u8 = [0; 528]
+    var tray_added = false
+    if !smoke {
+        cat_tray_init(&tray_buf[0], hwnd, hicon)
+        tray_added = Shell_NotifyIconA(NIM_ADD, &tray_buf[0] as ptr)
+    }
+
+    var win_sz = SizeI32 { cx: WIN_SZ, cy: WIN_SZ }
+    var src_pt = PointI32 { x: 0, y: 0 }
+    var blend: u32 = 0x01FF0000 // AC_SRC_OVER, SourceConstantAlpha=255, AC_SRC_ALPHA
+
+    if smoke {
+        var f: i32 = 0
+        while f <= STATE_SLEEP1 {
+            cat_draw_frame(pixels, f, (f & 1) == 1)
+            var pt_dst = PointI32 { x: cat_x - 32, y: cat_y - 44 }
+            if !UpdateLayeredWindow(hwnd, hdc_screen, &pt_dst as ptr, &win_sz as ptr, hdc_mem, &src_pt as ptr, 0, &blend as ptr, ULW_ALPHA) {
+                let _s = SelectObject(hdc_mem, old_bm)
+                let _o = DeleteObject(hbm)
+                let _d = DeleteDC(hdc_mem)
+                let _r = ReleaseDC(null, hdc_screen)
+                let _w = DestroyWindow(hwnd)
+                return 4
+            }
+            f += 1
+        }
+        // Check state machine transitions (run -> sit -> blink -> sleep)
+        if cat_step_state(100, 0, 0) != STATE_RUN0 { return 5 }
+        if cat_step_state(100, 0, 6) != STATE_RUN1 { return 6 }
+        if cat_step_state(0, 10, 0) != STATE_SIT { return 7 }
+        if cat_step_state(0, 150, 0) != STATE_BLINK { return 8 }
+        if cat_step_state(0, 220, 0) != STATE_SLEEP0 { return 9 }
+        let _s = SelectObject(hdc_mem, old_bm)
+        let _o = DeleteObject(hbm)
+        let _d = DeleteDC(hdc_mem)
+        let _r = ReleaseDC(null, hdc_screen)
+        let _w = DestroyWindow(hwnd)
+        return 0
+    }
+
+    var msg_buf: [48]u8 = [0; 48]
+    var idle_ticks: i32 = 0
+    var anim_tick: i32 = 0
+    var flip_x = false
+    var last_frame: i32 = -1
+    var last_flip = false
+
+    while g_running != 0 {
+        while PeekMessageA(&msg_buf[0] as ptr, null, 0, 0, PM_REMOVE) {
+            let m_id = *((( &msg_buf[0] as usize) + 8) as *u32)
+            if m_id == WM_QUIT {
+                g_running = 0
+            } else {
+                let _tm = TranslateMessage(&msg_buf[0] as ptr)
+                let _dm = DispatchMessageA(&msg_buf[0] as ptr)
+            }
+        }
+        if g_running == 0 { break }
+
+        // Global exit shortcut: Ctrl + Shift + Q
+        let ctrl_dn = (GetAsyncKeyState(VK_CONTROL) as i32) < 0
+        let shift_dn = (GetAsyncKeyState(VK_SHIFT) as i32) < 0
+        let q_dn = (GetAsyncKeyState(VK_Q) as i32) < 0
+        if ctrl_dn && shift_dn && q_dn { break }
+
+        let _cp = GetCursorPos(&cur as ptr)
+        let target_x = cur.x + 26
+        let target_y = cur.y + 16
+        let dx = target_x - cat_x
+        let dy = target_y - cat_y
+        let d2 = (dx as i64) * (dx as i64) + (dy as i64) * (dy as i64)
+        let dist = cat_isqrt(d2)
+
+        if dist > 26 {
+            idle_ticks = 0
+            var speed: i64 = 5
+            if dist > 160 { speed = 10 }
+            else if dist > 80 { speed = 7 }
+            cat_x += (((dx as i64) * speed) / dist) as i32
+            cat_y += (((dy as i64) * speed) / dist) as i32
+            if dx < -2 { flip_x = true }
+            else if dx > 2 { flip_x = false }
+        } else {
+            idle_ticks += 1
+        }
+
+        let frame = cat_step_state(dist, idle_ticks, anim_tick)
+        if frame != last_frame || flip_x != last_flip {
+            cat_draw_frame(pixels, frame, flip_x)
+            last_frame = frame
+            last_flip = flip_x
+        }
+
+        var pt_dst = PointI32 { x: cat_x - 32, y: cat_y - 44 }
+        let _u = UpdateLayeredWindow(
+            hwnd, hdc_screen, &pt_dst as ptr, &win_sz as ptr,
+            hdc_mem, &src_pt as ptr, 0, &blend as ptr, ULW_ALPHA
+        )
+
+        anim_tick += 1
+        Sleep(16)
+    }
+
+    if tray_added {
+        let _td = Shell_NotifyIconA(NIM_DELETE, &tray_buf[0] as ptr)
+    }
+    let _s = SelectObject(hdc_mem, old_bm)
+    let _o = DeleteObject(hbm)
+    let _d = DeleteDC(hdc_mem)
+    let _r = ReleaseDC(null, hdc_screen)
+    let _w = DestroyWindow(hwnd)
+    return 0
+}
+#else
+fn main() -> i32 {
+    println("examples/cursor_cat: Win32 layered transparent cursor pet (run on Windows x64).")
+    return 0
+}
+#endif

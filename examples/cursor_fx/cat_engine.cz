@@ -1,0 +1,2485 @@
+// examples/cursor_fx/cat_engine.cz — Full czWelcome CatCompanionEngine state machine (14+ actions!)
+// Supports: walk, gallop/run, settled, chase-tail (360 spin), meow (+ comic bubble), shake/happy wiggle,
+// stretch (play bow), drag, turning, 2.05s lie-down Hermite transition, sleep (+ paired z/Z), wakeHop,
+// paw slam swat (L/R/both + 3-hit queue + impact rays), scroll 3D somersault roll, and dizzy belly-up!
+use std.math
+use math3d
+use raster
+use cat_poses
+use cat_render
+use critters
+
+const FREE_NONE: i32 = 0
+const FREE_STROLL: i32 = 1
+const FREE_ZOOMIES: i32 = 2
+const FREE_HUNT_ROACH: i32 = 3
+const FREE_CHASE_BUTTERFLY: i32 = 4
+const FREE_CHASE_LASER: i32 = 5
+const FREE_ROLL: i32 = 6
+const FREE_NAP: i32 = 7
+const FREE_PLAY_IDLE: i32 = 8
+const FREE_POOP: i32 = 9
+const FREE_PLAY_YARN: i32 = 10
+const FREE_EAT: i32 = 11
+const FREE_SIDE_ROLL: i32 = 12
+
+const IDLE_NONE: i32 = 0
+const IDLE_CHASE_TAIL: i32 = 1
+const IDLE_MEOW: i32 = 2
+const IDLE_SHAKE: i32 = 3
+const IDLE_STRETCH: i32 = 4
+
+const STAGE_SETTLED: i32 = 0
+const STAGE_RANDOM: i32 = 1
+const STAGE_TURNING: i32 = 2
+const STAGE_SITTING: i32 = 3
+const STAGE_LYING: i32 = 4
+const STAGE_SLEEPING: i32 = 5
+
+const GAIT_IDLE: i32 = 0
+const GAIT_WALK: i32 = 1
+const GAIT_RUN: i32 = 2
+
+const FX_MAX: usize = 24
+const FX_NONE: i32 = 0
+const FX_Z: i32 = 1
+const FX_HEART: i32 = 2
+const FX_SPARK: i32 = 3
+
+struct FloatFx {
+    kind: i32,
+    x: f64, y: f64,
+    vx: f64, vy: f64,
+    life: f64, max_life: f64,
+    sz: f64
+}
+
+const MAX_PROP_DIRTY: usize = 8
+
+struct CatEngine {
+    cx: f64, cy: f64,
+    vx: f64, vy: f64,
+    yaw: f64, desired_yaw: f64, yaw_vel: f64, yaw_spin_dir: f64, prev_yaw: f64,
+    head_yaw: f64, look_x: f64, look_y: f64,
+    gait_mode: i32,
+    walk_off_hold: f64, run_on_hold: f64,
+    stride_phase: f64, eff_rig_speed: f64, run_blend: f64,
+    turn_step_phase: f64, turn_step_mix: f64,
+    sleep_blend: f64, dizzy_blend: f64, drag_blend: f64, happy_blend: f64,
+    wake_hop_until: f64,
+    swat_active: bool, swat_phase: f64, swat_kind: i32, swat_side: f64,
+    swat_hit: bool, swat_hit_x: f64, swat_hit_y: f64,
+    swat_queue_cnt: i32, swat_q0: i32, swat_q1: i32, swat_q2: i32,
+    swat_tgt_x: f64, swat_tgt_y: f64,
+    scroll_until: f64, scroll_accum: f64, scroll_rate: f64, scroll_dir: f64,
+    roll_active: bool, roll_phase: f64, roll_vel: f64, roll_sum: f64, roll_blend: f64,
+    inertia_vx: f64, inertia_vz: f64, inertia_tx: f64, inertia_tz: f64,
+    tail_turn_x: f64, tail_turn_v: f64,
+    dizzy_until: f64, happy_until: f64, shake_energy: f64,
+    idle_action: i32, last_idle_action: i32,
+    idle_start: f64, idle_until: f64, idle_dir: f64,
+    stage: i32, quiet_since: f64,
+    rest_ax: f64, rest_ay: f64,
+    has_face_tgt: bool, face_tgt_yaw: f64,
+    lie_active: bool, lie_phase: f64,
+    next_blink: f64, blink_until: f64,
+    last_sleep_z: f64, last_happy_fx: f64,
+    last_mx: f64, last_my: f64, prev_dx: f64, prev_dy: f64, last_move_ms: f64,
+    rng: u32,
+    coat: i32,
+    demo_action_idx: i32,
+    free_mode: bool,
+    scr_w: f64, scr_h: f64,
+    free_act: i32, last_free_act: i32,
+    free_bag: [12]i32, free_bag_pos: usize, free_bag_len: usize,
+    idle_bag: [4]i32, idle_bag_pos: usize,
+    poop_enabled: bool,
+    free_timer: f64, free_wp_x: f64, free_wp_y: f64, free_hops_left: i32,
+    free_roll_until: f64,
+    poop_mix: f64, poop_stage_t: f64, poop_dropped: bool, poop_sub: i32, poop_fx_t: f64,
+    poop_drop_x: f64, poop_drop_y: f64, poop_pile_idx: i32,
+    poop_push_idx: i32, poop_extrude: f64, poop_strain: f64,
+    poop_squat_yaw: f64, poop_squat_yaw_set: bool,
+    poop_fall_active: bool, poop_fall_x: f64, poop_fall_y: f64, poop_fall_h: f64, poop_fall_vy: f64, poop_fall_coils: i32,
+    poop_fall_sx: f64, poop_fall_sy: f64, poop_fall_tx: f64, poop_fall_ty: f64, poop_fall_t: f64, poop_fall_dur: f64, poop_fall_h0: f64,
+    side_roll_blend: f64, side_roll_phase: f64, side_roll_dir: f64,
+    eat_mix: f64, eat_crumb_t: f64, eat_cycle_t: f64, eat_bite_taken: bool, just_ate_boost: bool,
+    eat_angle: f64, eat_angle_set: bool,
+    poops: [12]PoopPile, poop_cursor: usize,
+    smears: [128]PoopSmear, smear_cursor: usize,
+    prop_dirty: bool, px0: i32, py0: i32, px1: i32, py1: i32,
+    pd_cnt: usize, pd_x0: [8]i32, pd_y0: [8]i32, pd_x1: [8]i32, pd_y1: [8]i32,
+    live_split_mode: bool,
+    has_pose_cache: bool,
+    cached_pose: CatRigPose,
+    cached_ex: CatExtras,
+    cached_cx: f64, cached_cy: f64,
+    cached_sy: f64, cached_cos_y: f64,
+    cat_box_x0: i32, cat_box_y0: i32, cat_box_x1: i32, cat_box_y1: i32,
+    drag_prop: i32, drag_poop_idx: usize,
+    drag_off_x: f64, drag_off_y: f64,
+    last_smear_x: f64, last_smear_y: f64,
+    prop_cooldown_until: f64,
+    jump_active: bool, jump_t: f64, jump_dur: f64, jump_peak: f64, jump_cooldown_until: f64,
+    yarn: YarnBall,
+    bowl: FoodBowl,
+    critter: Critter,
+    accent: Rgb,
+    fx: [24]FloatFx
+}
+
+fn eng_rand(e: *CatEngine) -> f64 {
+    var x = e.rng
+    if x == 0 { x = 0x9E3779B9 }
+    x = x ^ (x << 13); x = x ^ (x >> 17); x = x ^ (x << 5)
+    e.rng = x
+    return ((x & 0xFFFF) as f64) / 65535.0
+}
+
+fn eng_spawn_fx(e: *CatEngine, kind: i32, x: f64, y: f64, vx: f64, vy: f64, max_ms: f64, sz: f64) -> void {
+    var i: usize = 0
+    while i < FX_MAX {
+        if e.fx[i].kind == FX_NONE {
+            e.fx[i] = FloatFx { kind: kind, x: x, y: y, vx: vx, vy: vy, life: 0.0, max_life: max_ms * 0.001, sz: sz }
+            return
+        }
+        i += 1
+    }
+}
+
+fn eng_init(x: f64, y: f64, now_ms: f64) -> CatEngine {
+    let empty_fx = FloatFx { kind: FX_NONE, x: 0.0, y: 0.0, vx: 0.0, vy: 0.0, life: 0.0, max_life: 1.0, sz: 5.0 }
+    return CatEngine {
+        cx: x, cy: y, vx: 0.0, vy: 0.0,
+        yaw: 0.45, desired_yaw: 0.45, yaw_vel: 0.0, yaw_spin_dir: 0.0, prev_yaw: 0.45,
+        head_yaw: 0.0, look_x: 0.0, look_y: 0.0,
+        gait_mode: GAIT_IDLE, walk_off_hold: 0.0, run_on_hold: 0.0,
+        stride_phase: 0.0, eff_rig_speed: 0.0, run_blend: 0.0,
+        turn_step_phase: 0.0, turn_step_mix: 0.0,
+        sleep_blend: 0.0, dizzy_blend: 0.0, drag_blend: 0.0, happy_blend: 0.0,
+        wake_hop_until: 0.0,
+        swat_active: false, swat_phase: 0.0, swat_kind: 0, swat_side: 1.0,
+        swat_hit: false, swat_hit_x: x, swat_hit_y: y,
+        swat_queue_cnt: 0, swat_q0: 0, swat_q1: 0, swat_q2: 0,
+        swat_tgt_x: x, swat_tgt_y: y,
+        scroll_until: 0.0, scroll_accum: 0.0, scroll_rate: 0.0, scroll_dir: 1.0,
+        roll_active: false, roll_phase: 0.0, roll_vel: 0.0, roll_sum: 0.0, roll_blend: 0.0,
+        inertia_vx: 0.0, inertia_vz: 0.0, inertia_tx: 0.0, inertia_tz: 0.0,
+        tail_turn_x: 0.0, tail_turn_v: 0.0,
+        dizzy_until: 0.0, happy_until: 0.0, shake_energy: 0.0,
+        idle_action: IDLE_NONE, last_idle_action: IDLE_NONE,
+        idle_start: 0.0, idle_until: 0.0, idle_dir: 1.0,
+        stage: STAGE_SETTLED, quiet_since: now_ms,
+        rest_ax: -999.0, rest_ay: -999.0,
+        has_face_tgt: false, face_tgt_yaw: -0.9,
+        lie_active: false, lie_phase: 0.0,
+        next_blink: now_ms + 2400.0, blink_until: 0.0,
+        last_sleep_z: 0.0, last_happy_fx: 0.0,
+        last_mx: x, last_my: y, prev_dx: 0.0, prev_dy: 0.0, last_move_ms: now_ms,
+        rng: 0xC2CA73D1,
+        coat: CAT_COAT_BLACK,
+        demo_action_idx: 0,
+        free_mode: true,
+        scr_w: 1280.0, scr_h: 720.0,
+        free_act: FREE_NONE, last_free_act: FREE_NONE,
+        free_bag: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12], free_bag_pos: 12, free_bag_len: 12,
+        idle_bag: [1, 2, 3, 4], idle_bag_pos: 4,
+        poop_enabled: true,
+        free_timer: 0.4, free_wp_x: x, free_wp_y: y, free_hops_left: 0,
+        free_roll_until: 0.0,
+        poop_mix: 0.0, poop_stage_t: 0.0, poop_dropped: false, poop_sub: 0, poop_fx_t: 0.0,
+        poop_drop_x: x, poop_drop_y: y, poop_pile_idx: -1,
+        poop_push_idx: 0, poop_extrude: 0.0, poop_strain: 0.0,
+        poop_squat_yaw: 0.0, poop_squat_yaw_set: false,
+        poop_fall_active: false, poop_fall_x: 0.0, poop_fall_y: 0.0, poop_fall_h: 0.0, poop_fall_vy: 0.0, poop_fall_coils: 0,
+        poop_fall_sx: 0.0, poop_fall_sy: 0.0, poop_fall_tx: 0.0, poop_fall_ty: 0.0, poop_fall_t: 0.0, poop_fall_dur: 0.28, poop_fall_h0: 0.0,
+        side_roll_blend: 0.0, side_roll_phase: 0.0, side_roll_dir: 1.0,
+        eat_mix: 0.0, eat_crumb_t: 0.0, eat_cycle_t: 0.0, eat_bite_taken: false, just_ate_boost: false,
+        eat_angle: -1.57, eat_angle_set: false,
+        poops: [poop_empty(); 12], poop_cursor: 0,
+        smears: [smear_empty(); 128], smear_cursor: 0,
+        prop_dirty: false, px0: 0, py0: 0, px1: -1, py1: -1,
+        pd_cnt: 0, pd_x0: [0; 8], pd_y0: [0; 8], pd_x1: [-1; 8], pd_y1: [-1; 8],
+        live_split_mode: false,
+        has_pose_cache: false,
+        cached_pose: cat_default_pose(),
+        cached_ex: CatExtras {
+            swat_side: 1.0, is_double_swat: false, swat_impact_alpha: 0.0,
+            shake_arc_alpha: 0.0, meow_mix: 0.0, dizzy_star_alpha: 0.0, dizzy_star_phase: 0.0
+        },
+        cached_cx: x, cached_cy: y, cached_sy: 0.0, cached_cos_y: 1.0,
+        cat_box_x0: 0, cat_box_y0: 0, cat_box_x1: -1, cat_box_y1: -1,
+        drag_prop: 0, drag_poop_idx: 0,
+        drag_off_x: 0.0, drag_off_y: 0.0,
+        last_smear_x: 0.0, last_smear_y: 0.0,
+        prop_cooldown_until: 0.0,
+        jump_active: false, jump_t: 0.0, jump_dur: 0.52, jump_peak: 50.0, jump_cooldown_until: 0.0,
+        yarn: yarn_empty(),
+        bowl: bowl_empty(),
+        critter: critter_empty(),
+        accent: Rgb { r: 245, g: 158, b: 11 }, // #f59e0b czWelcome accent default
+        fx: [empty_fx; 24]
+    }
+}
+
+const POOP_PARK_R: f64 = 38.0
+const POOP_JUMP_R: f64 = 28.0
+const POOP_WAYPOINT_R: f64 = 72.0
+const SMEAR_JUMP_R: f64 = 17.0
+const SMEAR_WAYPOINT_R: f64 = 32.0
+
+fn eng_poop_skip_idx(e: *CatEngine, sc: f64) -> i32 {
+    let _sc = sc
+    if e.free_act == FREE_POOP && e.poop_stage_t < 7.80 {
+        if e.poop_pile_idx >= 0 && (e.poop_pile_idx as usize) < MAX_POOPS && e.poops[e.poop_pile_idx as usize].active {
+            return e.poop_pile_idx
+        }
+    }
+    return -1
+}
+
+fn eng_pos_in_poop(e: *CatEngine, x: f64, y: f64, sc: f64, radius: f64) -> bool {
+    let skip_i = eng_poop_skip_idx(e, sc)
+    let r2 = radius * radius
+    var i: usize = 0
+    while i < MAX_POOPS {
+        if e.poops[i].active && (i as i32) != skip_i {
+            let dx = x - e.poops[i].x
+            let dy = y - e.poops[i].y
+            if dx * dx + dy * dy < r2 {
+                return true
+            }
+        }
+        i += 1
+    }
+    return false
+}
+
+fn eng_pos_near_smear(e: *CatEngine, x: f64, y: f64, radius: f64) -> bool {
+    let r2 = radius * radius
+    let pad = radius as i32
+    let xi = x as i32; let yi = y as i32
+    var i: usize = 0
+    while i < MAX_SMEARS {
+        if e.smears[i].active {
+            if xi + pad >= e.smears[i].bx0 && xi - pad <= e.smears[i].bx1 && yi + pad >= e.smears[i].by0 && yi - pad <= e.smears[i].by1 {
+                let sx = e.smears[i].x1 - e.smears[i].x0
+                let sy = e.smears[i].y1 - e.smears[i].y0
+                let sl2 = sx * sx + sy * sy
+                var t = 0.0
+                if sl2 > 0.001 {
+                    t = clamp_f64(((x - e.smears[i].x0) * sx + (y - e.smears[i].y0) * sy) / sl2, 0.0, 1.0)
+                }
+                let dx = x - (e.smears[i].x0 + sx * t)
+                let dy = y - (e.smears[i].y0 + sy * t)
+                if dx * dx + dy * dy < r2 {
+                    return true
+                }
+            }
+        }
+        i += 1
+    }
+    return false
+}
+
+fn eng_pick_desktop_pt(e: *CatEngine, margin_x: f64, margin_top: f64, margin_bot: f64) -> Vec3 {
+    let w = max_f64(margin_x * 2.0 + 40.0, e.scr_w)
+    let h = max_f64(margin_top + margin_bot + 40.0, e.scr_h)
+    let x = margin_x + eng_rand(e) * (w - margin_x * 2.0)
+    let y = margin_top + eng_rand(e) * (h - margin_top - margin_bot)
+    return Vec3 { x: x, y: y, z: 0.0 }
+}
+
+fn eng_pick_safe_desktop_pt(e: *CatEngine, margin_x: f64, margin_top: f64, margin_bot: f64, sc: f64) -> Vec3 {
+    var best = eng_pick_desktop_pt(e, margin_x, margin_top, margin_bot)
+    let wp_r = POOP_WAYPOINT_R * sc
+    let sm_r = SMEAR_WAYPOINT_R * sc
+    var tries: i32 = 0
+    while tries < 18 {
+        let p = eng_pick_desktop_pt(e, margin_x, margin_top, margin_bot)
+        if !eng_pos_in_poop(e, p.x, p.y, sc, wp_r) {
+            best = p
+            if !eng_pos_near_smear(e, p.x, p.y, sm_r) {
+                return p
+            }
+        }
+        tries += 1
+    }
+    return best
+}
+
+fn eng_clamp_target_out_of_poop(e: *CatEngine, tx: f64, ty: f64, sc: f64) -> Vec3 {
+    // Gentle parking offset ONLY when target itself is directly on top of a poop pile.
+    // Never acts as a wall when moving past or across a pile/smear — the cat jumps over instead!
+    let skip_i = eng_poop_skip_idx(e, sc)
+    let safe_r = POOP_PARK_R * sc
+    var rx = tx; var ry = ty
+    var clamped = 0.0
+    var i: usize = 0
+    while i < MAX_POOPS {
+        if e.poops[i].active && (i as i32) != skip_i {
+            let px = e.poops[i].x; let py = e.poops[i].y
+            let dx = rx - px; let dy = ry - py
+            let d = fx_sqrt(dx * dx + dy * dy)
+            if d < safe_r {
+                clamped = 1.0
+                var nx = e.cx - px; var ny = e.cy - py
+                let nd = fx_sqrt(nx * nx + ny * ny)
+                if nd > 0.5 { nx /= nd; ny /= nd }
+                else { nx = 1.0; ny = 0.0 }
+                rx = clamp_f64(px + nx * safe_r, 48.0 * sc, max_f64(60.0 * sc, e.scr_w - 48.0 * sc))
+                ry = clamp_f64(py + ny * safe_r, 64.0 * sc, max_f64(80.0 * sc, e.scr_h - 42.0 * sc))
+            }
+        }
+        i += 1
+    }
+    return Vec3 { x: rx, y: ry, z: clamped }
+}
+
+fn eng_detect_hazard_ahead(e: *CatEngine, ux: f64, uy: f64, sc: f64) -> i32 {
+    // Returns 0 = clear, 1 = smear ahead/under, 2 = poop pile ahead/under
+    let skip_i = eng_poop_skip_idx(e, sc)
+    let look_len = 46.0 * sc
+    let pr = POOP_JUMP_R * sc
+    let pr2 = pr * pr
+    var i: usize = 0
+    while i < MAX_POOPS {
+        if e.poops[i].active && (i as i32) != skip_i {
+            let ox = e.poops[i].x - e.cx
+            let oy = e.poops[i].y - e.cy
+            let t = clamp_f64(ox * ux + oy * uy, 0.0, look_len)
+            let dx = ox - ux * t
+            let dy = oy - uy * t
+            if dx * dx + dy * dy <= pr2 { return 2 }
+        }
+        i += 1
+    }
+    let sr = SMEAR_JUMP_R * sc
+    let sr2 = sr * sr
+    let pad = (sr + look_len) as i32
+    let cxi = e.cx as i32; let cyi = e.cy as i32
+    var sm_i: usize = 0
+    while sm_i < MAX_SMEARS {
+        if e.smears[sm_i].active {
+            if cxi + pad >= e.smears[sm_i].bx0 && cxi - pad <= e.smears[sm_i].bx1 && cyi + pad >= e.smears[sm_i].by0 && cyi - pad <= e.smears[sm_i].by1 {
+                let ax = e.smears[sm_i].x1 - e.smears[sm_i].x0
+                let ay = e.smears[sm_i].y1 - e.smears[sm_i].y0
+                let al2 = ax * ax + ay * ay
+                var step_k: i32 = 0
+                while step_k <= 4 {
+                    let frac = (step_k as f64) * 0.25
+                    let sx = e.cx + ux * look_len * frac
+                    let sy = e.cy + uy * look_len * frac
+                    var u = 0.0
+                    if al2 > 0.001 {
+                        u = clamp_f64(((sx - e.smears[sm_i].x0) * ax + (sy - e.smears[sm_i].y0) * ay) / al2, 0.0, 1.0)
+                    }
+                    let qx = sx - (e.smears[sm_i].x0 + ax * u)
+                    let qy = sy - (e.smears[sm_i].y0 + ay * u)
+                    if qx * qx + qy * qy <= sr2 { return 1 }
+                    step_k += 1
+                }
+            }
+        }
+        sm_i += 1
+    }
+    return 0
+}
+
+fn eng_try_start_jump(e: *CatEngine, haz: i32, now_ms: f64) -> void {
+    if haz == 0 || e.jump_active || now_ms < e.jump_cooldown_until { return }
+    e.jump_active = true
+    e.jump_t = 0.0
+    if haz == 2 {
+        e.jump_dur = 0.56
+        e.jump_peak = 48.0
+    } else {
+        e.jump_dur = 0.44
+        e.jump_peak = 34.0
+    }
+    e.jump_cooldown_until = now_ms + e.jump_dur * 1000.0 + 360.0
+}
+
+fn eng_clear_act_state(e: *CatEngine) -> void {
+    e.poop_mix = 0.0; e.poop_sub = 0; e.poop_strain = 0.0; e.poop_extrude = 0.0
+    e.poop_squat_yaw_set = false
+    e.poop_fall_active = false; e.poop_fall_h = 0.0; e.poop_push_idx = 0
+    e.eat_mix = 0.0; e.eat_cycle_t = 0.0; e.eat_bite_taken = false; e.eat_angle_set = false
+    e.free_roll_until = 0.0
+}
+
+fn eng_spawn_critter(e: *CatEngine, kind: i32, now_ms: f64, sc: f64) -> void {
+    eng_clear_act_state(e)
+    var sx = e.cx + 180.0 * sc
+    if eng_rand(e) < 0.5 { sx = e.cx - 180.0 * sc }
+    let pad_x = 70.0 * sc
+    let pad_top = 80.0 * sc
+    let pad_bot = 82.0 * sc
+    if sx < pad_x || sx > e.scr_w - pad_x {
+        let rp = eng_pick_safe_desktop_pt(e, pad_x, pad_top, pad_bot, sc)
+        sx = rp.x
+    }
+    var sy = clamp_f64(e.cy + (eng_rand(e) - 0.5) * 180.0 * sc, pad_top, max_f64(pad_top + 20.0, e.scr_h - pad_bot))
+    var z0 = 0.0
+    var life = 11.0
+    var dodges: i32 = 1
+    var variant: i32 = 0
+    if kind == CRITTER_BUTTERFLY {
+        z0 = 26.0 + eng_rand(e) * 18.0
+        life = 12.0
+        variant = ((eng_rand(e) * 3.0) as i32) % 3
+        dodges = 2
+    } else if kind == CRITTER_LASER {
+        life = 9.0
+        dodges = 3
+    }
+    e.critter = Critter {
+        kind: kind, x: sx, y: sy, vx: 0.0, vy: 0.0, z: z0,
+        yaw: eng_rand(e) * FX_TAU, phase: 0.0,
+        timer: life, state_t: 0.4 + eng_rand(e) * 0.6,
+        dodges: dodges, variant: variant, caught: false
+    }
+    e.idle_action = IDLE_NONE; e.idle_until = 0.0
+    eng_interrupt_rest(e, now_ms)
+    if e.sleep_blend > 0.35 {
+        e.wake_hop_until = now_ms + 260.0
+        e.sleep_blend = 0.0
+    }
+    if kind == CRITTER_ROACH { e.free_act = FREE_HUNT_ROACH; e.free_timer = 11.5 }
+    else if kind == CRITTER_BUTTERFLY { e.free_act = FREE_CHASE_BUTTERFLY; e.free_timer = 12.5 }
+    else if kind == CRITTER_LASER { e.free_act = FREE_CHASE_LASER; e.free_timer = 9.5 }
+}
+
+fn eng_drop_poop(e: *CatEngine, x: f64, y: f64) -> void {
+    let idx = e.poop_cursor % MAX_POOPS
+    e.poops[idx] = PoopPile { active: true, x: x, y: y, phase: 0.0, coils: 3 }
+    e.poop_cursor = (e.poop_cursor + 1) % MAX_POOPS
+}
+
+fn eng_drop_poop_coil(e: *CatEngine, x: f64, y: f64, coil: i32) -> void {
+    if e.poop_pile_idx >= 0 && (e.poop_pile_idx as usize) < MAX_POOPS && e.poops[e.poop_pile_idx as usize].active {
+        let pi = e.poop_pile_idx as usize
+        e.poops[pi].coils = max_i64(e.poops[pi].coils as i64, coil as i64) as i32
+    } else {
+        let idx = e.poop_cursor % MAX_POOPS
+        e.poops[idx] = PoopPile { active: true, x: x, y: y, phase: 0.0, coils: coil }
+        e.poop_pile_idx = idx as i32
+        e.poop_cursor = (e.poop_cursor + 1) % MAX_POOPS
+    }
+}
+
+fn eng_anus_screen_pt(e: *CatEngine, py_local: f64, pz_local: f64, sc: f64) -> Vec3 {
+    // Exact 3D projection of rear butt right beneath tail base (t_base_l.z = pp.pz - 11.0)!
+    let sy = fx_sin(e.yaw); let cy = fx_cos(e.yaw)
+    let sx = e.cx + pz_local * sy * sc
+    let floor_y = clamp_f64(e.cy + pz_local * cy * CAT_SIN_EL * sc, 72.0 * sc, e.scr_h - 44.0 * sc)
+    let air_h = max_f64(4.0 * sc, py_local * CAT_COS_EL * sc)
+    return Vec3 { x: sx, y: floor_y, z: air_h }
+}
+
+fn eng_mark_prop_dirty(e: *CatEngine, x0: i32, y0: i32, x1: i32, y1: i32) -> void {
+    if x0 > x1 || y0 > y1 { return }
+    e.prop_dirty = true
+    // Coalesce ONLY if overlapping or within 14px; otherwise store as a SEPARATE tiny rect!
+    var i: usize = 0
+    while i < e.pd_cnt {
+        if !(x1 + 14 < e.pd_x0[i] || x0 - 14 > e.pd_x1[i] || y1 + 14 < e.pd_y0[i] || y0 - 14 > e.pd_y1[i]) {
+            if x0 < e.pd_x0[i] { e.pd_x0[i] = x0 }
+            if y0 < e.pd_y0[i] { e.pd_y0[i] = y0 }
+            if x1 > e.pd_x1[i] { e.pd_x1[i] = x1 }
+            if y1 > e.pd_y1[i] { e.pd_y1[i] = y1 }
+            return
+        }
+        i += 1
+    }
+    if e.pd_cnt < MAX_PROP_DIRTY {
+        let k = e.pd_cnt
+        e.pd_x0[k] = x0; e.pd_y0[k] = y0; e.pd_x1[k] = x1; e.pd_y1[k] = y1
+        e.pd_cnt += 1
+    } else {
+        let last = MAX_PROP_DIRTY - 1
+        if x0 < e.pd_x0[last] { e.pd_x0[last] = x0 }
+        if y0 < e.pd_y0[last] { e.pd_y0[last] = y0 }
+        if x1 > e.pd_x1[last] { e.pd_x1[last] = x1 }
+        if y1 > e.pd_y1[last] { e.pd_y1[last] = y1 }
+    }
+}
+
+fn eng_clear_prop_dirty(e: *CatEngine) -> void {
+    e.prop_dirty = false
+    e.pd_cnt = 0
+}
+
+fn eng_bowl_near_cat(e: *CatEngine, sc: f64) -> bool {
+    if !e.bowl.active { return false }
+    return abs_f64(e.cx - e.bowl.x) < 105.0 * sc && abs_f64(e.cy - e.bowl.y) < 95.0 * sc
+}
+
+fn eng_yarn_near_cat(e: *CatEngine, sc: f64) -> bool {
+    if !e.yarn.active { return false }
+    return abs_f64(e.cx - e.yarn.x) < 90.0 * sc && abs_f64(e.cy - e.yarn.y) < 85.0 * sc
+}
+
+fn eng_critter_near_cat(e: *CatEngine, sc: f64) -> bool {
+    if e.critter.kind == CRITTER_NONE { return false }
+    return abs_f64(e.cx - e.critter.x) < 90.0 * sc && abs_f64(e.cy - e.critter.y) < 90.0 * sc
+}
+
+fn eng_clean_poops(e: *CatEngine, sc: f64) -> void {
+    var i: usize = 0
+    while i < MAX_POOPS {
+        if e.poops[i].active {
+            let px = e.poops[i].x; let py = e.poops[i].y
+            eng_spawn_fx(e, FX_SPARK, px, py - 6.0 * sc, (eng_rand(e) - 0.5) * 28.0, -28.0 * sc, 520.0, 5.4 * sc)
+            eng_mark_prop_dirty(e, (px - 26.0 * sc) as i32, (py - 32.0 * sc) as i32, (px + 26.0 * sc) as i32, (py + 16.0 * sc) as i32)
+            e.poops[i].active = false
+        }
+        i += 1
+    }
+    var j: usize = 0
+    while j < MAX_SMEARS {
+        if e.smears[j].active {
+            eng_mark_prop_dirty(e, e.smears[j].bx0, e.smears[j].by0, e.smears[j].bx1, e.smears[j].by1)
+            e.smears[j].active = false
+        }
+        j += 1
+    }
+    if e.drag_prop == 2 { e.drag_prop = 0 }
+}
+
+fn eng_add_smear(e: *CatEngine, x0: f64, y0: f64, x1: f64, y1: f64, sc: f64) -> void {
+    let idx = e.smear_cursor % MAX_SMEARS
+    let w = 4.6 + eng_rand(e) * 4.0
+    let pad = (w * 2.2 + 4.0) * max_f64(0.7, sc)
+    let bx0 = (min_f64(x0, x1) - pad) as i32
+    let by0 = (min_f64(y0, y1) - pad) as i32
+    let bx1 = (max_f64(x0, x1) + pad) as i32
+    let by1 = (max_f64(y0, y1) + pad) as i32
+    e.smears[idx] = PoopSmear {
+        active: true, x0: x0, y0: y0, x1: x1, y1: y1,
+        w: w, seed: eng_rand(e) * 100.0,
+        bx0: bx0, by0: by0, bx1: bx1, by1: by1
+    }
+    eng_mark_prop_dirty(e, bx0, by0, bx1, by1)
+    e.smear_cursor = (e.smear_cursor + 1) % MAX_SMEARS
+}
+
+fn eng_hit_bowl(e: *CatEngine, px: f64, py: f64, sc: f64) -> bool {
+    if !e.bowl.active { return false }
+    let dx = (px - e.bowl.x) / (28.0 * sc)
+    let dy = (py - (e.bowl.y - 4.0 * sc)) / (18.0 * sc)
+    return (dx * dx + dy * dy) <= 1.0
+}
+
+fn eng_hit_poop(e: *CatEngine, px: f64, py: f64, sc: f64) -> i32 {
+    let r = 19.0 * sc
+    let r2 = r * r
+    var best: i32 = -1
+    var best_d2 = r2
+    var i: usize = 0
+    while i < MAX_POOPS {
+        if e.poops[i].active {
+            let dx = px - e.poops[i].x
+            let dy = py - (e.poops[i].y - 4.5 * sc)
+            let d2 = dx * dx + dy * dy
+            if d2 <= best_d2 {
+                best_d2 = d2
+                best = i as i32
+            }
+        }
+        i += 1
+    }
+    return best
+}
+
+fn eng_hit_smear(e: *CatEngine, px: f64, py: f64, sc: f64) -> bool {
+    let r = 18.0 * sc
+    let r2 = r * r
+    let pad = r as i32
+    let pxi = px as i32; let pyi = py as i32
+    var i: usize = 0
+    while i < MAX_SMEARS {
+        if e.smears[i].active {
+            if pxi + pad >= e.smears[i].bx0 && pxi - pad <= e.smears[i].bx1 && pyi + pad >= e.smears[i].by0 && pyi - pad <= e.smears[i].by1 {
+                let ax = e.smears[i].x1 - e.smears[i].x0
+                let ay = e.smears[i].y1 - e.smears[i].y0
+                let al2 = ax * ax + ay * ay
+                var t = 0.0
+                if al2 > 0.001 {
+                    t = clamp_f64(((px - e.smears[i].x0) * ax + (py - e.smears[i].y0) * ay) / al2, 0.0, 1.0)
+                }
+                let dx = px - (e.smears[i].x0 + ax * t)
+                let dy = py - (e.smears[i].y0 + ay * t)
+                if (dx * dx + dy * dy) <= r2 { return true }
+            }
+        }
+        i += 1
+    }
+    return false
+}
+
+fn eng_hit_any_prop(e: *CatEngine, px: f64, py: f64, sc: f64) -> bool {
+    if e.drag_prop != 0 { return true }
+    if eng_hit_bowl(e, px, py, sc) { return true }
+    if eng_hit_poop(e, px, py, sc) >= 0 { return true }
+    return eng_hit_smear(e, px, py, sc)
+}
+
+fn eng_begin_drag_prop(e: *CatEngine, px: f64, py: f64, sc: f64) -> bool {
+    if eng_hit_bowl(e, px, py, sc) {
+        e.drag_prop = 1
+        e.drag_off_x = e.bowl.x - px
+        e.drag_off_y = e.bowl.y - py
+        e.shake_energy = 0.0; e.prev_dx = 0.0; e.prev_dy = 0.0
+        return true
+    }
+    let pidx = eng_hit_poop(e, px, py, sc)
+    if pidx >= 0 {
+        let pu = pidx as usize
+        e.drag_prop = 2
+        e.drag_poop_idx = pu
+        e.drag_off_x = e.poops[pu].x - px
+        e.drag_off_y = e.poops[pu].y - py
+        e.last_smear_x = e.poops[pu].x
+        e.last_smear_y = e.poops[pu].y
+        // Leave an initial dirty smudge right where you grabbed it!
+        eng_add_smear(e, e.last_smear_x - 2.0, e.last_smear_y, e.last_smear_x + 2.0, e.last_smear_y, sc)
+        e.shake_energy = 0.0; e.prev_dx = 0.0; e.prev_dy = 0.0
+        return true
+    }
+    return false
+}
+
+fn eng_update_drag_prop(e: *CatEngine, px: f64, py: f64, sc: f64) -> void {
+    if e.drag_prop == 1 && e.bowl.active {
+        let ox = e.bowl.x; let oy = e.bowl.y
+        let nx = clamp_f64(px + e.drag_off_x, 56.0 * sc, max_f64(70.0 * sc, e.scr_w - 56.0 * sc))
+        let ny = clamp_f64(py + e.drag_off_y, 80.0 * sc, max_f64(90.0 * sc, e.scr_h - 46.0 * sc))
+        let moved = abs_f64(nx - ox) + abs_f64(ny - oy)
+        e.bowl.x = nx; e.bowl.y = ny
+        e.shake_energy = 0.0
+        if moved > 4.0 * sc {
+            e.eat_mix = max_f64(0.0, e.eat_mix - 0.35)
+            e.eat_angle_set = false
+        }
+    } else if e.drag_prop == 2 {
+        let pu = e.drag_poop_idx
+        if pu >= MAX_POOPS || !e.poops[pu].active {
+            e.drag_prop = 0
+            return
+        }
+        let ox = e.poops[pu].x; let oy = e.poops[pu].y
+        let nx = clamp_f64(px + e.drag_off_x, 40.0 * sc, max_f64(60.0 * sc, e.scr_w - 40.0 * sc))
+        let ny = clamp_f64(py + e.drag_off_y, 60.0 * sc, max_f64(80.0 * sc, e.scr_h - 40.0 * sc))
+        if abs_f64(nx - ox) + abs_f64(ny - oy) > 0.5 {
+            eng_mark_prop_dirty(e, (ox - 24.0 * sc) as i32, (oy - 32.0 * sc) as i32, (ox + 24.0 * sc) as i32, (oy + 14.0 * sc) as i32)
+            eng_mark_prop_dirty(e, (nx - 24.0 * sc) as i32, (ny - 32.0 * sc) as i32, (nx + 24.0 * sc) as i32, (ny + 14.0 * sc) as i32)
+        }
+        e.poops[pu].x = nx; e.poops[pu].y = ny
+        e.shake_energy = 0.0
+        let dx = nx - e.last_smear_x; let dy = ny - e.last_smear_y
+        let d = fx_sqrt(dx * dx + dy * dy)
+        if d >= 5.5 * sc {
+            // Subdivide rapid drag jumps into silky continuous segments (<= 14*sc) with tiny separate dirty rects!
+            var steps = (d / (14.0 * sc)) as i32
+            if steps < 1 { steps = 1 }
+            if steps > 6 { steps = 6 }
+            var si: i32 = 1
+            var sx0 = e.last_smear_x; var sy0 = e.last_smear_y
+            while si <= steps {
+                let u = (si as f64) / (steps as f64)
+                let tx = e.last_smear_x + dx * u
+                let ty = e.last_smear_y + dy * u
+                eng_add_smear(e, sx0, sy0, tx, ty, sc)
+                sx0 = tx; sy0 = ty
+                si += 1
+            }
+            e.last_smear_x = nx; e.last_smear_y = ny
+        }
+    }
+}
+
+fn eng_end_drag_prop(e: *CatEngine) -> void {
+    e.drag_prop = 0
+}
+
+fn eng_delete_poop_at(e: *CatEngine, px: f64, py: f64, sc: f64) -> bool {
+    let pidx = eng_hit_poop(e, px, py, sc)
+    var removed = false
+    if pidx >= 0 {
+        let pu = pidx as usize
+        let rx = e.poops[pu].x; let ry = e.poops[pu].y
+        e.poops[pu].active = false
+        if e.drag_prop == 2 && e.drag_poop_idx == pu { e.drag_prop = 0 }
+        eng_spawn_fx(e, FX_SPARK, rx, ry - 6.0 * sc, -18.0 * sc, -26.0 * sc, 420.0, 4.6 * sc)
+        eng_spawn_fx(e, FX_SPARK, rx, ry - 6.0 * sc,  18.0 * sc, -26.0 * sc, 420.0, 4.6 * sc)
+        eng_mark_prop_dirty(e, (rx - 30.0 * sc) as i32, (ry - 34.0 * sc) as i32, (rx + 30.0 * sc) as i32, (ry + 24.0 * sc) as i32)
+        // Also wipe smears right under the deleted poop pile
+        let r2 = (28.0 * sc) * (28.0 * sc)
+        var j: usize = 0
+        while j < MAX_SMEARS {
+            if e.smears[j].active {
+                let mx = (e.smears[j].x0 + e.smears[j].x1) * 0.5
+                let my = (e.smears[j].y0 + e.smears[j].y1) * 0.5
+                if ((mx - rx) * (mx - rx) + (my - ry) * (my - ry)) <= r2 {
+                    eng_mark_prop_dirty(e, e.smears[j].bx0, e.smears[j].by0, e.smears[j].bx1, e.smears[j].by1)
+                    e.smears[j].active = false
+                }
+            }
+            j += 1
+        }
+        removed = true
+    } else if eng_hit_smear(e, px, py, sc) {
+        // Right-clicking directly on a smear cleans that patch too!
+        let r2 = (30.0 * sc) * (30.0 * sc)
+        var j: usize = 0
+        while j < MAX_SMEARS {
+            if e.smears[j].active {
+                let mx = (e.smears[j].x0 + e.smears[j].x1) * 0.5
+                let my = (e.smears[j].y0 + e.smears[j].y1) * 0.5
+                if ((mx - px) * (mx - px) + (my - py) * (my - py)) <= r2 {
+                    eng_mark_prop_dirty(e, e.smears[j].bx0, e.smears[j].by0, e.smears[j].bx1, e.smears[j].by1)
+                    e.smears[j].active = false
+                }
+            }
+            j += 1
+        }
+        eng_spawn_fx(e, FX_SPARK, px, py - 4.0 * sc, 0.0, -22.0 * sc, 360.0, 4.0 * sc)
+        removed = true
+    }
+    return removed
+}
+
+fn eng_spawn_yarn(e: *CatEngine, now_ms: f64, sc: f64) -> void {
+    let rp = eng_pick_safe_desktop_pt(e, 85.0 * sc, 95.0 * sc, 85.0 * sc, sc)
+    let cidx = ((eng_rand(e) * 3.0) as i32) % 3
+    e.yarn = YarnBall {
+        active: true, x: rp.x, y: rp.y,
+        vx: (eng_rand(e) - 0.5) * 140.0 * sc,
+        vy: (eng_rand(e) - 0.5) * 90.0 * sc,
+        rot: 0.0, color_idx: cidx, hits_left: 4
+    }
+    e.critter.kind = CRITTER_NONE
+    eng_clear_act_state(e)
+    e.idle_action = IDLE_NONE; e.idle_until = 0.0
+    eng_interrupt_rest(e, now_ms)
+    e.free_act = FREE_PLAY_YARN
+    e.free_timer = 11.5
+}
+
+fn eng_spawn_bowl(e: *CatEngine, now_ms: f64, sc: f64) -> void {
+    // Keep the bowl wherever the user dragged it! Only pick a random spot when spawning the very first time.
+    if !e.bowl.active {
+        let rp = eng_pick_safe_desktop_pt(e, 110.0 * sc, max_f64(110.0 * sc, e.scr_h * 0.42), 82.0 * sc, sc)
+        e.bowl = FoodBowl { active: true, x: rp.x, y: rp.y, food: 0.0, pour_t: 1.65, pour_phase: 0.0 }
+    } else if e.bowl.food < 0.92 {
+        e.bowl.pour_t = 1.65
+        e.bowl.pour_phase = 0.0
+    }
+    e.critter.kind = CRITTER_NONE
+    eng_clear_act_state(e)
+    e.idle_action = IDLE_NONE; e.idle_until = 0.0
+    eng_interrupt_rest(e, now_ms)
+    e.free_act = FREE_EAT
+    e.free_timer = 24.0
+}
+
+fn eng_trigger_poop(e: *CatEngine, now_ms: f64, sc: f64) -> void {
+    if !e.poop_enabled { return }
+    let wp = eng_pick_safe_desktop_pt(e, 95.0 * sc, max_f64(95.0 * sc, e.scr_h * 0.35), 80.0 * sc, sc)
+    e.free_wp_x = wp.x; e.free_wp_y = wp.y
+    eng_clear_act_state(e)
+    e.poop_stage_t = 0.0; e.poop_dropped = false; e.poop_fx_t = 0.0; e.poop_pile_idx = -1
+    e.critter.kind = CRITTER_NONE
+    e.idle_action = IDLE_NONE; e.idle_until = 0.0
+    eng_interrupt_rest(e, now_ms)
+    e.free_act = FREE_POOP
+    e.free_timer = 16.0
+}
+
+fn eng_trigger_side_roll(e: *CatEngine, now_ms: f64) -> void {
+    e.critter.kind = CRITTER_NONE
+    eng_clear_act_state(e)
+    e.idle_action = IDLE_NONE; e.idle_until = 0.0
+    eng_interrupt_rest(e, now_ms)
+    e.vx *= 0.25; e.vy *= 0.25
+    e.side_roll_phase = 0.0
+    if eng_rand(e) < 0.5 { e.side_roll_dir = 1.0 } else { e.side_roll_dir = -1.0 }
+    e.free_act = FREE_SIDE_ROLL
+    e.free_timer = 2.0
+}
+
+fn eng_refill_free_bag(e: *CatEngine) -> void {
+    var n: usize = 0
+    var act: i32 = 1
+    while act <= 12 {
+        if e.poop_enabled || act != FREE_POOP {
+            e.free_bag[n] = act
+            n += 1
+        }
+        act += 1
+    }
+    e.free_bag_len = n
+    // Fisher-Yates shuffle across all enabled Free Actions -> exact equal share per cycle!
+    if n > 1 {
+        var k: usize = n - 1
+        while k > 0 {
+            let j = ((eng_rand(e) * ((k + 1) as f64)) as usize) % (k + 1)
+            let tmp = e.free_bag[k]
+            e.free_bag[k] = e.free_bag[j]
+            e.free_bag[j] = tmp
+            k -= 1
+        }
+        // Avoid back-to-back repeat across cycle boundaries
+        if e.free_bag[0] == e.last_free_act {
+            let tmp2 = e.free_bag[0]
+            e.free_bag[0] = e.free_bag[1]
+            e.free_bag[1] = tmp2
+        }
+    }
+    e.free_bag_pos = 0
+}
+
+fn eng_refill_idle_bag(e: *CatEngine) -> void {
+    var i: usize = 0
+    while i < 4 {
+        e.idle_bag[i] = (i as i32) + 1
+        i += 1
+    }
+    var k: usize = 3
+    while k > 0 {
+        let j = ((eng_rand(e) * ((k + 1) as f64)) as usize) % (k + 1)
+        let tmp = e.idle_bag[k]
+        e.idle_bag[k] = e.idle_bag[j]
+        e.idle_bag[j] = tmp
+        k -= 1
+    }
+    if e.idle_bag[0] == e.last_idle_action {
+        let tmp2 = e.idle_bag[0]
+        e.idle_bag[0] = e.idle_bag[1]
+        e.idle_bag[1] = tmp2
+    }
+    e.idle_bag_pos = 0
+}
+
+fn eng_pick_next_free_act(e: *CatEngine, now_ms: f64, sc: f64) -> void {
+    // Fair equal-probability shuffle bag across all enabled free actions (12 w/ poop, 11 w/o poop)
+    e.just_ate_boost = false
+    if e.free_bag_pos >= e.free_bag_len {
+        eng_refill_free_bag(e)
+    }
+    var next_act = e.free_bag[e.free_bag_pos]
+    e.free_bag_pos += 1
+    if !e.poop_enabled && next_act == FREE_POOP {
+        eng_refill_free_bag(e)
+        next_act = e.free_bag[0]
+        e.free_bag_pos = 1
+    }
+    e.free_act = next_act
+    e.last_free_act = next_act
+    e.critter.kind = CRITTER_NONE
+    eng_clear_act_state(e)
+
+    if next_act == FREE_STROLL {
+        let wp = eng_pick_safe_desktop_pt(e, 75.0 * sc, 90.0 * sc, 80.0 * sc, sc)
+        e.free_wp_x = wp.x; e.free_wp_y = wp.y
+        e.free_timer = 4.5 + eng_rand(e) * 3.0
+        eng_interrupt_rest(e, now_ms)
+    } else if next_act == FREE_ZOOMIES {
+        let wp = eng_pick_safe_desktop_pt(e, 90.0 * sc, 95.0 * sc, 85.0 * sc, sc)
+        e.free_wp_x = wp.x; e.free_wp_y = wp.y
+        e.free_hops_left = 1 + ((eng_rand(e) * 2.0) as i32)
+        e.free_timer = 6.5
+        eng_interrupt_rest(e, now_ms)
+    } else if next_act == FREE_HUNT_ROACH {
+        eng_spawn_critter(e, CRITTER_ROACH, now_ms, sc)
+    } else if next_act == FREE_CHASE_BUTTERFLY {
+        eng_spawn_critter(e, CRITTER_BUTTERFLY, now_ms, sc)
+    } else if next_act == FREE_CHASE_LASER {
+        eng_spawn_critter(e, CRITTER_LASER, now_ms, sc)
+    } else if next_act == FREE_PLAY_YARN {
+        eng_spawn_yarn(e, now_ms, sc)
+    } else if next_act == FREE_EAT {
+        eng_spawn_bowl(e, now_ms, sc)
+    } else if next_act == FREE_POOP {
+        eng_trigger_poop(e, now_ms, sc)
+    } else if next_act == FREE_SIDE_ROLL {
+        eng_trigger_side_roll(e, now_ms)
+    } else if next_act == FREE_ROLL {
+        eng_interrupt_rest(e, now_ms)
+        e.idle_action = IDLE_NONE; e.idle_until = 0.0
+        e.free_roll_until = now_ms + 950.0
+        e.scroll_dir = 1.0
+        if eng_rand(e) < 0.5 { e.scroll_dir = -1.0 }
+        e.scroll_until = now_ms + 950.0
+        e.free_timer = 2.1
+    } else if next_act == FREE_NAP {
+        let wp = eng_pick_safe_desktop_pt(e, 100.0 * sc, max_f64(100.0 * sc, e.scr_h * 0.45), 76.0 * sc, sc)
+        e.free_wp_x = wp.x; e.free_wp_y = wp.y
+        e.free_timer = 11.0 + eng_rand(e) * 4.5
+        eng_interrupt_rest(e, now_ms)
+    } else {
+        eng_trigger_idle_action(e, now_ms, IDLE_NONE)
+        e.free_timer = 2.0
+    }
+}
+
+fn eng_set_poop_enabled(e: *CatEngine, enabled: bool, now_ms: f64, sc: f64) -> void {
+    if e.poop_enabled == enabled { return }
+    e.poop_enabled = enabled
+    e.free_bag_pos = e.free_bag_len
+    if !enabled {
+        eng_clean_poops(e, sc)
+        if e.free_act == FREE_POOP {
+            eng_clear_act_state(e)
+            if e.free_mode {
+                eng_pick_next_free_act(e, now_ms, sc)
+            } else {
+                e.free_act = FREE_NONE
+            }
+        }
+    }
+}
+
+fn eng_step_props(e: *CatEngine, sec: f64, sc: f64) -> void {
+    var pi: usize = 0
+    while pi < MAX_POOPS {
+        if e.poops[pi].active { e.poops[pi].phase += sec }
+        pi += 1
+    }
+    if e.bowl.active && e.bowl.pour_t > 0.0 {
+        e.bowl.pour_t = max_f64(0.0, e.bowl.pour_t - sec)
+        e.bowl.pour_phase += sec
+        e.bowl.food = min_f64(1.0, e.bowl.food + sec * 0.78)
+        if e.bowl.pour_t <= 0.01 {
+            e.bowl.pour_t = 0.0
+            e.bowl.food = 1.0
+        }
+    }
+    if e.yarn.active {
+        e.yarn.x += e.yarn.vx * sec
+        e.yarn.y += e.yarn.vy * sec
+        let spd = fx_sqrt(e.yarn.vx * e.yarn.vx + e.yarn.vy * e.yarn.vy)
+        e.yarn.rot += (spd * 0.085 / max_f64(0.5, sc)) * sec
+        let drag = fx_exp_neg(sec / 0.85)
+        e.yarn.vx *= drag
+        e.yarn.vy *= drag
+        let px0 = 56.0 * sc; let py0 = 76.0 * sc; let py1 = 62.0 * sc
+        if e.yarn.x < px0 { e.yarn.x = px0; e.yarn.vx = abs_f64(e.yarn.vx) * 0.82 }
+        if e.yarn.x > e.scr_w - px0 { e.yarn.x = e.scr_w - px0; e.yarn.vx = -abs_f64(e.yarn.vx) * 0.82 }
+        if e.yarn.y < py0 { e.yarn.y = py0; e.yarn.vy = abs_f64(e.yarn.vy) * 0.82 }
+        if e.yarn.y > e.scr_h - py1 { e.yarn.y = e.scr_h - py1; e.yarn.vy = -abs_f64(e.yarn.vy) * 0.82 }
+    }
+}
+
+fn eng_step_critter(e: *CatEngine, sec: f64, sc: f64) -> void {
+    if e.critter.kind == CRITTER_NONE { return }
+    e.critter.timer -= sec
+    e.critter.phase += sec
+    e.critter.state_t -= sec
+    let pad_x = 65.0 * sc
+    let pad_top = 80.0 * sc
+    let pad_bot = 78.0 * sc
+    let dx_cat = e.critter.x - e.cx
+    let dy_cat = e.critter.y - e.cy
+    let d_cat = max_f64(1.0, fx_sqrt(dx_cat * dx_cat + dy_cat * dy_cat))
+
+    if e.critter.kind == CRITTER_ROACH {
+        var spd = 95.0 * sc
+        if d_cat < 115.0 * sc {
+            // Panic scurry away from cat!
+            spd = 245.0 * sc
+            if e.critter.state_t <= 0.0 {
+                let away_a = fx_atan2(dy_cat, dx_cat) + (eng_rand(e) - 0.5) * 1.1
+                e.critter.yaw = away_a
+                e.critter.state_t = 0.25 + eng_rand(e) * 0.25
+            }
+        } else if e.critter.state_t <= 0.0 {
+            if eng_rand(e) < 0.28 {
+                e.critter.vx = 0.0; e.critter.vy = 0.0
+                e.critter.state_t = 0.35 + eng_rand(e) * 0.45
+                spd = 0.0
+            } else {
+                e.critter.yaw = eng_rand(e) * FX_TAU
+                e.critter.state_t = 0.45 + eng_rand(e) * 0.7
+            }
+        }
+        if spd > 1.0 {
+            e.critter.vx = fx_cos(e.critter.yaw) * spd
+            e.critter.vy = fx_sin(e.critter.yaw) * spd
+        }
+        e.critter.x += e.critter.vx * sec
+        e.critter.y += e.critter.vy * sec
+        // Bounce cleanly off screen edges
+        if e.critter.x < pad_x { e.critter.x = pad_x; e.critter.vx = abs_f64(e.critter.vx); e.critter.yaw = fx_atan2(e.critter.vy, e.critter.vx) }
+        if e.critter.x > e.scr_w - pad_x { e.critter.x = e.scr_w - pad_x; e.critter.vx = -abs_f64(e.critter.vx); e.critter.yaw = fx_atan2(e.critter.vy, e.critter.vx) }
+        if e.critter.y < pad_top { e.critter.y = pad_top; e.critter.vy = abs_f64(e.critter.vy); e.critter.yaw = fx_atan2(e.critter.vy, e.critter.vx) }
+        if e.critter.y > e.scr_h - pad_bot { e.critter.y = e.scr_h - pad_bot; e.critter.vy = -abs_f64(e.critter.vy); e.critter.yaw = fx_atan2(e.critter.vy, e.critter.vx) }
+    } else if e.critter.kind == CRITTER_BUTTERFLY {
+        if e.critter.state_t <= 0.0 {
+            let wp = eng_pick_desktop_pt(e, pad_x, pad_top, pad_bot)
+            e.critter.yaw = fx_atan2(wp.y - e.critter.y, wp.x - e.critter.x)
+            e.critter.state_t = 0.75 + eng_rand(e) * 1.1
+        }
+        let spd = 115.0 * sc
+        e.critter.yaw += fx_sin(e.critter.phase * 3.1) * 1.6 * sec
+        e.critter.vx = fx_cos(e.critter.yaw) * spd
+        e.critter.vy = fx_sin(e.critter.yaw) * spd
+        e.critter.x = clamp_f64(e.critter.x + e.critter.vx * sec, pad_x, max_f64(pad_x + 20.0, e.scr_w - pad_x))
+        e.critter.y = clamp_f64(e.critter.y + e.critter.vy * sec, pad_top, max_f64(pad_top + 20.0, e.scr_h - pad_bot))
+        // Bob gently low enough for the cat to playfully jump & swat!
+        e.critter.z = 20.0 + 18.0 * (0.5 + 0.5 * fx_sin(e.critter.phase * 2.8))
+    } else if e.critter.kind == CRITTER_LASER {
+        if e.critter.state_t <= 0.0 || d_cat < 34.0 * sc {
+            // Short playful laser dart (<= 190*sc from previous dot!) never teleports across monitor
+            let ang = eng_rand(e) * FX_TAU
+            let dist_j = (95.0 + eng_rand(e) * 95.0) * sc
+            let lx = clamp_f64(e.critter.x + fx_cos(ang) * dist_j, pad_x, max_f64(pad_x + 20.0, e.scr_w - pad_x))
+            let ly = clamp_f64(e.critter.y + fx_sin(ang) * dist_j * 0.72, pad_top, max_f64(pad_top + 20.0, e.scr_h - pad_bot))
+            e.critter.x = lx; e.critter.y = ly
+            e.critter.state_t = 1.2 + eng_rand(e) * 1.4
+            if e.critter.dodges > 0 && d_cat < 34.0 * sc { e.critter.dodges -= 1 }
+        }
+    }
+
+    if e.critter.timer <= 0.0 || e.critter.caught {
+        e.critter.kind = CRITTER_NONE
+    }
+}
+
+fn eng_interrupt_rest(e: *CatEngine, now_ms: f64) -> void {
+    e.has_face_tgt = false
+    e.lie_active = false
+    e.lie_phase = 0.0
+    if e.stage != STAGE_SETTLED {
+        e.stage = STAGE_SETTLED
+        e.sleep_blend = 0.0
+        e.rest_ax = -999.0
+        e.rest_ay = -999.0
+    }
+    e.quiet_since = now_ms
+}
+
+fn eng_trigger_idle_action(e: *CatEngine, now_ms: f64, forced: i32) -> void {
+    var chosen = forced
+    if chosen == IDLE_NONE {
+        if e.idle_bag_pos >= 4 {
+            eng_refill_idle_bag(e)
+        }
+        chosen = e.idle_bag[e.idle_bag_pos]
+        e.idle_bag_pos += 1
+    }
+    if (e.sleep_blend > 0.35 || e.stage == STAGE_SLEEPING) && now_ms >= e.wake_hop_until {
+        e.wake_hop_until = now_ms + 260.0
+        e.sleep_blend = 0.0
+    }
+    eng_interrupt_rest(e, now_ms)
+    e.stage = STAGE_RANDOM
+    e.idle_action = chosen
+    e.last_idle_action = chosen
+    e.idle_start = now_ms
+    var dur = 1150.0
+    if chosen == IDLE_CHASE_TAIL { dur = 1350.0 }
+    else if chosen == IDLE_STRETCH { dur = 1200.0 }
+    else if chosen == IDLE_SHAKE { dur = 1100.0 }
+    e.idle_until = now_ms + dur
+    if eng_rand(e) >= 0.5 { e.idle_dir = 1.0 } else { e.idle_dir = -1.0 }
+}
+
+fn eng_on_move(e: *CatEngine, px: f64, py: f64, now_ms: f64, sc: f64) -> void {
+    if e.drag_prop != 0 || now_ms < e.prop_cooldown_until || eng_hit_any_prop(e, px, py, sc) {
+        // Never trigger dizzy shaking or petting while dragging/hovering/just-released a bowl, poop, or smear!
+        e.shake_energy = 0.0
+        e.prev_dx = 0.0; e.prev_dy = 0.0
+        e.last_mx = px; e.last_my = py; e.last_move_ms = now_ms
+        return
+    }
+    let was_sleep = e.sleep_blend > 0.35 || e.lie_active || e.stage == STAGE_SLEEPING || e.stage == STAGE_LYING
+    let dx = px - e.last_mx
+    let dy = py - e.last_my
+    let dist = fx_sqrt(dx * dx + dy * dy)
+    let elapsed = max_f64(1.0, now_ms - e.last_move_ms)
+
+    if dist > 4.0 * sc && !e.free_mode {
+        if was_sleep && now_ms >= e.wake_hop_until {
+            e.wake_hop_until = now_ms + 260.0
+        }
+        e.idle_action = IDLE_NONE
+        e.idle_until = 0.0
+        eng_interrupt_rest(e, now_ms)
+    }
+
+    // Zigzag shake detection -> triggers dizzy belly-up + orbiting stars!
+    let sdx = px - e.cx; let sdy = py - e.cy
+    let near_cat = !e.free_mode || fx_sqrt(sdx * sdx + sdy * sdy) < 120.0 * sc
+    if near_cat && dist > 14.0 && elapsed < 140.0 {
+        let pm = fx_sqrt(e.prev_dx * e.prev_dx + e.prev_dy * e.prev_dy)
+        if pm > 10.0 {
+            let ct = (dx * e.prev_dx + dy * e.prev_dy) / (dist * pm)
+            if ct < -0.35 {
+                e.shake_energy += clamp_f64(dist / 36.0, 0.7, 1.6)
+                if e.shake_energy >= 3.8 && now_ms >= e.dizzy_until {
+                    e.dizzy_until = now_ms + 980.0
+                    e.shake_energy = 0.0
+                    eng_spawn_fx(e, FX_SPARK, e.cx, e.cy - 24.0 * sc, -20.0 * sc, -32.0 * sc, 520.0, 4.2 * sc)
+                    eng_spawn_fx(e, FX_SPARK, e.cx, e.cy - 24.0 * sc,  20.0 * sc, -34.0 * sc, 520.0, 4.2 * sc)
+                }
+            }
+        }
+    }
+
+    // Gentle petting detection -> happy wiggle + floating heart!
+    if dist > 1.5 && dist < 24.0 && now_ms > e.dizzy_until {
+        let ddx = px - e.cx; let ddy = py - (e.cy - 14.0 * sc)
+        if fx_sqrt(ddx * ddx + ddy * ddy) < 34.0 * sc {
+            e.happy_until = now_ms + 850.0
+            if now_ms - e.last_happy_fx > 420.0 {
+                e.last_happy_fx = now_ms
+                eng_spawn_fx(e, FX_HEART, e.cx + (eng_rand(e) - 0.5) * 14.0 * sc, e.cy - 32.0 * sc, (eng_rand(e) - 0.5) * 10.0, -24.0 * sc, 900.0, 6.5 * sc)
+            }
+        }
+    }
+
+    if dist > 4.0 {
+        e.prev_dx = dx; e.prev_dy = dy
+    }
+    e.last_mx = px; e.last_my = py; e.last_move_ms = now_ms
+}
+
+fn eng_on_click(e: *CatEngine, px: f64, py: f64, now_ms: f64, kind: i32) -> void {
+    if e.yarn.active {
+        let ydx = px - e.yarn.x; let ydy = py - e.yarn.y
+        if fx_sqrt(ydx * ydx + ydy * ydy) < 28.0 {
+            let push_a = fx_atan2(e.yarn.y - e.cy, e.yarn.x - e.cx)
+            e.yarn.vx += fx_cos(push_a) * 260.0
+            e.yarn.vy += fx_sin(push_a) * 180.0
+        }
+    }
+    e.idle_action = IDLE_NONE; e.idle_until = 0.0
+    eng_interrupt_rest(e, now_ms)
+    if e.sleep_blend > 0.35 {
+        e.wake_hop_until = now_ms + 260.0
+        e.sleep_blend = 0.0
+    }
+    e.gait_mode = GAIT_IDLE; e.stride_phase = 0.0
+    e.roll_active = false; e.roll_blend = 0.0; e.roll_phase = 0.0; e.roll_vel = 0.0
+    e.swat_tgt_x = px; e.swat_tgt_y = py
+    if !e.swat_active {
+        e.swat_active = true
+        e.swat_kind = kind
+        e.swat_phase = 0.0
+        e.swat_hit = false
+        if kind == 1 { e.swat_side = -1.0 } else { e.swat_side = 1.0 }
+        e.swat_queue_cnt = 0
+        return
+    }
+    if e.swat_queue_cnt == 0 { e.swat_q0 = kind; e.swat_queue_cnt = 1 }
+    else if e.swat_queue_cnt == 1 { e.swat_q1 = kind; e.swat_queue_cnt = 2 }
+    else if e.swat_queue_cnt == 2 { e.swat_q2 = kind; e.swat_queue_cnt = 3 }
+    else { e.swat_q2 = kind }
+}
+
+fn eng_on_scroll(e: *CatEngine, delta: f64, now_ms: f64) -> void {
+    if abs_f64(delta) < 0.5 { return }
+    e.idle_action = IDLE_NONE; e.idle_until = 0.0
+    eng_interrupt_rest(e, now_ms)
+    e.swat_active = false; e.swat_queue_cnt = 0
+    if delta >= 0.0 { e.scroll_dir = 1.0 } else { e.scroll_dir = -1.0 }
+    e.scroll_accum += abs_f64(delta)
+    e.scroll_until = now_ms + 160.0
+}
+
+// Hotkey helper (Ctrl+Shift+A) so user can preview every single cat action immediately!
+fn eng_trigger_next_demo_action(e: *CatEngine, now_ms: f64, sc: f64) -> void {
+    let id = e.demo_action_idx % 9
+    e.demo_action_idx += 1
+    if id == 0 { eng_trigger_idle_action(e, now_ms, IDLE_CHASE_TAIL) }
+    else if id == 1 { eng_trigger_idle_action(e, now_ms, IDLE_MEOW) }
+    else if id == 2 { eng_trigger_idle_action(e, now_ms, IDLE_SHAKE) }
+    else if id == 3 { eng_trigger_idle_action(e, now_ms, IDLE_STRETCH) }
+    else if id == 4 {
+        e.idle_action = IDLE_NONE; e.idle_until = 0.0
+        e.stage = STAGE_SITTING; e.lie_active = true; e.lie_phase = 0.0
+    } else if id == 5 {
+        eng_on_click(e, e.cx + fx_sin(e.yaw) * 42.0 * sc, e.cy + fx_cos(e.yaw) * 42.0 * sc * CAT_SIN_EL, now_ms, 0)
+    } else if id == 6 {
+        eng_on_click(e, e.cx + fx_sin(e.yaw) * 42.0 * sc, e.cy + fx_cos(e.yaw) * 42.0 * sc * CAT_SIN_EL, now_ms, 2)
+    }
+    else if id == 7 {
+        e.idle_action = IDLE_NONE; e.idle_until = 0.0; eng_interrupt_rest(e, now_ms)
+        e.dizzy_until = now_ms + 1400.0
+    } else {
+        eng_on_scroll(e, 240.0, now_ms)
+    }
+}
+
+fn eng_step_state(
+    e: *CatEngine,
+    ptr_x: f64, ptr_y: f64, ptr_down: bool,
+    now_ms: f64, dt: f64, sc: f64
+) -> void {
+    let sec = clamp_f64(dt, 0.004, 0.05)
+    e.shake_energy = max_f64(0.0, e.shake_energy - sec * 1.6)
+    eng_step_props(e, sec, sc)
+
+    // Scroll somersault controller
+    e.scroll_rate += (e.scroll_accum / max_f64(0.008, sec) - e.scroll_rate) * (1.0 - fx_exp_neg(sec / 0.14))
+    e.scroll_accum = 0.0
+    let scroll_act = now_ms < e.scroll_until
+    if scroll_act && !e.roll_active && now_ms >= e.dizzy_until {
+        e.roll_active = true; e.roll_phase = 0.0; e.roll_vel = 0.0; e.roll_sum = 0.0
+    }
+    if e.roll_active {
+        let px_b = fx_smoothstep(250.0, 4500.0, e.scroll_rate)
+        let act_rate = 1.15 + (3.0 - 1.15) * px_b
+        var tgt_v = e.scroll_dir * act_rate
+        if !scroll_act {
+            var sv = e.scroll_dir
+            if e.roll_vel < 0.0 { sv = -1.0 } else if e.roll_vel > 0.0 { sv = 1.0 }
+            tgt_v = sv * max_f64(abs_f64(e.roll_vel), 3.3)
+        }
+        e.roll_vel += (tgt_v - e.roll_vel) * (1.0 - fx_exp_neg(sec / 0.07))
+        let prev_f = (e.roll_phase - 0.9) as i64
+        e.roll_phase += e.roll_vel * sec
+        e.roll_sum += abs_f64(e.roll_vel) * sec
+        let next_f = (e.roll_phase - 0.9) as i64
+        if !scroll_act && prev_f != next_f && e.roll_sum > 0.6 {
+            e.roll_phase = 0.9; e.roll_vel = 0.0; e.roll_active = false
+        }
+        e.roll_blend += (1.0 - e.roll_blend) * (1.0 - fx_exp_neg(sec / 0.045))
+    } else if e.roll_blend > 0.005 {
+        e.roll_blend += (0.0 - e.roll_blend) * (1.0 - fx_exp_neg(sec / 0.075))
+        if e.roll_blend <= 0.005 { e.roll_blend = 0.0; e.roll_phase = 0.0 }
+    }
+    let is_rolling = e.roll_active || e.roll_blend > 0.015
+
+    // Swat click queue advance (exact czWelcome timing & chain boost)
+    if e.swat_active && !is_rolling && now_ms >= e.dizzy_until {
+        var clip_dur = 0.42
+        if e.swat_kind == 2 { clip_dur = 0.52 }
+        var chain_boost = 1.0
+        if e.swat_queue_cnt > 0 { chain_boost = 1.7 }
+        var phase_rate = chain_boost / clip_dur
+        if e.swat_phase >= PAW_HIT_PHASE { phase_rate = (chain_boost * 1.25) / clip_dur }
+        e.swat_phase += sec * phase_rate
+        if e.swat_phase >= PAW_HIT_PHASE && !e.swat_hit {
+            e.swat_hit = true
+            e.swat_hit_x = e.cx
+            e.swat_hit_y = e.cy
+        }
+        if e.swat_queue_cnt > 0 && e.swat_hit && e.swat_phase > PAW_HIT_PHASE + 0.08 {
+            e.swat_kind = e.swat_q0
+            e.swat_q0 = e.swat_q1; e.swat_q1 = e.swat_q2
+            e.swat_queue_cnt -= 1
+            if e.swat_kind == 1 { e.swat_side = -1.0 } else { e.swat_side = 1.0 }
+            e.swat_phase = 0.10
+            e.swat_hit = false
+        }
+        if e.swat_phase >= 1.0 {
+            e.swat_active = false; e.swat_phase = 0.0; e.swat_hit = false
+        }
+    } else if is_rolling {
+        e.swat_active = false; e.swat_queue_cnt = 0; e.swat_hit = false
+    }
+    let is_dizzy = now_ms < e.dizzy_until && !is_rolling
+    let is_swat = e.swat_active && !is_rolling && !is_dizzy
+    let is_happy = now_ms < e.happy_until
+
+    // Free Action controller: autonomous desktop strolling, zoomies, hunting roach/butterfly/laser, rolling, napping!
+    let prev_cx = e.cx
+    let prev_cy = e.cy
+    var tgt_x = ptr_x
+    var tgt_y = ptr_y
+    var stop_d = 46.0 * sc
+    var max_spd = 295.0 * sc
+    var accel_k = 2.6
+    var suppress_idle_auto = false
+
+    if e.free_mode {
+        eng_step_critter(e, sec, sc)
+        e.free_timer -= sec
+        let busy_user = is_dizzy || is_rolling || is_swat || is_happy
+
+        if e.free_act == FREE_NONE {
+            eng_pick_next_free_act(e, now_ms, sc)
+        }
+
+        if e.free_act == FREE_HUNT_ROACH || e.free_act == FREE_CHASE_BUTTERFLY || e.free_act == FREE_CHASE_LASER {
+            suppress_idle_auto = true
+            if e.critter.kind == CRITTER_NONE {
+                e.free_timer = min_f64(e.free_timer, 0.7)
+                tgt_x = e.cx; tgt_y = e.cy
+                if e.free_timer <= 0.0 && !busy_user { eng_pick_next_free_act(e, now_ms, sc) }
+            } else {
+                tgt_x = e.critter.x; tgt_y = e.critter.y
+                stop_d = 34.0 * sc
+                accel_k = 2.9
+                if e.free_act == FREE_HUNT_ROACH { max_spd = 265.0 * sc }
+                else if e.free_act == FREE_CHASE_BUTTERFLY { max_spd = 215.0 * sc; stop_d = 40.0 * sc; accel_k = 2.6 }
+                else { max_spd = 290.0 * sc; accel_k = 3.0 }
+                let cdx = e.critter.x - e.cx; let cdy = e.critter.y - e.cy
+                let cd = fx_sqrt(cdx * cdx + cdy * cdy)
+                if cd <= stop_d + 14.0 * sc && !busy_user {
+                    var slam_k: i32 = 2
+                    if e.free_act == FREE_CHASE_BUTTERFLY {
+                        slam_k = 0
+                        if eng_rand(e) < 0.5 { slam_k = 1 }
+                        e.wake_hop_until = now_ms + 240.0
+                    }
+                    eng_on_click(e, e.critter.x, e.critter.y, now_ms, slam_k)
+                    if e.critter.dodges > 0 {
+                        e.critter.dodges -= 1
+                        if e.critter.kind == CRITTER_LASER {
+                            let ang_d = eng_rand(e) * FX_TAU
+                            let dj = (95.0 + eng_rand(e) * 95.0) * sc
+                            e.critter.x = clamp_f64(e.critter.x + fx_cos(ang_d) * dj, 70.0 * sc, max_f64(90.0 * sc, e.scr_w - 70.0 * sc))
+                            e.critter.y = clamp_f64(e.critter.y + fx_sin(ang_d) * dj * 0.72, 85.0 * sc, max_f64(105.0 * sc, e.scr_h - 82.0 * sc))
+                        } else {
+                            // Smooth fleeing velocity burst (no instant 1-frame teleport across screen!)
+                            let esc_a = fx_atan2(cdy, cdx) + (eng_rand(e) - 0.5) * 0.9
+                            let esc_spd = 270.0 * sc
+                            e.critter.yaw = esc_a
+                            e.critter.vx = fx_cos(esc_a) * esc_spd
+                            e.critter.vy = fx_sin(esc_a) * esc_spd
+                        }
+                        e.critter.state_t = 0.75
+                    } else {
+                        e.critter.caught = true
+                        eng_spawn_fx(e, FX_SPARK, e.critter.x - 6.0 * sc, e.critter.y - 12.0 * sc, -22.0 * sc, -28.0 * sc, 480.0, 5.2 * sc)
+                        eng_spawn_fx(e, FX_SPARK, e.critter.x + 8.0 * sc, e.critter.y - 12.0 * sc,  24.0 * sc, -30.0 * sc, 480.0, 5.2 * sc)
+                        eng_spawn_fx(e, FX_HEART, e.cx, e.cy - 34.0 * sc, 0.0, -24.0 * sc, 950.0, 6.8 * sc)
+                        e.happy_until = now_ms + 800.0
+                        e.free_timer = 1.0
+                    }
+                }
+            }
+        } else if e.free_act == FREE_STROLL {
+            suppress_idle_auto = true
+            tgt_x = e.free_wp_x; tgt_y = e.free_wp_y
+            max_spd = 112.0 * sc
+            stop_d = 18.0 * sc
+            accel_k = 2.0
+            let wd = fx_sqrt((tgt_x - e.cx) * (tgt_x - e.cx) + (tgt_y - e.cy) * (tgt_y - e.cy))
+            if (wd < 24.0 * sc || e.free_timer <= 0.0) && !busy_user {
+                eng_pick_next_free_act(e, now_ms, sc)
+            }
+        } else if e.free_act == FREE_ZOOMIES {
+            suppress_idle_auto = true
+            tgt_x = e.free_wp_x; tgt_y = e.free_wp_y
+            max_spd = 285.0 * sc
+            stop_d = 26.0 * sc
+            accel_k = 3.0
+            let wd = fx_sqrt((tgt_x - e.cx) * (tgt_x - e.cx) + (tgt_y - e.cy) * (tgt_y - e.cy))
+            if wd < 36.0 * sc {
+                if e.free_hops_left > 0 {
+                    e.free_hops_left -= 1
+                    let wp = eng_pick_safe_desktop_pt(e, 90.0 * sc, 95.0 * sc, 85.0 * sc, sc)
+                    e.free_wp_x = wp.x; e.free_wp_y = wp.y
+                } else if !busy_user {
+                    eng_pick_next_free_act(e, now_ms, sc)
+                }
+            } else if e.free_timer <= 0.0 && !busy_user {
+                eng_pick_next_free_act(e, now_ms, sc)
+            }
+        } else if e.free_act == FREE_NAP {
+            tgt_x = e.free_wp_x; tgt_y = e.free_wp_y
+            max_spd = 112.0 * sc
+            stop_d = 18.0 * sc
+            accel_k = 2.0
+            let wd = fx_sqrt((tgt_x - e.cx) * (tgt_x - e.cx) + (tgt_y - e.cy) * (tgt_y - e.cy))
+            if wd < 24.0 * sc {
+                suppress_idle_auto = false
+                if e.stage == STAGE_SETTLED && !busy_user {
+                    let target_face = -0.85
+                    if abs_f64(fx_wrap_angle(target_face - e.yaw)) > 0.14 {
+                        e.has_face_tgt = true; e.face_tgt_yaw = target_face
+                        e.stage = STAGE_TURNING
+                    } else {
+                        e.stage = STAGE_SITTING; e.lie_active = true; e.lie_phase = 0.0
+                    }
+                }
+            } else {
+                suppress_idle_auto = true
+            }
+            if e.free_timer <= 0.0 && !busy_user {
+                if e.stage == STAGE_SLEEPING || e.stage == STAGE_LYING {
+                    e.wake_hop_until = now_ms + 260.0
+                }
+                eng_interrupt_rest(e, now_ms)
+                eng_pick_next_free_act(e, now_ms, sc)
+            }
+        } else if e.free_act == FREE_ROLL {
+            suppress_idle_auto = true
+            tgt_x = e.cx; tgt_y = e.cy
+            // Forward somersault roll smoothly advances without stacking on leftover velocity or snapping yaw!
+            if e.roll_blend > 0.08 {
+                e.vx *= fx_exp_neg(sec / 0.05)
+                e.vy *= fx_exp_neg(sec / 0.05)
+                let r_spd = 130.0 * sc * e.roll_blend * e.scroll_dir
+                let rux = fx_sin(e.yaw) * e.scroll_dir
+                let ruy = fx_cos(e.yaw) * CAT_SIN_EL * e.scroll_dir
+                let r_haz = eng_detect_hazard_ahead(e, rux, ruy, sc)
+                if r_haz > 0 { eng_try_start_jump(e, r_haz, now_ms) }
+                let rnx = e.cx + fx_sin(e.yaw) * r_spd * sec
+                let rny = e.cy + fx_cos(e.yaw) * r_spd * CAT_SIN_EL * sec
+                if rnx <= 58.0 * sc || rnx >= e.scr_w - 58.0 * sc || rny <= 74.0 * sc || rny >= e.scr_h - 48.0 * sc {
+                    e.scroll_dir = -e.scroll_dir
+                } else {
+                    e.cx = clamp_f64(rnx, 56.0 * sc, max_f64(70.0 * sc, e.scr_w - 56.0 * sc))
+                    e.cy = clamp_f64(rny, 72.0 * sc, max_f64(90.0 * sc, e.scr_h - 48.0 * sc))
+                }
+            }
+            if e.free_timer <= 0.0 && !e.roll_active && !busy_user {
+                eng_pick_next_free_act(e, now_ms, sc)
+            }
+        } else if e.free_act == FREE_SIDE_ROLL {
+            suppress_idle_auto = true
+            tgt_x = e.cx; tgt_y = e.cy
+            e.vx *= fx_exp_neg(sec / 0.05)
+            e.vy *= fx_exp_neg(sec / 0.05)
+            e.side_roll_blend = min_f64(1.0, e.side_roll_blend + sec * 6.0)
+            e.side_roll_phase += sec * 1.15
+            // Drift sideways smoothly without stacking on leftover velocity!
+            let side_spd = 120.0 * sc * e.side_roll_dir * e.side_roll_blend
+            let nx = e.cx + fx_cos(e.yaw) * side_spd * sec
+            let ny = e.cy - fx_sin(e.yaw) * side_spd * CAT_SIN_EL * sec
+            if nx < 58.0 * sc || nx > e.scr_w - 58.0 * sc || ny < 76.0 * sc || ny > e.scr_h - 48.0 * sc {
+                e.side_roll_dir = -e.side_roll_dir
+            } else {
+                let s_haz = eng_detect_hazard_ahead(e, fx_cos(e.yaw) * e.side_roll_dir, -fx_sin(e.yaw) * CAT_SIN_EL * e.side_roll_dir, sc)
+                if s_haz > 0 { eng_try_start_jump(e, s_haz, now_ms) }
+                e.cx = clamp_f64(nx, 58.0 * sc, max_f64(70.0 * sc, e.scr_w - 58.0 * sc))
+                e.cy = clamp_f64(ny, 76.0 * sc, max_f64(90.0 * sc, e.scr_h - 48.0 * sc))
+            }
+            if e.free_timer <= 0.0 && !busy_user {
+                e.happy_until = now_ms + 650.0
+                eng_spawn_fx(e, FX_HEART, e.cx, e.cy - 30.0 * sc, 0.0, -24.0 * sc, 800.0, 6.2 * sc)
+                eng_pick_next_free_act(e, now_ms, sc)
+            }
+        } else if e.free_act == FREE_PLAY_YARN {
+            suppress_idle_auto = true
+            if !e.yarn.active {
+                if e.free_timer <= 0.0 && !busy_user { eng_pick_next_free_act(e, now_ms, sc) }
+                tgt_x = e.cx; tgt_y = e.cy
+            } else {
+                tgt_x = e.yarn.x; tgt_y = e.yarn.y
+                max_spd = 260.0 * sc; stop_d = 30.0 * sc; accel_k = 3.0
+                let yd = fx_sqrt((e.yarn.x - e.cx) * (e.yarn.x - e.cx) + (e.yarn.y - e.cy) * (e.yarn.y - e.cy))
+                if yd <= stop_d + 16.0 * sc && !busy_user {
+                    let bat_a = fx_atan2(e.yarn.y - e.cy, e.yarn.x - e.cx) + (eng_rand(e) - 0.5) * 1.15
+                    let b_spd = 260.0 * sc + eng_rand(e) * 120.0 * sc
+                    e.yarn.vx = fx_cos(bat_a) * b_spd
+                    e.yarn.vy = fx_sin(bat_a) * b_spd * 0.78
+                    var sk: i32 = 0
+                    if eng_rand(e) >= 0.5 { sk = 1 }
+                    eng_on_click(e, e.yarn.x, e.yarn.y, now_ms, sk)
+                    eng_spawn_fx(e, FX_SPARK, e.yarn.x, e.yarn.y - 10.0 * sc, (eng_rand(e) - 0.5) * 20.0, -24.0 * sc, 420.0, 4.2 * sc)
+                    if e.yarn.hits_left > 0 { e.yarn.hits_left -= 1 }
+                    else { e.happy_until = now_ms + 700.0; e.free_timer = min_f64(e.free_timer, 0.8) }
+                }
+                if e.free_timer <= 0.0 && !busy_user {
+                    eng_pick_next_free_act(e, now_ms, sc)
+                }
+            }
+        } else if e.free_act == FREE_EAT {
+            suppress_idle_auto = true
+            if !e.bowl.active {
+                if !busy_user { eng_pick_next_free_act(e, now_ms, sc) }
+                tgt_x = e.cx; tgt_y = e.cy
+            } else {
+                // Approach and eat from ANY 360-degree direction around the bowl!
+                if !e.eat_angle_set {
+                    let ax = e.cx - e.bowl.x
+                    let ay = (e.cy - e.bowl.y) / CAT_SIN_EL
+                    if ax * ax + ay * ay < 25.0 {
+                        e.eat_angle = eng_rand(e) * FX_TAU
+                    } else {
+                        e.eat_angle = fx_atan2(ax, ay)
+                    }
+                    e.eat_angle_set = true
+                }
+                let eat_yaw = fx_wrap_angle(e.eat_angle + FX_PI)
+                tgt_x = e.bowl.x + fx_sin(e.eat_angle) * 28.0 * sc
+                tgt_y = e.bowl.y + fx_cos(e.eat_angle) * 15.5 * sc
+                max_spd = 125.0 * sc; stop_d = 10.0 * sc; accel_k = 2.4
+                let bd = fx_sqrt((tgt_x - e.cx) * (tgt_x - e.cx) + (tgt_y - e.cy) * (tgt_y - e.cy))
+                let ready_to_eat = e.bowl.food > 0.25 || (e.bowl.pour_t <= 0.01 && e.bowl.food > 0.01)
+                if bd < 18.0 * sc && (ready_to_eat || e.eat_cycle_t > 0.05) && !busy_user && e.drag_prop != 1 {
+                    e.vx = 0.0; e.vy = 0.0
+                    e.cx += (tgt_x - e.cx) * min_f64(1.0, sec * 4.5)
+                    e.cy += (tgt_y - e.cy) * min_f64(1.0, sec * 4.5)
+                    e.desired_yaw = eat_yaw
+                    e.eat_mix = min_f64(1.0, e.eat_mix + sec * 4.5)
+                    // Realistic multi-bite eat cycle (~2.0s/bite -> ~11-12s for a full bowl, NOT 1 gulp!):
+                    // 0.00-0.65s: dip & grab kibble, 0.65-1.70s: lift slightly & chew/munch, 1.70-2.00s: swallow!
+                    if e.bowl.pour_t <= 0.2 {
+                        e.eat_cycle_t += sec
+                        if e.eat_cycle_t >= 0.52 && !e.eat_bite_taken && e.bowl.food > 0.01 {
+                            e.eat_bite_taken = true
+                            e.bowl.food = max_f64(0.0, e.bowl.food - 0.19)
+                            eng_spawn_fx(e, FX_SPARK, e.bowl.x + (eng_rand(e) - 0.5) * 9.0 * sc, e.bowl.y - 11.0 * sc, (eng_rand(e) - 0.5) * 26.0 * sc, -26.0 * sc, 340.0, 2.8 * sc)
+                            eng_spawn_fx(e, FX_SPARK, e.bowl.x + (eng_rand(e) - 0.5) * 9.0 * sc, e.bowl.y - 10.0 * sc, (eng_rand(e) - 0.5) * 22.0 * sc, -22.0 * sc, 320.0, 2.4 * sc)
+                        }
+                        if e.eat_cycle_t >= 2.00 {
+                            e.eat_cycle_t = 0.0
+                            e.eat_bite_taken = false
+                            if e.bowl.food <= 0.01 && e.bowl.pour_t <= 0.01 {
+                                e.eat_mix = 0.0
+                                e.just_ate_boost = true
+                                e.happy_until = now_ms + 950.0
+                                eng_spawn_fx(e, FX_HEART, e.cx, e.cy - 34.0 * sc, 0.0, -24.0 * sc, 950.0, 6.8 * sc)
+                                e.free_timer = 0.8
+                            }
+                        }
+                    }
+                    e.free_timer = max_f64(e.free_timer, 1.5)
+                } else {
+                    e.eat_mix = max_f64(0.0, e.eat_mix - sec * 5.0)
+                    if e.free_timer <= 0.0 && e.bowl.pour_t <= 0.01 && !busy_user { eng_pick_next_free_act(e, now_ms, sc) }
+                }
+            }
+        } else if e.free_act == FREE_POOP {
+            suppress_idle_auto = true
+            tgt_x = e.free_wp_x; tgt_y = e.free_wp_y
+            max_spd = 125.0 * sc; stop_d = 18.0 * sc; accel_k = 2.2
+            let pd = fx_sqrt((tgt_x - e.cx) * (tgt_x - e.cx) + (tgt_y - e.cy) * (tgt_y - e.cy))
+            // Advance any currently falling poop drop along a real backward gravity arc behind the butt!
+            if e.poop_fall_active {
+                e.poop_fall_t += sec / max_f64(0.12, e.poop_fall_dur)
+                let ft = clamp_f64(e.poop_fall_t, 0.0, 1.0)
+                e.poop_fall_x = lerp_f64(e.poop_fall_sx, e.poop_fall_tx, ft)
+                e.poop_fall_y = lerp_f64(e.poop_fall_sy, e.poop_fall_ty, ft)
+                e.poop_fall_h = e.poop_fall_h0 * (1.0 - ft * ft)
+                e.poop_fall_vy = 240.0 * sc * ft
+                if ft >= 1.0 {
+                    e.poop_fall_active = false
+                    e.poop_fall_h = 0.0
+                    e.poop_drop_x = e.poop_fall_tx
+                    e.poop_drop_y = e.poop_fall_ty
+                    eng_drop_poop_coil(e, e.poop_fall_tx, e.poop_fall_ty, e.poop_fall_coils)
+                    eng_mark_prop_dirty(e, (e.poop_fall_tx - 24.0 * sc) as i32, (e.poop_fall_ty - 32.0 * sc) as i32, (e.poop_fall_tx + 24.0 * sc) as i32, (e.poop_fall_ty + 14.0 * sc) as i32)
+                    eng_spawn_fx(e, FX_SPARK, e.poop_fall_tx, e.poop_fall_ty - 6.0 * sc, -12.0 * sc, -20.0 * sc, 320.0, 2.8 * sc)
+                    eng_spawn_fx(e, FX_SPARK, e.poop_fall_tx, e.poop_fall_ty - 6.0 * sc,  12.0 * sc, -20.0 * sc, 320.0, 2.8 * sc)
+                    if e.poop_fall_coils >= 3 { e.poop_dropped = true }
+                }
+            }
+            if (pd < 24.0 * sc || e.poop_sub != 0) && !busy_user {
+                e.poop_stage_t += sec
+                e.poop_fx_t -= sec
+                if e.poop_sub != 0 {
+                    tgt_x = e.cx; tgt_y = e.cy
+                    e.vx = 0.0; e.vy = 0.0
+                }
+                if e.poop_stage_t < 0.88 {
+                    // Phase 1: Real cat sniff & dig imaginary litter with front paws!
+                    e.poop_sub = 1
+                    e.poop_strain = 0.0; e.poop_extrude = 0.0
+                    e.poop_mix = min_f64(1.0, e.poop_mix + sec * 5.0)
+                    if e.poop_fx_t <= 0.0 {
+                        e.poop_fx_t = 0.24
+                        eng_spawn_fx(e, FX_SPARK, e.cx + fx_sin(e.yaw) * 16.0 * sc, e.cy - 4.0 * sc, -fx_sin(e.yaw) * 20.0 * sc, -18.0 * sc, 340.0, 2.8 * sc)
+                    }
+                } else if e.poop_stage_t < 1.42 {
+                    // Phase 2a: Drop into low arched squat, lock exact squat yaw so cat never twists mid-strain!
+                    if !e.poop_squat_yaw_set {
+                        e.poop_squat_yaw = e.yaw
+                        e.poop_squat_yaw_set = true
+                    }
+                    e.poop_sub = 2
+                    e.poop_strain = 0.15; e.poop_extrude = 0.0
+                    e.poop_mix = min_f64(1.0, e.poop_mix + sec * 4.5)
+                } else if e.poop_stage_t < 4.02 {
+                    // Phase 2b: 3 realistic rhythmic straining pushes ("mengejan") — each arcs BACK out of the anus to land clearly behind butt!
+                    e.poop_sub = 2
+                    e.poop_mix = min_f64(1.0, e.poop_mix + sec * 5.0)
+                    let push_t = e.poop_stage_t - 1.42
+                    let cyc = 0.85
+                    let pi_cur = (push_t / cyc) as i32
+                    let u = (push_t - (pi_cur as f64) * cyc) / cyc
+                    if pi_cur < 3 {
+                        if u < 0.30 {
+                            e.poop_strain = 0.22 + (u / 0.30) * 0.22
+                            e.poop_extrude = 0.0
+                        } else if u < 0.72 {
+                            let p_u = (u - 0.30) / 0.42
+                            e.poop_strain = 0.45 + fx_sin(p_u * FX_PI) * 0.55
+                            e.poop_extrude = p_u
+                            if p_u >= 0.88 && e.poop_push_idx <= pi_cur {
+                                let anus = eng_anus_screen_pt(e, 12.6, -28.2, sc)
+                                let land = eng_anus_screen_pt(e, 0.0, -40.5, sc)
+                                e.poop_push_idx = pi_cur + 1
+                                e.poop_extrude = 0.0
+                                e.poop_fall_active = true
+                                e.poop_fall_sx = anus.x; e.poop_fall_sy = anus.y
+                                e.poop_fall_tx = land.x; e.poop_fall_ty = land.y
+                                e.poop_fall_x = anus.x; e.poop_fall_y = anus.y
+                                e.poop_fall_h0 = max_f64(8.0 * sc, anus.z - (pi_cur as f64) * 3.4 * sc)
+                                e.poop_fall_h = e.poop_fall_h0
+                                e.poop_fall_t = 0.0
+                                e.poop_fall_dur = 0.28
+                                e.poop_fall_vy = 22.0 * sc
+                                e.poop_fall_coils = pi_cur + 1
+                                e.poop_drop_x = land.x
+                                e.poop_drop_y = land.y
+                            }
+                        } else {
+                            e.poop_strain = max_f64(0.12, (1.0 - (u - 0.72) / 0.28) * 0.40)
+                            e.poop_extrude = 0.0
+                        }
+                    } else {
+                        e.poop_strain = 0.0; e.poop_extrude = 0.0
+                    }
+                } else if e.poop_stage_t < 5.95 {
+                    // Phase 3: Real cat turns around, lowers nose & SNIFFS ("mengendus") the fresh poop, then recoils slightly!
+                    e.poop_strain = 0.0; e.poop_extrude = 0.0
+                    if !e.poop_dropped && !e.poop_fall_active {
+                        let land = eng_anus_screen_pt(e, 0.0, -40.5, sc)
+                        e.poop_drop_x = land.x; e.poop_drop_y = land.y
+                        eng_drop_poop_coil(e, land.x, land.y, 3)
+                        eng_mark_prop_dirty(e, (land.x - 24.0 * sc) as i32, (land.y - 32.0 * sc) as i32, (land.x + 24.0 * sc) as i32, (land.y + 14.0 * sc) as i32)
+                        e.poop_dropped = true
+                    }
+                    if e.poop_sub != 5 {
+                        e.poop_sub = 5
+                        e.poop_fx_t = 0.45
+                    }
+                    e.desired_yaw = fx_atan2(e.poop_drop_x - e.cx, (e.poop_drop_y - e.cy) / CAT_SIN_EL)
+                    // Subtle sniff puffs rising near the pile while nose bobs over it
+                    if e.poop_stage_t > 4.45 && e.poop_stage_t < 5.55 && e.poop_fx_t <= 0.0 {
+                        e.poop_fx_t = 0.36
+                        eng_spawn_fx(e, FX_SPARK, e.poop_drop_x + (eng_rand(e) - 0.5) * 10.0 * sc, e.poop_drop_y - 12.0 * sc, (e.cx - e.poop_drop_x) * 0.25, -18.0 * sc, 360.0, 2.3 * sc)
+                    }
+                } else if e.poop_stage_t < 7.15 {
+                    // Phase 4: Scratch & bury imaginary litter over the pile with alternating front paws!
+                    e.poop_sub = 3; e.poop_strain = 0.0; e.poop_extrude = 0.0
+                    e.desired_yaw = fx_atan2(e.poop_drop_x - e.cx, (e.poop_drop_y - e.cy) / CAT_SIN_EL)
+                    if e.poop_fx_t <= 0.0 {
+                        e.poop_fx_t = 0.22
+                        eng_spawn_fx(e, FX_SPARK, e.poop_drop_x + (eng_rand(e) - 0.5) * 16.0 * sc, e.poop_drop_y - 4.0 * sc, (eng_rand(e) - 0.5) * 28.0 * sc, -22.0 * sc, 360.0, 3.0 * sc)
+                    }
+                } else if e.poop_stage_t < 7.65 {
+                    // Relief hop & happy heart!
+                    if e.poop_sub != 4 {
+                        e.poop_sub = 4; e.poop_mix = 0.0; e.poop_strain = 0.0; e.poop_extrude = 0.0
+                        e.wake_hop_until = now_ms + 240.0
+                        eng_spawn_fx(e, FX_HEART, e.cx, e.cy - 34.0 * sc, 0.0, -24.0 * sc, 850.0, 6.2 * sc)
+                        e.happy_until = now_ms + 650.0
+                    }
+                } else {
+                    e.poop_sub = 0; e.poop_mix = 0.0; e.poop_strain = 0.0; e.poop_extrude = 0.0
+                    eng_pick_next_free_act(e, now_ms, sc)
+                }
+            } else if e.free_timer <= 0.0 && !busy_user {
+                e.poop_sub = 0; e.poop_mix = 0.0; e.poop_strain = 0.0; e.poop_extrude = 0.0
+                eng_pick_next_free_act(e, now_ms, sc)
+            }
+        } else if e.free_act == FREE_PLAY_IDLE {
+            suppress_idle_auto = true
+            tgt_x = e.cx; tgt_y = e.cy
+            if e.idle_action == IDLE_NONE && e.free_timer <= 0.0 && !busy_user {
+                eng_pick_next_free_act(e, now_ms, sc)
+            }
+        }
+    }
+
+    // While the user is actively dragging/smudging poop, hold still and watch peacefully!
+    if e.drag_prop == 2 {
+        tgt_x = e.cx; tgt_y = e.cy
+        suppress_idle_auto = true
+    }
+    // Steering straight toward target (NO invisible walls!): whenever a poop pile or smear lies ahead,
+    // the cat leaps cleanly over it in a smooth 3D parabolic arc so ringed loops never trap or shake it!
+    let safe_tgt = eng_clamp_target_out_of_poop(e, tgt_x, tgt_y, sc)
+    let st_tx = safe_tgt.x
+    let st_ty = safe_tgt.y
+    var eff_stop_d = stop_d
+    if safe_tgt.z > 0.5 && eff_stop_d > 10.0 * sc {
+        eff_stop_d = 10.0 * sc
+    }
+    let ddx = st_tx - e.cx
+    let ddy = st_ty - e.cy
+    let direct_d = fx_sqrt(ddx * ddx + ddy * ddy)
+    var look_dx = tgt_x - e.cx
+    var look_dy = tgt_y - e.cy
+    if e.drag_prop == 2 {
+        look_dx = ptr_x - e.cx
+        look_dy = ptr_y - e.cy
+    }
+
+    let pooping_busy = e.free_act == FREE_POOP && (e.poop_sub != 0 || e.poop_mix > 0.05 || e.poop_fall_active)
+    if pooping_busy && e.poop_sub != 4 {
+        e.jump_active = false; e.jump_t = 0.0
+    }
+    if direct_d > eff_stop_d && !is_dizzy && !is_swat && !is_rolling {
+        let ux = ddx / direct_d
+        let uy = ddy / direct_d
+        if e.drag_prop != 2 && !pooping_busy {
+            let haz = eng_detect_hazard_ahead(e, ux, uy, sc)
+            if haz > 0 { eng_try_start_jump(e, haz, now_ms) }
+        }
+        var want_spd = clamp_f64((direct_d - eff_stop_d) * accel_k, 45.0 * sc, max_spd)
+        if e.jump_active && e.jump_t < 0.85 && direct_d > 18.0 * sc {
+            want_spd = max_f64(want_spd, 185.0 * sc)
+        }
+        let tvx = ux * want_spd
+        let tvy = uy * want_spd
+        let k_acc = 1.0 - fx_exp_neg(sec / 0.17)
+        e.vx += (tvx - e.vx) * k_acc
+        e.vy += (tvy - e.vy) * k_acc
+        if e.stage == STAGE_SLEEPING || e.stage == STAGE_LYING {
+            if now_ms >= e.wake_hop_until { e.wake_hop_until = now_ms + 260.0 }
+        }
+        if direct_d > eff_stop_d + 10.0 * sc {
+            e.idle_action = IDLE_NONE; e.idle_until = 0.0
+            eng_interrupt_rest(e, now_ms)
+        }
+    } else {
+        let k_brk = 1.0 - fx_exp_neg(sec / 0.085)
+        e.vx -= e.vx * k_brk
+        e.vy -= e.vy * k_brk
+    }
+    e.cx = clamp_f64(e.cx + e.vx * sec, 48.0 * sc, max_f64(60.0 * sc, e.scr_w - 48.0 * sc))
+    e.cy = clamp_f64(e.cy + e.vy * sec, 64.0 * sc, max_f64(80.0 * sc, e.scr_h - 42.0 * sc))
+    // Global anti-teleport guard: cap total per-frame displacement across ALL actions & transitions!
+    let step_dx = e.cx - prev_cx
+    let step_dy = e.cy - prev_cy
+    let step_d = fx_sqrt(step_dx * step_dx + step_dy * step_dy)
+    let max_step = 310.0 * sc * sec
+    if step_d > max_step && step_d > 0.001 {
+        let ks = max_step / step_d
+        e.cx = prev_cx + step_dx * ks
+        e.cy = prev_cy + step_dy * ks
+    }
+    if e.jump_active {
+        e.jump_t += sec / max_f64(0.18, e.jump_dur)
+        if e.jump_t >= 1.0 {
+            e.jump_active = false
+            e.jump_t = 0.0
+        }
+    }
+    let speed = fx_sqrt(e.vx * e.vx + e.vy * e.vy)
+
+    // Idle chain: settled (500ms) -> random (chase-tail/meow/shake/stretch) -> turning -> sitting -> lying (2.05s) -> sleeping
+    if speed > 16.0 * sc || is_dizzy || is_swat || is_rolling || is_happy || ptr_down {
+        if e.stage == STAGE_SITTING || e.stage == STAGE_LYING || e.stage == STAGE_SLEEPING || e.stage == STAGE_TURNING {
+            eng_interrupt_rest(e, now_ms)
+        } else if speed > 16.0 * sc {
+            e.quiet_since = now_ms
+        }
+    } else if e.stage == STAGE_SETTLED {
+        if !suppress_idle_auto && now_ms - e.quiet_since >= 500.0 {
+            eng_trigger_idle_action(e, now_ms, IDLE_NONE)
+        }
+    } else if e.stage == STAGE_RANDOM {
+        if e.idle_action != IDLE_NONE && now_ms >= e.idle_until {
+            e.idle_action = IDLE_NONE; e.idle_until = 0.0
+            if e.free_mode {
+                e.stage = STAGE_SETTLED
+                e.free_timer = 0.25
+            } else {
+                let target_face = -0.85
+                if abs_f64(fx_wrap_angle(target_face - e.yaw)) > 0.14 {
+                    e.has_face_tgt = true; e.face_tgt_yaw = target_face
+                    e.stage = STAGE_TURNING
+                } else {
+                    e.stage = STAGE_SITTING; e.lie_active = true; e.lie_phase = 0.0
+                }
+            }
+        }
+    } else if e.stage == STAGE_TURNING {
+        if !e.has_face_tgt {
+            e.stage = STAGE_SITTING; e.lie_active = true; e.lie_phase = 0.0
+        }
+    } else if e.stage == STAGE_SITTING || e.stage == STAGE_LYING {
+        if !e.lie_active { e.lie_active = true; e.lie_phase = 0.0 }
+        e.lie_phase = clamp_f64(e.lie_phase + sec / LIE_DOWN_DURATION_SEC, 0.0, 1.0)
+        if e.lie_phase >= 1.0 {
+            e.lie_phase = 1.0; e.lie_active = false; e.sleep_blend = 1.0
+            e.stage = STAGE_SLEEPING; e.rest_ax = tgt_x; e.rest_ay = tgt_y
+        } else if e.lie_phase >= LIE_DOWN_SIT_AT {
+            e.stage = STAGE_LYING
+        }
+    }
+
+    var idle_p = 0.0
+    if e.idle_action != IDLE_NONE {
+        idle_p = clamp_f64((now_ms - e.idle_start) / max_f64(1.0, e.idle_until - e.idle_start), 0.0, 1.0)
+    }
+    var chase_mix = 0.0; var meow_mix = 0.0; var shake_mix = 0.0; var stretch_mix = 0.0
+    if e.idle_action == IDLE_CHASE_TAIL { chase_mix = fx_smoothstep(0.0, 0.18, idle_p) * (1.0 - fx_smoothstep(0.72, 1.0, idle_p)) }
+    else if e.idle_action == IDLE_MEOW { meow_mix = fx_smoothstep(0.0, 0.16, idle_p) * (1.0 - fx_smoothstep(0.70, 1.0, idle_p)) }
+    else if e.idle_action == IDLE_SHAKE { shake_mix = fx_smoothstep(0.0, 0.16, idle_p) * (1.0 - fx_smoothstep(0.55, 0.88, idle_p)) }
+    else if e.idle_action == IDLE_STRETCH { stretch_mix = fx_smoothstep(0.0, 0.18, idle_p) * (1.0 - fx_smoothstep(0.55, 0.88, idle_p)) }
+
+    // 2.5D yaw spring-damper (360-deg smooth heading + chase-tail spin!)
+    let rig_vx = e.vx / sc
+    let rig_vz = e.vy / (sc * CAT_SIN_EL)
+    if chase_mix > 0.02 {
+        let sv = e.idle_dir * 5.6 * chase_mix
+        e.yaw = fx_wrap_angle(e.yaw + sv * sec)
+        e.desired_yaw = e.yaw; e.yaw_vel = sv
+    } else if is_swat {
+        let cdx = e.swat_tgt_x - e.cx
+        let cdy = e.swat_tgt_y - e.cy
+        if fx_sqrt(cdx * cdx + cdy * cdy) > 2.0 * sc {
+            e.desired_yaw = fx_atan2(cdx, cdy / CAT_SIN_EL)
+        }
+        e.has_face_tgt = false
+    } else if e.has_face_tgt {
+        let rem = fx_wrap_angle(e.face_tgt_yaw - e.yaw)
+        let d_des = fx_wrap_angle(e.face_tgt_yaw - e.desired_yaw)
+        let step_m = clamp_f64(0.55 + abs_f64(rem) * 3.1, 0.55, 3.8) * sec
+        e.desired_yaw = fx_wrap_angle(e.desired_yaw + clamp_f64(d_des, -step_m, step_m))
+        if abs_f64(rem) < 0.05 && abs_f64(e.yaw_vel) < 0.55 {
+            e.desired_yaw = e.face_tgt_yaw; e.has_face_tgt = false
+            if e.stage == STAGE_TURNING { e.stage = STAGE_SITTING; e.lie_active = true; e.lie_phase = 0.0 }
+        }
+    } else if e.free_act == FREE_POOP && (e.poop_sub == 5 || e.poop_sub == 3) {
+        // Turn cleanly 180 deg back to face, sniff, and bury the fresh poop pile!
+        e.desired_yaw = fx_atan2(e.poop_drop_x - e.cx, (e.poop_drop_y - e.cy) / CAT_SIN_EL)
+    } else if e.free_act == FREE_POOP && e.poop_sub == 2 {
+        // Hold squat orientation rigidly steady while straining (never twist sideways!)
+        if e.poop_squat_yaw_set {
+            e.desired_yaw = e.poop_squat_yaw
+            e.yaw = e.poop_squat_yaw
+            e.yaw_vel = 0.0
+        } else {
+            e.desired_yaw = e.yaw
+            e.yaw_vel = 0.0
+        }
+    } else if e.free_act == FREE_EAT && e.eat_mix > 0.05 {
+        // Stay locked facing bowl center from whichever 360-degree side the cat approached
+        e.desired_yaw = fx_wrap_angle(e.eat_angle + FX_PI)
+    } else if e.stage != STAGE_SITTING && e.stage != STAGE_LYING && e.stage != STAGE_SLEEPING && (e.gait_mode != GAIT_IDLE || direct_d > eff_stop_d * 0.5) {
+        if direct_d > 10.0 * sc || speed > 12.0 * sc {
+            e.desired_yaw = fx_atan2(look_dx, look_dy / CAT_SIN_EL)
+        }
+    }
+
+    if chase_mix <= 0.02 {
+        var q_err = fx_wrap_angle(e.desired_yaw - e.yaw)
+        let turn_acc = 441.0 * q_err - 42.0 * e.yaw_vel
+        e.yaw_vel = clamp_f64(e.yaw_vel + turn_acc * sec, -17.0, 17.0)
+        e.yaw = fx_wrap_angle(e.yaw + e.yaw_vel * sec)
+    }
+
+    let cy = fx_cos(e.yaw); let sy = fx_sin(e.yaw)
+    let raw_gspd = fx_sqrt((rig_vx * sy + rig_vz * cy) * (rig_vx * sy + rig_vz * cy) + 0.2 * (rig_vx * cy - rig_vz * sy) * (rig_vx * cy - rig_vz * sy))
+    e.eff_rig_speed += (raw_gspd - e.eff_rig_speed) * (1.0 - fx_exp_neg(sec / 0.045))
+    let spd_metric = e.eff_rig_speed * fx_sqrt(sy * sy + cy * cy * CAT_PERSP_W * CAT_PERSP_W)
+
+    // Gait state machine (walk <-> run hysteresis)
+    if !is_dizzy && !is_swat && !is_rolling && !e.lie_active && e.sleep_blend < 0.25 && chase_mix < 0.02 && e.stage != STAGE_TURNING && e.stage != STAGE_SITTING && e.stage != STAGE_LYING && e.stage != STAGE_SLEEPING {
+        if spd_metric < 22.0 { e.walk_off_hold += sec } else { e.walk_off_hold = 0.0 }
+        if e.gait_mode == GAIT_RUN {
+            if spd_metric < 175.0 {
+                if spd_metric < 22.0 { e.gait_mode = GAIT_IDLE } else { e.gait_mode = GAIT_WALK }
+            }
+        } else if spd_metric > 215.0 {
+            e.run_on_hold += sec
+            if e.run_on_hold > 0.06 { e.gait_mode = GAIT_RUN }
+        } else if e.gait_mode == GAIT_WALK {
+            if e.walk_off_hold > 0.03 { e.gait_mode = GAIT_IDLE; e.stride_phase = 0.0 }
+        } else if spd_metric > 22.0 && !e.has_face_tgt {
+            e.gait_mode = GAIT_WALK
+        }
+        if spd_metric <= 215.0 { e.run_on_hold = 0.0 }
+    } else {
+        e.gait_mode = GAIT_IDLE
+    }
+
+    var tgt_run = 0.0
+    if e.gait_mode == GAIT_RUN { tgt_run = 1.0 }
+    else if e.gait_mode == GAIT_WALK { tgt_run = clamp_f64((spd_metric - 165.0) / 75.0, 0.0, 0.55) }
+    e.run_blend += (tgt_run - e.run_blend) * (1.0 - fx_exp_neg(sec / 0.09))
+
+    if chase_mix > 0.02 {
+        e.stride_phase = fx_frac01(e.stride_phase + sec * 2.4 * chase_mix)
+        e.turn_step_mix = 0.0
+    } else if e.gait_mode != GAIT_IDLE {
+        var base_r = 3.5
+        if e.gait_mode == GAIT_RUN { base_r = 4.6 }
+        e.stride_phase = fx_frac01(e.stride_phase + sec * (base_r * 0.68 + e.eff_rig_speed * 0.0085))
+        e.turn_step_mix = 0.0
+    } else {
+        let can_turn_step = !is_dizzy && !is_swat && !is_rolling && !e.lie_active && e.sleep_blend < 0.25 && e.stage != STAGE_SITTING && e.stage != STAGE_LYING && e.stage != STAGE_SLEEPING
+        let yaw_spd = abs_f64(e.yaw_vel)
+        let is_turning_idle = can_turn_step && (e.stage == STAGE_TURNING || e.has_face_tgt || yaw_spd > 0.30)
+        var tgt_tmix = 0.0
+        if is_turning_idle {
+            tgt_tmix = clamp_f64(yaw_spd / 1.15, 0.38, 1.0)
+            e.turn_step_phase = fx_frac01(e.turn_step_phase + sec * clamp_f64(2.1 + yaw_spd * 0.45, 2.1, 3.8))
+        }
+        var t_tau = 0.070
+        if tgt_tmix > e.turn_step_mix { t_tau = 0.035 }
+        e.turn_step_mix += (tgt_tmix - e.turn_step_mix) * (1.0 - fx_exp_neg(sec / t_tau))
+        if e.turn_step_mix < 0.01 && !is_turning_idle {
+            e.turn_step_mix = 0.0
+            e.turn_step_phase = 0.0
+        }
+    }
+
+    // Second-order inertia + centrifugal tail whip
+    let yvel_step = fx_wrap_angle(e.yaw - e.prev_yaw) / sec
+    e.prev_yaw = e.yaw
+    e.inertia_vx += (rig_vx - e.inertia_vx) * (1.0 - fx_exp_neg(sec / 0.09))
+    e.inertia_vz += (rig_vz - e.inertia_vz) * (1.0 - fx_exp_neg(sec / 0.09))
+    e.inertia_tx += (e.inertia_vx - e.inertia_tx) * (1.0 - fx_exp_neg(sec / 0.14))
+    e.inertia_tz += (e.inertia_vz - e.inertia_tz) * (1.0 - fx_exp_neg(sec / 0.14))
+    e.tail_turn_v += ((clamp_f64(yvel_step, -9.0, 9.0) * 0.075 - e.tail_turn_x) * 210.0 - e.tail_turn_v * 13.0) * sec
+    e.tail_turn_x += e.tail_turn_v * sec
+
+    // Blend timers
+    if e.stage == STAGE_SLEEPING { e.sleep_blend += (1.0 - e.sleep_blend) * (1.0 - fx_exp_neg(sec / 0.075)) }
+    else { e.sleep_blend = 0.0 }
+    var tgt_dz = 0.0; if is_dizzy { tgt_dz = 1.0 }
+    e.dizzy_blend += (tgt_dz - e.dizzy_blend) * (1.0 - fx_exp_neg(sec / 0.048))
+    var tgt_dr = 0.0; if (ptr_down && speed > 16.0 * sc && !is_swat && !is_rolling && !is_dizzy) { tgt_dr = 1.0 }
+    if stretch_mix > tgt_dr { tgt_dr = stretch_mix }
+    e.drag_blend += (tgt_dr - e.drag_blend) * (1.0 - fx_exp_neg(sec / 0.045))
+    var tgt_hp = 0.0; if (is_happy && speed < 16.0 * sc && !is_swat && !is_dizzy) { tgt_hp = 1.0 }
+    if shake_mix > tgt_hp { tgt_hp = shake_mix }
+    e.happy_blend += (tgt_hp - e.happy_blend) * (1.0 - fx_exp_neg(sec / 0.045))
+
+    // Spawn paired floating z/Z while sleeping
+    if e.sleep_blend > 0.65 && now_ms - e.last_sleep_z > 860.0 {
+        e.last_sleep_z = now_ms
+        eng_spawn_fx(e, FX_Z, e.cx + sy * 8.0 * sc, e.cy - 20.0 * sc, 7.0 * sc, -19.0 * sc, 1400.0, 9.0 * sc)
+        eng_spawn_fx(e, FX_Z, e.cx + sy * 8.0 * sc + 11.0 * sc, e.cy - 30.0 * sc, 6.0 * sc, -15.0 * sc, 1150.0, 6.2 * sc)
+    }
+
+    // Eye gaze tracking + periodic blink
+    let gaze_tx = clamp_f64((ddx * cy - ddy * sy) / 80.0, -1.0, 1.0)
+    let gaze_ty = clamp_f64(-ddy / 90.0, -1.0, 1.0)
+    e.look_x += (gaze_tx - e.look_x) * (1.0 - fx_exp_neg(sec / 0.08))
+    e.look_y += (gaze_ty - e.look_y) * (1.0 - fx_exp_neg(sec / 0.08))
+    var blink_closed = false
+    if now_ms >= e.next_blink {
+        e.blink_until = now_ms + 130.0
+        e.next_blink = now_ms + 2200.0 + eng_rand(e) * 2600.0
+    }
+    if now_ms < e.blink_until { blink_closed = true }
+
+    // ---- Compose Final 3D CatRigPose (exact priority order matching czWelcome!) ----
+    var pose = cat_default_pose()
+    if e.gait_mode != GAIT_IDLE {
+        let wp = build_walk_pose(e.stride_phase)
+        let gp = build_gallop_pose(e.stride_phase)
+        pose = cat_blend_pose(wp, gp, e.run_blend)
+    } else if e.stage == STAGE_SLEEPING || e.sleep_blend > 0.5 {
+        pose = cat_sleep_pose()
+        let breath = fx_sin(now_ms * 0.0022) * 1.1
+        pose.py += breath * 0.5; pose.cy += breath * 0.8; pose.hy += breath * 0.5
+    } else if e.lie_active || e.stage == STAGE_SITTING || e.stage == STAGE_LYING {
+        pose = sample_cat_lie_down_pose(e.lie_phase)
+    } else {
+        // Gentle idle breathing (+ crisp in-place stepping paws whenever pivoting/turning!)
+        let br = fx_sin(now_ms * 0.0026) * 0.85
+        pose.cy += br; pose.hy += br * 0.7
+        pose.tside = fx_sin(now_ms * 0.0024) * 10.0 * CAT_DEG
+        if e.turn_step_mix > 0.01 {
+            var tp = build_walk_pose(e.turn_step_phase)
+            // Compact in-place paw stepping: high cute lift, subtle lateral pivot, shorter fore-aft swing
+            var dir_sgn = 1.0
+            if e.yaw_vel < 0.0 { dir_sgn = -1.0 }
+            tp.fl.z = 16.0 + (tp.fl.z - 16.0) * 0.36
+            tp.fr.z = 16.0 + (tp.fr.z - 16.0) * 0.36
+            tp.bl.z = -15.0 + (tp.bl.z + 15.0) * 0.36
+            tp.br.z = -15.0 + (tp.br.z + 15.0) * 0.36
+            tp.fl.y = tp.fl.y * 1.15; tp.fr.y = tp.fr.y * 1.15
+            tp.bl.y = tp.bl.y * 1.15; tp.br.y = tp.br.y * 1.15
+            tp.hyaw = dir_sgn * 14.0 * CAT_DEG
+            tp.hroll = -dir_sgn * 5.0 * CAT_DEG
+            pose = cat_blend_pose(pose, tp, e.turn_step_mix)
+        }
+    }
+
+    if e.drag_blend > 0.02 {
+        pose = cat_blend_pose(pose, cat_stretch_pose(e.head_yaw), e.drag_blend)
+    }
+    if chase_mix > 0.01 {
+        var cp = build_walk_pose(e.stride_phase)
+        cp.px = e.idle_dir * 5.0; cp.pz = -12.0
+        cp.hyaw = e.idle_dir * 68.0 * CAT_DEG; cp.hpitch = 12.0 * CAT_DEG; cp.hroll = -e.idle_dir * 14.0 * CAT_DEG
+        cp.tlift = 24.0 * CAT_DEG; cp.tside = e.idle_dir * 68.0 * CAT_DEG; cp.tcurl_side = e.idle_dir * 85.0 * CAT_DEG; cp.tcurl_up = 15.0 * CAT_DEG
+        pose = cat_blend_pose(pose, cp, chase_mix)
+    }
+    if meow_mix > 0.01 {
+        pose.cy += 3.2 * meow_mix; pose.py += 1.4 * meow_mix; pose.hy += 2.6 * meow_mix
+        pose.hpitch -= 16.0 * CAT_DEG * meow_mix
+        pose.hroll += e.idle_dir * 10.0 * CAT_DEG * meow_mix
+        pose.tlift += 16.0 * CAT_DEG * meow_mix; pose.tcurl_up += 14.0 * CAT_DEG * meow_mix
+        pose.mouth_open = max_f64(pose.mouth_open, meow_mix * 0.95)
+        if idle_p < 0.78 { pose.eye_happy = max_f64(pose.eye_happy, meow_mix * 0.85) }
+    }
+    if e.happy_blend > 0.01 && !is_swat {
+        pose = cat_blend_pose(pose, cat_happy_wiggle_pose(now_ms), e.happy_blend)
+    }
+    if is_swat {
+        let sp = sample_paw_slam_pose(e.swat_kind, e.swat_phase, e.yaw)
+        let en = fx_smoothstep(0.0, 0.12, e.swat_phase) * (1.0 - fx_smoothstep(0.76, 1.0, e.swat_phase))
+        pose = cat_blend_pose(pose, sp, en)
+        // Reach aim offset toward click point (clamped to 8 rig units, matching cursorSimulators.ts L5678-5705)
+        let hit_env = fx_smoothstep(0.12, PAW_HIT_PHASE, e.swat_phase) * (1.0 - fx_smoothstep(0.56, 0.86, e.swat_phase))
+        if hit_env > 0.01 {
+            var ax = e.cx; var ay = e.cy
+            if e.swat_hit { ax = e.swat_hit_x; ay = e.swat_hit_y }
+            let rdx = (e.swat_tgt_x - ax) / max_f64(0.1, sc)
+            let rdz = (e.swat_tgt_y - ay) / max_f64(0.1, sc * CAT_SIN_EL)
+            var hit_x = e.swat_side * PAW_SLAM_X
+            if e.swat_kind == 2 { hit_x = 0.0 }
+            let hit_z = PAW_SLAM_Z + 1.8
+            var rx = rdx - (hit_x * cy + hit_z * sy)
+            var rz = rdz - (-hit_x * sy + hit_z * cy)
+            let rd = fx_sqrt(rx * rx + rz * rz)
+            if rd > 8.0 { rx = rx * (8.0 / rd); rz = rz * (8.0 / rd) }
+            let lx = (rx * cy - rz * sy) * hit_env
+            let lz = (rx * sy + rz * cy) * hit_env
+            if e.swat_kind == 2 {
+                pose.fl.x += lx; pose.fl.z += lz
+                pose.fr.x += lx; pose.fr.z += lz
+                pose.cx += lx * 0.125; pose.cz += lz * 0.125
+            } else if e.swat_kind == 1 {
+                pose.fr.x += lx; pose.fr.z += lz
+                pose.cx += lx * 0.25; pose.cz += lz * 0.25
+            } else {
+                pose.fl.x += lx; pose.fl.z += lz
+                pose.cx += lx * 0.25; pose.cz += lz * 0.25
+            }
+        }
+    }
+    if e.dizzy_blend > 0.01 {
+        pose = cat_blend_pose(pose, cat_dizzy_pose(now_ms), e.dizzy_blend)
+    }
+    if e.free_act != FREE_SIDE_ROLL {
+        e.side_roll_blend = max_f64(0.0, e.side_roll_blend - sec * 6.0)
+    }
+    if e.poop_mix > 0.02 {
+        var pp = cat_default_pose()
+        if e.poop_sub == 5 {
+            // Phase 3: Real cat turns around, lowers nose close to pile & SNIFFS ("mengendus"), then recoils ("whew, stinky!")
+            let recoil = fx_smoothstep(5.50, 5.82, e.poop_stage_t)
+            let sniff_bob = fx_sin(now_ms * 0.032) * (1.0 - recoil)
+            pp.px = 0.0; pp.py = 24.5; pp.pz = -14.0
+            pp.cx = 0.0; pp.cy = 20.5 + recoil * 2.0; pp.cz = 13.5 - recoil * 2.0
+            pp.hx = 0.0
+            pp.hy = lerp_f64(24.5 + sniff_bob * 2.2, 35.0, recoil)
+            pp.hz = lerp_f64(24.5 + sniff_bob * 1.0, 20.5, recoil)
+            pp.hpitch = lerp_f64(26.0 + sniff_bob * 6.0, -6.0, recoil) * CAT_DEG
+            pp.hroll = (1.0 - recoil) * 10.0 * CAT_DEG
+            pp.fl = CatLegPose { x: 8.2, y: 0.0, z: 18.0, curl: 0.0 }
+            pp.fr = CatLegPose { x: -8.2, y: 0.0, z: 18.0, curl: 0.0 }
+            pp.bl = CatLegPose { x: 9.0, y: 0.0, z: -14.0, curl: 0.0 }
+            pp.br = CatLegPose { x: -9.0, y: 0.0, z: -14.0, curl: 0.0 }
+            pp.tlift = lerp_f64(42.0, 26.0, recoil) * CAT_DEG
+            pp.tside = fx_sin(now_ms * 0.015) * 10.0 * CAT_DEG
+            // Ears perked curiously forward while sniffing, then flattened back on stinky recoil!
+            pp.ear_l = CatEarPose { pitch: lerp_f64(-14.0, 24.0, recoil) * CAT_DEG, splay: lerp_f64(2.0, 16.0, recoil) * CAT_DEG }
+            pp.ear_r = CatEarPose { pitch: lerp_f64(-14.0, 24.0, recoil) * CAT_DEG, splay: lerp_f64(2.0, 16.0, recoil) * CAT_DEG }
+            pp.eye_open = lerp_f64(0.82, 0.22, recoil)
+        } else if e.poop_sub == 1 || e.poop_sub == 3 {
+            // Phase 1 (Dig) & Phase 4 (Bury): nose down sniffing + alternating front paw scratching/sweeping!
+            let dig = fx_sin(now_ms * 0.028)
+            var dig_l = max_f64(0.0, dig)
+            var dig_r = max_f64(0.0, -dig)
+            pp.px = 0.0; pp.py = 25.0; pp.pz = -14.0
+            pp.cx = 0.0; pp.cy = 20.5; pp.cz = 13.0
+            pp.hx = 0.0; pp.hy = 26.0 + fx_sin(now_ms * 0.022) * 2.0; pp.hz = 25.0; pp.hpitch = 26.0 * CAT_DEG
+            pp.fl = CatLegPose { x: 8.5, y: dig_l * 7.0, z: 19.0 - dig_l * 8.0, curl: dig_l * 0.7 }
+            pp.fr = CatLegPose { x: -8.5, y: dig_r * 7.0, z: 19.0 - dig_r * 8.0, curl: dig_r * 0.7 }
+            pp.bl = CatLegPose { x: 9.0, y: 0.0, z: -14.0, curl: 0.0 }
+            pp.br = CatLegPose { x: -9.0, y: 0.0, z: -14.0, curl: 0.0 }
+            pp.tlift = 58.0 * CAT_DEG; pp.tside = fx_sin(now_ms * 0.012) * 14.0 * CAT_DEG
+            if e.poop_sub == 3 { pp.ear_l.pitch = 10.0 * CAT_DEG; pp.ear_r.pitch = 10.0 * CAT_DEG }
+        } else {
+            // Phase 2: Hyper-realistic cat poop squat & rhythmic straining ("mengejan")!
+            let s_amp = e.poop_strain
+            let tremor = fx_sin(now_ms * 0.056) * (0.35 + s_amp * 1.15)
+            let heave = s_amp * 1.8
+            pp.px = tremor * 0.85
+            pp.py = 13.6 - heave * 1.1
+            pp.pz = -11.0
+            pp.cx = tremor * 0.35
+            pp.cy = 24.4 + heave * 1.7
+            pp.cz = 7.5 - heave * 0.4
+            pp.hx = tremor * 0.25
+            pp.hy = 43.2 - heave * 1.8
+            pp.hz = 16.5 + heave * 0.8
+            pp.hpitch = (10.0 + s_amp * 9.0) * CAT_DEG
+            pp.fl = CatLegPose { x: 8.2, y: 0.0, z: 17.5, curl: 0.0 }
+            pp.fr = CatLegPose { x: -8.2, y: 0.0, z: 17.5, curl: 0.0 }
+            pp.bl = CatLegPose { x: 13.2, y: 0.0, z: -3.5, curl: 0.32 }
+            pp.br = CatLegPose { x: -13.2, y: 0.0, z: -3.5, curl: 0.32 }
+            // Tail lifted high & stiffly vibrating so the rear anus is cleanly exposed!
+            pp.tlift = (52.0 + s_amp * 12.0 + fx_sin(now_ms * 0.048) * s_amp * 4.5) * CAT_DEG
+            pp.tcurl_up = (14.0 + s_amp * 6.0) * CAT_DEG
+            pp.tside = fx_sin(now_ms * 0.041) * s_amp * 5.0 * CAT_DEG
+            // Tightly pinned "airplane ears" + squeezed eyes + tiny straining grimace!
+            pp.ear_l = CatEarPose { pitch: (20.0 + s_amp * 10.0) * CAT_DEG, splay: (14.0 + s_amp * 10.0) * CAT_DEG }
+            pp.ear_r = CatEarPose { pitch: (20.0 + s_amp * 10.0) * CAT_DEG, splay: (14.0 + s_amp * 10.0) * CAT_DEG }
+            pp.eye_open = clamp_f64(0.32 - s_amp * 0.27, 0.04, 0.35)
+            pp.mouth_open = s_amp * 0.24
+        }
+        pose = cat_blend_pose(pose, pp, e.poop_mix)
+    }
+    if e.eat_mix > 0.02 {
+        // Multi-bite eating pose: dip down into bowl to grab kibble -> lift slightly & chew happily!
+        let cu = clamp_f64(e.eat_cycle_t / 2.00, 0.0, 1.0)
+        var dip = 0.0
+        var chew = 0.0
+        if cu < 0.32 {
+            dip = fx_smoothstep(0.0, 0.16, cu)
+        } else if cu < 0.85 {
+            dip = 0.28 + 0.18 * fx_sin((cu - 0.32) * 18.0)
+            chew = max_f64(0.0, fx_sin((cu - 0.32) * 28.0))
+        } else {
+            dip = 0.22 * (1.0 - fx_smoothstep(0.85, 1.0, cu))
+            chew = 0.12
+        }
+        var ep = cat_default_pose()
+        ep.px = 0.0; ep.py = 24.0; ep.pz = -14.0
+        ep.cx = 0.0; ep.cy = 20.5 + (1.0 - dip) * 2.0; ep.cz = 13.0
+        ep.hx = 0.0
+        ep.hy = lerp_f64(29.5, 18.2, dip) + chew * 1.6
+        ep.hz = lerp_f64(22.5, 26.8, dip)
+        ep.hpitch = lerp_f64(14.0, 34.0, dip) * CAT_DEG + chew * 5.0 * CAT_DEG
+        ep.fl = CatLegPose { x: 8.2, y: 0.0, z: 16.0, curl: 0.0 }
+        ep.fr = CatLegPose { x: -8.2, y: 0.0, z: 16.0, curl: 0.0 }
+        ep.bl = CatLegPose { x: 9.0, y: 0.0, z: -14.0, curl: 0.0 }
+        ep.br = CatLegPose { x: -9.0, y: 0.0, z: -14.0, curl: 0.0 }
+        ep.tlift = 56.0 * CAT_DEG; ep.tside = fx_sin(now_ms * 0.008) * 18.0 * CAT_DEG
+        ep.mouth_open = chew * 0.42
+        ep.eye_happy = lerp_f64(0.95, 0.72, dip)
+        ep.ear_l = CatEarPose { pitch: -chew * 6.0 * CAT_DEG, splay: 4.0 * CAT_DEG }
+        ep.ear_r = CatEarPose { pitch: -chew * 6.0 * CAT_DEG, splay: 4.0 * CAT_DEG }
+        pose = cat_blend_pose(pose, ep, e.eat_mix)
+    }
+    if e.side_roll_blend > 0.01 {
+        // Floppy sideways barrel roll showing belly with curled happy paws!
+        var sp_r = cat_default_pose()
+        sp_r.px = 0.0; sp_r.py = 16.0; sp_r.pz = -12.0
+        sp_r.cx = 0.0; sp_r.cy = 17.0; sp_r.cz = 10.0
+        sp_r.hx = 0.0; sp_r.hy = 23.0; sp_r.hz = 19.0; sp_r.hpitch = 18.0 * CAT_DEG
+        sp_r.fl = CatLegPose { x: 7.5, y: 6.0, z: 10.0, curl: 0.85 }
+        sp_r.fr = CatLegPose { x: -7.5, y: 6.0, z: 10.0, curl: 0.85 }
+        sp_r.bl = CatLegPose { x: 8.5, y: 5.0, z: -8.0, curl: 0.85 }
+        sp_r.br = CatLegPose { x: -8.5, y: 5.0, z: -8.0, curl: 0.85 }
+        sp_r.tlift = 10.0 * CAT_DEG; sp_r.tcurl_side = 60.0 * CAT_DEG; sp_r.tcurl_up = 20.0 * CAT_DEG
+        sp_r.eye_happy = 1.0
+        pose = cat_blend_pose(pose, sp_r, e.side_roll_blend)
+        pose.piv_y = lerp_f64(pose.piv_y, 18.0, e.side_roll_blend)
+        pose.rroll = fx_wrap_angle(FX_TAU * e.side_roll_phase * e.side_roll_dir) * e.side_roll_blend
+    }
+
+    // Wake-hop lift + athletic parabolic leap over poop/smears + tail whip + inertia
+    if now_ms < e.wake_hop_until {
+        let hop = fx_sin(clamp_f64((e.wake_hop_until - now_ms) / 260.0, 0.0, 1.0) * FX_PI) * 11.0
+        pose.ry += hop
+        pose.sh_scale = max_f64(0.55, pose.sh_scale * (1.0 - 0.012 * hop))
+    }
+    if e.jump_active {
+        let jp = clamp_f64(e.jump_t, 0.0, 1.0)
+        let lift = fx_sin(jp * FX_PI)
+        let j_h = lift * e.jump_peak
+        if e.roll_blend < 0.25 && e.side_roll_blend < 0.25 {
+            var leap = cat_default_pose()
+            let takeoff = 1.0 - fx_smoothstep(0.0, 0.45, jp)
+            let landing = fx_smoothstep(0.55, 1.0, jp)
+            leap.py = 24.0; leap.cy = 24.5; leap.hy = 34.0 + takeoff * 4.0 - landing * 4.0
+            leap.hz = 22.0; leap.hpitch = (landing * 12.0 - takeoff * 14.0) * CAT_DEG
+            leap.fl = CatLegPose { x: 8.5, y: 12.0 * lift + takeoff * 5.0, z: 22.0 + landing * 4.0, curl: 0.45 * (1.0 - landing) }
+            leap.fr = CatLegPose { x: -8.5, y: 12.0 * lift + takeoff * 5.0, z: 22.0 + landing * 4.0, curl: 0.45 * (1.0 - landing) }
+            leap.bl = CatLegPose { x: 9.0, y: 10.0 * lift, z: -22.0 + landing * 6.0, curl: 0.35 }
+            leap.br = CatLegPose { x: -9.0, y: 10.0 * lift, z: -22.0 + landing * 6.0, curl: 0.35 }
+            leap.tlift = (16.0 + 18.0 * landing) * CAT_DEG; leap.tcurl_up = -10.0 * CAT_DEG
+            leap.ear_l = CatEarPose { pitch: -10.0 * CAT_DEG, splay: 10.0 * CAT_DEG }
+            leap.ear_r = CatEarPose { pitch: -10.0 * CAT_DEG, splay: 10.0 * CAT_DEG }
+            pose = cat_blend_pose(pose, leap, lift * 0.92)
+            pose.rpitch += (landing * 10.0 - takeoff * 14.0) * CAT_DEG * lift
+        }
+        pose.ry += j_h
+        pose.sh_scale = max_f64(0.42, pose.sh_scale * (1.0 - 0.0085 * j_h))
+    }
+    let dlx = e.inertia_tx - e.inertia_vx
+    let dlz = e.inertia_tz - e.inertia_vz
+    let fwd_lag = 6.0 * fx_tanh(((dlx * sy + dlz * cy) * 0.02) / 6.0) * (1.0 - e.roll_blend)
+    pose.cz += fwd_lag * 0.7; pose.hz += fwd_lag * 1.1
+    pose.tside += e.tail_turn_x * 3.0; pose.tcurl_side += e.tail_turn_x * 4.5
+
+    // 3D Somersault ball roll on scroll!
+    if e.roll_blend > 0.005 {
+        let bp = cat_roll_ball_pose(e.roll_phase)
+        pose = cat_blend_pose(pose, bp, e.roll_blend)
+        pose.piv_y = lerp_f64(pose.piv_y, 22.0, e.roll_blend)
+        pose.rpitch = fx_wrap_angle(FX_TAU * e.roll_phase) * e.roll_blend
+    }
+
+    pose.ryaw = fx_wrap_angle(e.yaw + pose.ryaw)
+    pose.look_x = e.look_x; pose.look_y = e.look_y
+    if blink_closed && pose.eye_dizzy < 0.2 && pose.eye_happy < 0.3 {
+        pose.eye_open = 0.0
+    }
+
+    var swat_imp = 0.0
+    if is_swat && e.swat_phase >= PAW_HIT_PHASE {
+        let imp_p = clamp_f64((e.swat_phase - PAW_HIT_PHASE) / 0.36, 0.0, 1.0)
+        swat_imp = fx_pow_pos(clamp_f64(1.0 - imp_p, 0.0, 1.0), 1.4)
+    }
+    var shake_arc = 0.0
+    if e.idle_action == IDLE_SHAKE || e.happy_blend > 0.2 { shake_arc = 0.72 * e.happy_blend }
+    var dz_star = 0.0
+    if e.dizzy_blend > 0.35 { dz_star = clamp_f64(e.dizzy_blend * 1.1, 0.0, 1.0) }
+
+    var ex = CatExtras {
+        swat_side: e.swat_side,
+        is_double_swat: e.swat_kind == 2,
+        swat_impact_alpha: swat_imp,
+        shake_arc_alpha: shake_arc,
+        meow_mix: meow_mix,
+        dizzy_star_alpha: dz_star,
+        dizzy_star_phase: now_ms * 0.008
+    }
+
+    // Cache composed pose & advance floating FX particles once per simulation tick (never per dirty rect!)
+    e.cached_pose = pose
+    e.cached_ex = ex
+    e.cached_cx = e.cx
+    e.cached_cy = e.cy
+    e.cached_sy = sy
+    e.cached_cos_y = cy
+    e.has_pose_cache = true
+
+    // Conservative tight cat+tail+ears+jump+FX bounding box (used by disjoint dirty-rect compositor)
+    let bx_pad = 92.0 * sc
+    let by_top = 142.0 * sc
+    let by_bot = 56.0 * sc
+    var cbx0 = (e.cx - bx_pad) as i32
+    var cby0 = (e.cy - by_top) as i32
+    var cbx1 = (e.cx + bx_pad) as i32
+    var cby1 = (e.cy + by_bot) as i32
+    if e.poop_fall_active {
+        let fx0 = (e.poop_fall_x - 20.0 * sc) as i32
+        let fy0 = (e.poop_fall_y - e.poop_fall_h - 18.0 * sc) as i32
+        let fx1 = (e.poop_fall_x + 20.0 * sc) as i32
+        let fy1 = (e.poop_fall_y + 14.0 * sc) as i32
+        if fx0 < cbx0 { cbx0 = fx0 }
+        if fy0 < cby0 { cby0 = fy0 }
+        if fx1 > cbx1 { cbx1 = fx1 }
+        if fy1 > cby1 { cby1 = fy1 }
+    }
+    var fi: usize = 0
+    while fi < FX_MAX {
+        if e.fx[fi].kind != FX_NONE {
+            e.fx[fi].life += sec
+            if e.fx[fi].life >= e.fx[fi].max_life {
+                e.fx[fi].kind = FX_NONE
+            } else {
+                e.fx[fi].x += e.fx[fi].vx * sec
+                e.fx[fi].y += e.fx[fi].vy * sec
+                let fpx = e.fx[fi].x
+                let fpy = e.fx[fi].y
+                let fpr = e.fx[fi].sz + 8.0 * sc
+                let fx_l = (fpx - fpr) as i32
+                let fy_t = (fpy - fpr) as i32
+                let fx_r = (fpx + fpr) as i32
+                let fy_b = (fpy + fpr) as i32
+                if fx_l < cbx0 { cbx0 = fx_l }
+                if fy_t < cby0 { cby0 = fy_t }
+                if fx_r > cbx1 { cbx1 = fx_r }
+                if fy_b > cby1 { cby1 = fy_b }
+            }
+        }
+        fi += 1
+    }
+    e.cat_box_x0 = cbx0; e.cat_box_y0 = cby0; e.cat_box_x1 = cbx1; e.cat_box_y1 = cby1
+}
+
+fn eng_render_scene_in_rect(
+    e: *CatEngine, c: *Canvas,
+    rx0: i32, ry0: i32, rx1: i32, ry1: i32,
+    now_ms: f64, sc: f64
+) -> void {
+    let was_clip = c.clip_on
+    let ox0 = c.cx0; let oy0 = c.cy0; let ox1 = c.cx1; let oy1 = c.cy1
+    canvas_set_clip(c, rx0, ry0, rx1, ry1)
+
+    // 1. Floor smears intersecting rect
+    var sm_i: usize = 0
+    while sm_i < MAX_SMEARS {
+        if e.smears[sm_i].active {
+            if e.smears[sm_i].bx1 >= c.cx0 && e.smears[sm_i].bx0 <= c.cx1 && e.smears[sm_i].by1 >= c.cy0 && e.smears[sm_i].by0 <= c.cy1 {
+                draw_poop_smear(c, &e.smears[sm_i], sc)
+            }
+        }
+        sm_i += 1
+    }
+
+    // 2. Poop piles intersecting rect
+    var p_i: usize = 0
+    while p_i < MAX_POOPS {
+        if e.poops[p_i].active {
+            let pp_x = e.poops[p_i].x; let pp_y = e.poops[p_i].y
+            if pp_x + 24.0 * sc >= (c.cx0 as f64) && pp_x - 24.0 * sc <= (c.cx1 as f64) && pp_y + 14.0 * sc >= (c.cy0 as f64) && pp_y - 34.0 * sc <= (c.cy1 as f64) {
+                draw_poop_pile(c, &e.poops[p_i], sc)
+            }
+        }
+        p_i += 1
+    }
+
+    let sy = e.cached_sy; let cy = e.cached_cos_y
+    // Only draw poop extrude/drop IN FRONT when facing squarely away (rear view, cy <= -0.45).
+    // From side-profile (yaw = ±90 deg) or front/diagonal views, draw BEHIND hip so it protrudes out the back!
+    let butt_in_front = cy <= -0.45
+    let cat_hit = e.has_pose_cache && !(e.cat_box_x1 < c.cx0 || e.cat_box_x0 > c.cx1 || e.cat_box_y1 < c.cy0 || e.cat_box_y0 > c.cy1)
+    let bs = max_f64(0.75, sc * 1.05)
+    let bowl_hit = e.bowl.active && !(
+        e.bowl.x + 56.0 * bs < (c.cx0 as f64) || e.bowl.x - 28.0 * bs > (c.cx1 as f64) ||
+        e.bowl.y + 18.0 * bs < (c.cy0 as f64) || e.bowl.y - 92.0 * bs > (c.cy1 as f64)
+    )
+    let yarn_hit = e.yarn.active && !(
+        e.yarn.x + 36.0 * bs < (c.cx0 as f64) || e.yarn.x - 36.0 * bs > (c.cx1 as f64) ||
+        e.yarn.y + 18.0 * bs < (c.cy0 as f64) || e.yarn.y - 28.0 * bs > (c.cy1 as f64)
+    )
+    let crit_hit = e.critter.kind != CRITTER_NONE && !(
+        e.critter.x + 32.0 * sc < (c.cx0 as f64) || e.critter.x - 32.0 * sc > (c.cx1 as f64) ||
+        e.critter.y + 22.0 * sc < (c.cy0 as f64) || e.critter.y - 68.0 * sc > (c.cy1 as f64)
+    )
+    let cat_behind_bowl = e.cached_cy <= e.bowl.y + 6.0 * sc
+    let back_dx = -sy
+    let back_dy = -cy * CAT_SIN_EL
+
+    // 3. Back props behind cat
+    if bowl_hit {
+        draw_food_bowl_back(c, &e.bowl, sc)
+        if !cat_behind_bowl || e.eat_mix <= 0.05 { draw_food_bowl_front(c, &e.bowl, sc) }
+    }
+    if yarn_hit && e.yarn.y <= e.cached_cy { draw_yarn_ball(c, &e.yarn, sc) }
+    if crit_hit && e.critter.y <= e.cached_cy { critter_render(c, &e.critter, sc) }
+
+    // 4. Cat + poop extrusion/drop strictly Z-sorted with hip
+    if cat_hit {
+        if !butt_in_front {
+            if e.poop_extrude > 0.03 {
+                let anus_b = eng_anus_screen_pt(e, 13.0, -28.0, sc)
+                draw_poop_extrude(c, anus_b.x, anus_b.y - anus_b.z, back_dx, back_dy, e.poop_extrude, sc)
+            }
+            if e.poop_fall_active {
+                let str_b = clamp_f64(e.poop_fall_vy / (240.0 * sc), 0.0, 1.0)
+                draw_poop_drop(c, e.poop_fall_x, e.poop_fall_y, e.poop_fall_h, sc, str_b)
+            }
+        }
+        cat_render_vinyl(c, e.cached_cx, e.cached_cy, sc, &e.cached_pose, e.coat, e.accent, &e.cached_ex)
+        if butt_in_front {
+            if e.poop_extrude > 0.03 {
+                let anus_r = eng_anus_screen_pt(e, 13.0, -28.0, sc)
+                draw_poop_extrude(c, anus_r.x, anus_r.y - anus_r.z, back_dx, back_dy, e.poop_extrude, sc)
+            }
+            if e.poop_fall_active {
+                let str_f = clamp_f64(e.poop_fall_vy / (240.0 * sc), 0.0, 1.0)
+                draw_poop_drop(c, e.poop_fall_x, e.poop_fall_y, e.poop_fall_h, sc, str_f)
+            }
+        }
+        if e.poop_sub == 2 && e.poop_strain > 0.28 {
+            let hd_sx = e.cached_cx + (28.0 * sy + 20.0 * cy) * sc
+            let hd_sy = e.cached_cy + ((28.0 * cy - 20.0 * sy) * CAT_SIN_EL - 68.0 * CAT_COS_EL) * sc
+            draw_strain_fx(c, hd_sx, hd_sy, sc, e.poop_strain, now_ms * 0.005)
+        }
+    }
+
+    // 5. Front props in front of cat (bowl front rim while eating, full pour pouch, front yarn/critter)
+    if bowl_hit && e.eat_mix > 0.05 && cat_behind_bowl { draw_food_bowl_front(c, &e.bowl, sc) }
+    if bowl_hit && e.bowl.pour_t > 0.01 { draw_food_pour(c, &e.bowl, sc) }
+    if yarn_hit && e.yarn.y > e.cached_cy { draw_yarn_ball(c, &e.yarn, sc) }
+    if crit_hit && e.critter.y > e.cached_cy { critter_render(c, &e.critter, sc) }
+
+    // 6. Floating FX
+    var fi: usize = 0
+    while fi < FX_MAX {
+        if e.fx[fi].kind != FX_NONE {
+            let fx_x = e.fx[fi].x; let fx_y = e.fx[fi].y
+            let r_f = e.fx[fi].sz + 4.0 * sc
+            if fx_x + r_f >= (c.cx0 as f64) && fx_x - r_f <= (c.cx1 as f64) && fx_y + r_f >= (c.cy0 as f64) && fx_y - r_f <= (c.cy1 as f64) {
+                let t = e.fx[fi].life / max_f64(0.001, e.fx[fi].max_life)
+                let a = 1.0 - t
+                if e.fx[fi].kind == FX_Z {
+                    draw_z_glyph(c, fx_x, fx_y, e.fx[fi].sz * (0.75 + t * 0.45), Rgb { r: 147, g: 197, b: 253 }, a * 0.92)
+                } else if e.fx[fi].kind == FX_HEART {
+                    draw_heart(c, fx_x, fx_y, e.fx[fi].sz, Rgb { r: 244, g: 114, b: 182 }, a)
+                } else if e.fx[fi].kind == FX_SPARK {
+                    draw_star4(c, fx_x, fx_y, e.fx[fi].sz * a, Rgb { r: 251, g: 191, b: 36 }, a)
+                }
+            }
+        }
+        fi += 1
+    }
+
+    if was_clip { canvas_set_clip(c, ox0, oy0, ox1, oy1) } else { canvas_clear_clip(c) }
+}
+
+fn eng_step_and_render(
+    e: *CatEngine, c: *Canvas,
+    ptr_x: f64, ptr_y: f64, ptr_down: bool,
+    now_ms: f64, dt: f64, sc: f64
+) -> void {
+    eng_step_state(e, ptr_x, ptr_y, ptr_down, now_ms, dt, sc)
+    if c.clip_on {
+        eng_render_scene_in_rect(e, c, c.cx0, c.cy0, c.cx1, c.cy1, now_ms, sc)
+    } else {
+        eng_render_scene_in_rect(e, c, 0, 0, c.w - 1, c.h - 1, now_ms, sc)
+    }
+}
+
+fn eng_render_layer_in_rect(
+    e: *CatEngine, c: *Canvas,
+    rx0: i32, ry0: i32, rx1: i32, ry1: i32, sc: f64,
+    inc_bowl: bool, inc_yarn: bool, inc_crit: bool
+) -> void {
+    let was_clip = c.clip_on
+    let ox0 = c.cx0; let oy0 = c.cy0; let ox1 = c.cx1; let oy1 = c.cy1
+    canvas_set_clip(c, rx0, ry0, rx1, ry1)
+    var sm_i: usize = 0
+    while sm_i < MAX_SMEARS {
+        if e.smears[sm_i].active {
+            if e.smears[sm_i].bx1 >= c.cx0 && e.smears[sm_i].bx0 <= c.cx1 && e.smears[sm_i].by1 >= c.cy0 && e.smears[sm_i].by0 <= c.cy1 {
+                draw_poop_smear(c, &e.smears[sm_i], sc)
+            }
+        }
+        sm_i += 1
+    }
+    var p_i: usize = 0
+    while p_i < MAX_POOPS {
+        if e.poops[p_i].active {
+            let pp_x = e.poops[p_i].x; let pp_y = e.poops[p_i].y
+            if pp_x + 24.0 * sc >= (c.cx0 as f64) && pp_x - 24.0 * sc <= (c.cx1 as f64) && pp_y + 14.0 * sc >= (c.cy0 as f64) && pp_y - 30.0 * sc <= (c.cy1 as f64) {
+                draw_poop_pile(c, &e.poops[p_i], sc)
+            }
+        }
+        p_i += 1
+    }
+    if inc_bowl && e.bowl.active {
+        let bx = e.bowl.x; let by = e.bowl.y
+        var top_pad = 22.0 * sc
+        if e.bowl.pour_t > 0.01 { top_pad = 78.0 * sc }
+        if bx + 46.0 * sc >= (c.cx0 as f64) && bx - 30.0 * sc <= (c.cx1 as f64) && by + 18.0 * sc >= (c.cy0 as f64) && by - top_pad <= (c.cy1 as f64) {
+            draw_food_bowl(c, &e.bowl, sc)
+            if e.bowl.pour_t > 0.01 { draw_food_pour(c, &e.bowl, sc) }
+        }
+    }
+    if inc_yarn && e.yarn.active {
+        let yx = e.yarn.x; let yy = e.yarn.y
+        if yx + 34.0 * sc >= (c.cx0 as f64) && yx - 34.0 * sc <= (c.cx1 as f64) && yy + 18.0 * sc >= (c.cy0 as f64) && yy - 28.0 * sc <= (c.cy1 as f64) {
+            draw_yarn_ball(c, &e.yarn, sc)
+        }
+    }
+    if inc_crit && e.critter.kind != CRITTER_NONE {
+        let kx = e.critter.x; let ky = e.critter.y
+        if kx + 30.0 * sc >= (c.cx0 as f64) && kx - 30.0 * sc <= (c.cx1 as f64) && ky + 22.0 * sc >= (c.cy0 as f64) && ky - 62.0 * sc <= (c.cy1 as f64) {
+            critter_render(c, &e.critter, sc)
+        }
+    }
+    if was_clip { canvas_set_clip(c, ox0, oy0, ox1, oy1) } else { canvas_clear_clip(c) }
+}
+
+fn eng_render_props_in_rect(e: *CatEngine, c: *Canvas, rx0: i32, ry0: i32, rx1: i32, ry1: i32, sc: f64) -> void {
+    eng_render_layer_in_rect(e, c, rx0, ry0, rx1, ry1, sc, false, false, false)
+}

@@ -1,0 +1,1187 @@
+// examples/cursor_fx/cat_render.cz — Faithful 3D Isometric 22-deg Vinyl Sticker Cat Renderer
+// Ported 1:1 from czWelcome/src/newtab/effects/{petSpecies.ts, catCompanionRig.ts}:
+//   - True 3D oriented skull ellipsoid [26, 20, 21.5] (exact analytic Taubin SDF + frontmost surface depth)
+//   - Exact 3D anatomical markings with smooth AA: Tuxedo (mask/bib/socks/spot), Calico (ginger+espresso saddle/blaze/ears/tail),
+//     Orange & Accent Tabby (3 wrap-around back stripes, 4 tail rings, 3 forehead 'M' lines)
+//   - 3D ellipsoid surface-projected eyes (hollow ring on Black/Accent, iris+pupil on Tuxedo/Calico/Orange) & heart nose
+//   - Smooth analytical AA on vinyl white border, outer grey edge, calico delicate hairline, and depth-aware interior rims
+use std.math
+use math3d
+use raster
+use cat_poses
+
+const CAT_COAT_BLACK: i32 = 0
+const CAT_COAT_TUXEDO: i32 = 1
+const CAT_COAT_CALICO: i32 = 2
+const CAT_COAT_ORANGE: i32 = 3
+const CAT_COAT_ACCENT: i32 = 4
+const CAT_COAT_COUNT: i32 = 5
+
+const RIG_OUTLINE: f64 = 1.90
+const SKULL_RX: f64 = 26.0
+const SKULL_RY: f64 = 20.0
+const SKULL_RZ: f64 = 21.5
+const EYE_AZ: f64 = 0.485
+const EYE_EL: f64 = 0.12
+const EYE_R: f64 = 5.6
+const EYE_W: f64 = 1.5
+
+struct CatPalette {
+    fur: Rgb,
+    rim: Rgb,
+    rim_light: Rgb,
+    has_rim_light: bool,
+    eye: Rgb,
+    pupil: Rgb,
+    has_pupil: bool,
+    stripe: Rgb,
+    has_stripe: bool,
+    ear_inner: Rgb,
+    has_ear_inner: bool,
+    nose: Rgb,
+    has_nose: bool,
+    mouth: Rgb,
+    light: Rgb,
+    has_light: bool,
+    accent: Rgb,
+    has_accent: bool
+}
+
+fn cat_resolve_palette(coat: i32, accent_rgb: Rgb) -> CatPalette {
+    if coat == CAT_COAT_TUXEDO {
+        return CatPalette {
+            fur: Rgb { r: 20, g: 21, b: 26 }, rim: Rgb { r: 67, g: 71, b: 83 },
+            rim_light: Rgb { r: 196, g: 202, b: 212 }, has_rim_light: true,
+            eye: Rgb { r: 182, g: 203, b: 105 }, pupil: Rgb { r: 17, g: 18, b: 22 }, has_pupil: true,
+            stripe: Rgb { r: 67, g: 71, b: 83 }, has_stripe: false,
+            ear_inner: Rgb { r: 242, g: 151, b: 157 }, has_ear_inner: false,
+            nose: Rgb { r: 242, g: 151, b: 157 }, has_nose: true,
+            mouth: Rgb { r: 168, g: 65, b: 78 },
+            light: Rgb { r: 248, g: 249, b: 250 }, has_light: true,
+            accent: Rgb { r: 248, g: 249, b: 250 }, has_accent: false
+        }
+    }
+    if coat == CAT_COAT_CALICO {
+        return CatPalette {
+            fur: Rgb { r: 250, g: 248, b: 244 }, rim: Rgb { r: 89, g: 69, b: 56 },
+            rim_light: Rgb { r: 208, g: 200, b: 190 }, has_rim_light: true,
+            eye: Rgb { r: 240, g: 154, b: 22 }, pupil: Rgb { r: 24, g: 16, b: 10 }, has_pupil: true,
+            stripe: Rgb { r: 213, g: 139, b: 66 }, has_stripe: false,
+            ear_inner: Rgb { r: 223, g: 178, b: 160 }, has_ear_inner: true,
+            nose: Rgb { r: 236, g: 140, b: 145 }, has_nose: true,
+            mouth: Rgb { r: 158, g: 58, b: 70 },
+            light: Rgb { r: 213, g: 139, b: 66 }, has_light: true,
+            accent: Rgb { r: 49, g: 36, b: 28 }, has_accent: true
+        }
+    }
+    if coat == CAT_COAT_ORANGE {
+        return CatPalette {
+            fur: Rgb { r: 238, g: 142, b: 53 }, rim: Rgb { r: 180, g: 82, b: 15 },
+            rim_light: Rgb { r: 255, g: 214, b: 165 }, has_rim_light: false,
+            eye: Rgb { r: 255, g: 243, b: 214 }, pupil: Rgb { r: 29, g: 13, b: 4 }, has_pupil: true,
+            stripe: Rgb { r: 197, g: 95, b: 20 }, has_stripe: true,
+            ear_inner: Rgb { r: 247, g: 184, b: 156 }, has_ear_inner: true,
+            nose: Rgb { r: 107, g: 20, b: 32 }, has_nose: false,
+            mouth: Rgb { r: 107, g: 20, b: 32 },
+            light: Rgb { r: 255, g: 243, b: 214 }, has_light: false,
+            accent: Rgb { r: 180, g: 82, b: 15 }, has_accent: false
+        }
+    }
+    if coat == CAT_COAT_ACCENT {
+        let fur = fx_mix_rgb(accent_rgb, Rgb { r: 15, g: 19, b: 30 }, 0.16)
+        let rim = fx_mix_rgb(fur, Rgb { r: 10, g: 12, b: 20 }, 0.48)
+        let strp = fx_mix_rgb(fur, Rgb { r: 8, g: 10, b: 18 }, 0.56)
+        let hi = fx_mix_rgb(accent_rgb, Rgb { r: 255, g: 255, b: 255 }, 0.62)
+        return CatPalette {
+            fur: fur, rim: rim,
+            rim_light: hi, has_rim_light: false,
+            eye: hi, pupil: Rgb { r: 15, g: 19, b: 30 }, has_pupil: false,
+            stripe: strp, has_stripe: true,
+            ear_inner: hi, has_ear_inner: false,
+            nose: Rgb { r: 127, g: 29, b: 29 }, has_nose: false,
+            mouth: Rgb { r: 127, g: 29, b: 29 },
+            light: hi, has_light: false,
+            accent: rim, has_accent: false
+        }
+    }
+    // CAT_COAT_BLACK — czWelcome Void Black (#050505) + golden hollow ring eyes (#eab73c)
+    return CatPalette {
+        fur: Rgb { r: 8, g: 8, b: 10 }, rim: Rgb { r: 65, g: 65, b: 70 },
+        rim_light: Rgb { r: 110, g: 110, b: 118 }, has_rim_light: false,
+        eye: Rgb { r: 234, g: 183, b: 60 }, pupil: Rgb { r: 8, g: 8, b: 10 }, has_pupil: false,
+        stripe: Rgb { r: 40, g: 40, b: 46 }, has_stripe: false,
+        ear_inner: Rgb { r: 100, g: 64, b: 72 }, has_ear_inner: false,
+        nose: Rgb { r: 242, g: 151, b: 157 }, has_nose: false,
+        mouth: Rgb { r: 163, g: 42, b: 56 },
+        light: Rgb { r: 255, g: 255, b: 255 }, has_light: false,
+        accent: Rgb { r: 40, g: 40, b: 46 }, has_accent: false
+    }
+}
+
+struct CatLegRig {
+    hip: Vec3,
+    knee: Vec3,
+    paw: Vec3,
+    foot: Vec3,
+    side: f64,
+    shin_dir: Vec3,
+    fore_mid: Vec3,
+    ankle_spot: Vec3
+}
+
+struct CatRigData {
+    pelvis: Vec3,
+    mid: Vec3,
+    chest: Vec3,
+    neck: Vec3,
+    head: Vec3,
+    hx_ax: Vec3,
+    hy_ax: Vec3,
+    hz_ax: Vec3,
+    ear_l_base: Vec3,
+    ear_l_tip: Vec3,
+    ear_r_base: Vec3,
+    ear_r_tip: Vec3,
+    legs: [4]CatLegRig, // 0=FL, 1=FR, 2=BL, 3=BR
+    tail: [10]Vec3,
+    tail_r: [10]f64,
+    fwd_dir: Vec3,
+    back_dir: Vec3,
+    spine_len: f64,
+    up_f: f64
+}
+
+struct CatExtras {
+    swat_side: f64,
+    is_double_swat: bool,
+    swat_impact_alpha: f64,
+    shake_arc_alpha: f64,
+    meow_mix: f64,
+    dizzy_star_alpha: f64,
+    dizzy_star_phase: f64
+}
+
+fn v3_add_s(a: Vec3, b: Vec3, s: f64) -> Vec3 {
+    return Vec3 { x: a.x + b.x * s, y: a.y + b.y * s, z: a.z + b.z * s }
+}
+
+fn head_local_to_world(r: *CatRigData, x: f64, y: f64, z: f64) -> Vec3 {
+    return Vec3 {
+        x: r.head.x + r.hx_ax.x * x + r.hy_ax.x * y + r.hz_ax.x * z,
+        y: r.head.y + r.hx_ax.y * x + r.hy_ax.y * y + r.hz_ax.y * z,
+        z: r.head.z + r.hx_ax.z * x + r.hy_ax.z * y + r.hz_ax.z * z
+    }
+}
+
+fn solve_cat_rig(p: *CatRigPose) -> CatRigData {
+    var tf = make_root_tf(p.rx, p.ry, p.rz, p.ryaw, p.rpitch, p.rroll, p.piv_y, p.squash)
+    let pel_l = Vec3 { x: p.px, y: p.py, z: p.pz }
+    let ch_l = Vec3 { x: p.cx, y: p.cy, z: p.cz }
+    let hd_l = Vec3 { x: p.hx, y: p.hy, z: p.hz }
+
+    let sp_l = v3_sub(ch_l, pel_l)
+    let sp_len_l = max_f64(fx_sqrt(v3_dot(sp_l, sp_l)), 1.0)
+    let sp_dir_l = Vec3 { x: sp_l.x / sp_len_l, y: sp_l.y / sp_len_l, z: sp_l.z / sp_len_l }
+    let up_f = fx_smoothstep(0.05, 0.85, sp_dir_l.y)
+    let fwd_flat = v3_norm(Vec3 { x: sp_l.x, y: 0.0, z: max_f64(sp_l.z, -6.0) + 9.0 + 6.0 * up_f }, Vec3 { x: 0.0, y: 0.0, z: 1.0 })
+    var bd_l = Vec3 { x: -fwd_flat.x * up_f, y: 1.0 - up_f, z: -fwd_flat.z * up_f }
+    bd_l = v3_norm(v3_add_s(bd_l, sp_dir_l, -v3_dot(bd_l, sp_dir_l)), Vec3 { x: 0.0, y: 1.0, z: 0.0 })
+    let mid_lift = clamp_f64(1.5 + (28.0 - sp_len_l) * 0.35, -2.0, 7.0)
+    let mid_l = v3_add_s(v3_lerp(pel_l, ch_l, 0.5), bd_l, mid_lift)
+    let neck_l = v3_lerp(ch_l, hd_l, 0.45)
+
+    let pel_w = tf_pt(&tf, pel_l)
+    let mid_w = tf_pt(&tf, mid_l)
+    let ch_w = tf_pt(&tf, ch_l)
+    let neck_w = tf_pt(&tf, neck_l)
+    let hd_w = tf_pt(&tf, hd_l)
+
+    let sp_w = v3_sub(ch_w, pel_w)
+    let spine_len = max_f64(fx_sqrt(v3_dot(sp_w, sp_w)), 8.0)
+    let back_dir = v3_norm(tf_dir(&tf, bd_l), Vec3 { x: 0.0, y: 1.0, z: 0.0 })
+
+    // Head axes (yaw -> pitch -> roll in root space)
+    let htf = make_root_tf(0.0, 0.0, 0.0, p.hyaw, p.hpitch, p.hroll, 0.0, 1.0)
+    let hx_ax = v3_norm(tf_dir(&tf, tf_dir(&htf, Vec3 { x: 1.0, y: 0.0, z: 0.0 })), Vec3 { x: 1.0, y: 0.0, z: 0.0 })
+    let hy_ax = v3_norm(tf_dir(&tf, tf_dir(&htf, Vec3 { x: 0.0, y: 1.0, z: 0.0 })), Vec3 { x: 0.0, y: 1.0, z: 0.0 })
+    let hz_ax = v3_norm(tf_dir(&tf, tf_dir(&htf, Vec3 { x: 0.0, y: 0.0, z: 1.0 })), Vec3 { x: 0.0, y: 0.0, z: 1.0 })
+    let fwd_dir = tf_dir(&tf, Vec3 { x: 0.0, y: 0.0, z: 1.0 })
+
+    // Cute triangular cat ears nestled into the [26, 20, 21.5] skull crown
+    let el_p = p.ear_l.pitch; let el_s = p.ear_l.splay
+    let er_p = p.ear_r.pitch; let er_s = p.ear_r.splay
+    let el_dx = 17.0 + fx_sin(el_s) * 8.0
+    let el_dy = 35.5 - (1.0 - fx_cos(el_p)) * 10.0
+    let el_dz = -3.2 - fx_sin(el_p) * 12.0
+    let er_dx = -17.0 - fx_sin(er_s) * 8.0
+    let er_dy = 35.5 - (1.0 - fx_cos(er_p)) * 10.0
+    let er_dz = -3.2 - fx_sin(er_p) * 12.0
+
+    let eb_l = Vec3 { x: hd_w.x + hx_ax.x * 13.5 + hy_ax.x * 11.5 + hz_ax.x * -2.8,
+                      y: hd_w.y + hx_ax.y * 13.5 + hy_ax.y * 11.5 + hz_ax.y * -2.8,
+                      z: hd_w.z + hx_ax.z * 13.5 + hy_ax.z * 11.5 + hz_ax.z * -2.8 }
+    let et_l = Vec3 { x: hd_w.x + hx_ax.x * el_dx + hy_ax.x * el_dy + hz_ax.x * el_dz,
+                      y: hd_w.y + hx_ax.y * el_dx + hy_ax.y * el_dy + hz_ax.y * el_dz,
+                      z: hd_w.z + hx_ax.z * el_dx + hy_ax.z * el_dy + hz_ax.z * el_dz }
+    let eb_r = Vec3 { x: hd_w.x + hx_ax.x * -13.5 + hy_ax.x * 11.5 + hz_ax.x * -2.8,
+                      y: hd_w.y + hx_ax.y * -13.5 + hy_ax.y * 11.5 + hz_ax.y * -2.8,
+                      z: hd_w.z + hx_ax.z * -13.5 + hy_ax.z * 11.5 + hz_ax.z * -2.8 }
+    let et_r = Vec3 { x: hd_w.x + hx_ax.x * er_dx + hy_ax.x * er_dy + hz_ax.x * er_dz,
+                      y: hd_w.y + hx_ax.y * er_dx + hy_ax.y * er_dy + hz_ax.y * er_dz,
+                      z: hd_w.z + hx_ax.z * er_dx + hy_ax.z * er_dy + hz_ax.z * er_dz }
+
+    // 4 legs solved via 3D two-bone IK
+    let fl_hip = tf_pt(&tf, Vec3 { x: p.cx + 8.8, y: p.cy - 4.0, z: p.cz + 2.0 })
+    let fr_hip = tf_pt(&tf, Vec3 { x: p.cx - 8.8, y: p.cy - 4.0, z: p.cz + 2.0 })
+    let bl_hip = tf_pt(&tf, Vec3 { x: p.px + 9.0, y: p.py - 3.5, z: p.pz - 1.5 })
+    let br_hip = tf_pt(&tf, Vec3 { x: p.px - 9.0, y: p.py - 3.5, z: p.pz - 1.5 })
+
+    let fl_tgt = tf_pt(&tf, Vec3 { x: p.fl.x, y: p.fl.y + 4.5, z: p.fl.z })
+    let fr_tgt = tf_pt(&tf, Vec3 { x: p.fr.x, y: p.fr.y + 4.5, z: p.fr.z })
+    let bl_tgt = tf_pt(&tf, Vec3 { x: p.bl.x, y: p.bl.y + 4.5, z: p.bl.z })
+    let br_tgt = tf_pt(&tf, Vec3 { x: p.br.x, y: p.br.y + 4.5, z: p.br.z })
+
+    let pole_f = tf_dir(&tf, Vec3 { x: 0.0, y: 0.2, z: -1.0 })
+    let pole_b = tf_dir(&tf, Vec3 { x: 0.0, y: 0.25, z: 1.0 })
+
+    let ik_fl = solve_two_bone_ik(fl_hip, fl_tgt, 10.5, 10.5, pole_f)
+    let ik_fr = solve_two_bone_ik(fr_hip, fr_tgt, 10.5, 10.5, pole_f)
+    let ik_bl = solve_two_bone_ik(bl_hip, bl_tgt, 11.5, 11.0, pole_b)
+    let ik_br = solve_two_bone_ik(br_hip, br_tgt, 11.5, 11.0, pole_b)
+
+    let dummy_leg = CatLegRig {
+        hip: fl_hip, knee: ik_fl.knee, paw: ik_fl.paw, foot: fl_tgt, side: 1.0,
+        shin_dir: Vec3 { x: 0.0, y: -1.0, z: 0.0 }, fore_mid: ik_fl.paw, ankle_spot: ik_fl.paw
+    }
+    var legs: [4]CatLegRig = [dummy_leg; 4]
+    legs[0] = CatLegRig {
+        hip: fl_hip, knee: ik_fl.knee, paw: ik_fl.paw, foot: fl_tgt, side: 1.0,
+        shin_dir: v3_norm(v3_sub(ik_fl.paw, ik_fl.knee), Vec3 { x: 0.0, y: -1.0, z: 0.0 }),
+        fore_mid: v3_lerp(ik_fl.knee, ik_fl.paw, 0.56),
+        ankle_spot: v3_lerp(ik_fl.knee, ik_fl.paw, 0.72)
+    }
+    legs[1] = CatLegRig {
+        hip: fr_hip, knee: ik_fr.knee, paw: ik_fr.paw, foot: fr_tgt, side: -1.0,
+        shin_dir: v3_norm(v3_sub(ik_fr.paw, ik_fr.knee), Vec3 { x: 0.0, y: -1.0, z: 0.0 }),
+        fore_mid: v3_lerp(ik_fr.knee, ik_fr.paw, 0.56),
+        ankle_spot: v3_lerp(ik_fr.knee, ik_fr.paw, 0.72)
+    }
+    legs[2] = CatLegRig {
+        hip: bl_hip, knee: ik_bl.knee, paw: ik_bl.paw, foot: bl_tgt, side: 1.0,
+        shin_dir: v3_norm(v3_sub(ik_bl.paw, ik_bl.knee), Vec3 { x: 0.0, y: -1.0, z: 0.0 }),
+        fore_mid: v3_lerp(ik_bl.knee, ik_bl.paw, 0.56),
+        ankle_spot: v3_lerp(ik_bl.knee, ik_bl.paw, 0.72)
+    }
+    legs[3] = CatLegRig {
+        hip: br_hip, knee: ik_br.knee, paw: ik_br.paw, foot: br_tgt, side: -1.0,
+        shin_dir: v3_norm(v3_sub(ik_br.paw, ik_br.knee), Vec3 { x: 0.0, y: -1.0, z: 0.0 }),
+        fore_mid: v3_lerp(ik_br.knee, ik_br.paw, 0.56),
+        ankle_spot: v3_lerp(ik_br.knee, ik_br.paw, 0.72)
+    }
+
+    // 10-segment 3D curved tail
+    let t_base_l = Vec3 { x: p.px, y: p.py + 5.5, z: p.pz - 11.0 }
+    var tail: [10]Vec3 = [pel_w; 10]
+    var tail_r: [10]f64 = [3.5; 10]
+    var cur_p = t_base_l
+    let seg_len = 52.0 / 9.0
+    var ti: usize = 0
+    while ti < 10 {
+        let u = (ti as f64) / 9.0
+        var r = lerp_f64(4.5, 3.1, u * 2.0)
+        if u > 0.5 { r = lerp_f64(3.1, 1.75, (u - 0.5) * 2.0) }
+        tail_r[ti] = r
+        var wp = tf_pt(&tf, cur_p)
+        if p.tground > 0.01 && wp.y < r + 2.0 {
+            wp.y = lerp_f64(wp.y, r + 2.0, p.tground)
+        }
+        tail[ti] = wp
+        if ti < 9 {
+            let elev = p.tlift + p.tcurl_up * u
+            let az = p.tside + p.tcurl_side * u + fx_sin(p.tphase + u * 5.2) * p.twave * 1.4
+            let dz = -fx_cos(elev) * fx_cos(az) * seg_len
+            let dx = fx_cos(elev) * fx_sin(az) * seg_len
+            let dy = fx_sin(elev) * seg_len
+            cur_p = Vec3 { x: cur_p.x + dx, y: cur_p.y + dy, z: cur_p.z + dz }
+        }
+        ti += 1
+    }
+
+    return CatRigData {
+        pelvis: pel_w, mid: mid_w, chest: ch_w, neck: neck_w, head: hd_w,
+        hx_ax: hx_ax, hy_ax: hy_ax, hz_ax: hz_ax,
+        ear_l_base: eb_l, ear_l_tip: et_l, ear_r_base: eb_r, ear_r_tip: et_r,
+        legs: legs, tail: tail, tail_r: tail_r, fwd_dir: fwd_dir,
+        back_dir: back_dir, spine_len: spine_len, up_f: up_f
+    }
+}
+
+struct SdfSeg {
+    ax: f64, ay: f64, ra: f64, za: f64,
+    bx: f64, by: f64, rb: f64, zb: f64,
+    part: i32,
+    seg_ord: i32,
+    min_x: f64, min_y: f64, max_x: f64, max_y: f64
+}
+
+fn make_seg_iso(a: Vec3, ra: f64, b: Vec3, rb: f64, part: i32, seg_ord: i32, ox: f64, oy: f64, sc: f64) -> SdfSeg {
+    let pa = project_iso(a)
+    let pb = project_iso(b)
+    let ax = ox + pa.x * sc; let ay = oy + pa.y * sc
+    let bx = ox + pb.x * sc; let by = oy + pb.y * sc
+    let r0 = ra * sc; let r1 = rb * sc
+    let pad = max_f64(r0, r1) + 6.0
+    return SdfSeg {
+        ax: ax, ay: ay, ra: r0, za: pa.depth,
+        bx: bx, by: by, rb: r1, zb: pb.depth,
+        part: part, seg_ord: seg_ord,
+        min_x: min_f64(ax, bx) - pad, min_y: min_f64(ay, by) - pad,
+        max_x: max_f64(ax, bx) + pad, max_y: max_f64(ay, by) + pad
+    }
+}
+
+fn eval_seg_d(s: *SdfSeg, px: f64, py: f64, inv_sc: f64, out_z: *f64, out_h: *f64) -> f64 {
+    let pax = px - s.ax; let pay = py - s.ay
+    let bax = s.bx - s.ax; let bay = s.by - s.ay
+    let den = bax * bax + bay * bay
+    var h = 0.0
+    if den > 0.0001 { h = clamp_f64((pax * bax + pay * bay) / den, 0.0, 1.0) }
+    let ex = pax - bax * h; let ey = pay - bay * h
+    let d_sq = ex * ex + ey * ey
+    let r_cur = lerp_f64(s.ra, s.rb, h)
+    var surf_dz = 0.0
+    let r_sq = r_cur * r_cur
+    if d_sq < r_sq { surf_dz = fx_sqrt(r_sq - d_sq) * inv_sc }
+    *out_z = lerp_f64(s.za, s.zb, h) + surf_dz
+    *out_h = h
+    return fx_sqrt(d_sq) - r_cur
+}
+
+// Projected 3D oriented ellipsoid (exact analytic covariance matching catCompanionRig.ts pushOriented).
+struct SkullEllipse {
+    cx: f64, cy: f64, cz: f64,
+    inv00: f64, inv01: f64, inv11: f64,
+    dz_x: f64, dz_y: f64, dz_const: f64,
+    min_x: f64, min_y: f64, max_x: f64, max_y: f64
+}
+
+fn build_skull_ellipse(rig: *CatRigData, ox: f64, oy: f64, sc: f64) -> SkullEllipse {
+    let u0x = rig.hx_ax.x * SKULL_RX * sc
+    let u0y = (rig.hx_ax.z * CAT_SIN_EL - rig.hx_ax.y * CAT_COS_EL) * SKULL_RX * sc
+    let u0z = (rig.hx_ax.z * CAT_COS_EL + rig.hx_ax.y * CAT_SIN_EL) * SKULL_RX
+
+    let u1x = rig.hy_ax.x * SKULL_RY * sc
+    let u1y = (rig.hy_ax.z * CAT_SIN_EL - rig.hy_ax.y * CAT_COS_EL) * SKULL_RY * sc
+    let u1z = (rig.hy_ax.z * CAT_COS_EL + rig.hy_ax.y * CAT_SIN_EL) * SKULL_RY
+
+    let u2x = rig.hz_ax.x * SKULL_RZ * sc
+    let u2y = (rig.hz_ax.z * CAT_SIN_EL - rig.hz_ax.y * CAT_COS_EL) * SKULL_RZ * sc
+    let u2z = (rig.hz_ax.z * CAT_COS_EL + rig.hz_ax.y * CAT_SIN_EL) * SKULL_RZ
+
+    let m00 = u0x * u0x + u1x * u1x + u2x * u2x
+    let m01 = u0x * u0y + u1x * u1y + u2x * u2y
+    let m11 = u0y * u0y + u1y * u1y + u2y * u2y
+    let m02 = u0x * u0z + u1x * u1z + u2x * u2z
+    let m12 = u0y * u0z + u1y * u1z + u2y * u2z
+    let m22 = u0z * u0z + u1z * u1z + u2z * u2z
+    let det = max_f64(m00 * m11 - m01 * m01, 0.0001)
+    let inv00 = m11 / det
+    let inv01 = -m01 / det
+    let inv11 = m00 / det
+    let dz_x = m02 * inv00 + m12 * inv01
+    let dz_y = m02 * inv01 + m12 * inv11
+    let dz_const = max_f64(0.0, m22 - (m02 * dz_x + m12 * dz_y))
+
+    let hc = project_iso(rig.head)
+    let cx = ox + hc.x * sc; let cy = oy + hc.y * sc
+    let rx = fx_sqrt(m00) + 6.0; let ry = fx_sqrt(m11) + 6.0
+    return SkullEllipse {
+        cx: cx, cy: cy, cz: hc.depth,
+        inv00: inv00, inv01: inv01, inv11: inv11,
+        dz_x: dz_x, dz_y: dz_y, dz_const: dz_const,
+        min_x: cx - rx, min_y: cy - ry, max_x: cx + rx, max_y: cy + ry
+    }
+}
+
+fn eval_skull_d(sk: *SkullEllipse, px: f64, py: f64, out_z: *f64) -> f64 {
+    let dx = px - sk.cx; let dy = py - sk.cy
+    let q = dx * dx * sk.inv00 + 2.0 * dx * dy * sk.inv01 + dy * dy * sk.inv11
+    let gx = 2.0 * (sk.inv00 * dx + sk.inv01 * dy)
+    let gy = 2.0 * (sk.inv01 * dx + sk.inv11 * dy)
+    let g = fx_sqrt(gx * gx + gy * gy)
+    let sdf = (q - 1.0) / max_f64(g, 0.01)
+    var inner = 0.0
+    if q < 1.0 { inner = fx_sqrt((1.0 - q) * sk.dz_const) }
+    *out_z = sk.cz + sk.dz_x * dx + sk.dz_y * dy + inner
+    return sdf
+}
+
+fn eval_tuxedo_alpha(
+    front_p: i32,
+    wx: f64, wy: f64, wz: f64,
+    rig: *CatRigData,
+    spine_fwd: Vec3, torso_side: Vec3, torso_up: Vec3,
+    neck_dir: Vec3, neck_len: f64, neck_ctl: Vec3
+) -> f64 {
+    var sdf = 6.0
+    if front_p == 6 {
+        let dx = wx - rig.head.x; let dy = wy - rig.head.y; let dz = wz - rig.head.z
+        let sx = (dx * rig.hx_ax.x + dy * rig.hx_ax.y + dz * rig.hx_ax.z) / SKULL_RX
+        let sy = (dx * rig.hy_ax.x + dy * rig.hy_ax.y + dz * rig.hy_ax.z) / SKULL_RY
+        let sz = (dx * rig.hz_ax.x + dy * rig.hz_ax.y + dz * rig.hz_ax.z) / SKULL_RZ
+        let chin_curve = fx_smoothstep(-0.14, -0.44, sy)
+        let bridge_w = 0.145 * fx_smoothstep(0.48, 0.02, sy)
+        let half_w = lerp_f64(bridge_w, 0.80, chin_curve)
+        let front_min_z = 0.24 - 0.46 * fx_smoothstep(-0.12, -0.52, sy)
+        let base_mask = max_f64((abs_f64(sx) - half_w) * 20.0, max_f64((front_min_z - sz) * 20.0, (sy - 0.46) * 20.0))
+        let ox = (abs_f64(sx) - 0.46) / 0.29
+        let oy = (sy - 0.09) / 0.30
+        let eye_orbit = fx_sqrt(ox * ox + oy * oy)
+        sdf = max_f64(base_mask, (1.06 - eye_orbit) * 18.0)
+    } else if front_p == 0 {
+        let t_neck = ((wx - rig.chest.x) * neck_dir.x + (wy - rig.chest.y) * neck_dir.y + (wz - rig.chest.z) * neck_dir.z) / neck_len
+        if t_neck > 0.08 {
+            let tn = clamp_f64(t_neck, 0.0, 1.0)
+            let ctr = v3_quad(rig.chest, neck_ctl, rig.head, tn)
+            let off = v3_sub(Vec3 { x: wx, y: wy, z: wz }, ctr)
+            let side_off = v3_dot(off, torso_side)
+            let neck_back = v3_norm(v3_cross(neck_dir, torso_side), torso_up)
+            let dorsal_off = v3_dot(off, neck_back)
+            sdf = max_f64(dorsal_off - 2.8, abs_f64(side_off) - 10.8)
+        } else {
+            let t_sp = ((wx - rig.pelvis.x) * spine_fwd.x + (wy - rig.pelvis.y) * spine_fwd.y + (wz - rig.pelvis.z) * spine_fwd.z) / rig.spine_len
+            let tc = clamp_f64(t_sp, 0.0, 1.0)
+            let ctr = v3_quad(rig.pelvis, rig.mid, rig.chest, tc)
+            let off = v3_sub(Vec3 { x: wx, y: wy, z: wz }, ctr)
+            let side_off = v3_dot(off, torso_side)
+            let dorsal_off = v3_dot(off, torso_up)
+            var shoulder_w = 10.4
+            if side_off < 0.0 { shoulder_w = 15.8 }
+            let chest_dlim = lerp_f64(-3.2, 5.0, fx_smoothstep(0.56, 1.0, t_sp))
+            let chest_bib = max_f64(dorsal_off - chest_dlim, max_f64(abs_f64(side_off) - shoulder_w, (0.46 - t_sp) * 18.0))
+            let belly_bib = max_f64(dorsal_off + 3.6, max_f64(abs_f64(side_off) - 10.0, (-0.08 - t_sp) * 16.0))
+            sdf = min_f64(chest_bib, belly_bib)
+        }
+    } else if front_p >= 1 && front_p <= 4 {
+        let li = (front_p - 1) as usize
+        let lg = rig.legs[li]
+        let d_sock = (wx - lg.paw.x) * lg.shin_dir.x + (wy - lg.paw.y) * lg.shin_dir.y + (wz - lg.paw.z) * lg.shin_dir.z
+        if li == 1 {
+            let sc_pt = v3_add_s(lg.fore_mid, torso_side, lg.side * 2.8)
+            let vp = v3_sub(Vec3 { x: wx, y: wy, z: wz }, sc_pt)
+            let u_along = v3_dot(vp, lg.shin_dir) / 5.0
+            let u_out = (v3_dot(vp, torso_side) * lg.side) / 2.8
+            let d_spot = fx_sqrt(u_out * u_out + u_along * u_along)
+            if d_spot < 1.0 { sdf = (d_spot - 1.0) * 5.0 } else { sdf = 4.8 }
+        } else if li == 0 {
+            sdf = d_sock + 1.7
+        } else {
+            sdf = d_sock + 4.2
+        }
+    }
+    return fx_smoothstep(0.95, -0.95, sdf)
+}
+
+fn eval_calico_sdfs(
+    front_p: i32,
+    wx: f64, wy: f64, wz: f64,
+    rig: *CatRigData,
+    spine_fwd: Vec3, torso_side: Vec3, torso_up: Vec3,
+    neck_dir: Vec3, neck_len: f64, neck_ctl: Vec3,
+    tail_t: f64,
+    out_ginger: *f64, out_espresso: *f64
+) -> void {
+    var g = 6.0
+    var e = 6.0
+    if front_p == 7 || front_p == 8 {
+        g = -5.5; e = -4.5
+    } else if front_p == 6 {
+        let dx = wx - rig.head.x; let dy = wy - rig.head.y; let dz = wz - rig.head.z
+        let sx = (dx * rig.hx_ax.x + dy * rig.hx_ax.y + dz * rig.hx_ax.z) / SKULL_RX
+        let sy = (dx * rig.hy_ax.x + dy * rig.hy_ax.y + dz * rig.hy_ax.z) / SKULL_RY
+        let sz = (dx * rig.hz_ax.x + dy * rig.hz_ax.y + dz * rig.hz_ax.z) / SKULL_RZ
+        let blaze_h = lerp_f64(0.11, 0.16, fx_smoothstep(0.55, 0.04, sy))
+        let muzzle_open = fx_smoothstep(-0.02, -0.22, sy) * fx_smoothstep(-0.22, 0.15, sz)
+        let left_cut = -0.32 + 0.28 * max_f64(0.0, sz)
+        let right_cut = -0.36 + 0.24 * max_f64(0.0, sz)
+        if sx < 0.0 {
+            g = min_f64(g, max_f64((sx + blaze_h) * 20.0, (left_cut - sy) * 20.0))
+            e = min_f64(e, max_f64((sx + 0.24) * 20.0, (left_cut + 0.08 - sy) * 20.0))
+        } else {
+            g = min_f64(g, max_f64((blaze_h - sx) * 20.0, (right_cut - sy) * 20.0))
+            let crown_cut = 0.18 + 0.12 * max_f64(0.0, sz)
+            let e_top = max_f64((0.14 - sx) * 20.0, (crown_cut - sy) * 20.0)
+            let e_back = max_f64((0.12 - sx) * 20.0, max_f64((sz + 0.12) * 20.0, (-0.18 - sy) * 20.0))
+            e = min_f64(e, min_f64(e_top, e_back))
+        }
+        if sz < -0.22 {
+            g = min_f64(g, max_f64((sz + 0.22) * 20.0, (-0.42 - sy) * 20.0))
+            e = min_f64(e, max_f64((sz + 0.30) * 20.0, (-0.28 - sy) * 20.0))
+        }
+        if muzzle_open > 0.15 {
+            let keep_m = max_f64((abs_f64(sx) - 0.82) * 20.0, (sy + 0.06) * 20.0)
+            if keep_m < 0.0 {
+                g = max_f64(g, -keep_m * muzzle_open)
+                e = max_f64(e, -keep_m * muzzle_open)
+            }
+        }
+        let dcx = (sx + 0.17) / 0.22; let dcy = (sy + 0.68) / 0.24; let dcz = (sz - 0.62) / 0.38
+        let d_chin = fx_sqrt(dcx * dcx + dcy * dcy + dcz * dcz)
+        if d_chin < 1.25 { g = min_f64(g, (d_chin - 1.0) * 10.0) }
+    } else if front_p == 0 {
+        let t_neck = ((wx - rig.chest.x) * neck_dir.x + (wy - rig.chest.y) * neck_dir.y + (wz - rig.chest.z) * neck_dir.z) / neck_len
+        if t_neck > 0.08 {
+            let tn = clamp_f64(t_neck, 0.0, 1.0)
+            let ctr = v3_quad(rig.chest, neck_ctl, rig.head, tn)
+            let off = v3_sub(Vec3 { x: wx, y: wy, z: wz }, ctr)
+            let neck_back = v3_norm(v3_cross(neck_dir, torso_side), torso_up)
+            let dorsal_off = v3_dot(off, neck_back)
+            g = max_f64(2.0 - dorsal_off, (tn - 0.65) * 18.0)
+            e = max_f64(3.4 - dorsal_off, (tn - 0.55) * 18.0)
+        } else {
+            let t_sp = ((wx - rig.pelvis.x) * spine_fwd.x + (wy - rig.pelvis.y) * spine_fwd.y + (wz - rig.pelvis.z) * spine_fwd.z) / rig.spine_len
+            let tc = clamp_f64(t_sp, 0.0, 1.0)
+            let ctr = v3_quad(rig.pelvis, rig.mid, rig.chest, tc)
+            let off = v3_sub(Vec3 { x: wx, y: wy, z: wz }, ctr)
+            let side_off = v3_dot(off, torso_side)
+            let dorsal_off = v3_dot(off, torso_up)
+            let g_sh = max_f64(side_off + 2.8, max_f64(-9.6 - dorsal_off, max_f64((0.40 - t_sp) * 20.0, (t_sp - 0.90) * 20.0)))
+            let saddle_cut = -5.5 + 3.5 * fx_smoothstep(0.0, 0.65, t_sp)
+            let e_sad = max_f64(side_off - 6.5, max_f64(saddle_cut - dorsal_off, max_f64((-0.08 - t_sp) * 20.0, (t_sp - 0.70) * 20.0)))
+            let g_halo = e_sad - 2.6
+            let g_hip = max_f64(4.5 - side_off, max_f64(-5.0 - dorsal_off, max_f64((-0.05 - t_sp) * 20.0, (t_sp - 0.44) * 20.0)))
+            let e_hip = max_f64(6.2 - side_off, max_f64(-2.4 - dorsal_off, max_f64((0.02 - t_sp) * 20.0, (t_sp - 0.34) * 20.0)))
+            g = min_f64(g_sh, min_f64(g_halo, g_hip))
+            e = min_f64(e_sad, e_hip)
+        }
+    } else if front_p >= 1 && front_p <= 4 {
+        let li = (front_p - 1) as usize
+        let lg = rig.legs[li]
+        let d_sock = (wx - lg.paw.x) * lg.shin_dir.x + (wy - lg.paw.y) * lg.shin_dir.y + (wz - lg.paw.z) * lg.shin_dir.z
+        if li == 0 {
+            let sc_pt = v3_add_s(lg.ankle_spot, torso_side, lg.side * 3.1)
+            let dv = v3_sub(Vec3 { x: wx, y: wy, z: wz }, sc_pt)
+            let d_spot = fx_sqrt(v3_dot(dv, dv))
+            g = (d_spot - 3.3) * 1.6
+            e = (d_spot - 2.1) * 1.6
+        } else if li == 3 {
+            g = d_sock + 5.0; e = d_sock + 6.2
+        } else if li == 2 {
+            g = d_sock + 7.2; e = d_sock + 8.4
+        }
+    } else if front_p == 5 {
+        g = -4.5
+        e = max_f64((0.20 - tail_t) * 18.0, (tail_t - 0.80) * 18.0) - 0.4
+    }
+    *out_ginger = g
+    *out_espresso = e
+}
+
+fn eval_tabby_alpha(
+    front_p: i32,
+    wx: f64, wy: f64, wz: f64,
+    rig: *CatRigData,
+    spine_fwd: Vec3, torso_side: Vec3, torso_up: Vec3,
+    tail_t: f64
+) -> f64 {
+    if front_p == 0 {
+        let t_sp = ((wx - rig.pelvis.x) * spine_fwd.x + (wy - rig.pelvis.y) * spine_fwd.y + (wz - rig.pelvis.z) * spine_fwd.z) / rig.spine_len
+        if t_sp < 0.05 || t_sp > 0.92 { return 0.0 }
+        let ctr = v3_quad(rig.pelvis, rig.mid, rig.chest, clamp_f64(t_sp, 0.0, 1.0))
+        let off = v3_sub(Vec3 { x: wx, y: wy, z: wz }, ctr)
+        let dorsal_off = v3_dot(off, torso_up)
+        let side_off = abs_f64(v3_dot(off, torso_side))
+        // Keep stripes wrapping across back & upper flanks (ang < ~1.95 rad)
+        let ang = fx_atan2(side_off, max_f64(dorsal_off, -10.0))
+        if dorsal_off < -5.5 || ang > 1.98 { return 0.0 }
+        let tip_fade = fx_smoothstep(1.98, 1.40, ang)
+        var d_min = 99.0
+        // 3 exact catCompanionRig.ts back stripes at u = 0.24, 0.49, 0.74
+        let d0 = abs_f64(t_sp - 0.24) - 0.068 * (0.4 + 0.6 * tip_fade)
+        let d1 = abs_f64(t_sp - 0.49) - 0.055 * (0.4 + 0.6 * tip_fade)
+        let d2 = abs_f64(t_sp - 0.74) - 0.068 * (0.4 + 0.6 * tip_fade)
+        d_min = min_f64(d0, min_f64(d1, d2))
+        return fx_smoothstep(0.018, -0.018, d_min) * tip_fade
+    }
+    if front_p == 5 {
+        // 4 exact tail rings at tu = 2.5, 4.7, 6.9, 9.1 / 9.0
+        let r0 = abs_f64(tail_t - 0.278) - 0.036
+        let r1 = abs_f64(tail_t - 0.522) - 0.036
+        let r2 = abs_f64(tail_t - 0.766) - 0.036
+        let r3 = abs_f64(tail_t - 0.960) - 0.030
+        let dm = min_f64(min_f64(r0, r1), min_f64(r2, r3))
+        return fx_smoothstep(0.014, -0.014, dm)
+    }
+    return 0.0
+}
+
+// 3D ellipsoid decal projector (exact port of catCompanionRig.ts makeSurfaceDecal).
+struct DecalPt { x: f64, y: f64, facing: f64, ok: bool }
+
+fn eval_head_decal(rig: *CatRigData, az: f64, el: f64, u: f64, v: f64, ox: f64, oy: f64, sc: f64) -> DecalPt {
+    let ca = fx_cos(az); let sa = fx_sin(az)
+    let ce = fx_cos(el); let se = fx_sin(el)
+    let bx = sa * ce; let by = se; let bz = ca * ce
+    let inv0 = 1.0 / fx_sqrt((bx / SKULL_RX) * (bx / SKULL_RX) + (by / SKULL_RY) * (by / SKULL_RY) + (bz / SKULL_RZ) * (bz / SKULL_RZ))
+    let px = bx * inv0; let py = by * inv0; let pz = bz * inv0
+    let norm_l = v3_norm(Vec3 { x: px / (SKULL_RX * SKULL_RX), y: py / (SKULL_RY * SKULL_RY), z: pz / (SKULL_RZ * SKULL_RZ) }, Vec3 { x: bx, y: by, z: bz })
+    let tang_u = v3_norm(Vec3 { x: norm_l.z, y: 0.0, z: -norm_l.x }, Vec3 { x: 1.0, y: 0.0, z: 0.0 })
+    let tang_v = v3_cross(norm_l, tang_u)
+
+    var qx = px + tang_u.x * u + tang_v.x * v
+    var qy = py + tang_u.y * u + tang_v.y * v
+    var qz = pz + tang_u.z * u + tang_v.z * v
+    let proj = 1.0 / fx_sqrt((qx / SKULL_RX) * (qx / SKULL_RX) + (qy / SKULL_RY) * (qy / SKULL_RY) + (qz / SKULL_RZ) * (qz / SKULL_RZ))
+    qx *= proj; qy *= proj; qz *= proj
+    let gx = qx / (SKULL_RX * SKULL_RX); let gy = qy / (SKULL_RY * SKULL_RY); let gz = qz / (SKULL_RZ * SKULL_RZ)
+    let gmag = max_f64(fx_sqrt(gx * gx + gy * gy + gz * gz), 0.0001)
+    let wy_n = rig.hx_ax.y * gx + rig.hy_ax.y * gy + rig.hz_ax.y * gz
+    let wz_n = rig.hx_ax.z * gx + rig.hy_ax.z * gy + rig.hz_ax.z * gz
+    let facing = (wy_n * CAT_SIN_EL + wz_n * CAT_COS_EL) / gmag / 0.8
+    let scr = project_iso(head_local_to_world(rig, qx, qy, qz))
+    return DecalPt { x: ox + scr.x * sc, y: oy + scr.y * sc, facing: facing, ok: facing > 0.06 }
+}
+
+fn fill_decal_poly(c: *Canvas, pts: *DecalPt, n: usize, col: Rgb, alpha: f64) -> void {
+    var min_x = 1e9; var min_y = 1e9; var max_x = -1e9; var max_y = -1e9
+    var ok_cnt: usize = 0
+    var i: usize = 0
+    while i < n {
+        if pts[i].ok {
+            if pts[i].x < min_x { min_x = pts[i].x }
+            if pts[i].x > max_x { max_x = pts[i].x }
+            if pts[i].y < min_y { min_y = pts[i].y }
+            if pts[i].y > max_y { max_y = pts[i].y }
+            ok_cnt += 1
+        }
+        i += 1
+    }
+    if ok_cnt < 4 { return }
+    let x0 = max_i64(0, (min_x - 1.5) as i64) as i32
+    let y0 = max_i64(0, (min_y - 1.5) as i64) as i32
+    let x1 = min_i64((c.w - 1) as i64, (max_x + 1.5) as i64) as i32
+    let y1 = min_i64((c.h - 1) as i64, (max_y + 1.5) as i64) as i32
+    canvas_mark_dirty(c, x0, y0, x1, y1)
+    let aa_max = alpha * 255.0
+    var y = y0
+    while y <= y1 {
+        var x = x0
+        while x <= x1 {
+            // 2x2 subpixel supersampling for silky smooth eye/nose edges
+            var hits: i32 = 0
+            var sy_i: i32 = 0
+            while sy_i < 2 {
+                let spy = (y as f64) + 0.25 + (sy_i as f64) * 0.5
+                var sx_i: i32 = 0
+                while sx_i < 2 {
+                    let spx = (x as f64) + 0.25 + (sx_i as f64) * 0.5
+                    var inside = false
+                    var j = n - 1
+                    var k: usize = 0
+                    while k < n {
+                        let pk = pts[k]; let pj = pts[j]
+                        if ((pk.y > spy) != (pj.y > spy)) && (spx < (pj.x - pk.x) * (spy - pk.y) / (pj.y - pk.y + 1e-9) + pk.x) {
+                            inside = !inside
+                        }
+                        j = k; k += 1
+                    }
+                    if inside { hits += 1 }
+                    sx_i += 1
+                }
+                sy_i += 1
+            }
+            if hits > 0 {
+                let cov = (hits as f64) * 0.25
+                canvas_blend_px(c, x, y, col.r, col.g, col.b, (cov * aa_max) as i32)
+            }
+            x += 1
+        }
+        y += 1
+    }
+}
+
+fn stroke_decal_loop(c: *Canvas, pts: *DecalPt, n: usize, closed: bool, rad: f64, col: Rgb, alpha: f64) -> void {
+    var i: usize = 0
+    while i < n {
+        var ni = i + 1
+        if ni == n {
+            if !closed { break }
+            ni = 0
+        }
+        if pts[i].ok && pts[ni].ok {
+            draw_capsule_tapered(c, pts[i].x, pts[i].y, rad, pts[ni].x, pts[ni].y, rad, col, alpha)
+        }
+        i += 1
+    }
+}
+
+fn render_paw_impact(
+    c: *Canvas,
+    x_pos: f64, y_pos: f64, sc: f64,
+    rig: *CatRigData,
+    p: *CatRigPose,
+    ex: *CatExtras,
+    front_pass: bool
+) -> void {
+    if ex.swat_impact_alpha <= 0.01 { return }
+    let draw_front = rig.fwd_dir.z > 0.1
+    var anchor = rig.legs[0].foot
+    if ex.is_double_swat { anchor = v3_lerp(rig.legs[0].foot, rig.legs[1].foot, 0.5) }
+    else if ex.swat_side < 0.0 { anchor = rig.legs[1].foot }
+
+    let b = ex.swat_impact_alpha
+    var inner_r = 11.0 + (1.0 - b) * 7.0
+    var ray_len = 3.0 + 5.0 * b
+    if ex.is_double_swat {
+        inner_r = 17.0 + (1.0 - b) * 7.0
+        ray_len = ray_len * 1.15
+    }
+    let heading = fx_atan2(rig.fwd_dir.x, rig.fwd_dir.z)
+    let alpha = clamp_f64(b * 1.8, 0.0, 1.0)
+    let white_col = Rgb { r: 246, g: 246, b: 243 }
+    let dark_col = Rgb { r: 43, g: 43, b: 43 }
+
+    // Two-pass rendering matching catCompanionRig.ts: all white outlines first, then all dark cores.
+    // Rays pointing away from the camera (ca < 0) or on back-facing cats draw in the back pass so the body occludes them.
+    var pass: i32 = 0
+    while pass < 2 {
+        var col = white_col
+        var rad = 1.6 * sc
+        if pass == 1 { col = dark_col; rad = 1.0 * sc }
+        var di: i32 = -2
+        while di <= 2 {
+            let ang = heading + (di as f64) * 0.62
+            let sa = fx_sin(ang); let ca = fx_cos(ang)
+            let ray_in_front = draw_front && ca >= 0.0
+            if ray_in_front == front_pass {
+                var seg_s = 1.0
+                if (di & 1) != 0 { seg_s = 0.6 }
+                let p0x = x_pos + (anchor.x + sa * inner_r) * sc
+                let p0y = y_pos + ((anchor.z + ca * inner_r) * CAT_SIN_EL - p.ry * CAT_COS_EL) * sc
+                let p1x = x_pos + (anchor.x + sa * (inner_r + ray_len * seg_s)) * sc
+                let p1y = y_pos + ((anchor.z + ca * (inner_r + ray_len * seg_s)) * CAT_SIN_EL - p.ry * CAT_COS_EL) * sc
+                draw_capsule_tapered(c, p0x, p0y, rad, p1x, p1y, rad, col, alpha)
+            }
+            di += 1
+        }
+        pass += 1
+    }
+}
+
+fn cat_render_vinyl(
+    c: *Canvas,
+    x_pos: f64, y_pos: f64, sc: f64,
+    p: *CatRigPose,
+    coat: i32,
+    accent_rgb: Rgb,
+    ex: *CatExtras
+) -> void {
+    let pal = cat_resolve_palette(coat, accent_rgb)
+    let rig = solve_cat_rig(p)
+
+    let up_f = rig.up_f
+    let stretch_sc = clamp_f64(fx_pow_pos(28.0 / rig.spine_len, 0.25), 0.93, 1.13)
+    let r_pel = lerp_f64(14.8, 19.0, up_f) * stretch_sc
+    let r_mid = lerp_f64(14.4, 19.0, up_f) * stretch_sc
+    let r_ch = lerp_f64(14.6, 16.4, up_f) * stretch_sc
+    let r_nk = lerp_f64(10.6, 12.6, up_f)
+    let crouch_drop = 28.0 - (p.py - p.ry)
+    let stand_blend = fx_smoothstep(4.0, 11.0, crouch_drop) * (1.0 - fx_smoothstep(0.2, 0.6, abs_f64(p.rroll)))
+    let leg_blend_k = (0.4 + 4.5 * (1.0 - stand_blend)) * sc
+
+    let spine_fwd = v3_norm(v3_sub(rig.chest, rig.pelvis), Vec3 { x: 0.0, y: 0.0, z: 1.0 })
+    let torso_up = rig.back_dir
+    let torso_side = v3_norm(v3_cross(torso_up, spine_fwd), Vec3 { x: 1.0, y: 0.0, z: 0.0 })
+    let neck_delta = v3_sub(rig.head, rig.chest)
+    let neck_len = max_f64(fx_sqrt(v3_dot(neck_delta, neck_delta)), 1.0)
+    let neck_dir = Vec3 { x: neck_delta.x / neck_len, y: neck_delta.y / neck_len, z: neck_delta.z / neck_len }
+    let neck_ctl = v3_lerp(rig.chest, rig.head, 0.45)
+
+    // 1. Soft feathered ground shadow under cat
+    let sh_rx = 34.0 * p.sh_scale * sc
+    let sh_ry = 10.5 * p.sh_scale * sc
+    draw_ellipse_fill(c, x_pos, y_pos + 3.0 * sc, sh_rx * 1.12, sh_ry * 1.12, Rgb { r: 15, g: 23, b: 42 }, 0.09 * p.sh_alpha)
+    draw_ellipse_fill(c, x_pos, y_pos + 3.0 * sc, sh_rx * 0.90, sh_ry * 0.90, Rgb { r: 15, g: 23, b: 42 }, 0.16 * p.sh_alpha)
+
+    // 1b. Paw Slam Impact Rays — BACK pass (occluded cleanly behind body/paws when facing away or sideways!)
+    render_paw_impact(c, x_pos, y_pos, sc, &rig, p, ex, false)
+
+    // 2. Build 3D capsule segments (29 total) + exact 3D oriented skull ellipsoid [26, 20, 21.5]
+    let skull = build_skull_ellipse(&rig, x_pos, y_pos, sc)
+    let dummy_s = make_seg_iso(rig.pelvis, 1.0, rig.pelvis, 1.0, 0, 0, x_pos, y_pos, sc)
+    var segs: [29]SdfSeg = [dummy_s; 29]
+    var n_seg: usize = 0
+    // PART 0: Torso + neck
+    segs[n_seg] = make_seg_iso(rig.pelvis, r_pel, rig.mid, r_mid, 0, 0, x_pos, y_pos, sc); n_seg += 1
+    segs[n_seg] = make_seg_iso(rig.mid, r_mid, rig.chest, r_ch, 0, 1, x_pos, y_pos, sc); n_seg += 1
+    segs[n_seg] = make_seg_iso(rig.chest, r_ch * 0.94, rig.neck, r_nk, 0, 2, x_pos, y_pos, sc); n_seg += 1
+    // PART 1..4: Smooth curved IK legs (hipRoot pulled 22% into torso)
+    var li: usize = 0
+    while li < 4 {
+        let lp = (li + 1) as i32
+        var anchor = rig.chest
+        var r_top = 7.4; var r_mid_l = 6.4; var r_paw = 5.1
+        if li >= 2 {
+            anchor = rig.pelvis
+            r_top = lerp_f64(8.6, 8.6 * 1.25, up_f)
+            r_mid_l = lerp_f64(7.2, 7.2 * 1.18, up_f)
+            r_paw = 5.1
+        }
+        let lg_h = rig.legs[li].hip; let lg_k = rig.legs[li].knee; let lg_p = rig.legs[li].paw
+        let hip_root = v3_lerp(lg_h, anchor, 0.22)
+        let knee_ctrl = Vec3 {
+            x: lg_k.x * 1.7 - (lg_h.x + lg_p.x) * 0.35,
+            y: lg_k.y * 1.7 - (lg_h.y + lg_p.y) * 0.35,
+            z: lg_k.z * 1.7 - (lg_h.z + lg_p.z) * 0.35
+        }
+        let p1 = v3_quad(hip_root, knee_ctrl, lg_p, 0.35)
+        let p2 = v3_quad(hip_root, knee_ctrl, lg_p, 0.70)
+        let r1 = lerp_f64(r_top, r_mid_l, 0.62)
+        let r2 = lerp_f64(r_mid_l, r_paw, 0.62)
+        segs[n_seg] = make_seg_iso(hip_root, r_top, p1, r1, lp, 0, x_pos, y_pos, sc); n_seg += 1
+        segs[n_seg] = make_seg_iso(p1, r1, p2, r2, lp, 1, x_pos, y_pos, sc); n_seg += 1
+        segs[n_seg] = make_seg_iso(p2, r2, lg_p, r_paw, lp, 2, x_pos, y_pos, sc); n_seg += 1
+        li += 1
+    }
+    // PART 5: 10-node curved tail (9 segments)
+    var ti: usize = 0
+    while ti < 9 {
+        segs[n_seg] = make_seg_iso(rig.tail[ti], rig.tail_r[ti], rig.tail[ti + 1], rig.tail_r[ti + 1], 5, ti as i32, x_pos, y_pos, sc)
+        n_seg += 1; ti += 1
+    }
+    // PART 7 & 8: Cute triangular ears nestled cleanly into skull ellipsoid
+    segs[n_seg] = make_seg_iso(rig.ear_l_base, 9.6, rig.ear_l_tip, 2.7, 7, 0, x_pos, y_pos, sc); n_seg += 1
+    segs[n_seg] = make_seg_iso(rig.ear_r_base, 9.6, rig.ear_r_tip, 2.7, 8, 0, x_pos, y_pos, sc); n_seg += 1
+
+    var bmin_x = skull.min_x; var bmin_y = skull.min_y; var bmax_x = skull.max_x; var bmax_y = skull.max_y
+    var si: usize = 0
+    while si < n_seg {
+        if segs[si].min_x < bmin_x { bmin_x = segs[si].min_x }
+        if segs[si].min_y < bmin_y { bmin_y = segs[si].min_y }
+        if segs[si].max_x > bmax_x { bmax_x = segs[si].max_x }
+        if segs[si].max_y > bmax_y { bmax_y = segs[si].max_y }
+        si += 1
+    }
+    let ix0 = max_i64(0, (bmin_x - 3.5) as i64) as i32
+    let iy0 = max_i64(0, (bmin_y - 3.5) as i64) as i32
+    let ix1 = min_i64((c.w - 1) as i64, (bmax_x + 3.5) as i64) as i32
+    let iy1 = min_i64((c.h - 1) as i64, (bmax_y + 3.5) as i64) as i32
+    canvas_mark_dirty(c, ix0, iy0, ix1, iy1)
+
+    let hd_scr = project_iso(rig.head)
+    let hd_sx = x_pos + hd_scr.x * sc; let hd_sy = y_pos + hd_scr.y * sc
+    let pel_scr = project_iso(rig.pelvis)
+    let pel_sx = x_pos + pel_scr.x * sc
+    let white_sticker = Rgb { r: 246, g: 246, b: 243 }
+    let edge_grey = Rgb { r: 199, g: 203, b: 211 }
+    let outline_px = RIG_OUTLINE * sc
+    let inv_sc = 1.0 / sc
+
+    // 3. Single-pass smooth analytical SDF with exact 3D coat markings & buttery AA!
+    var y = iy0
+    while y <= iy1 {
+        let py = (y as f64) + 0.5
+        let ly_w = (py - y_pos) * inv_sc
+        var x = ix0
+        while x <= ix1 {
+            let px = (x as f64) + 0.5
+            var d_part: [9]f64 = [999.0; 9]
+            var z_part: [9]f64 = [-9999.0; 9]
+            var s_part: [9]i32 = [0; 9]
+            var h_part: [9]f64 = [0.0; 9]
+
+            var k: usize = 0
+            while k < n_seg {
+                if px >= segs[k].min_x && px <= segs[k].max_x && py >= segs[k].min_y && py <= segs[k].max_y {
+                    var sz = 0.0; var sh = 0.0
+                    let dk = eval_seg_d(&segs[k], px, py, inv_sc, &sz, &sh)
+                    let pid = segs[k].part as usize
+                    if dk < d_part[pid] {
+                        d_part[pid] = dk; z_part[pid] = sz
+                        s_part[pid] = segs[k].seg_ord; h_part[pid] = sh
+                    }
+                }
+                k += 1
+            }
+
+            if px >= skull.min_x && px <= skull.max_x && py >= skull.min_y && py <= skull.max_y {
+                var sk_z = 0.0
+                d_part[6] = eval_skull_d(&skull, px, py, &sk_z)
+                z_part[6] = sk_z
+            }
+
+            var body_u = fx_smin(d_part[0], d_part[6], 4.0 * sc)
+            var pi: usize = 1
+            while pi <= 4 {
+                if d_part[pi] < 200.0 {
+                    let lm = fx_smin(d_part[0], d_part[pi], leg_blend_k)
+                    if lm < body_u { body_u = lm }
+                }
+                pi += 1
+            }
+            let ears_d = min_f64(d_part[7], d_part[8])
+            var d_all = min_f64(body_u, fx_smin(d_part[6], ears_d, 2.2 * sc))
+            if d_part[5] < 200.0 {
+                d_all = fx_smin(d_all, d_part[5], 5.0 * sc)
+            }
+
+            if d_all < outline_px + 1.8 {
+                if d_all > 0.55 {
+                    // Silky smooth transition: white vinyl border -> subtle outer #c7cbd3 edge -> transparent
+                    let outer_a = fx_smoothstep(outline_px + 1.55, outline_px + 0.15, d_all)
+                    let grey_t = fx_smoothstep(outline_px - 0.55, outline_px + 0.55, d_all)
+                    let bc = fx_mix_rgb(white_sticker, edge_grey, grey_t)
+                    canvas_blend_px(c, x, y, bc.r, bc.g, bc.b, (outer_a * 255.0) as i32)
+                } else {
+                    // Frontmost & behind part IDs for exact 3D surface reconstruction & interior rims
+                    var front_p: i32 = 0
+                    var front_z = -9999.0
+                    var behind_z = -9999.0
+                    var behind_p: i32 = -1
+                    var m: usize = 0
+                    while m < 9 {
+                        if d_part[m] <= 0.0 {
+                            if z_part[m] > front_z {
+                                behind_z = front_z; behind_p = front_p
+                                front_z = z_part[m]; front_p = m as i32
+                            } else if z_part[m] > behind_z {
+                                behind_z = z_part[m]; behind_p = m as i32
+                            }
+                        }
+                        m += 1
+                    }
+                    if front_z < -9000.0 { front_z = z_part[0] }
+
+                    // Exact inverse isometric world-space surface point (wx, wy, wz)
+                    let wx = (px - x_pos) * inv_sc
+                    let wy = front_z * CAT_SIN_EL - ly_w * CAT_COS_EL
+                    let wz = front_z * CAT_COS_EL + ly_w * CAT_SIN_EL
+                    let tail_t = clamp_f64(((s_part[5] as f64) + h_part[5]) / 9.0, 0.0, 1.0)
+
+                    var col = pal.fur
+                    var on_light_surf = false
+
+                    if coat == CAT_COAT_TUXEDO {
+                        let tw = eval_tuxedo_alpha(front_p, wx, wy, wz, &rig, spine_fwd, torso_side, torso_up, neck_dir, neck_len, neck_ctl)
+                        if tw > 0.01 {
+                            col = fx_mix_rgb(col, pal.light, tw)
+                            if tw > 0.5 { on_light_surf = true }
+                        }
+                    } else if coat == CAT_COAT_CALICO {
+                        var gs = 6.0; var es = 6.0
+                        eval_calico_sdfs(front_p, wx, wy, wz, &rig, spine_fwd, torso_side, torso_up, neck_dir, neck_len, neck_ctl, tail_t, &gs, &es)
+                        let ga = fx_smoothstep(0.85, -0.85, gs)
+                        let ea = fx_smoothstep(0.85, -0.85, es)
+                        if ga > 0.01 { col = fx_mix_rgb(col, pal.light, ga) }
+                        if ea > 0.01 { col = fx_mix_rgb(col, pal.accent, ea) }
+                        if ga < 0.4 && ea < 0.4 { on_light_surf = true }
+                    } else if pal.has_stripe {
+                        let st = eval_tabby_alpha(front_p, wx, wy, wz, &rig, spine_fwd, torso_side, torso_up, tail_t)
+                        if st > 0.01 { col = fx_mix_rgb(col, pal.stripe, st) }
+                    }
+
+                    // Crisp depth-aware interior overlap rim (skip hip/shoulder root, tail root & ear-skull seam)
+                    let fp_u = front_p as usize
+                    let d_fp = d_part[fp_u]
+                    let is_ear_skull_seam = ((front_p == 7 || front_p == 8) && behind_p == 6) || (front_p == 6 && (behind_p == 7 || behind_p == 8))
+                    let is_leg_part = front_p >= 1 && front_p <= 4
+                    let is_hip_root_seam = is_leg_part && ((s_part[fp_u] == 0 && h_part[fp_u] < 0.78) || (behind_p == 0 && (stand_blend < 0.45 || s_part[fp_u] < 2)))
+                    let is_tail_root_seam = (front_p == 5) && (behind_p == 0) && (s_part[5] <= 1)
+                    if front_p > 0 && behind_z > -9000.0 && d_fp > -1.30 * sc && !is_ear_skull_seam && !is_hip_root_seam && !is_tail_root_seam {
+                        var rim_sep = 2.8
+                        if is_leg_part && behind_p == 0 { rim_sep = 4.6 }
+                        if front_p == 5 && behind_p == 0 { rim_sep = 3.2 }
+                        if front_p >= 7 { rim_sep = 7.5 }
+                        if (front_z - behind_z) > rim_sep {
+                            var rim_c = pal.rim
+                            if pal.has_rim_light && on_light_surf { rim_c = pal.rim_light }
+                            let rw = fx_smoothstep(-1.30 * sc, -0.35 * sc, d_fp) * 0.88
+                            col = fx_mix_rgb(col, rim_c, rw)
+                        }
+                    }
+
+                    // Subtle brown contour on white Calico fur so cream body never vanishes into vinyl border!
+                    if coat == CAT_COAT_CALICO && on_light_surf && d_all > -1.65 * sc {
+                        let cw = fx_smoothstep(-1.65 * sc, -0.45 * sc, d_all) * 0.34
+                        col = fx_mix_rgb(col, pal.rim, cw)
+                    }
+
+                    // Smooth AA transition from fur color into #f6f6f3 vinyl border
+                    if d_all > -0.75 {
+                        let fur_cov = fx_smoothstep(0.55, -0.75, d_all)
+                        col = fx_mix_rgb(white_sticker, col, fur_cov)
+                    }
+                    canvas_blend_px(c, x, y, col.r, col.g, col.b, 255)
+                }
+            }
+            x += 1
+        }
+        y += 1
+    }
+
+    // 4. Inner pink ears (curved teardrop tucked inside front-facing pointed ears)
+    if pal.has_ear_inner && (rig.hz_ax.y * CAT_SIN_EL + rig.hz_ax.z * CAT_COS_EL) > 0.14 {
+        let el_0 = v3_lerp(rig.ear_l_base, rig.ear_l_tip, 0.30)
+        let el_1 = v3_lerp(rig.ear_l_base, rig.ear_l_tip, 0.72)
+        let er_0 = v3_lerp(rig.ear_r_base, rig.ear_r_tip, 0.30)
+        let er_1 = v3_lerp(rig.ear_r_base, rig.ear_r_tip, 0.72)
+        let pel0 = project_iso(el_0); let pel1 = project_iso(el_1)
+        let per0 = project_iso(er_0); let per1 = project_iso(er_1)
+        draw_capsule_tapered(c, x_pos + pel0.x * sc, y_pos + pel0.y * sc, 3.0 * sc, x_pos + pel1.x * sc, y_pos + pel1.y * sc, 0.9 * sc, pal.ear_inner, 0.85)
+        draw_capsule_tapered(c, x_pos + per0.x * sc, y_pos + per0.y * sc, 3.0 * sc, x_pos + per1.x * sc, y_pos + per1.y * sc, 0.9 * sc, pal.ear_inner, 0.85)
+    }
+
+    // 4b. Exact 3D Tabby Forehead 'M' stripes on skull ellipsoid (catCompanionRig.ts L4147-4165)
+    if pal.has_stripe && (rig.hz_ax.y * CAT_SIN_EL + rig.hz_ax.z * CAT_COS_EL) > 0.12 {
+        var sti: i32 = -1
+        while sti <= 1 {
+            var phi0 = 0.0; var phi1 = 0.0; var t0 = 0.68; var t1 = 1.32; var sw = 1.25
+            if sti == 1 { phi0 = 0.28; phi1 = 0.31; t0 = 0.70; t1 = 1.30; sw = 1.12 }
+            if sti == -1 { phi0 = -0.28; phi1 = -0.31; t0 = 0.70; t1 = 1.30; sw = 1.12 }
+            var si_k: i32 = 0
+            while si_k < 5 {
+                let u0 = (si_k as f64) / 5.0; let u1 = ((si_k + 1) as f64) / 5.0
+                let p_a = lerp_f64(phi0, phi1, u0); let th_a = lerp_f64(t0, t1, u0)
+                let p_b = lerp_f64(phi0, phi1, u1); let th_b = lerp_f64(t0, t1, u1)
+                let wp0 = head_local_to_world(&rig, SKULL_RX * fx_sin(p_a), SKULL_RY * fx_cos(p_a) * fx_sin(th_a), SKULL_RZ * fx_cos(p_a) * fx_cos(th_a))
+                let wp1 = head_local_to_world(&rig, SKULL_RX * fx_sin(p_b), SKULL_RY * fx_cos(p_b) * fx_sin(th_b), SKULL_RZ * fx_cos(p_b) * fx_cos(th_b))
+                let sp0 = project_iso(wp0); let sp1 = project_iso(wp1)
+                let taper0 = max_f64(0.25, fx_sin(FX_PI * u0) * 0.9 + 0.15)
+                let taper1 = max_f64(0.25, fx_sin(FX_PI * u1) * 0.9 + 0.15)
+                draw_capsule_tapered(c, x_pos + sp0.x * sc, y_pos + sp0.y * sc, sw * taper0 * sc, x_pos + sp1.x * sc, y_pos + sp1.y * sc, sw * taper1 * sc, pal.stripe, 0.96)
+                si_k += 1
+            }
+            sti += 1
+        }
+    }
+
+    // 5. True 3D ellipsoid-wrapped eyes (exact port of catCompanionRig.ts renderFace isCat!)
+    let dummy_dp = DecalPt { x: 0.0, y: 0.0, facing: 0.0, ok: false }
+    let raw_open = clamp_f64(p.eye_open, 0.0, 1.25)
+    let happy = clamp_f64(p.eye_happy, 0.0, 1.0)
+    let dizzy = clamp_f64(p.eye_dizzy, 0.0, 1.0)
+    let blink_mix = max_f64(happy, 1.0 - fx_smoothstep(0.30, 0.55, raw_open))
+
+    var side_i: i32 = 0
+    while side_i < 2 {
+        var sgn = 1.0
+        if side_i == 1 { sgn = -1.0 }
+        let az = sgn * EYE_AZ + clamp_f64(p.look_x, -1.0, 1.0) * 0.09
+        let el = EYE_EL + clamp_f64(p.look_y, -1.0, 1.0) * 0.09
+        let ctr = eval_head_decal(&rig, az, el, 0.0, 0.0, x_pos, y_pos, sc)
+        if ctr.facing > 0.08 {
+            if dizzy > 0.5 {
+                let r_dz = EYE_R + 0.5
+                var k: i32 = 0
+                var prev = eval_head_decal(&rig, az, el, 0.0, 0.0, x_pos, y_pos, sc)
+                while k < 20 {
+                    k += 1
+                    let t = (k as f64) / 20.0
+                    let ang = t * FX_TAU * 1.8 + p.eye_phase * sgn
+                    let rad = r_dz * (0.08 + 0.92 * t)
+                    let cur = eval_head_decal(&rig, az, el, fx_cos(ang) * rad * sgn, fx_sin(ang) * rad, x_pos, y_pos, sc)
+                    if prev.ok && cur.ok {
+                        draw_capsule_tapered(c, prev.x, prev.y, 0.62 * sc, cur.x, cur.y, 0.62 * sc, pal.eye, 1.0)
+                    }
+                    prev = cur
+                }
+            } else {
+                let r_sc = EYE_R * lerp_f64(1.0, 0.75, dizzy * 2.0)
+                let cl_open = min_f64(raw_open, 1.0)
+                var top_s = lerp_f64(-0.5, 0.3, cl_open / 0.12)
+                if cl_open > 0.12 { top_s = lerp_f64(0.3, 1.0, (cl_open - 0.12) / 0.88) }
+                var bot_s = lerp_f64(-0.5, -1.0, min_f64(1.0, cl_open / 0.3))
+                if raw_open > 1.0 { top_s = raw_open; bot_s = -raw_open }
+                top_s = lerp_f64(top_s, 0.62, happy)
+                bot_s = lerp_f64(bot_s, 0.62, happy)
+                let eye_y = lerp_f64(lerp_f64(1.2, 0.0, cl_open), -2.0, happy)
+
+                var pts: [20]DecalPt = [dummy_dp; 20]
+                var k: usize = 0
+                while k < 20 {
+                    let ang = ((k as f64) / 20.0) * FX_TAU
+                    let sn = fx_sin(ang)
+                    var y_off = -bot_s * sn
+                    if sn > 0.0 { y_off = top_s * sn }
+                    let u_e = fx_cos(ang) * r_sc * lerp_f64(1.0, 1.04, max_f64(happy, 1.0 - cl_open))
+                    let v_e = eye_y + r_sc * y_off
+                    pts[k] = eval_head_decal(&rig, az, el, u_e, v_e, x_pos, y_pos, sc)
+                    k += 1
+                }
+
+                let fac_w = max_f64(0.65 * sc, EYE_W * (0.45 + 0.55 * clamp_f64(ctr.facing * 1.15, 0.0, 1.0)) * sc)
+                if pal.has_pupil && blink_mix <= 0.5 {
+                    fill_decal_poly(c, &pts[0], 20, pal.pupil, 1.0)
+                }
+                if pal.has_pupil && pal.has_nose && blink_mix <= 0.45 {
+                    stroke_decal_loop(c, &pts[0], 20, true, fac_w * 0.78, pal.pupil, 1.0)
+                }
+                var iris_r = fac_w * 0.52 * lerp_f64(1.0, 1.12, happy)
+                if pal.has_nose { iris_r = fac_w * 0.62 * lerp_f64(1.0, 1.12, happy) }
+                stroke_decal_loop(c, &pts[0], 20, true, iris_r, pal.eye, 1.0)
+                if blink_mix <= 0.45 && ctr.ok && pal.has_pupil {
+                    let hf = clamp_f64(ctr.facing, 0.25, 1.0)
+                    draw_disc(c, ctr.x - 1.05 * sc * hf, ctr.y - 1.15 * sc, 1.12 * sc * hf, Rgb { r: 255, g: 255, b: 255 }, 0.90)
+                }
+            }
+        }
+        side_i += 1
+    }
+
+    // 5b. 3D ellipsoid-projected heart/triangle nose & open meow mouth
+    if pal.has_nose {
+        let nc = eval_head_decal(&rig, 0.0, -0.15, 0.0, 0.0, x_pos, y_pos, sc)
+        if nc.facing > 0.08 && nc.ok {
+            var np: [8]DecalPt = [dummy_dp; 8]
+            np[0] = eval_head_decal(&rig, 0.0, -0.15,  0.00,  1.25, x_pos, y_pos, sc)
+            np[1] = eval_head_decal(&rig, 0.0, -0.15,  2.35,  1.05, x_pos, y_pos, sc)
+            np[2] = eval_head_decal(&rig, 0.0, -0.15,  2.65,  0.20, x_pos, y_pos, sc)
+            np[3] = eval_head_decal(&rig, 0.0, -0.15,  1.35, -0.95, x_pos, y_pos, sc)
+            np[4] = eval_head_decal(&rig, 0.0, -0.15,  0.00, -1.55, x_pos, y_pos, sc)
+            np[5] = eval_head_decal(&rig, 0.0, -0.15, -1.35, -0.95, x_pos, y_pos, sc)
+            np[6] = eval_head_decal(&rig, 0.0, -0.15, -2.65,  0.20, x_pos, y_pos, sc)
+            np[7] = eval_head_decal(&rig, 0.0, -0.15, -2.35,  1.05, x_pos, y_pos, sc)
+            fill_decal_poly(c, &np[0], 8, pal.nose, 0.96)
+        }
+    }
+    if p.mouth_open > 0.18 {
+        let mc = eval_head_decal(&rig, 0.0, -0.34, 0.0, 0.0, x_pos, y_pos, sc)
+        if mc.facing > 0.12 && mc.ok {
+            let mo = clamp_f64(p.mouth_open, 0.0, 1.0)
+            draw_ellipse_bordered(c, mc.x, mc.y + 1.2 * sc, 3.0 * sc * (0.6 + 0.4 * mo), 3.4 * sc * mo, pal.mouth, Rgb { r: 24, g: 24, b: 27 }, 0.9 * sc, 0.96)
+        }
+    }
+
+    // 6. Paw Slam Impact Rays — FRONT pass (only rays facing viewer)
+    render_paw_impact(c, x_pos, y_pos, sc, &rig, p, ex, true)
+
+    // 7. Gentle Shake Wiggle Arcs
+    if ex.shake_arc_alpha > 0.15 {
+        let mid_s = project_iso(rig.mid)
+        let mx = x_pos + mid_s.x * sc; let my = y_pos + mid_s.y * sc
+        draw_arc_stroke(c, mx + 30.0 * sc, my - 6.0 * sc, 8.5 * sc, -0.5, 0.5, 2.2 * sc, Rgb { r: 241, g: 245, b: 249 }, ex.shake_arc_alpha * 0.85)
+        draw_arc_stroke(c, mx - 30.0 * sc, my - 6.0 * sc, 8.5 * sc, FX_PI - 0.5, FX_PI + 0.5, 2.2 * sc, Rgb { r: 241, g: 245, b: 249 }, ex.shake_arc_alpha * 0.85)
+    }
+
+    // 8. 3 Orbiting Dizzy 4-point Stars cleanly above cat silhouette
+    if ex.dizzy_star_alpha > 0.05 {
+        let star_cx = lerp_f64(hd_sx, pel_sx, 0.35)
+        let star_cy = max_f64(14.0 * sc, (iy0 as f64) - 6.0 * sc)
+        var si2: i32 = 0
+        while si2 < 3 {
+            let ang = ex.dizzy_star_phase + ((si2 as f64) * FX_TAU) / 3.0
+            let sx = star_cx + fx_cos(ang) * 23.0 * sc
+            let sy = star_cy + fx_sin(ang) * 6.0 * sc
+            draw_star4(c, sx, sy, 6.0 * sc, pal.eye, ex.dizzy_star_alpha)
+            si2 += 1
+        }
+    }
+
+    // 9. Comic "MEOW!" Thought Bubble cleanly above head & ears
+    if ex.meow_mix > 0.12 {
+        let elt = project_iso(rig.ear_l_tip)
+        let ert = project_iso(rig.ear_r_tip)
+        let top_y = min_f64(hd_sy - 24.0 * sc, min_f64(y_pos + elt.y * sc, y_pos + ert.y * sc)) - 6.0 * sc
+        draw_meow_bubble(c, hd_sx, top_y, ex.meow_mix, 1.0)
+    }
+}
