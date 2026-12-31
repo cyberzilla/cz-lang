@@ -1,0 +1,53 @@
+// Golden test: full RFC 7932 Brotli decoder (Huffman + LZ77 + static dictionary & transforms)
+use std.sys
+use std.codec_common
+use std.brotli
+
+fn main() -> i32 {
+    let phrase = "The following section describes the complete specification and implementation of the compression algorithm. "
+    let compressed: [42]u8 = [27,175,1,224,165,204,222,96,3,14,220,90,185,129,22,244,61,135,223,43,162,228,218,28,3,212,54,33,10,131,119,214,226,159,237,54,203,124,79,116,63,0]
+    var out = CodecBuf{}
+    cbuf_init(&out)
+    let st = brotli_decompress(&compressed[0], 42, &out)
+    if st != CODEC_OK {
+        println("FAIL brotli status={st}")
+        cbuf_free(&out)
+        return 1
+    }
+    if out.len != 432 {
+        println("FAIL brotli len={out.len}")
+        cbuf_free(&out)
+        return 2
+    }
+    var i: usize = 0
+    while i < 4 {
+        if !cmem_eq(cptr_add(out.data, i * phrase.len), phrase.ptr as *u8, phrase.len) {
+            println("FAIL brotli content mismatch")
+            cbuf_free(&out)
+            return 3
+        }
+        i += 1
+    }
+    cbuf_clear(&out)
+    // Truncated/corrupt stream must fail cleanly (no crash)
+    let bad = brotli_decompress(&compressed[0], 5, &out)
+    if bad == CODEC_OK {
+        println("FAIL brotli accepted truncated")
+        cbuf_free(&out)
+        return 4
+    }
+    // Roundtrip encoder -> decoder
+    var enc = CodecBuf{}
+    cbuf_init(&enc)
+    if brotli_compress(phrase.ptr as *u8, phrase.len, &enc) != CODEC_OK {
+        cbuf_free(&enc); cbuf_free(&out); return 5
+    }
+    cbuf_clear(&out)
+    if brotli_decompress(enc.data, enc.len, &out) != CODEC_OK || out.len != phrase.len || !cmem_eq(out.data, phrase.ptr as *u8, phrase.len) {
+        cbuf_free(&enc); cbuf_free(&out); return 6
+    }
+    cbuf_free(&enc)
+    cbuf_free(&out)
+    println("BROTLI_FULL_DEC_OK")
+    return 0
+}
