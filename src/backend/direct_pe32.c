@@ -675,27 +675,34 @@ static void p32_emit_ui(DirectBin *c, X32FixList *fl, const DirectUiLayout *ul, 
 
 bool direct_emit_pe32(const IrModule *mod, uint32_t opt_level, uint32_t subsystem, bool aslr, DirectBin *out, StrBuf *map_out, DiagList *diags) {
     memset(out, 0, sizeof(*out));
-    if (!mod || (mod->main_func_index < 0 && mod->ui_doc == NULL)) return false;
+    bool is_dll = (mod && mod->is_shared_lib);
+    if (!mod || (!is_dll && mod->main_func_index < 0 && mod->ui_doc == NULL)) return false;
 
-    const uint32_t img_base = 0x00400000u;
+    const uint32_t img_base = is_dll ? 0x10000000u : 0x00400000u;
+    bool need_reloc = aslr || is_dll;
     DirectBin code; memset(&code, 0, sizeof(code));
     X32FixList fl; memset(&fl, 0, sizeof(fl));
     size_t *fn_offs = (size_t *)calloc(mod->func_count ? mod->func_count : 1u, sizeof(size_t));
     size_t **lbl_offs = (size_t **)calloc(mod->func_count ? mod->func_count : 1u, sizeof(size_t *));
     DirectUiLayout ul;
-    bool has_ui = build_direct_ui_layout(mod, &ul);
+    memset(&ul, 0, sizeof(ul));
+    bool has_ui = !is_dll && build_direct_ui_layout(mod, &ul);
     size_t h_offs[X32H_COUNT]; memset(h_offs, 0, sizeof(h_offs));
     size_t wp_off = 0;
 
-    /* _start */
-    if (mod->main_func_index >= 0) {
-        db_u8(&code, 0xE8u); x32_fix_push(&fl, X32F_CALL_FN, code.len, 0, (uint32_t)mod->main_func_index); db_u32(&code, 0);
+    /* _start / DllMain(hinstDLL, fdwReason, lpvReserved) [stdcall ret 12] */
+    if (is_dll) {
+        db_bytes(&code, "\xB8\x01\x00\x00\x00\xC2\x0C\x00", 8);
     } else {
-        db_u8(&code, 0xE8u); x32_fix_push(&fl, X32F_CALL_HELPER, code.len, 0, X32H_UI_RUN); db_u32(&code, 0);
+        if (mod->main_func_index >= 0) {
+            db_u8(&code, 0xE8u); x32_fix_push(&fl, X32F_CALL_FN, code.len, 0, (uint32_t)mod->main_func_index); db_u32(&code, 0);
+        } else {
+            db_u8(&code, 0xE8u); x32_fix_push(&fl, X32F_CALL_HELPER, code.len, 0, X32H_UI_RUN); db_u32(&code, 0);
+        }
+        db_u8(&code, 0x50u);
+        p32_call_siat(&code, &fl, P32I_EXIT);
+        db_bytes(&code, "\x0F\x0B", 2);
     }
-    db_u8(&code, 0x50u);
-    p32_call_siat(&code, &fl, P32I_EXIT);
-    db_bytes(&code, "\x0F\x0B", 2);
 
     x32_emit_helpers(&code, &fl, h_offs, mod->needs_fmt_rt);
     if (has_ui) p32_emit_ui(&code, &fl, &ul, h_offs, &wp_off);
@@ -713,7 +720,7 @@ bool direct_emit_pe32(const IrModule *mod, uint32_t opt_level, uint32_t subsyste
         if (str_eq_cstr(mod->externs[i].sym_name, "ExitProcess")) exit_idx = i;
         p32_add_sym(grps, &gcnt, dn, i);
     }
-    if (exit_idx == UINT32_MAX) p32_add_sym(grps, &gcnt, P32I_DLL[P32I_EXIT], p32_tag(P32I_EXIT));
+    if (!is_dll && exit_idx == UINT32_MAX) p32_add_sym(grps, &gcnt, P32I_DLL[P32I_EXIT], p32_tag(P32I_EXIT));
     if (has_ui) {
         for (uint32_t s = 1; s < P32I_COUNT; s++) p32_add_sym(grps, &gcnt, P32I_DLL[s], p32_tag(s));
     }
@@ -763,8 +770,9 @@ bool direct_emit_pe32(const IrModule *mod, uint32_t opt_level, uint32_t subsyste
     sym_vas[X32S_UI_WNDPROC] = img_base + text_rva + (uint32_t)wp_off;
 
     db_pad_to(&rdata, 4u);
-    size_t idt_off = rdata.len, idt_rva = rdata_rva + idt_off, idt_sz = (size_t)(gcnt + 1u) * 20u;
-    db_zeros(&rdata, idt_sz);
+    size_t idt_off = rdata.len, idt_rva = rdata_rva + idt_off;
+    size_t idt_sz = (gcnt > 0u) ? ((size_t)(gcnt + 1u) * 20u) : 0u;
+    if (idt_sz > 0u) db_zeros(&rdata, idt_sz);
     uint32_t *ext_iat_va = (uint32_t *)calloc(mod->extern_count ? mod->extern_count : 1u, sizeof(uint32_t));
     uint32_t sys_iat_va[P32I_COUNT]; memset(sys_iat_va, 0, sizeof(sys_iat_va));
     size_t iat_s = 0, iat_e = 0;
@@ -799,6 +807,14 @@ bool direct_emit_pe32(const IrModule *mod, uint32_t opt_level, uint32_t subsyste
     }
     if (exit_idx != UINT32_MAX) sys_iat_va[P32I_EXIT] = ext_iat_va[exit_idx];
 
+    uint32_t exp_rva = 0u, exp_sz = 0u;
+    if (is_dll) {
+        uint32_t *exp_idx = NULL, exp_cnt = 0u;
+        (void)cz_collect_exports(mod, &exp_idx, &exp_cnt);
+        cz_pe_append_export_dir(&rdata, rdata_rva, mod, mod->shared_lib_name, exp_idx, exp_cnt, text_rva, fn_offs, &exp_rva, &exp_sz);
+        free(exp_idx);
+    }
+
     size_t rdata_vsize = rdata.len, rdata_rsize = align_up(rdata_vsize, 0x200u);
     uint32_t bss_rva = rdata_rva + (uint32_t)align_up(rdata_vsize, 0x1000u);
     sym_vas[X32S_FMT_POS] = img_base + bss_rva;
@@ -809,7 +825,7 @@ bool direct_emit_pe32(const IrModule *mod, uint32_t opt_level, uint32_t subsyste
     size_t bss_vsize = 8u + 16384u + 64u + (has_ui ? (size_t)ul.count * CZ_UI_TEXT_CAP : 0u);
 
     size_t reloc_count = 0;
-    uint32_t *reloc_rvas = aslr ? (uint32_t *)calloc(fl.count ? fl.count : 1u, sizeof(uint32_t)) : NULL;
+    uint32_t *reloc_rvas = need_reloc ? (uint32_t *)calloc(fl.count ? fl.count : 1u, sizeof(uint32_t)) : NULL;
     for (size_t i = 0; i < fl.count; i++) {
         const X32Fix *fx = &fl.items[i];
         if (fx->kind == X32F_JMP_LABEL) patch_i32(&code, fx->off, (int32_t)((int64_t)lbl_offs[fx->fn_idx][fx->target] - (int64_t)(fx->off + 4u)));
@@ -837,7 +853,7 @@ bool direct_emit_pe32(const IrModule *mod, uint32_t opt_level, uint32_t subsyste
     /* Build optional PE32 .reloc section (IMAGE_REL_BASED_HIGHLOW = 3) when --aslr is enabled. */
     DirectBin reloc; memset(&reloc, 0, sizeof(reloc));
     uint32_t reloc_rva = bss_rva + (uint32_t)align_up(bss_vsize, 0x1000u);
-    if (aslr && reloc_rvas && reloc_count > 0) {
+    if (need_reloc && reloc_rvas && reloc_count > 0) {
         /* Insertion/qsort reloc_rvas ascending */
         for (size_t a = 1; a < reloc_count; a++) {
             uint32_t v = reloc_rvas[a]; size_t b = a;
@@ -859,13 +875,13 @@ bool direct_emit_pe32(const IrModule *mod, uint32_t opt_level, uint32_t subsyste
         }
     }
     free(reloc_rvas);
-    bool emit_reloc = (aslr && reloc.len > 0);
+    bool emit_reloc = (need_reloc && reloc.len > 0);
     size_t reloc_vsize = reloc.len;
     size_t reloc_rsize = emit_reloc ? align_up(reloc_vsize, 0x200u) : 0u;
     uint16_t eff_sub = (uint16_t)((subsystem == 2u || subsystem == 3u) ? subsystem : (has_ui ? 2u : 3u));
     uint32_t rsrc_rva = emit_reloc ? (reloc_rva + (uint32_t)align_up(reloc_vsize, 0x1000u)) : reloc_rva;
     DirectBin rsrc; memset(&rsrc, 0, sizeof(rsrc));
-    bool has_rsrc = cz_pe_build_rsrc(mod, eff_sub == 2u, rsrc_rva, &rsrc);
+    bool has_rsrc = !is_dll && cz_pe_build_rsrc(mod, eff_sub == 2u, rsrc_rva, &rsrc);
     size_t rsrc_vsize = has_rsrc ? rsrc.len : 0u;
     size_t rsrc_rsize = has_rsrc ? align_up(rsrc_vsize, 0x200u) : 0u;
     uint32_t size_of_image = has_rsrc ? (rsrc_rva + (uint32_t)align_up(rsrc_vsize, 0x1000u)) : rsrc_rva;
@@ -876,7 +892,7 @@ bool direct_emit_pe32(const IrModule *mod, uint32_t opt_level, uint32_t subsyste
     db_u16(out, nsec);
     db_u32(out, 0u); db_u32(out, 0u); db_u32(out, 0u);
     db_u16(out, 224u);             /* SizeOfOptionalHeader (PE32) */
-    db_u16(out, 0x0102u);          /* EXECUTABLE_IMAGE | 32BIT_MACHINE */
+    db_u16(out, is_dll ? 0x2102u : 0x0102u); /* EXECUTABLE_IMAGE | 32BIT_MACHINE [| DLL] */
     db_u16(out, 0x010Bu);          /* PE32 */
     db_u8(out, 1); db_u8(out, 0);
     db_u32(out, (uint32_t)text_rsize);
@@ -894,11 +910,12 @@ bool direct_emit_pe32(const IrModule *mod, uint32_t opt_level, uint32_t subsyste
     db_u32(out, 0x400000u); db_u32(out, 0x1000u); db_u32(out, 0x100000u); db_u32(out, 0x1000u);
     db_u32(out, 0); db_u32(out, 16u);
     for (int d = 0; d < 16; d++) {
-        if (d == 1)                  { db_u32(out, (uint32_t)idt_rva); db_u32(out, (uint32_t)idt_sz); }
-        else if (d == 2 && has_rsrc) { db_u32(out, rsrc_rva); db_u32(out, (uint32_t)rsrc_vsize); }
-        else if (d == 5 && emit_reloc){ db_u32(out, reloc_rva); db_u32(out, (uint32_t)reloc_vsize); }
-        else if (d == 12)            { db_u32(out, (uint32_t)(rdata_rva + iat_s)); db_u32(out, (uint32_t)(iat_e - iat_s)); }
-        else                         { db_u32(out, 0); db_u32(out, 0); }
+        if (d == 0 && exp_sz > 0u)      { db_u32(out, exp_rva); db_u32(out, exp_sz); }
+        else if (d == 1 && idt_sz > 0u) { db_u32(out, (uint32_t)idt_rva); db_u32(out, (uint32_t)idt_sz); }
+        else if (d == 2 && has_rsrc)    { db_u32(out, rsrc_rva); db_u32(out, (uint32_t)rsrc_vsize); }
+        else if (d == 5 && emit_reloc)  { db_u32(out, reloc_rva); db_u32(out, (uint32_t)reloc_vsize); }
+        else if (d == 12 && iat_e > iat_s) { db_u32(out, (uint32_t)(rdata_rva + iat_s)); db_u32(out, (uint32_t)(iat_e - iat_s)); }
+        else                            { db_u32(out, 0); db_u32(out, 0); }
     }
     db_bytes(out, ".text\0\0\0", 8);
     db_u32(out, (uint32_t)text_vsize); db_u32(out, text_rva); db_u32(out, (uint32_t)text_rsize); db_u32(out, 0x200u);

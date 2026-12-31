@@ -30,6 +30,7 @@ $coreSources = @(
     'src/backend/direct_rsrc.c',
     'src/backend/direct_pdb.c',
     'src/backend/direct_elf_dyn.c',
+    'src/backend/direct_shared.c',
     'src/backend/direct_pe64.c',
     'src/backend/direct_x86.c',
     'src/backend/direct_pe32.c',
@@ -156,6 +157,8 @@ if ($Test) {
     & (Join-Path $root 'tests/verify_arm64.ps1')
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     & (Join-Path $root 'tests/verify_release.ps1')
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    & (Join-Path $root 'tests/verify_shared.ps1')
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     Push-Location $root
     try {

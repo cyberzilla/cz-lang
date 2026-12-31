@@ -15,7 +15,8 @@ typedef enum AsmDialect {
 
 typedef enum SubsystemKind {
     SUBSYSTEM_CONSOLE = 0,
-    SUBSYSTEM_WINDOWS = 1
+    SUBSYSTEM_WINDOWS = 1,
+    SUBSYSTEM_SHARED  = 2
 } SubsystemKind;
 
 typedef struct BackendOpts {

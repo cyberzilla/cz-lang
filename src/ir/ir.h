@@ -201,6 +201,9 @@ typedef struct IrModule {
     StrView source_file;
     bool needs_fmt_rt;
     bool export_roots_only;
+    bool is_shared_lib;
+    const char *shared_lib_name;
+    const char *exports_filter;
     CzAppMeta app_meta;
 } IrModule;
 

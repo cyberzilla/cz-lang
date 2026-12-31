@@ -208,6 +208,32 @@ typedef struct CairoRoLayout {
     uint32_t cairo_sym_count;
 } CairoRoLayout;
 void build_cairo_rodata(const DirectUiLayout *ul, DirectBin *ro_seg, CairoRoLayout *lay);
+
+/* Shared library (.dll / .so / .dylib) export helpers in direct_shared.c */
+void cz_pe_append_export_dir(
+    DirectBin *rdata, uint32_t rdata_rva, const IrModule *mod, const char *dll_name,
+    const uint32_t *exp_idx, uint32_t exp_cnt, uint32_t text_rva, const size_t *fn_offs,
+    uint32_t *out_dir_rva, uint32_t *out_dir_sz
+);
+uint32_t cz_elf_sysv_hash(const char *name, size_t len);
+void cz_elf_emit_hash_table(DirectBin *ro, size_t dynstr_off, uint32_t total_syms, const uint32_t *sym_name_offs);
+void cz_elf64_write_so_shdrs(
+    DirectBin *out, size_t text_file_off, uint64_t text_va, size_t text_sz,
+    size_t ro_file_off, uint64_t ro_va, size_t dynsym_off, size_t dynsym_sz,
+    size_t dynstr_off, size_t dynstr_sz, size_t hash_off, size_t hash_sz,
+    size_t rw_file_off, uint64_t rw_va, size_t dyn_off, size_t dyn_sz
+);
+void cz_elf32_write_so_shdrs(
+    DirectBin *out, size_t text_file_off, uint32_t text_va, size_t text_sz,
+    size_t ro_file_off, uint32_t ro_va, size_t dynsym_off, size_t dynsym_sz,
+    size_t dynstr_off, size_t dynstr_sz, size_t hash_off, size_t hash_sz,
+    size_t rw_file_off, uint32_t rw_va, size_t dyn_off, size_t dyn_sz
+);
+void cz_macho_build_symtab(
+    const IrModule *mod, const uint32_t *exp_idx, uint32_t exp_cnt,
+    uint64_t text_base_va, const size_t *fn_offs,
+    DirectBin *symtab_out, DirectBin *strtab_out
+);
 void emit_direct_lx_cairo_ui_stubs(
     DirectBin *c, FixList *fixes, const DirectUiLayout *ul,
     const CairoRoLayout *lay, uint32_t ui_mode,

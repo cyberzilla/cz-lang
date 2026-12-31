@@ -45,7 +45,8 @@ bool direct_emit_pe_arm64(
     DirectBin *out, DiagList *diags
 ) {
     memset(out, 0, sizeof(*out));
-    if (!mod || mod->main_func_index < 0) {
+    bool is_dll = (mod && mod->is_shared_lib);
+    if (!mod || (!is_dll && mod->main_func_index < 0)) {
         if (mod && mod->ui_doc && diags) {
             SourceSpan sp = { str_view("", 0), 1, 1, 0, 1 };
             diag_error(diags, 55, sp, str_view("", 0),
@@ -53,7 +54,7 @@ bool direct_emit_pe_arm64(
         }
         return false;
     }
-    if (mod->ui_doc && diags) {
+    if (!is_dll && mod->ui_doc && diags) {
         SourceSpan sp = { str_view("", 0), 1, 1, 0, 1 };
         diag_error(diags, 55, sp, str_view("", 0),
                    "win-arm64 saat ini mendukung CLI/Win32 API; GUI *.czi belum diverifikasi di host Windows ARM64");
@@ -76,14 +77,20 @@ bool direct_emit_pe_arm64(
     uint64_t *str_vas = NULL;
     uint64_t *glob_vas = NULL;
 
-    /* _start at RVA 0x1000 */
-    a64_i(&code, 0xA9BF7BFDu); /* stp x29, x30, [sp, #-16]! */
-    a64_i(&code, 0x910003FDu); /* mov x29, sp */
-    a64_fix(&fl, A64F_BL_FN, code.len, 0, (uint32_t)mod->main_func_index, 0);
-    a64_i(&code, 0x94000000u);
-    size_t exit_bl_off = code.len;
-    a64_i(&code, 0x94000000u); /* bl ExitProcess */
-    a64_i(&code, 0xD4200000u); /* brk #0 */
+    /* _start / DllMain at RVA 0x1000 */
+    size_t exit_bl_off = 0;
+    if (is_dll) {
+        a64_i(&code, 0x52800020u); /* mov w0, #1 */
+        a64_i(&code, 0xD65F03C0u); /* ret */
+    } else {
+        a64_i(&code, 0xA9BF7BFDu); /* stp x29, x30, [sp, #-16]! */
+        a64_i(&code, 0x910003FDu); /* mov x29, sp */
+        a64_fix(&fl, A64F_BL_FN, code.len, 0, (uint32_t)mod->main_func_index, 0);
+        a64_i(&code, 0x94000000u);
+        exit_bl_off = code.len;
+        a64_i(&code, 0x94000000u); /* bl ExitProcess */
+        a64_i(&code, 0xD4200000u); /* brk #0 */
+    }
 
     if (mod->needs_fmt_rt) a64_emit_fmt_stubs(&code, &fl, &fmt_offs);
 
@@ -106,7 +113,7 @@ bool direct_emit_pe_arm64(
     }
 
     uint32_t gcnt = 0;
-    pe_a64_add_sym(groups, &gcnt, "kernel32.dll", 12u, UINT32_MAX); /* ExitProcess */
+    if (!is_dll) pe_a64_add_sym(groups, &gcnt, "kernel32.dll", 12u, UINT32_MAX); /* ExitProcess */
     for (uint32_t i = 0; i < mod->extern_count; i++) {
         if (!ext_used[i]) continue;
         StrView lib = mod->externs[i].lib_name;
@@ -135,7 +142,7 @@ bool direct_emit_pe_arm64(
             sym_seq++;
         }
     }
-    a64_patch_b(&code, exit_bl_off, exit_stub_off);
+    if (!is_dll) a64_patch_b(&code, exit_bl_off, exit_stub_off);
 
     const uint64_t image_base = 0x140000000ULL;
     const uint32_t text_rva = 0x1000u;
@@ -145,19 +152,20 @@ bool direct_emit_pe_arm64(
     DirectBin rdata; memset(&rdata, 0, sizeof(rdata));
     /* Import Directory Table (20B * (gcnt + 1)) */
     uint32_t idt_off = 0u;
-    uint32_t idt_sz = (gcnt + 1u) * 20u;
-    db_zeros(&rdata, idt_sz);
+    uint32_t idt_sz = (gcnt > 0u) ? ((gcnt + 1u) * 20u) : 0u;
+    if (idt_sz > 0u) db_zeros(&rdata, idt_sz);
 
     /* IAT (8B * (total_syms + gcnt) for per-DLL null terminators) */
-    db_pad_to(&rdata, 8u);
-    uint32_t iat_off = (uint32_t)rdata.len;
-    uint32_t total_thunks = total_syms + gcnt;
-    uint32_t iat_sz = total_thunks * 8u;
-    db_zeros(&rdata, iat_sz);
-
-    /* INT (mirror of IAT) */
-    uint32_t int_off = (uint32_t)rdata.len;
-    db_zeros(&rdata, iat_sz);
+    uint32_t iat_off = 0u, iat_sz = 0u, int_off = 0u;
+    if (gcnt > 0u) {
+        db_pad_to(&rdata, 8u);
+        iat_off = (uint32_t)rdata.len;
+        uint32_t total_thunks = total_syms + gcnt;
+        iat_sz = total_thunks * 8u;
+        db_zeros(&rdata, iat_sz);
+        int_off = (uint32_t)rdata.len;
+        db_zeros(&rdata, iat_sz);
+    }
 
     /* DLL names & IMAGE_IMPORT_BY_NAME entries */
     uint32_t thunk_cur = 0;
@@ -209,6 +217,14 @@ bool direct_emit_pe_arm64(
     uint64_t sym_vas[A64S_COUNT]; memset(sym_vas, 0, sizeof(sym_vas));
     sym_vas[A64S_RT_TRUE] = image_base + rdata_rva + rdata.len; db_bytes(&rdata, "true", 4u);
     sym_vas[A64S_RT_FALSE] = image_base + rdata_rva + rdata.len; db_bytes(&rdata, "false", 5u);
+
+    uint32_t exp_rva = 0u, exp_sz = 0u;
+    if (is_dll) {
+        uint32_t *exp_idx = NULL, exp_cnt = 0u;
+        (void)cz_collect_exports(mod, &exp_idx, &exp_cnt);
+        cz_pe_append_export_dir(&rdata, rdata_rva, mod, mod->shared_lib_name, exp_idx, exp_cnt, text_rva, fn_offs, &exp_rva, &exp_sz);
+        free(exp_idx);
+    }
 
     uint32_t rdata_raw_sz = (uint32_t)align_up(rdata.len ? rdata.len : 1u, 0x200u);
     uint32_t data_rva = rdata_rva + (uint32_t)align_up(rdata.len ? rdata.len : 1u, 0x1000u);
@@ -262,7 +278,7 @@ bool direct_emit_pe_arm64(
         db_bytes(out, "MZ", 2u);
         uint32_t rsrc_rva = data_rva + (uint32_t)align_up(data_vsz, 0x1000u);
         DirectBin rsrc; memset(&rsrc, 0, sizeof(rsrc));
-        bool has_rsrc = cz_pe_build_rsrc(mod, subsystem == 2u, rsrc_rva, &rsrc);
+        bool has_rsrc = !is_dll && cz_pe_build_rsrc(mod, subsystem == 2u, rsrc_rva, &rsrc);
         uint32_t rsrc_vsz = has_rsrc ? (uint32_t)rsrc.len : 0u;
         uint32_t rsrc_raw_sz = has_rsrc ? (uint32_t)align_up(rsrc_vsz, 0x200u) : 0u;
         uint32_t rsrc_file_off = data_file_off + data_raw_sz;
@@ -278,7 +294,7 @@ bool direct_emit_pe_arm64(
         db_u32(out, 0u);      /* PointerToSymbolTable */
         db_u32(out, 0u);      /* NumberOfSymbols */
         db_u16(out, 0xF0u);   /* SizeOfOptionalHeader (PE32+) */
-        db_u16(out, 0x0022u); /* EXECUTABLE_IMAGE | LARGE_ADDRESS_AWARE */
+        db_u16(out, is_dll ? 0x2022u : 0x0022u); /* EXECUTABLE_IMAGE | LARGE_ADDRESS_AWARE [| DLL] */
         /* Optional Header PE32+ (240 B) */
         db_u16(out, 0x020Bu); /* Magic PE32+ */
         db_u8(out, 14u); db_u8(out, 0u);
@@ -307,10 +323,11 @@ bool direct_emit_pe_arm64(
         db_u32(out, 16u);
         /* DataDirectory[0..15] */
         for (int d = 0; d < 16; d++) {
-            if (d == 1)                  { db_u32(out, rdata_rva + idt_off); db_u32(out, idt_sz); }
-            else if (d == 2 && has_rsrc) { db_u32(out, rsrc_rva); db_u32(out, rsrc_vsz); }
-            else if (d == 12)            { db_u32(out, rdata_rva + iat_off); db_u32(out, iat_sz); }
-            else                         { db_u32(out, 0u); db_u32(out, 0u); }
+            if (d == 0 && exp_sz > 0u)      { db_u32(out, exp_rva); db_u32(out, exp_sz); }
+            else if (d == 1 && idt_sz > 0u) { db_u32(out, rdata_rva + idt_off); db_u32(out, idt_sz); }
+            else if (d == 2 && has_rsrc)    { db_u32(out, rsrc_rva); db_u32(out, rsrc_vsz); }
+            else if (d == 12 && iat_sz > 0u){ db_u32(out, rdata_rva + iat_off); db_u32(out, iat_sz); }
+            else                            { db_u32(out, 0u); db_u32(out, 0u); }
         }
         /* Section Headers (3 or 4 x 40 B) */
         db_bytes(out, ".text\0\0\0", 8u);

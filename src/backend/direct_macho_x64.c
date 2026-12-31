@@ -45,13 +45,14 @@ static size_t emit_bsd_syscall_stub(DirectBin *c, uint32_t nr, bool is_exit) {
 bool direct_emit_macho_x64(const IrModule *mod, uint32_t opt_level, DirectBin *out, DiagList *diags) {
     if (!mod || !out) return false;
     memset(out, 0, sizeof(*out));
-    if (mod->ui_doc != NULL) {
+    bool is_dylib = mod->is_shared_lib;
+    if (!is_dylib && mod->ui_doc != NULL) {
         SourceSpan sp = { str_view("", 0), 1, 1, 0, 1 };
         if (diags) diag_error(diags, 55, sp, str_view("", 0),
                               "GUI pada target macos-x64 belum didukung (CLI tersedia)");
         return false;
     }
-    if (mod->main_func_index < 0 || (uint32_t)mod->main_func_index >= mod->func_count) {
+    if (!is_dylib && (mod->main_func_index < 0 || (uint32_t)mod->main_func_index >= mod->func_count)) {
         SourceSpan sp = { str_view("", 0), 1, 1, 0, 1 };
         if (diags) diag_error(diags, 34, sp, str_view("", 0),
                               "program macos-x64 CLI wajib memiliki 'fn main()'");
@@ -71,12 +72,14 @@ bool direct_emit_macho_x64(const IrModule *mod, uint32_t opt_level, DirectBin *o
     size_t stub_close = 0, stub_mmap = 0, stub_munmap = 0;
 
     if (ok) {
-        /* _main entry stub: push rbp; mov rbp, rsp (16B aligned for dyld); call main; mov edi, eax; exit */
-        entry_off = code.len;
-        db_bytes(&code, "\x55\x48\x89\xE5\xE8", 5);
-        fix_push(&fixes, FIX_CALL_FN, code.len, code.len + 4u, 0, (uint32_t)mod->main_func_index);
-        db_u32(&code, 0u);
-        db_bytes(&code, "\x89\xC7\xB8\x01\x00\x00\x02\x0F\x05\xF4", 10); /* mov edi,eax; SYS_exit; hlt */
+        if (!is_dylib) {
+            /* _main entry stub: push rbp; mov rbp, rsp (16B aligned for dyld); call main; mov edi, eax; exit */
+            entry_off = code.len;
+            db_bytes(&code, "\x55\x48\x89\xE5\xE8", 5);
+            fix_push(&fixes, FIX_CALL_FN, code.len, code.len + 4u, 0, (uint32_t)mod->main_func_index);
+            db_u32(&code, 0u);
+            db_bytes(&code, "\x89\xC7\xB8\x01\x00\x00\x02\x0F\x05\xF4", 10); /* mov edi,eax; SYS_exit; hlt */
+        }
 
         stub_exit   = emit_bsd_syscall_stub(&code, 0x02000001u, true);
         stub_read   = emit_bsd_syscall_stub(&code, 0x02000003u, false);
@@ -90,8 +93,8 @@ bool direct_emit_macho_x64(const IrModule *mod, uint32_t opt_level, DirectBin *o
         ok = emit_direct_code(mod, false, opt_level, &code, &fixes, fn_offs, lbl_offs, &lines, diags);
     }
 
-    const uint64_t text_va = 0x100000000ULL;
-    const size_t code_file_off = 0x1000u; /* leaves page 0 for Mach-O header + load commands (656B) */
+    const uint64_t text_va = is_dylib ? 0ULL : 0x100000000ULL;
+    const size_t code_file_off = 0x1000u; /* leaves page 0 for Mach-O header + load commands */
 
     DirectBin cstr; memset(&cstr, 0, sizeof(cstr));
     uint64_t *str_vas = (uint64_t *)calloc(mod->string_count ? mod->string_count : 1u, sizeof(uint64_t));
@@ -167,33 +170,54 @@ bool direct_emit_macho_x64(const IrModule *mod, uint32_t opt_level, DirectBin *o
     }
 
     if (ok) {
-        size_t sig_off = data_file_off + data_seg_sz;
+        DirectBin symtab, strtab;
+        memset(&symtab, 0, sizeof(symtab));
+        memset(&strtab, 0, sizeof(strtab));
+        uint32_t *exp_idx = NULL, exp_cnt = 0u;
+        StrBuf install_name; strbuf_init(&install_name);
+        uint32_t id_cmd_sz = 0u;
+        if (is_dylib) {
+            (void)cz_collect_exports(mod, &exp_idx, &exp_cnt);
+            cz_macho_build_symtab(mod, exp_idx, exp_cnt, text_va + code_file_off, fn_offs, &symtab, &strtab);
+            const char *bn = (mod->shared_lib_name && mod->shared_lib_name[0]) ? mod->shared_lib_name : "libcz.dylib";
+            strbuf_push_fmt(&install_name, "@rpath/%s", bn);
+            id_cmd_sz = (uint32_t)align_up(24u + install_name.len + 1u, 8u);
+        }
+        size_t linkedit_foff = data_file_off + data_seg_sz;
+        size_t symoff = linkedit_foff;
+        size_t stroff = symoff + symtab.len;
+        size_t sig_off = is_dylib ? align_up(stroff + strtab.len, 16u) : linkedit_foff;
         uint32_t n_slots = (uint32_t)((sig_off + 4095u) / 4096u);
         static const char IDENT[] = "cz.app";
         uint32_t ident_padded = 8u; /* "cz.app\0\0" */
         uint32_t cd_hdr_sz = 88u;
         uint32_t cd_len = cd_hdr_sz + ident_padded + n_slots * 32u;
         uint32_t sb_len = 12u + 8u + cd_len;
-        size_t linkedit_vmsz = align_up(sb_len, 0x1000u);
+        size_t linkedit_fsz = (sig_off - linkedit_foff) + sb_len;
+        size_t linkedit_vmsz = align_up(linkedit_fsz, 0x1000u);
 
         /* mach_header_64 (32 B) */
-        const uint32_t ncmds = 7u;
-        const uint32_t sizeofcmds = 72u + 232u + 152u + 72u + 56u + 24u + 16u; /* 624 B */
+        const uint32_t ncmds = is_dylib ? 8u : 7u;
+        const uint32_t sizeofcmds = is_dylib
+            ? (232u + 152u + 72u + id_cmd_sz + 56u + 24u + 80u + 16u)
+            : (72u + 232u + 152u + 72u + 56u + 24u + 16u);
         db_u32(out, 0xFEEDFACFu);   /* MH_MAGIC_64 */
         db_u32(out, 0x01000007u);   /* CPU_TYPE_X86_64 */
         db_u32(out, 3u);            /* CPU_SUBTYPE_X86_64_ALL */
-        db_u32(out, 2u);            /* MH_EXECUTE */
+        db_u32(out, is_dylib ? 6u : 2u); /* MH_DYLIB / MH_EXECUTE */
         db_u32(out, ncmds);
         db_u32(out, sizeofcmds);
-        db_u32(out, 0x00200085u);   /* MH_NOUNDEFS | MH_DYLDLINK | MH_TWOLEVEL | MH_PIE */
+        db_u32(out, is_dylib ? 0x00100085u : 0x00200085u);
         db_u32(out, 0u);
 
-        /* 1. LC_SEGMENT_64 __PAGEZERO (72 B) */
-        db_u32(out, 0x19u); db_u32(out, 72u);
-        db_fixed_str16(out, "__PAGEZERO");
-        db_u64(out, 0ULL); db_u64(out, 0x100000000ULL);
-        db_u64(out, 0ULL); db_u64(out, 0ULL);
-        db_u32(out, 0u); db_u32(out, 0u); db_u32(out, 0u); db_u32(out, 0u);
+        if (!is_dylib) {
+            /* 1. LC_SEGMENT_64 __PAGEZERO (72 B) */
+            db_u32(out, 0x19u); db_u32(out, 72u);
+            db_fixed_str16(out, "__PAGEZERO");
+            db_u64(out, 0ULL); db_u64(out, 0x100000000ULL);
+            db_u64(out, 0ULL); db_u64(out, 0ULL);
+            db_u32(out, 0u); db_u32(out, 0u); db_u32(out, 0u); db_u32(out, 0u);
+        }
 
         /* 2. LC_SEGMENT_64 __TEXT (72 + 2*80 = 232 B) */
         db_u32(out, 0x19u); db_u32(out, 232u);
@@ -231,8 +255,17 @@ bool direct_emit_macho_x64(const IrModule *mod, uint32_t opt_level, DirectBin *o
         db_u32(out, 0x19u); db_u32(out, 72u);
         db_fixed_str16(out, "__LINKEDIT");
         db_u64(out, data_va + data_seg_sz); db_u64(out, (uint64_t)linkedit_vmsz);
-        db_u64(out, (uint64_t)sig_off); db_u64(out, (uint64_t)sb_len);
+        db_u64(out, (uint64_t)linkedit_foff); db_u64(out, (uint64_t)linkedit_fsz);
         db_u32(out, 1u); db_u32(out, 1u); db_u32(out, 0u); db_u32(out, 0u);
+
+        if (is_dylib) {
+            /* LC_ID_DYLIB (0x0D) */
+            db_u32(out, 0x0Du); db_u32(out, id_cmd_sz);
+            db_u32(out, 24u); db_u32(out, 2u);
+            db_u32(out, 0x00010000u); db_u32(out, 0x00010000u);
+            db_bytes(out, install_name.data, install_name.len + 1u);
+            if (id_cmd_sz > 24u + install_name.len + 1u) db_zeros(out, id_cmd_sz - (24u + install_name.len + 1u));
+        }
 
         /* 5. LC_LOAD_DYLIB /usr/lib/libSystem.B.dylib (56 B) */
         static const char DYLIB[] = "/usr/lib/libSystem.B.dylib";
@@ -242,10 +275,22 @@ bool direct_emit_macho_x64(const IrModule *mod, uint32_t opt_level, DirectBin *o
         db_bytes(out, DYLIB, sizeof(DYLIB));
         db_zeros(out, 32u - sizeof(DYLIB));
 
-        /* 6. LC_MAIN (24 B) */
-        db_u32(out, 0x80000028u); db_u32(out, 24u);
-        db_u64(out, (uint64_t)(code_file_off + entry_off));
-        db_u64(out, 0ULL);
+        if (is_dylib) {
+            /* LC_SYMTAB (24 B) + LC_DYSYMTAB (80 B) */
+            db_u32(out, 0x02u); db_u32(out, 24u);
+            db_u32(out, (uint32_t)symoff); db_u32(out, exp_cnt);
+            db_u32(out, (uint32_t)stroff); db_u32(out, (uint32_t)strtab.len);
+            db_u32(out, 0x0Bu); db_u32(out, 80u);
+            db_u32(out, 0u); db_u32(out, 0u);
+            db_u32(out, 0u); db_u32(out, exp_cnt);
+            db_u32(out, exp_cnt); db_u32(out, 0u);
+            db_zeros(out, 48u);
+        } else {
+            /* 6. LC_MAIN (24 B) */
+            db_u32(out, 0x80000028u); db_u32(out, 24u);
+            db_u64(out, (uint64_t)(code_file_off + entry_off));
+            db_u64(out, 0ULL);
+        }
 
         /* 7. LC_CODE_SIGNATURE (16 B) */
         db_u32(out, 0x1Du); db_u32(out, 16u);
@@ -261,6 +306,11 @@ bool direct_emit_macho_x64(const IrModule *mod, uint32_t opt_level, DirectBin *o
 
         /* Emit __DATA padded to data_seg_sz */
         db_bytes(out, data.data, data.len);
+        if (out->len < linkedit_foff) db_zeros(out, linkedit_foff - out->len);
+        if (is_dylib) {
+            if (symtab.len > 0) db_bytes(out, symtab.data, symtab.len);
+            if (strtab.len > 0) db_bytes(out, strtab.data, strtab.len);
+        }
         if (out->len < sig_off) db_zeros(out, sig_off - out->len);
 
         /* Compute SHA-256 page hashes over out->data[0..sig_off) and emit big-endian SuperBlob + CodeDirectory */
@@ -302,11 +352,15 @@ bool direct_emit_macho_x64(const IrModule *mod, uint32_t opt_level, DirectBin *o
         db_be64(out, 0ULL);         /* codeLimit64 */
         db_be64(out, 0ULL);         /* execSegBase */
         db_be64(out, (uint64_t)text_seg_sz); /* execSegLimit */
-        db_be64(out, 1ULL);         /* CS_EXECSEG_MAIN_BINARY */
+        db_be64(out, is_dylib ? 0ULL : 1ULL); /* CS_EXECSEG_MAIN_BINARY */
         db_bytes(out, IDENT, sizeof(IDENT));
         db_zeros(out, ident_padded - sizeof(IDENT));
         db_bytes(out, hashes.data, hashes.len);
         direct_bin_destroy(&hashes);
+        direct_bin_destroy(&symtab);
+        direct_bin_destroy(&strtab);
+        strbuf_destroy(&install_name);
+        free(exp_idx);
     }
 
     free(reach);

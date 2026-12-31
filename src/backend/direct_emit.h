@@ -34,4 +34,10 @@ bool direct_emit_macho_arm64(const IrModule *mod, uint32_t opt_level, DirectBin 
 bool direct_emit_wasm32(const IrModule *mod, DirectBin *out, DiagList *diags);
 bool direct_emit_wasm32_bindgen(const IrModule *mod, const char *base_name, StrBuf *js_out, StrBuf *dts_out);
 
+/* Shared library (.dll / .so / .dylib) metadata & export helpers (direct_shared.c) */
+const char *cz_path_basename(const char *path);
+bool cz_apply_exports_filter(IrModule *mod, const char *filter, SourceSpan sp, StrView src, DiagList *diags);
+bool cz_collect_exports(const IrModule *mod, uint32_t **out_indices, uint32_t *out_count);
+bool cz_write_def_file(const char *out_path, const IrModule *mod, const char *dll_name);
+
 #endif /* CZ_BACKEND_DIRECT_EMIT_H */

@@ -27,7 +27,7 @@ bool *elf_compute_reachable(const IrModule *mod) {
         q[tail++] = (uint32_t)mod->main_func_index;
     }
     for (uint32_t i = 0; i < n; i++) {
-        if (mod->funcs[i].is_event && !reach[i]) {
+        if ((mod->funcs[i].is_event || (mod->is_shared_lib && mod->funcs[i].is_exported)) && !reach[i]) {
             reach[i] = true;
             q[tail++] = i;
         }

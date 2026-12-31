@@ -837,7 +837,13 @@ static bool compile_internal(
             goto cleanup;
         }
     }
-    ir.export_roots_only = is_wasm;
+    ir.is_shared_lib = (opts->subsystem == SUBSYSTEM_SHARED);
+    ir.exports_filter = opts->exports_filter;
+    if (ir.is_shared_lib && ir.exports_filter && ir.exports_filter[0] != '\0') {
+        SourceSpan sp = { file_view, 1, 1, 0, 1 };
+        if (!cz_apply_exports_filter(&ir, ir.exports_filter, sp, src_view, diags_out)) goto cleanup;
+    }
+    ir.export_roots_only = is_wasm || ir.is_shared_lib;
     if (opts->opt_level > 0) {
         ir_optimize_ex(&ir, opts->opt_level);
         ir_shake_unused(&ir);
@@ -845,12 +851,26 @@ static bool compile_internal(
     if (opts->borrow_check) {
         if (!ir_borrow_check(&ir, src_view, diags_out)) goto cleanup;
     }
-    if (opts->cmd != CMD_EMIT_ASM && ir.main_func_index >= 0 && ui_doc_ptr != NULL) {
+    if (opts->cmd != CMD_EMIT_ASM && ir.main_func_index >= 0 && ui_doc_ptr != NULL && !ir.is_shared_lib) {
         SourceSpan sp = { file_view, 1, 1, 0, 1 };
         diag_warn(diags_out, 105, sp, src_view,
                   "file GUI ('use ui') mendefinisikan 'fn main()'; pada mode --direct ini akan melewati cz_ui_run() dan jendela tidak muncul (hapus fn main())");
     }
-    if (opts->cmd != CMD_EMIT_ASM && ir.main_func_index < 0 && !ui_doc_ptr) {
+    if (ir.is_shared_lib && opts->cmd == CMD_RUN) {
+        SourceSpan sp = { file_view, 1, 1, 0, 1 };
+        diag_error(diags_out, 55, sp, src_view, "library bersama (--mode=dll/so/dylib) tidak dapat dijalankan langsung dengan 'cz run'");
+        goto cleanup;
+    }
+    if (opts->cmd != CMD_EMIT_ASM && ir.is_shared_lib) {
+        uint32_t *exp_idx = NULL, exp_cnt = 0;
+        bool cok = cz_collect_exports(&ir, &exp_idx, &exp_cnt);
+        free(exp_idx);
+        if (!cok || exp_cnt == 0u) {
+            SourceSpan sp = { file_view, 1, 1, 0, 1 };
+            diag_error(diags_out, 34, sp, src_view, "shared library (--mode=dll/so/dylib) wajib mengekspor minimal satu fungsi");
+            goto cleanup;
+        }
+    } else if (opts->cmd != CMD_EMIT_ASM && ir.main_func_index < 0 && !ui_doc_ptr) {
         SourceSpan sp = { file_view, 1, 1, 0, 1 };
         diag_error(diags_out, 34, sp, src_view, "program CLI wajib memiliki fungsi 'fn main()'");
         goto cleanup;
@@ -884,10 +904,14 @@ static bool compile_internal(
 #endif
 
     if (opts->cmd == CMD_BUILD || opts->cmd == CMD_RUN) {
-        if (is_wasm || is_macos || is_x86 || is_win_arm64 || opts->asm_tool == ASM_TOOL_DIRECT) {
+        if (ir.is_shared_lib || is_wasm || is_macos || is_x86 || is_win_arm64 || opts->asm_tool == ASM_TOOL_DIRECT) {
+            const char *def_ext = ir.is_shared_lib
+                ? (is_macos ? ".dylib" : (is_linux ? ".so" : ".dll"))
+                : (is_wasm ? ".wasm" : (is_macos ? ".macho" : (is_linux ? ".elf" : ".exe")));
             if (out_exe_override) { strbuf_clear(out_exe_path); strbuf_push_cstr(out_exe_path, out_exe_override); }
             else if (opts->out_path) { strbuf_clear(out_exe_path); strbuf_push_cstr(out_exe_path, opts->out_path); }
-            else derive_path(input_path, is_wasm ? ".wasm" : (is_macos ? ".macho" : (is_linux ? ".elf" : ".exe")), out_exe_path);
+            else derive_path(input_path, def_ext, out_exe_path);
+            if (ir.is_shared_lib) ir.shared_lib_name = cz_path_basename(out_exe_path->data);
 
             DirectBin dbin;
             DirectBin pdb_bin;
@@ -934,6 +958,9 @@ static bool compile_internal(
 #ifndef _WIN32
             if (is_linux || is_macos) chmod(out_exe_path->data, 0755);
 #endif
+            if (ir.is_shared_lib && !is_linux && !is_macos && !is_wasm) {
+                (void)cz_write_def_file(out_exe_path->data, &ir, ir.shared_lib_name);
+            }
             if (!is_linux && !is_macos && !is_wasm && pdb_bin.len > 0) {
                 StrBuf pdb_path;
                 strbuf_init(&pdb_path);

@@ -1274,31 +1274,37 @@ bool direct_emit_pe64_map(const IrModule *mod, uint32_t opt_level, uint32_t subs
 
 bool direct_emit_pe64_pdb(const IrModule *mod, uint32_t opt_level, uint32_t subsystem, DirectBin *out, StrBuf *map_out, DirectBin *pdb_out, DiagList *diags) {
     memset(out, 0, sizeof(*out));
-    if (!mod || (mod->main_func_index < 0 && mod->ui_doc == NULL)) return false;
+    bool is_dll = (mod && mod->is_shared_lib);
+    if (!mod || (!is_dll && mod->main_func_index < 0 && mod->ui_doc == NULL)) return false;
 
     DirectBin code; memset(&code, 0, sizeof(code));
     FixList fixes; memset(&fixes, 0, sizeof(fixes));
     size_t *fn_offs = (size_t *)calloc(mod->func_count ? mod->func_count : 1u, sizeof(size_t));
     size_t **lbl_offs = (size_t **)calloc(mod->func_count ? mod->func_count : 1u, sizeof(size_t *));
     DirectUiLayout ui_layout;
-    bool has_ui = build_direct_ui_layout(mod, &ui_layout);
+    memset(&ui_layout, 0, sizeof(ui_layout));
+    bool has_ui = !is_dll && build_direct_ui_layout(mod, &ui_layout);
     FmtStubOffs fmt_offs; memset(&fmt_offs, 0, sizeof(fmt_offs));
     UiStubOffs ui_offs; memset(&ui_offs, 0, sizeof(ui_offs));
 
-    /* _start at offset 0 of .text (RVA 0x1000) */
-    db_u8(&code, 0x48); db_u8(&code, 0x83); db_u8(&code, 0xEC); db_u8(&code, 0x28); /* sub rsp, 40 */
-    if (mod->main_func_index >= 0) {
-        db_u8(&code, 0xE8);
-        fix_push(&fixes, FIX_CALL_FN, code.len, code.len + 4u, 0, (uint32_t)mod->main_func_index);
-        db_u32(&code, 0);
+    /* _start / DllMain at offset 0 of .text (RVA 0x1000) */
+    if (is_dll) {
+        db_bytes(&code, "\xB8\x01\x00\x00\x00\xC3", 6); /* mov eax, 1; ret */
     } else {
-        db_u8(&code, 0xE8);
-        fix_push(&fixes, FIX_CALL_UI_RUN, code.len, code.len + 4u, 0, 0);
-        db_u32(&code, 0);
+        db_u8(&code, 0x48); db_u8(&code, 0x83); db_u8(&code, 0xEC); db_u8(&code, 0x28); /* sub rsp, 40 */
+        if (mod->main_func_index >= 0) {
+            db_u8(&code, 0xE8);
+            fix_push(&fixes, FIX_CALL_FN, code.len, code.len + 4u, 0, (uint32_t)mod->main_func_index);
+            db_u32(&code, 0);
+        } else {
+            db_u8(&code, 0xE8);
+            fix_push(&fixes, FIX_CALL_UI_RUN, code.len, code.len + 4u, 0, 0);
+            db_u32(&code, 0);
+        }
+        db_u8(&code, 0x89); db_u8(&code, 0xC1); /* mov ecx, eax */
+        db_call_iat_fix(&code, &fixes, SIAT_EXIT_PROCESS);
+        db_u8(&code, 0x0F); db_u8(&code, 0x0B); /* ud2 */
     }
-    db_u8(&code, 0x89); db_u8(&code, 0xC1); /* mov ecx, eax */
-    db_call_iat_fix(&code, &fixes, SIAT_EXIT_PROCESS);
-    db_u8(&code, 0x0F); db_u8(&code, 0x0B); /* ud2 */
 
     if (mod->needs_fmt_rt) emit_fmt_stubs(&code, &fixes, &fmt_offs);
     if (has_ui) emit_direct_ui_stubs(&code, &fixes, &ui_layout, &ui_offs);
@@ -1321,7 +1327,7 @@ bool direct_emit_pe64_pdb(const IrModule *mod, uint32_t opt_level, uint32_t subs
         if (str_eq_cstr(ex->sym_name, "ExitProcess")) exit_ext_idx = i;
         add_dll_sym(groups, &group_count, dname, i);
     }
-    if (exit_ext_idx == UINT32_MAX) {
+    if (!is_dll && exit_ext_idx == UINT32_MAX) {
         add_dll_sym(groups, &group_count, SIAT_DLL[SIAT_EXIT_PROCESS], sys_iat_tag(SIAT_EXIT_PROCESS));
     }
     if (has_ui) {
@@ -1388,8 +1394,8 @@ bool direct_emit_pe64_pdb(const IrModule *mod, uint32_t opt_level, uint32_t subs
     db_pad_to(&rdata, 8u);
     size_t idt_off = rdata.len;
     size_t idt_rva = rdata_rva + idt_off;
-    size_t idt_sz = (size_t)(group_count + 1u) * 20u;
-    db_zeros(&rdata, idt_sz);
+    size_t idt_sz = (group_count > 0u) ? ((size_t)(group_count + 1u) * 20u) : 0u;
+    if (idt_sz > 0u) db_zeros(&rdata, idt_sz);
 
     size_t *ext_iat_rva = (size_t *)calloc(mod->extern_count ? mod->extern_count : 1u, sizeof(size_t));
     size_t sys_iat_rva[SIAT_COUNT];
@@ -1433,6 +1439,14 @@ bool direct_emit_pe64_pdb(const IrModule *mod, uint32_t opt_level, uint32_t subs
         patch_u32(&rdata, desc + 16, (uint32_t)iat_rva);
     }
     if (exit_ext_idx != UINT32_MAX) sys_iat_rva[SIAT_EXIT_PROCESS] = ext_iat_rva[exit_ext_idx];
+
+    uint32_t exp_rva = 0u, exp_sz = 0u;
+    if (is_dll) {
+        uint32_t *exp_idx = NULL, exp_cnt = 0u;
+        (void)cz_collect_exports(mod, &exp_idx, &exp_cnt);
+        cz_pe_append_export_dir(&rdata, (uint32_t)rdata_rva, mod, mod->shared_lib_name, exp_idx, exp_cnt, (uint32_t)text_rva, fn_offs, &exp_rva, &exp_sz);
+        free(exp_idx);
+    }
 
     /* Optional CodeView RSDS debug directory (only when -g / --debug is passed) */
     uint8_t pdb_guid[16];
@@ -1517,10 +1531,10 @@ bool direct_emit_pe64_pdb(const IrModule *mod, uint32_t opt_level, uint32_t subs
     }
 
     uint16_t eff_sub = (uint16_t)((subsystem == 2u || subsystem == 3u) ? subsystem : (has_ui ? 2u : 3u));
-    bool is_gui = (eff_sub == 2u);
+    bool is_gui = !is_dll && (eff_sub == 2u);
     uint32_t rsrc_rva = (uint32_t)(bss_rva + align_up(bss_vsize, 0x1000u));
     DirectBin rsrc; memset(&rsrc, 0, sizeof(rsrc));
-    bool has_rsrc = cz_pe_build_rsrc(mod, is_gui, rsrc_rva, &rsrc);
+    bool has_rsrc = !is_dll && cz_pe_build_rsrc(mod, is_gui, rsrc_rva, &rsrc);
     size_t rsrc_vsize = has_rsrc ? rsrc.len : 0u;
     size_t rsrc_rsize = has_rsrc ? align_up(rsrc_vsize, 0x200u) : 0u;
     size_t size_of_image = has_rsrc ? (size_t)rsrc_rva + align_up(rsrc_vsize, 0x1000u) : (size_t)rsrc_rva;
@@ -1535,7 +1549,7 @@ bool direct_emit_pe64_pdb(const IrModule *mod, uint32_t opt_level, uint32_t subs
     db_u32(out, 0u);               /* TimeDateStamp */
     db_u32(out, 0u); db_u32(out, 0u);
     db_u16(out, 240u);             /* SizeOfOptionalHeader */
-    db_u16(out, 0x0022u);
+    db_u16(out, is_dll ? 0x2022u : 0x0022u);
     /* OptionalHeader64 */
     db_u16(out, 0x020Bu);          /* PE32+ */
     db_u8(out, 1); db_u8(out, 0);
@@ -1560,11 +1574,12 @@ bool direct_emit_pe64_pdb(const IrModule *mod, uint32_t opt_level, uint32_t subs
     db_u64(out, 0x100000ULL); db_u64(out, 0x1000ULL);
     db_u32(out, 0); db_u32(out, 16u);
     for (int d = 0; d < 16; d++) {
-        if (d == 1)                  { db_u32(out, (uint32_t)idt_rva); db_u32(out, (uint32_t)idt_sz); }
-        else if (d == 2 && has_rsrc) { db_u32(out, rsrc_rva); db_u32(out, (uint32_t)rsrc_vsize); }
-        else if (d == 6 && has_pdb)  { db_u32(out, (uint32_t)(rdata_rva + dbg_dir_off)); db_u32(out, 28u); }
-        else if (d == 12)            { db_u32(out, (uint32_t)(rdata_rva + iat_start_off)); db_u32(out, (uint32_t)(iat_end_off - iat_start_off)); }
-        else                         { db_u32(out, 0); db_u32(out, 0); }
+        if (d == 0 && exp_sz > 0u)        { db_u32(out, exp_rva); db_u32(out, exp_sz); }
+        else if (d == 1 && idt_sz > 0u)   { db_u32(out, (uint32_t)idt_rva); db_u32(out, (uint32_t)idt_sz); }
+        else if (d == 2 && has_rsrc)      { db_u32(out, rsrc_rva); db_u32(out, (uint32_t)rsrc_vsize); }
+        else if (d == 6 && has_pdb)       { db_u32(out, (uint32_t)(rdata_rva + dbg_dir_off)); db_u32(out, 28u); }
+        else if (d == 12 && iat_end_off > iat_start_off) { db_u32(out, (uint32_t)(rdata_rva + iat_start_off)); db_u32(out, (uint32_t)(iat_end_off - iat_start_off)); }
+        else                              { db_u32(out, 0); db_u32(out, 0); }
     }
     /* Section 1: .text */
     db_bytes(out, ".text\0\0\0", 8);

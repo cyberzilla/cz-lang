@@ -526,29 +526,33 @@ bool direct_emit_elf32_x86(const IrModule *mod, uint32_t opt_level, DirectBin *o
 bool direct_emit_elf32_x86_ui(const IrModule *mod, uint32_t opt_level, uint32_t ui_mode, DirectBin *out, DiagList *diags) {
     (void)opt_level;
     memset(out, 0, sizeof(*out));
-    if (!mod || (mod->main_func_index < 0 && mod->ui_doc == NULL)) return false;
+    bool is_so = (mod && mod->is_shared_lib);
+    if (!mod || (!is_so && mod->main_func_index < 0 && mod->ui_doc == NULL)) return false;
 
-    const uint32_t base_va = 0x08048000u;
+    const uint32_t base_va = is_so ? 0u : 0x08048000u;
     DirectBin code; memset(&code, 0, sizeof(code));
     X32FixList fl; memset(&fl, 0, sizeof(fl));
     size_t *fn_offs = (size_t *)calloc(mod->func_count ? mod->func_count : 1u, sizeof(size_t));
     size_t **lbl_offs = (size_t **)calloc(mod->func_count ? mod->func_count : 1u, sizeof(size_t *));
     DirectUiLayout ul;
-    bool has_ui = build_direct_ui_layout(mod, &ul);
+    memset(&ul, 0, sizeof(ul));
+    bool has_ui = !is_so && build_direct_ui_layout(mod, &ul);
     bool use_cairo = has_ui && (ui_mode == 1u || ui_mode == 2u);
     size_t h_offs[X32H_COUNT]; memset(h_offs, 0, sizeof(h_offs));
     DirectBin ca_ro; memset(&ca_ro, 0, sizeof(ca_ro));
     CairoRoLayout ca_lay; memset(&ca_lay, 0, sizeof(ca_lay));
     size_t dlopen_stub_off = 0, dlsym_stub_off = 0;
 
-    /* _start (align stack to 16B for SysV i386 / libcairo2 SSE2 ABI) */
-    db_bytes(&code, "\x31\xED\x83\xE4\xF0", 5);
-    if (mod->main_func_index >= 0) {
-        db_u8(&code, 0xE8u); x32_fix_push(&fl, X32F_CALL_FN, code.len, 0, (uint32_t)mod->main_func_index); db_u32(&code, 0);
-    } else {
-        db_u8(&code, 0xE8u); x32_fix_push(&fl, X32F_CALL_HELPER, code.len, 0, X32H_UI_RUN); db_u32(&code, 0);
+    if (!is_so) {
+        /* _start (align stack to 16B for SysV i386 / libcairo2 SSE2 ABI) */
+        db_bytes(&code, "\x31\xED\x83\xE4\xF0", 5);
+        if (mod->main_func_index >= 0) {
+            db_u8(&code, 0xE8u); x32_fix_push(&fl, X32F_CALL_FN, code.len, 0, (uint32_t)mod->main_func_index); db_u32(&code, 0);
+        } else {
+            db_u8(&code, 0xE8u); x32_fix_push(&fl, X32F_CALL_HELPER, code.len, 0, X32H_UI_RUN); db_u32(&code, 0);
+        }
+        db_bytes(&code, "\x89\xC3\xB8\x01\x00\x00\x00\xCD\x80\x0F\x0B", 11);
     }
-    db_bytes(&code, "\x89\xC3\xB8\x01\x00\x00\x00\xCD\x80\x0F\x0B", 11);
 
     x32_emit_helpers(&code, &fl, h_offs, mod->needs_fmt_rt);
     if (has_ui) {
@@ -625,11 +629,22 @@ bool direct_emit_elf32_x86_ui(const IrModule *mod, uint32_t opt_level, uint32_t 
     ok = x32_emit_module(mod, false, opt_level, &code, &fl, fn_offs, lbl_offs, &lines, diags);
     if (!ok) { free(lines.items); goto cleanup; }
 
-    bool has_dyn = (dt.dyn_cnt > 0);
-    uint32_t ph_count = has_dyn ? 8u : 4u;
+    uint32_t *exp_idx = NULL, exp_cnt = 0u;
+    if (is_so) (void)cz_collect_exports(mod, &exp_idx, &exp_cnt);
+    bool has_dyn = is_so || (dt.dyn_cnt > 0);
+    uint32_t ph_count = is_so ? 6u : (has_dyn ? 8u : 4u);
     size_t hdr_sz = 52u + (size_t)ph_count * 32u;
     size_t text_file_off = align_up(hdr_sz, 0x1000u);
     uint32_t text_va = base_va + (uint32_t)text_file_off;
+    uint32_t abs_rel_cnt = 0u;
+    if (is_so) {
+        for (size_t i = 0; i < fl.count; i++) {
+            X32FixKind fk = fl.items[i].kind;
+            if (fk == X32F_ABS_STR || fk == X32F_ABS_GLOBAL || fk == X32F_ABS_FN || fk == X32F_ABS_SYM || fk == X32F_ABS_CA_RO) {
+                abs_rel_cnt++;
+            }
+        }
+    }
 
     size_t ro_file_off = text_file_off + align_up(code.len, 0x1000u);
     uint32_t ro_va = text_va + (uint32_t)align_up(code.len, 0x1000u);
@@ -667,14 +682,24 @@ bool direct_emit_elf32_x86_ui(const IrModule *mod, uint32_t opt_level, uint32_t 
         }
     }
 
-    size_t interp_off = 0, dynstr_off = 0, dynstr_sz = 0, dynsym_off = 0, hash_off = 0, rel_off = 0;
+    size_t interp_off = 0, dynstr_off = 0, dynstr_sz = 0, dynsym_off = 0, dynsym_sz = 0;
+    size_t hash_off = 0, hash_sz = 0, rel_off = 0, soname_off = 0;
+    uint32_t total_rel = dt.dyn_cnt + abs_rel_cnt;
     if (has_dyn) {
-        interp_off = ro.len; db_bytes(&ro, "/lib/ld-linux.so.2\0", 19);
+        if (!is_so && dt.dyn_cnt > 0) {
+            interp_off = ro.len; db_bytes(&ro, "/lib/ld-linux.so.2\0", 19);
+        }
         dynstr_off = ro.len; db_u8(&ro, 0);
+        if (is_so && mod->shared_lib_name && mod->shared_lib_name[0]) {
+            soname_off = ro.len - dynstr_off;
+            db_bytes(&ro, mod->shared_lib_name, strlen(mod->shared_lib_name) + 1u);
+        }
         for (uint32_t li = 0; li < dt.lib_cnt; li++) {
             dt.lib_str_offs[li] = (uint32_t)(ro.len - dynstr_off);
             db_bytes(&ro, dt.libs[li], strlen(dt.libs[li]) + 1u);
         }
+        uint32_t total_syms = dt.dyn_cnt + exp_cnt;
+        uint32_t *all_offs = (uint32_t *)calloc(total_syms ? total_syms : 1u, sizeof(uint32_t));
         for (uint32_t k = 0; k < dt.dyn_cnt; k++) {
             if (dt.dyn_raw_names[k]) {
                 dt.sym_str_offs[k] = (uint32_t)(ro.len - dynstr_off);
@@ -684,6 +709,13 @@ bool direct_emit_elf32_x86_ui(const IrModule *mod, uint32_t opt_level, uint32_t 
                 dt.sym_str_offs[k] = (uint32_t)(ro.len - dynstr_off);
                 db_bytes(&ro, sn.data, sn.len); db_u8(&ro, 0);
             }
+            if (all_offs) all_offs[k] = dt.sym_str_offs[k];
+        }
+        for (uint32_t e = 0; e < exp_cnt; e++) {
+            StrView fn_name = mod->funcs[exp_idx[e]].name;
+            uint32_t noff = (uint32_t)(ro.len - dynstr_off);
+            db_bytes(&ro, fn_name.data, fn_name.len); db_u8(&ro, 0);
+            if (all_offs) all_offs[dt.dyn_cnt + e] = noff;
         }
         dynstr_sz = ro.len - dynstr_off;
         db_pad_to(&ro, 4u); dynsym_off = ro.len; db_zeros(&ro, 16u);
@@ -691,11 +723,22 @@ bool direct_emit_elf32_x86_ui(const IrModule *mod, uint32_t opt_level, uint32_t 
             db_u32(&ro, dt.sym_str_offs[k]); db_u32(&ro, 0u); db_u32(&ro, 0u);
             db_u8(&ro, 0x12u); db_u8(&ro, 0u); db_u16(&ro, 0u);
         }
+        for (uint32_t e = 0; e < exp_cnt; e++) {
+            uint32_t fi = exp_idx[e];
+            uint32_t fsz = (fi + 1u < mod->func_count && fn_offs[fi + 1u] >= fn_offs[fi])
+                ? (uint32_t)(fn_offs[fi + 1u] - fn_offs[fi]) : (uint32_t)(code.len - fn_offs[fi]);
+            db_u32(&ro, all_offs ? all_offs[dt.dyn_cnt + e] : 0u);
+            db_u32(&ro, text_va + (uint32_t)fn_offs[fi]); db_u32(&ro, fsz);
+            db_u8(&ro, 0x12u); db_u8(&ro, 0u); db_u16(&ro, 1u);
+        }
+        dynsym_sz = ro.len - dynsym_off;
         db_pad_to(&ro, 4u); hash_off = ro.len;
-        uint32_t nsym = dt.dyn_cnt + 1u;
-        db_u32(&ro, 1u); db_u32(&ro, nsym); db_u32(&ro, dt.dyn_cnt ? 1u : 0u); db_u32(&ro, 0u);
-        for (uint32_t k = 1; k < nsym; k++) db_u32(&ro, (k + 1u < nsym) ? (k + 1u) : 0u);
-        db_pad_to(&ro, 4u); rel_off = ro.len; db_zeros(&ro, (size_t)dt.dyn_cnt * 8u);
+        cz_elf_emit_hash_table(&ro, dynstr_off, total_syms, all_offs);
+        hash_sz = ro.len - hash_off;
+        free(all_offs);
+        if (total_rel > 0u) {
+            db_pad_to(&ro, 4u); rel_off = ro.len; db_zeros(&ro, (size_t)total_rel * 8u);
+        }
     }
 
     size_t rw_file_off = ro_file_off + align_up(ro.len, 0x1000u);
@@ -717,18 +760,25 @@ bool direct_emit_elf32_x86_ui(const IrModule *mod, uint32_t opt_level, uint32_t 
     }
     size_t got_off = 0, dyn_off = 0, dyn_sz = 0;
     if (has_dyn) {
-        db_pad_to(&rw, 4u); got_off = rw.len; db_zeros(&rw, (size_t)dt.dyn_cnt * 4u);
-        dyn_off = rw.len;
+        if (dt.dyn_cnt > 0) { db_pad_to(&rw, 4u); got_off = rw.len; db_zeros(&rw, (size_t)dt.dyn_cnt * 4u); }
+        db_pad_to(&rw, 4u); dyn_off = rw.len;
         for (uint32_t li = 0; li < dt.lib_cnt; li++) { db_u32(&rw, 1u); db_u32(&rw, dt.lib_str_offs[li]); }
+        if (soname_off > 0) { db_u32(&rw, 14u); db_u32(&rw, (uint32_t)soname_off); }
         db_u32(&rw, 4u);  db_u32(&rw, ro_va + (uint32_t)hash_off);
         db_u32(&rw, 5u);  db_u32(&rw, ro_va + (uint32_t)dynstr_off);
         db_u32(&rw, 6u);  db_u32(&rw, ro_va + (uint32_t)dynsym_off);
-        db_u32(&rw, 17u); db_u32(&rw, ro_va + (uint32_t)rel_off);
-        db_u32(&rw, 18u); db_u32(&rw, dt.dyn_cnt * 8u);
-        db_u32(&rw, 19u); db_u32(&rw, 8u);
+        if (total_rel > 0u) {
+            db_u32(&rw, 17u); db_u32(&rw, ro_va + (uint32_t)rel_off);
+            db_u32(&rw, 18u); db_u32(&rw, total_rel * 8u);
+            db_u32(&rw, 19u); db_u32(&rw, 8u);
+        }
+        if (abs_rel_cnt > 0u) {
+            db_u32(&rw, 22u); db_u32(&rw, 0u);  /* DT_TEXTREL */
+            db_u32(&rw, 30u); db_u32(&rw, 4u);  /* DT_FLAGS = DF_TEXTREL */
+        }
         db_u32(&rw, 10u); db_u32(&rw, (uint32_t)dynstr_sz);
         db_u32(&rw, 11u); db_u32(&rw, 16u);
-        db_u32(&rw, 0x6ffffffbu); db_u32(&rw, 1u);
+        if (!is_so) { db_u32(&rw, 0x6ffffffbu); db_u32(&rw, 1u); }
         db_u32(&rw, 0u);  db_u32(&rw, 0u);
         dyn_sz = rw.len - dyn_off;
         for (uint32_t k = 0; k < dt.dyn_cnt; k++) {
@@ -749,8 +799,14 @@ bool direct_emit_elf32_x86_ui(const IrModule *mod, uint32_t opt_level, uint32_t 
     sym_vas[X32S_UI_TEXTS] = sym_vas[X32S_UI_SETUP] + (has_ui ? 16384u : 0u);
     size_t rw_memsz = bss_off + 8u + 16384u + 16u + (use_cairo ? 296u : 0u) + (has_ui ? (16384u + (size_t)ul.count * CZ_UI_TEXT_CAP) : 0u);
 
+    uint32_t rel_seq = dt.dyn_cnt;
     for (size_t i = 0; i < fl.count; i++) {
         const X32Fix *fx = &fl.items[i];
+        if (is_so && (fx->kind == X32F_ABS_STR || fx->kind == X32F_ABS_GLOBAL || fx->kind == X32F_ABS_FN || fx->kind == X32F_ABS_SYM || fx->kind == X32F_ABS_CA_RO)) {
+            patch_u32(&ro, rel_off + (size_t)rel_seq * 8u + 0u, text_va + (uint32_t)fx->off);
+            patch_u32(&ro, rel_off + (size_t)rel_seq * 8u + 4u, 8u); /* R_386_RELATIVE */
+            rel_seq++;
+        }
         if (fx->kind == X32F_JMP_LABEL) patch_i32(&code, fx->off, (int32_t)((int64_t)lbl_offs[fx->fn_idx][fx->target] - (int64_t)(fx->off + 4u)));
         else if (fx->kind == X32F_CALL_FN) patch_i32(&code, fx->off, (int32_t)((int64_t)fn_offs[fx->target] - (int64_t)(fx->off + 4u)));
         else if (fx->kind == X32F_CALL_HELPER) patch_i32(&code, fx->off, (int32_t)((int64_t)h_offs[fx->target] - (int64_t)(fx->off + 4u)));
@@ -791,11 +847,11 @@ bool direct_emit_elf32_x86_ui(const IrModule *mod, uint32_t opt_level, uint32_t 
     }
 
     db_bytes(out, "\x7F" "ELF\x01\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00", 16);
-    db_u16(out, 2u); db_u16(out, 3u); db_u32(out, 1u);
-    db_u32(out, text_va); db_u32(out, 52u); db_u32(out, 0u); db_u32(out, 0u);
+    db_u16(out, is_so ? 3u : 2u); db_u16(out, 3u); db_u32(out, 1u);
+    db_u32(out, is_so ? 0u : text_va); db_u32(out, 52u); db_u32(out, 0u); db_u32(out, 0u);
     db_u16(out, 52u); db_u16(out, 32u); db_u16(out, (uint16_t)ph_count);
     db_u16(out, 0u); db_u16(out, 0u); db_u16(out, 0u);
-    if (has_dyn) {
+    if (!is_so && has_dyn) {
         /* PT_PHDR (6) */
         db_u32(out, 6u); db_u32(out, 52u); db_u32(out, base_va + 52u); db_u32(out, base_va + 52u);
         db_u32(out, ph_count * 32u); db_u32(out, ph_count * 32u); db_u32(out, 4u); db_u32(out, 4u);
@@ -803,6 +859,8 @@ bool direct_emit_elf32_x86_ui(const IrModule *mod, uint32_t opt_level, uint32_t 
         db_u32(out, 3u); db_u32(out, (uint32_t)(ro_file_off + interp_off));
         db_u32(out, ro_va + (uint32_t)interp_off); db_u32(out, ro_va + (uint32_t)interp_off);
         db_u32(out, 19u); db_u32(out, 19u); db_u32(out, 4u); db_u32(out, 1u);
+    }
+    if (has_dyn) {
         /* PT_LOAD 0: headers page (PF_R = 4) */
         db_u32(out, 1u); db_u32(out, 0u); db_u32(out, base_va); db_u32(out, base_va);
         db_u32(out, 0x1000u); db_u32(out, 0x1000u); db_u32(out, 4u); db_u32(out, 0x1000u);
@@ -825,7 +883,13 @@ bool direct_emit_elf32_x86_ui(const IrModule *mod, uint32_t opt_level, uint32_t 
     db_pad_to(out, 0x1000u); db_bytes(out, code.data, code.len);
     db_pad_to(out, 0x1000u); if (ro.len > 0) db_bytes(out, ro.data, ro.len);
     db_pad_to(out, 0x1000u); if (rw.len > 0) db_bytes(out, rw.data, rw.len);
-    if (mod->app_meta.debug_info && !mod->app_meta.strip_symbols) {
+    if (is_so) {
+        cz_elf32_write_so_shdrs(out, text_file_off, text_va, code.len,
+                                ro_file_off, ro_va, dynsym_off, dynsym_sz,
+                                dynstr_off, dynstr_sz, hash_off, hash_sz,
+                                rw_file_off, rw_va, dyn_off, dyn_sz);
+        if (code.oom || ro.oom || rw.oom || fl.oom || out->oom) ok = false;
+    } else if (mod->app_meta.debug_info && !mod->app_meta.strip_symbols) {
     /* Emit ELF32 .symtab + .strtab + optional DWARF v4 (.debug_abbrev/.debug_info/.debug_line) + .shstrtab */
     DirectBin shstr, symstr, symtab, dbg_ab, dbg_in, dbg_ln;
     memset(&shstr, 0, sizeof(shstr)); memset(&symstr, 0, sizeof(symstr)); memset(&symtab, 0, sizeof(symtab));
@@ -956,6 +1020,7 @@ bool direct_emit_elf32_x86_ui(const IrModule *mod, uint32_t opt_level, uint32_t 
     } else if (code.oom || ro.oom || rw.oom || fl.oom || out->oom) {
         ok = false;
     }
+    free(exp_idx);
     free(lines.items);
     free(str_vas); free(glob_vas); direct_bin_destroy(&ro); direct_bin_destroy(&rw);
 cleanup:

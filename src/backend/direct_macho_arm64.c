@@ -42,13 +42,14 @@ static size_t a64m_emit_bsd_stub(DirectBin *c, uint16_t nr, bool is_exit) {
 bool direct_emit_macho_arm64(const IrModule *mod, uint32_t opt_level, DirectBin *out, DiagList *diags) {
     if (!mod || !out) return false;
     memset(out, 0, sizeof(*out));
-    if (mod->ui_doc != NULL) {
+    bool is_dylib = mod->is_shared_lib;
+    if (!is_dylib && mod->ui_doc != NULL) {
         SourceSpan sp = { str_view("", 0), 1, 1, 0, 1 };
         if (diags) diag_error(diags, 55, sp, str_view("", 0),
                               "GUI pada target macos-arm64 belum didukung (CLI tersedia)");
         return false;
     }
-    if (mod->main_func_index < 0 || (uint32_t)mod->main_func_index >= mod->func_count) {
+    if (!is_dylib && (mod->main_func_index < 0 || (uint32_t)mod->main_func_index >= mod->func_count)) {
         SourceSpan sp = { str_view("", 0), 1, 1, 0, 1 };
         if (diags) diag_error(diags, 34, sp, str_view("", 0),
                               "program macos-arm64 CLI wajib memiliki 'fn main()'");
@@ -66,14 +67,16 @@ bool direct_emit_macho_arm64(const IrModule *mod, uint32_t opt_level, DirectBin 
     size_t s_exit = 0, s_read = 0, s_write = 0, s_open = 0, s_close = 0, s_mmap = 0, s_munm = 0;
 
     if (ok) {
-        /* _main entry: stp x29, x30, [sp, #-16]!; mov x29, sp; bl main; SYS_exit */
-        a64_i(&code, 0xA9BF7BFDu);
-        a64_i(&code, 0x910003FDu);
-        a64_fix(&fl, A64F_BL_FN, code.len, 0, (uint32_t)mod->main_func_index, 0);
-        a64_i(&code, 0x94000000u);
-        a64_movz(&code, 16u, 1u, 0u);
-        a64_i(&code, 0xD4001001u);
-        a64_i(&code, 0xD4200000u); /* brk #0 */
+        if (!is_dylib) {
+            /* _main entry: stp x29, x30, [sp, #-16]!; mov x29, sp; bl main; SYS_exit */
+            a64_i(&code, 0xA9BF7BFDu);
+            a64_i(&code, 0x910003FDu);
+            a64_fix(&fl, A64F_BL_FN, code.len, 0, (uint32_t)mod->main_func_index, 0);
+            a64_i(&code, 0x94000000u);
+            a64_movz(&code, 16u, 1u, 0u);
+            a64_i(&code, 0xD4001001u);
+            a64_i(&code, 0xD4200000u); /* brk #0 */
+        }
 
         s_exit  = a64m_emit_bsd_stub(&code, 1u, true);
         s_read  = a64m_emit_bsd_stub(&code, 3u, false);
@@ -88,7 +91,7 @@ bool direct_emit_macho_arm64(const IrModule *mod, uint32_t opt_level, DirectBin 
     }
 
     const uint64_t page_sz = 0x4000ULL; /* 16 KB pages on Apple Silicon ARM64 */
-    const uint64_t text_va = 0x100000000ULL;
+    const uint64_t text_va = is_dylib ? 0ULL : 0x100000000ULL;
     const size_t code_file_off = 0x4000u;
 
     DirectBin cstr; memset(&cstr, 0, sizeof(cstr));
@@ -159,31 +162,52 @@ bool direct_emit_macho_arm64(const IrModule *mod, uint32_t opt_level, DirectBin 
     }
 
     if (ok) {
-        size_t sig_off = data_file_off + data_seg_sz;
+        DirectBin symtab, strtab;
+        memset(&symtab, 0, sizeof(symtab));
+        memset(&strtab, 0, sizeof(strtab));
+        uint32_t *exp_idx = NULL, exp_cnt = 0u;
+        StrBuf install_name; strbuf_init(&install_name);
+        uint32_t id_cmd_sz = 0u;
+        if (is_dylib) {
+            (void)cz_collect_exports(mod, &exp_idx, &exp_cnt);
+            cz_macho_build_symtab(mod, exp_idx, exp_cnt, text_va + code_file_off, fn_offs, &symtab, &strtab);
+            const char *bn = (mod->shared_lib_name && mod->shared_lib_name[0]) ? mod->shared_lib_name : "libcz.dylib";
+            strbuf_push_fmt(&install_name, "@rpath/%s", bn);
+            id_cmd_sz = (uint32_t)align_up(24u + install_name.len + 1u, 8u);
+        }
+        size_t linkedit_foff = data_file_off + data_seg_sz;
+        size_t symoff = linkedit_foff;
+        size_t stroff = symoff + symtab.len;
+        size_t sig_off = is_dylib ? align_up(stroff + strtab.len, 16u) : linkedit_foff;
         uint32_t n_slots = (uint32_t)((sig_off + (size_t)page_sz - 1u) / (size_t)page_sz);
         static const char IDENT[] = "cz.app";
         uint32_t ident_padded = 8u;
         uint32_t cd_hdr_sz = 88u;
         uint32_t cd_len = cd_hdr_sz + ident_padded + n_slots * 32u;
         uint32_t sb_len = 12u + 8u + cd_len;
-        size_t linkedit_vmsz = align_up(sb_len, (size_t)page_sz);
+        size_t linkedit_fsz = (sig_off - linkedit_foff) + sb_len;
+        size_t linkedit_vmsz = align_up(linkedit_fsz, (size_t)page_sz);
 
-        const uint32_t ncmds = 7u;
-        const uint32_t sizeofcmds = 72u + 232u + 152u + 72u + 56u + 24u + 16u; /* 624 B */
+        const uint32_t ncmds = is_dylib ? 8u : 7u;
+        const uint32_t sizeofcmds = is_dylib
+            ? (232u + 152u + 72u + id_cmd_sz + 56u + 24u + 80u + 16u)
+            : (72u + 232u + 152u + 72u + 56u + 24u + 16u);
         db_u32(out, 0xFEEDFACFu);   /* MH_MAGIC_64 */
         db_u32(out, 0x0100000Cu);   /* CPU_TYPE_ARM64 */
         db_u32(out, 0u);            /* CPU_SUBTYPE_ARM64_ALL */
-        db_u32(out, 2u);            /* MH_EXECUTE */
+        db_u32(out, is_dylib ? 6u : 2u); /* MH_DYLIB / MH_EXECUTE */
         db_u32(out, ncmds);
         db_u32(out, sizeofcmds);
-        db_u32(out, 0x00200085u);   /* MH_NOUNDEFS | MH_DYLDLINK | MH_TWOLEVEL | MH_PIE */
+        db_u32(out, is_dylib ? 0x00100085u : 0x00200085u);
         db_u32(out, 0u);
 
-        /* 1. __PAGEZERO */
-        db_u32(out, 0x19u); db_u32(out, 72u); a64m_str16(out, "__PAGEZERO");
-        db_u64(out, 0ULL); db_u64(out, 0x100000000ULL);
-        db_u64(out, 0ULL); db_u64(out, 0ULL);
-        db_u32(out, 0u); db_u32(out, 0u); db_u32(out, 0u); db_u32(out, 0u);
+        if (!is_dylib) {
+            /* 1. __PAGEZERO */
+            db_u32(out, 0x19u); db_u32(out, 72u); a64m_str16(out, "__PAGEZERO");
+            db_u64(out, 0ULL); db_u64(out, 0x100000000ULL);
+            db_u64(out, 0ULL); db_u64(out, 0ULL);
+            db_u32(out, 0u); db_u32(out, 0u); db_u32(out, 0u); db_u32(out, 0u);
+        }
 
         /* 2. __TEXT (__text + __cstring) */
         db_u32(out, 0x19u); db_u32(out, 232u); a64m_str16(out, "__TEXT");
@@ -215,8 +239,16 @@ bool direct_emit_macho_arm64(const IrModule *mod, uint32_t opt_level, DirectBin 
         /* 4. __LINKEDIT */
         db_u32(out, 0x19u); db_u32(out, 72u); a64m_str16(out, "__LINKEDIT");
         db_u64(out, data_va + data_seg_sz); db_u64(out, (uint64_t)linkedit_vmsz);
-        db_u64(out, (uint64_t)sig_off); db_u64(out, (uint64_t)sb_len);
+        db_u64(out, (uint64_t)linkedit_foff); db_u64(out, (uint64_t)linkedit_fsz);
         db_u32(out, 1u); db_u32(out, 1u); db_u32(out, 0u); db_u32(out, 0u);
+
+        if (is_dylib) {
+            db_u32(out, 0x0Du); db_u32(out, id_cmd_sz);
+            db_u32(out, 24u); db_u32(out, 2u);
+            db_u32(out, 0x00010000u); db_u32(out, 0x00010000u);
+            db_bytes(out, install_name.data, install_name.len + 1u);
+            if (id_cmd_sz > 24u + install_name.len + 1u) db_zeros(out, id_cmd_sz - (24u + install_name.len + 1u));
+        }
 
         /* 5. LC_LOAD_DYLIB /usr/lib/libSystem.B.dylib */
         static const char DYLIB[] = "/usr/lib/libSystem.B.dylib";
@@ -226,10 +258,21 @@ bool direct_emit_macho_arm64(const IrModule *mod, uint32_t opt_level, DirectBin 
         db_bytes(out, DYLIB, sizeof(DYLIB));
         db_zeros(out, 32u - sizeof(DYLIB));
 
-        /* 6. LC_MAIN */
-        db_u32(out, 0x80000028u); db_u32(out, 24u);
-        db_u64(out, (uint64_t)code_file_off);
-        db_u64(out, 0ULL);
+        if (is_dylib) {
+            db_u32(out, 0x02u); db_u32(out, 24u);
+            db_u32(out, (uint32_t)symoff); db_u32(out, exp_cnt);
+            db_u32(out, (uint32_t)stroff); db_u32(out, (uint32_t)strtab.len);
+            db_u32(out, 0x0Bu); db_u32(out, 80u);
+            db_u32(out, 0u); db_u32(out, 0u);
+            db_u32(out, 0u); db_u32(out, exp_cnt);
+            db_u32(out, exp_cnt); db_u32(out, 0u);
+            db_zeros(out, 48u);
+        } else {
+            /* 6. LC_MAIN */
+            db_u32(out, 0x80000028u); db_u32(out, 24u);
+            db_u64(out, (uint64_t)code_file_off);
+            db_u64(out, 0ULL);
+        }
 
         /* 7. LC_CODE_SIGNATURE */
         db_u32(out, 0x1Du); db_u32(out, 16u);
@@ -242,6 +285,11 @@ bool direct_emit_macho_arm64(const IrModule *mod, uint32_t opt_level, DirectBin 
         db_bytes(out, cstr.data, cstr.len);
         if (out->len < text_seg_sz) db_zeros(out, text_seg_sz - out->len);
         db_bytes(out, data.data, data.len);
+        if (out->len < linkedit_foff) db_zeros(out, linkedit_foff - out->len);
+        if (is_dylib) {
+            if (symtab.len > 0) db_bytes(out, symtab.data, symtab.len);
+            if (strtab.len > 0) db_bytes(out, strtab.data, strtab.len);
+        }
         if (out->len < sig_off) db_zeros(out, sig_off - out->len);
 
         /* SHA-256 per 16 KB page */
@@ -265,11 +313,15 @@ bool direct_emit_macho_arm64(const IrModule *mod, uint32_t opt_level, DirectBin 
         db_u8(out, 32u); db_u8(out, 2u); db_u8(out, 0u); db_u8(out, 14u); /* pageSize = 2^14 = 16 KB */
         a64m_be32(out, 0u); a64m_be32(out, 0u); a64m_be32(out, 0u); a64m_be32(out, 0u);
         a64m_be64(out, 0ULL); a64m_be64(out, 0ULL);
-        a64m_be64(out, (uint64_t)text_seg_sz); a64m_be64(out, 1ULL);
+        a64m_be64(out, (uint64_t)text_seg_sz); a64m_be64(out, is_dylib ? 0ULL : 1ULL);
         db_bytes(out, IDENT, sizeof(IDENT));
         db_zeros(out, ident_padded - sizeof(IDENT));
         db_bytes(out, hashes.data, hashes.len);
         direct_bin_destroy(&hashes);
+        direct_bin_destroy(&symtab);
+        direct_bin_destroy(&strtab);
+        strbuf_destroy(&install_name);
+        free(exp_idx);
     }
 
     free(reach);

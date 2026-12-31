@@ -16,7 +16,7 @@ static void print_usage(void) {
     puts("  cz fmt [file.cz|file.czi|dir] [--check]");
     puts("  cz lsp [--self-test]");
     puts("  cz pkg <list|add <nama> <path>|add <nama> --git=<url> [--ref=<ref>]|fetch <nama> --registry=<url_atau_dir> [--version=<semver>]|publish <nama> <ver> <file.cz> --registry=<dir>|lock|verify> [--manifest=cz.toml]");
-    puts("  cz build [file.cz|file.czi|cz.toml] [--target=win-x64|win-x86|win-arm64|linux-x64|linux-x86|linux-arm64|macos-x64|macos-arm64|wasm32] [--asm=auto|nasm|ml64|direct] [--direct] [--mode=cli|gui] [--ui=wire|cairo|auto] [--opt=0|1|2|3|s|z] [--safe] [--borrow-check] [--aslr] [-g|--debug] [--strip] [--bindgen] [--no-rsrc] [--app-name=<nama>] [--app-version=<x.y.z.w>] [--company=<nama>] [--icon=<file.ico>] [-o <path>|--out=<path>]");
+    puts("  cz build [file.cz|file.czi|cz.toml] [--target=win-x64|win-x86|win-arm64|linux-x64|linux-x86|linux-arm64|macos-x64|macos-arm64|wasm32] [--asm=auto|nasm|ml64|direct] [--direct] [--mode=cli|gui|dll|so|dylib|shared] [--exports=<fn1,fn2>] [--ui=wire|cairo|auto] [--opt=0|1|2|3|s|z] [--safe] [--borrow-check] [--aslr] [-g|--debug] [--strip] [--bindgen] [--no-rsrc] [--app-name=<nama>] [--app-version=<x.y.z.w>] [--company=<nama>] [--icon=<file.ico>] [-o <path>|--out=<path>]");
     puts("  cz run [file.cz|file.czi|cz.toml] [opsi build]");
     puts("  cz emit-asm [file.cz|file.czi|cz.toml] [--target=win-x64|win-x86|linux-x64|linux-x86|linux-arm64] [--asm=auto|nasm|ml64] [--opt=0|1] [--out=<path>]");
     puts("  cz test [dir] [--opt=0|1] [--filter=<substr>] [--junit=<out.xml>] [--json=<out.json>]");
@@ -113,6 +113,12 @@ int main(int argc, char **argv) {
         else if (strcmp(arg, "--asm=direct") == 0 || strcmp(arg, "--direct") == 0) opts.asm_tool = ASM_TOOL_DIRECT;
         else if (strcmp(arg, "--mode=cli") == 0) { opts.subsystem = SUBSYSTEM_CONSOLE; opts.mode_explicit = true; }
         else if (strcmp(arg, "--mode=gui") == 0) { opts.subsystem = SUBSYSTEM_WINDOWS; opts.mode_explicit = true; }
+        else if (strcmp(arg, "--mode=dll") == 0 || strcmp(arg, "--mode=shared") == 0 ||
+                 strcmp(arg, "--mode=so") == 0  || strcmp(arg, "--mode=dylib") == 0) {
+            opts.subsystem = SUBSYSTEM_SHARED;
+            opts.mode_explicit = true;
+        }
+        else if (starts_with(arg, "--exports=")) opts.exports_filter = arg + strlen("--exports=");
         else if (strcmp(arg, "--ui=wire") == 0)  opts.ui_mode = LINUX_UI_WIRE;
         else if (strcmp(arg, "--ui=cairo") == 0) opts.ui_mode = LINUX_UI_CAIRO;
         else if (strcmp(arg, "--ui=auto") == 0)  opts.ui_mode = LINUX_UI_AUTO;
