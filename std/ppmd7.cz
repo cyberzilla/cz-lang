@@ -1,0 +1,1347 @@
+// std/ppmd7.cz — [stable: pure-Cz] PPMdH var.H (7-Zip Ppmd7z range coder) encoder/decoder
+use std.codec_common
+
+const PPMD7_INT_BITS: u32 = 7
+const PPMD7_PERIOD_BITS: u32 = 7
+const PPMD7_BIN_SCALE: u32 = 16384 // 1 << 14
+const PPMD7_NUM_INDEXES: usize = 38
+const PPMD7_MIN_ORDER: u32 = 2
+const PPMD7_MAX_ORDER: u32 = 64
+const PPMD7_MIN_MEM_SIZE: u32 = 2048 // 1 << 11
+const PPMD7_MAX_FREQ: u32 = 124
+const PPMD7_UNIT_SIZE: u32 = 12
+const PPMD7_EMPTY_NODE: u16 = 0
+const PPMD7_TOP: u32 = 16777216 // 1 << 24
+const PPMD7_SYM_END: i32 = -1
+const PPMD7_SYM_ERROR: i32 = -2
+
+struct Ppmd7 {
+    base: *u8,
+    base_bytes: usize,
+    size: u32,
+    align_offset: u32,
+
+    min_ctx: u32,
+    max_ctx: u32,
+    found_state: u32,
+    lo_unit: u32,
+    hi_unit: u32,
+    text: u32,
+    units_start: u32,
+
+    order_fall: u32,
+    init_esc: u32,
+    prev_success: u32,
+    max_order: u32,
+    hi_bits_flag: u32,
+    run_length: i32,
+    init_rl: i32,
+    glue_count: u32,
+
+    // Range decoder state
+    dec_range: u32,
+    dec_code: u32,
+    in_src: *u8,
+    in_len: usize,
+    in_pos: usize,
+
+    // Range encoder state
+    enc_range: u32,
+    enc_cache: u8,
+    enc_low: u64,
+    enc_cache_size: u64,
+    out_buf: *CodecBuf,
+    out_oom: bool,
+
+    indx2_units: [40]u8,
+    units2_indx: [128]u8,
+    free_list: [38]u32,
+    ns2bs_indx: [256]u8,
+    ns2_indx: [256]u8,
+    exp_escape: [16]u8,
+    init_bin_esc: [8]u16,
+
+    dummy_see_summ: u16,
+    dummy_see_shift: u8,
+    dummy_see_count: u8,
+    see_summ: [400]u16,  // 25 * 16
+    see_shift: [400]u8,
+    see_count: [400]u8,
+    bin_summ: [8192]u16  // 128 * 64
+}
+
+// ── Byte-offset accessors inside p.base ─────────────────────────────
+// CPpmd7_Context (12 B): NumStats@0(u16), SummFreq@2(u16)/State2{Sym@2,Freq@3},
+//                        Stats@4(u32)/State4{Succ0@4,Succ1@6}, Suffix@8(u32)
+// CPpmd_State (6 B):     Symbol@0, Freq@1, Succ0@2(u16), Succ1@4(u16)
+// CPpmd7_Node (12 B):    Stamp@0(u16), NU@2(u16), Next@4(u32), Prev@8(u32)
+
+fn p7_u2b(nu: u32) -> u32 { return nu * PPMD7_UNIT_SIZE }
+fn p7_u2i(p: *Ppmd7, nu: u32) -> usize { return p.units2_indx[(nu - 1) as usize] as usize }
+fn p7_i2u(p: *Ppmd7, indx: usize) -> u32 { return p.indx2_units[indx] as u32 }
+
+fn p7_r16(p: *Ppmd7, off: u32) -> u16 {
+    let i = off as usize
+    return ((p.base[i] as u32) | ((p.base[i + 1] as u32) << 8)) as u16
+}
+
+fn p7_w16(p: *Ppmd7, off: u32, v: u16) -> void {
+    let i = off as usize
+    let x = v as u32
+    p.base[i] = (x & 0xFF) as u8
+    p.base[i + 1] = ((x >> 8) & 0xFF) as u8
+}
+
+fn p7_r32(p: *Ppmd7, off: u32) -> u32 {
+    let i = off as usize
+    return (p.base[i] as u32) |
+           ((p.base[i + 1] as u32) << 8) |
+           ((p.base[i + 2] as u32) << 16) |
+           ((p.base[i + 3] as u32) << 24)
+}
+
+fn p7_w32(p: *Ppmd7, off: u32, v: u32) -> void {
+    let i = off as usize
+    p.base[i] = (v & 0xFF) as u8
+    p.base[i + 1] = ((v >> 8) & 0xFF) as u8
+    p.base[i + 2] = ((v >> 16) & 0xFF) as u8
+    p.base[i + 3] = ((v >> 24) & 0xFF) as u8
+}
+
+fn p7_ctx_ns(p: *Ppmd7, ctx: u32) -> u16 { return p7_r16(p, ctx) }
+fn p7_ctx_set_ns(p: *Ppmd7, ctx: u32, v: u16) -> void { p7_w16(p, ctx, v) }
+fn p7_ctx_sf(p: *Ppmd7, ctx: u32) -> u16 { return p7_r16(p, ctx + 2) }
+fn p7_ctx_set_sf(p: *Ppmd7, ctx: u32, v: u16) -> void { p7_w16(p, ctx + 2, v) }
+fn p7_ctx_stats(p: *Ppmd7, ctx: u32) -> u32 { return p7_r32(p, ctx + 4) }
+fn p7_ctx_set_stats(p: *Ppmd7, ctx: u32, v: u32) -> void { p7_w32(p, ctx + 4, v) }
+fn p7_ctx_suffix(p: *Ppmd7, ctx: u32) -> u32 { return p7_r32(p, ctx + 8) }
+fn p7_ctx_set_suffix(p: *Ppmd7, ctx: u32, v: u32) -> void { p7_w32(p, ctx + 8, v) }
+fn p7_one_state(ctx: u32) -> u32 { return ctx + 2 }
+
+fn p7_st_sym(p: *Ppmd7, st: u32) -> u8 { return p.base[st as usize] }
+fn p7_st_set_sym(p: *Ppmd7, st: u32, v: u8) -> void { p.base[st as usize] = v }
+fn p7_st_freq(p: *Ppmd7, st: u32) -> u8 { return p.base[(st + 1) as usize] }
+fn p7_st_set_freq(p: *Ppmd7, st: u32, v: u8) -> void { p.base[(st + 1) as usize] = v }
+fn p7_st_succ(p: *Ppmd7, st: u32) -> u32 { return p7_r32(p, st + 2) }
+fn p7_st_set_succ(p: *Ppmd7, st: u32, v: u32) -> void { p7_w32(p, st + 2, v) }
+
+fn p7_st_copy(p: *Ppmd7, dst: u32, src: u32) -> void {
+    let d = dst as usize
+    let s = src as usize
+    var k: usize = 0
+    while k < 6 {
+        p.base[d + k] = p.base[s + k]
+        k += 1
+    }
+}
+
+fn p7_st_swap(p: *Ppmd7, a: u32, b: u32) -> void {
+    let ai = a as usize
+    let bi = b as usize
+    var k: usize = 0
+    while k < 6 {
+        let t = p.base[ai + k]
+        p.base[ai + k] = p.base[bi + k]
+        p.base[bi + k] = t
+        k += 1
+    }
+}
+
+fn p7_mem_12_cpy(p: *Ppmd7, dst: u32, src: u32, num_units: u32) -> void {
+    let n = (num_units as usize) * 12
+    let d = dst as usize
+    let s = src as usize
+    var i: usize = 0
+    while i < n {
+        p.base[d + i] = p.base[s + i]
+        i += 1
+    }
+}
+
+fn p7_hibits3(sym: u8) -> u32 {
+    return (((sym as u32) + 0xC0) >> 5) & 8
+}
+
+fn p7_hibits4(sym: u8) -> u32 {
+    return (((sym as u32) + 0xC0) >> 4) & 16
+}
+
+fn p7_get_mean(summ: u32) -> u32 {
+    return (summ + 32) >> 7
+}
+
+fn p7_construct(p: *Ppmd7) -> void {
+    p.base = null as *u8
+    p.base_bytes = 0
+    p.size = 0
+
+    var i: usize = 0
+    var k: usize = 0
+    while i < PPMD7_NUM_INDEXES {
+        var step: usize = 4
+        if i < 12 { step = (i >> 2) + 1 }
+        while step > 0 {
+            p.units2_indx[k] = i as u8
+            k += 1
+            step -= 1
+        }
+        p.indx2_units[i] = k as u8
+        i += 1
+    }
+
+    p.ns2bs_indx[0] = 0
+    p.ns2bs_indx[1] = 2
+    i = 2
+    while i < 11 { p.ns2bs_indx[i] = 4; i += 1 }
+    while i < 256 { p.ns2bs_indx[i] = 6; i += 1 }
+
+    i = 0
+    while i < 3 { p.ns2_indx[i] = i as u8; i += 1 }
+    var m: u32 = 3
+    k = 1
+    while i < 256 {
+        p.ns2_indx[i] = m as u8
+        k -= 1
+        if k == 0 {
+            m += 1
+            k = (m - 2) as usize
+        }
+        i += 1
+    }
+
+    let exp_tbl: [16]u8 = [25, 14, 9, 7, 5, 5, 4, 4, 4, 3, 3, 3, 2, 2, 2, 2]
+    i = 0
+    while i < 16 { p.exp_escape[i] = exp_tbl[i]; i += 1 }
+
+    let bin_tbl: [8]u16 = [0x3CDD, 0x1F3F, 0x59BF, 0x48F3, 0x64A1, 0x5ABC, 0x6632, 0x6051]
+    i = 0
+    while i < 8 { p.init_bin_esc[i] = bin_tbl[i]; i += 1 }
+}
+
+fn p7_free(p: *Ppmd7) -> void {
+    if (p.base as usize) != 0 {
+        cbytes_free(p.base, p.base_bytes)
+        p.base = null as *u8
+    }
+    p.base_bytes = 0
+    p.size = 0
+}
+
+fn p7_alloc(p: *Ppmd7, size: u32) -> bool {
+    if size < PPMD7_MIN_MEM_SIZE { return false }
+    if (p.base as usize) == 0 || p.size != size {
+        p7_free(p)
+        p.align_offset = (4 - (size & 3)) & 3
+        let total = (p.align_offset as usize) + (size as usize)
+        let mem = cbytes_alloc(total)
+        if (mem as usize) == 0 { return false }
+        p.base = mem
+        p.base_bytes = total
+        p.size = size
+    }
+    return true
+}
+
+// ── Internal Memory Allocator ───────────────────────────────────────
+
+fn p7_insert_node(p: *Ppmd7, node: u32, indx: usize) -> void {
+    p7_w32(p, node, p.free_list[indx])
+    p.free_list[indx] = node
+}
+
+fn p7_remove_node(p: *Ppmd7, indx: usize) -> u32 {
+    let node = p.free_list[indx]
+    p.free_list[indx] = p7_r32(p, node)
+    return node
+}
+
+fn p7_split_block(p: *Ppmd7, ptr: u32, old_indx: usize, new_indx: usize) -> void {
+    let nu = p7_i2u(p, old_indx) - p7_i2u(p, new_indx)
+    let split_p = ptr + p7_u2b(p7_i2u(p, new_indx))
+    var i = p7_u2i(p, nu)
+    if p7_i2u(p, i) != nu {
+        i -= 1
+        let k = p7_i2u(p, i)
+        p7_insert_node(p, split_p + p7_u2b(k), (nu - k - 1) as usize)
+    }
+    p7_insert_node(p, split_p, i)
+}
+
+fn p7_glue_free_blocks(p: *Ppmd7) -> void {
+    var head: u32 = 0
+    var n: u32 = 0
+    p.glue_count = 255
+
+    if p.lo_unit != p.hi_unit {
+        p7_w16(p, p.lo_unit, 1) // guard node
+    }
+
+    var i: usize = 0
+    while i < PPMD7_NUM_INDEXES {
+        let nu = p7_i2u(p, i) as u16
+        var next = p.free_list[i]
+        p.free_list[i] = 0
+        while next != 0 {
+            let tmp = next
+            next = p7_r32(p, tmp)
+            p7_w16(p, tmp, PPMD7_EMPTY_NODE)
+            p7_w16(p, tmp + 2, nu)
+            p7_w32(p, tmp + 4, n)
+            n = tmp
+        }
+        i += 1
+    }
+
+    head = n
+    var prev_is_head: bool = true
+    var prev_node: u32 = 0
+    while n != 0 {
+        let node = n
+        var nu = p7_r16(p, node + 2) as u32
+        n = p7_r32(p, node + 4)
+        if nu == 0 {
+            if prev_is_head { head = n } else { p7_w32(p, prev_node + 4, n) }
+            continue
+        }
+        prev_is_head = false
+        prev_node = node
+        while true {
+            let node2 = node + p7_u2b(nu)
+            if node2 >= p.align_offset + p.size { break }
+            let nu2 = p7_r16(p, node2 + 2) as u32
+            let st2 = p7_r16(p, node2)
+            nu += nu2
+            if st2 != PPMD7_EMPTY_NODE || nu >= 0x10000 { break }
+            p7_w16(p, node + 2, nu as u16)
+            p7_w16(p, node2 + 2, 0)
+        }
+    }
+
+    n = head
+    while n != 0 {
+        var node = n
+        var nu = p7_r16(p, node + 2) as u32
+        n = p7_r32(p, node + 4)
+        if nu == 0 { continue }
+        while nu > 128 {
+            p7_insert_node(p, node, PPMD7_NUM_INDEXES - 1)
+            nu -= 128
+            node += p7_u2b(128)
+        }
+        var fi = p7_u2i(p, nu)
+        if p7_i2u(p, fi) != nu {
+            fi -= 1
+            let k = p7_i2u(p, fi)
+            p7_insert_node(p, node + p7_u2b(k), (nu - k - 1) as usize)
+        }
+        p7_insert_node(p, node, fi)
+    }
+}
+
+fn p7_alloc_units_rare(p: *Ppmd7, indx: usize) -> u32 {
+    if p.glue_count == 0 {
+        p7_glue_free_blocks(p)
+        if p.free_list[indx] != 0 { return p7_remove_node(p, indx) }
+    }
+    var i = indx
+    while true {
+        i += 1
+        if i == PPMD7_NUM_INDEXES {
+            let num_bytes = p7_u2b(p7_i2u(p, indx))
+            let us = p.units_start
+            p.glue_count -= 1
+            if (us - p.text) > num_bytes {
+                p.units_start = us - num_bytes
+                return p.units_start
+            }
+            return 0
+        }
+        if p.free_list[i] != 0 { break }
+    }
+    let block = p7_remove_node(p, i)
+    p7_split_block(p, block, i, indx)
+    return block
+}
+
+fn p7_alloc_units(p: *Ppmd7, indx: usize) -> u32 {
+    if p.free_list[indx] != 0 { return p7_remove_node(p, indx) }
+    let num_bytes = p7_u2b(p7_i2u(p, indx))
+    let lo = p.lo_unit
+    if (p.hi_unit - lo) >= num_bytes {
+        p.lo_unit = lo + num_bytes
+        return lo
+    }
+    return p7_alloc_units_rare(p, indx)
+}
+
+fn p7_restart_model(p: *Ppmd7) -> void {
+    var i: usize = 0
+    while i < PPMD7_NUM_INDEXES { p.free_list[i] = 0; i += 1 }
+
+    p.text = p.align_offset
+    p.hi_unit = p.text + p.size
+    let units_region = ((p.size / 8) / PPMD7_UNIT_SIZE) * 7 * PPMD7_UNIT_SIZE
+    p.units_start = p.hi_unit - units_region
+    p.lo_unit = p.units_start
+    p.glue_count = 0
+
+    p.order_fall = p.max_order
+    var rl_lim = p.max_order
+    if rl_lim > 12 { rl_lim = 12 }
+    p.init_rl = -(rl_lim as i32) - 1
+    p.run_length = p.init_rl
+    p.prev_success = 0
+
+    p.hi_unit -= PPMD7_UNIT_SIZE
+    let mc = p.hi_unit
+    let s = p.lo_unit
+    p.lo_unit += p7_u2b(128)
+    p.max_ctx = mc
+    p.min_ctx = mc
+    p.found_state = s
+
+    p7_ctx_set_ns(p, mc, 256)
+    p7_ctx_set_sf(p, mc, 257)
+    p7_ctx_set_stats(p, mc, s)
+    p7_ctx_set_suffix(p, mc, 0)
+
+    i = 0
+    while i < 256 {
+        let sp = s + ((i * 6) as u32)
+        p7_st_set_sym(p, sp, i as u8)
+        p7_st_set_freq(p, sp, 1)
+        p7_st_set_succ(p, sp, 0)
+        i += 1
+    }
+
+    i = 0
+    while i < 128 {
+        var k: usize = 0
+        while k < 8 {
+            let val = (PPMD7_BIN_SCALE - ((p.init_bin_esc[k] as u32) / ((i + 2) as u32))) as u16
+            var m: usize = 0
+            while m < 64 {
+                p.bin_summ[i * 64 + k + m] = val
+                m += 8
+            }
+            k += 1
+        }
+        i += 1
+    }
+
+    i = 0
+    while i < 25 {
+        let summ = ((5 * i + 10) << 3) as u16
+        var k: usize = 0
+        while k < 16 {
+            let idx = i * 16 + k
+            p.see_summ[idx] = summ
+            p.see_shift[idx] = 3
+            p.see_count[idx] = 4
+            k += 1
+        }
+        i += 1
+    }
+
+    p.dummy_see_summ = 0
+    p.dummy_see_shift = 7
+    p.dummy_see_count = 64
+}
+
+fn p7_init(p: *Ppmd7, max_order: u32) -> void {
+    p.max_order = max_order
+    p7_restart_model(p)
+}
+
+fn p7_see_update(p: *Ppmd7, see_idx: i32) -> void {
+    if see_idx < 0 { return } // dummy see
+    let idx = see_idx as usize
+    if p.see_shift[idx] < (PPMD7_PERIOD_BITS as u8) {
+        p.see_count[idx] = (p.see_count[idx] - 1) as u8
+        if p.see_count[idx] == 0 {
+            p.see_summ[idx] = ((p.see_summ[idx] as u32) << 1) as u16
+            let sh = p.see_shift[idx] as u32
+            p.see_count[idx] = (3 << sh) as u8
+            p.see_shift[idx] = (sh + 1) as u8
+        }
+    }
+}
+
+fn p7_create_successors(p: *Ppmd7) -> u32 {
+    var c = p.min_ctx
+    var up_branch = p7_st_succ(p, p.found_state)
+    var num_ps: usize = 0
+    var ps: [64]u32 = [0; 64]
+
+    if p.order_fall != 0 {
+        ps[num_ps] = p.found_state
+        num_ps += 1
+    }
+
+    while p7_ctx_suffix(p, c) != 0 {
+        c = p7_ctx_suffix(p, c)
+        var s: u32 = 0
+        if p7_ctx_ns(p, c) != 1 {
+            let sym = p7_st_sym(p, p.found_state)
+            s = p7_ctx_stats(p, c)
+            while p7_st_sym(p, s) != sym { s += 6 }
+        } else {
+            s = p7_one_state(c)
+        }
+        let succ = p7_st_succ(p, s)
+        if succ != up_branch {
+            c = succ
+            if num_ps == 0 { return c }
+            break
+        }
+        ps[num_ps] = s
+        num_ps += 1
+    }
+
+    let new_sym = p.base[up_branch as usize]
+    up_branch += 1
+    var new_freq: u8 = 1
+    if p7_ctx_ns(p, c) == 1 {
+        new_freq = p7_st_freq(p, p7_one_state(c))
+    } else {
+        var s = p7_ctx_stats(p, c)
+        while p7_st_sym(p, s) != new_sym { s += 6 }
+        let cf = (p7_st_freq(p, s) as u32) - 1
+        let s0 = (p7_ctx_sf(p, c) as u32) - (p7_ctx_ns(p, c) as u32) - cf
+        if 2 * cf <= s0 {
+            if 5 * cf > s0 { new_freq = 2 } else { new_freq = 1 }
+        } else {
+            new_freq = (2 + (2 * cf + s0 - 1) / (2 * s0)) as u8
+        }
+    }
+
+    while true {
+        var c1: u32 = 0
+        if p.hi_unit != p.lo_unit {
+            p.hi_unit -= PPMD7_UNIT_SIZE
+            c1 = p.hi_unit
+        } else if p.free_list[0] != 0 {
+            c1 = p7_remove_node(p, 0)
+        } else {
+            c1 = p7_alloc_units_rare(p, 0)
+            if c1 == 0 { return 0 }
+        }
+        p7_ctx_set_ns(p, c1, 1)
+        let os1 = p7_one_state(c1)
+        p7_st_set_sym(p, os1, new_sym)
+        p7_st_set_freq(p, os1, new_freq)
+        p7_st_set_succ(p, os1, up_branch)
+        p7_ctx_set_suffix(p, c1, c)
+        num_ps -= 1
+        p7_st_set_succ(p, ps[num_ps], c1)
+        c = c1
+        if num_ps == 0 { break }
+    }
+    return c
+}
+
+fn p7_update_model(p: *Ppmd7) -> void {
+    let min_ctx_suf = p7_ctx_suffix(p, p.min_ctx)
+    if (p7_st_freq(p, p.found_state) as u32) < (PPMD7_MAX_FREQ / 4) && min_ctx_suf != 0 {
+        let cs = min_ctx_suf
+        if p7_ctx_ns(p, cs) == 1 {
+            let os = p7_one_state(cs)
+            let fr = p7_st_freq(p, os)
+            if fr < 32 { p7_st_set_freq(p, os, (fr + 1) as u8) }
+        } else {
+            var s = p7_ctx_stats(p, cs)
+            let sym = p7_st_sym(p, p.found_state)
+            if p7_st_sym(p, s) != sym {
+                while true {
+                    s += 6
+                    if p7_st_sym(p, s) == sym { break }
+                }
+                if p7_st_freq(p, s) >= p7_st_freq(p, s - 6) {
+                    p7_st_swap(p, s, s - 6)
+                    s -= 6
+                }
+            }
+            let fr = p7_st_freq(p, s) as u32
+            if fr < PPMD7_MAX_FREQ - 9 {
+                p7_st_set_freq(p, s, (fr + 2) as u8)
+                p7_ctx_set_sf(p, cs, ((p7_ctx_sf(p, cs) as u32) + 2) as u16)
+            }
+        }
+    }
+
+    if p.order_fall == 0 {
+        let nc = p7_create_successors(p)
+        p.max_ctx = nc
+        p.min_ctx = nc
+        if nc == 0 {
+            p7_restart_model(p)
+            return
+        }
+        p7_st_set_succ(p, p.found_state, nc)
+        return
+    }
+
+    let text_p = p.text
+    p.base[text_p as usize] = p7_st_sym(p, p.found_state)
+    p.text = text_p + 1
+    if p.text >= p.units_start {
+        p7_restart_model(p)
+        return
+    }
+    var max_succ = p.text
+    var min_succ = p7_st_succ(p, p.found_state)
+
+    if min_succ != 0 {
+        if min_succ <= max_succ {
+            let cs = p7_create_successors(p)
+            if cs == 0 {
+                p7_restart_model(p)
+                return
+            }
+            min_succ = cs
+        }
+        p.order_fall -= 1
+        if p.order_fall == 0 {
+            max_succ = min_succ
+            if p.max_ctx != p.min_ctx { p.text -= 1 }
+        }
+    } else {
+        p7_st_set_succ(p, p.found_state, max_succ)
+        min_succ = p.min_ctx
+    }
+
+    let mc = p.min_ctx
+    var c = p.max_ctx
+    p.max_ctx = min_succ
+    p.min_ctx = min_succ
+
+    if c == mc { return }
+
+    let ns = p7_ctx_ns(p, mc) as u32
+    let s0 = (p7_ctx_sf(p, mc) as u32) - ns - ((p7_st_freq(p, p.found_state) as u32) - 1)
+
+    while true {
+        let ns1 = p7_ctx_ns(p, c) as u32
+        var sum: u32 = 0
+        if ns1 != 1 {
+            if (ns1 & 1) == 0 {
+                let old_nu = ns1 >> 1
+                let idx = p7_u2i(p, old_nu)
+                if idx != p7_u2i(p, old_nu + 1) {
+                    let ptr = p7_alloc_units(p, idx + 1)
+                    if ptr == 0 {
+                        p7_restart_model(p)
+                        return
+                    }
+                    let old_ptr = p7_ctx_stats(p, c)
+                    p7_mem_12_cpy(p, ptr, old_ptr, old_nu)
+                    p7_insert_node(p, old_ptr, idx)
+                    p7_ctx_set_stats(p, c, ptr)
+                }
+            }
+            sum = p7_ctx_sf(p, c) as u32
+            var add1: u32 = 0
+            if 2 * ns1 < ns { add1 = 1 }
+            var add2: u32 = 0
+            if 4 * ns1 <= ns && sum <= 8 * ns1 { add2 = 2 }
+            sum += add1 + add2
+        } else {
+            let s = p7_alloc_units(p, 0)
+            if s == 0 {
+                p7_restart_model(p)
+                return
+            }
+            let os = p7_one_state(c)
+            p7_st_copy(p, s, os)
+            var freq = p7_st_freq(p, s) as u32
+            p7_ctx_set_stats(p, c, s)
+            if freq < PPMD7_MAX_FREQ / 4 - 1 {
+                freq = freq << 1
+            } else {
+                freq = PPMD7_MAX_FREQ - 4
+            }
+            p7_st_set_freq(p, s, freq as u8)
+            var ns_gt3: u32 = 0
+            if ns > 3 { ns_gt3 = 1 }
+            sum = freq + p.init_esc + ns_gt3
+        }
+
+        let s_new = p7_ctx_stats(p, c) + ns1 * 6
+        let fs_freq = p7_st_freq(p, p.found_state) as u32
+        let cf_raw = 2 * (sum + 6) * fs_freq
+        let sf = s0 + sum
+        p7_st_set_sym(p, s_new, p7_st_sym(p, p.found_state))
+        p7_ctx_set_ns(p, c, (ns1 + 1) as u16)
+        p7_st_set_succ(p, s_new, max_succ)
+
+        var cf: u32 = 0
+        if cf_raw < 6 * sf {
+            cf = 1
+            if cf_raw > sf { cf += 1 }
+            if cf_raw >= 4 * sf { cf += 1 }
+            sum += 3
+        } else {
+            cf = 4
+            if cf_raw >= 9 * sf { cf += 1 }
+            if cf_raw >= 12 * sf { cf += 1 }
+            if cf_raw >= 15 * sf { cf += 1 }
+            sum += cf
+        }
+        p7_ctx_set_sf(p, c, sum as u16)
+        p7_st_set_freq(p, s_new, cf as u8)
+
+        c = p7_ctx_suffix(p, c)
+        if c == mc { break }
+    }
+}
+
+fn p7_rescale(p: *Ppmd7) -> void {
+    let mc = p.min_ctx
+    let stats = p7_ctx_stats(p, mc)
+    var s = p.found_state
+
+    if s != stats {
+        var tmp: [6]u8 = [0; 6]
+        var k: usize = 0
+        while k < 6 { tmp[k] = p.base[(s as usize) + k]; k += 1 }
+        while s != stats {
+            p7_st_copy(p, s, s - 6)
+            s -= 6
+        }
+        k = 0
+        while k < 6 { p.base[(s as usize) + k] = tmp[k]; k += 1 }
+    }
+
+    var sum_freq = p7_st_freq(p, s) as u32
+    var esc_freq = (p7_ctx_sf(p, mc) as u32) - sum_freq
+    var adder: u32 = 0
+    if p.order_fall != 0 { adder = 1 }
+
+    sum_freq = (sum_freq + 4 + adder) >> 1
+    p7_st_set_freq(p, s, sum_freq as u8)
+
+    var i = (p7_ctx_ns(p, mc) as u32) - 1
+    while i > 0 {
+        s += 6
+        var freq = p7_st_freq(p, s) as u32
+        esc_freq -= freq
+        freq = (freq + adder) >> 1
+        sum_freq += freq
+        p7_st_set_freq(p, s, freq as u8)
+        if freq > (p7_st_freq(p, s - 6) as u32) {
+            var tmp: [6]u8 = [0; 6]
+            var k: usize = 0
+            while k < 6 { tmp[k] = p.base[(s as usize) + k]; k += 1 }
+            var s1 = s
+            while true {
+                p7_st_copy(p, s1, s1 - 6)
+                s1 -= 6
+                if s1 == stats || freq <= (p7_st_freq(p, s1 - 6) as u32) { break }
+            }
+            k = 0
+            while k < 6 { p.base[(s1 as usize) + k] = tmp[k]; k += 1 }
+        }
+        i -= 1
+    }
+
+    if p7_st_freq(p, s) == 0 {
+        var rem_cnt: u32 = 0
+        while true {
+            rem_cnt += 1
+            s -= 6
+            if p7_st_freq(p, s) != 0 { break }
+        }
+        esc_freq += rem_cnt
+        let ns = p7_ctx_ns(p, mc) as u32
+        let ns_new = ns - rem_cnt
+        p7_ctx_set_ns(p, mc, ns_new as u16)
+        let n0 = (ns + 1) >> 1
+
+        if ns_new == 1 {
+            var freq = p7_st_freq(p, stats) as u32
+            while true {
+                esc_freq = esc_freq >> 1
+                freq = (freq + 1) >> 1
+                if esc_freq <= 1 { break }
+            }
+            let os = p7_one_state(mc)
+            p7_st_copy(p, os, stats)
+            p7_st_set_freq(p, os, freq as u8)
+            p.found_state = os
+            p7_insert_node(p, stats, p7_u2i(p, n0))
+            return
+        }
+
+        let n1 = (ns_new + 1) >> 1
+        if n0 != n1 {
+            let i0 = p7_u2i(p, n0)
+            let i1 = p7_u2i(p, n1)
+            if i0 != i1 {
+                if p.free_list[i1] != 0 {
+                    let ptr = p7_remove_node(p, i1)
+                    p7_ctx_set_stats(p, mc, ptr)
+                    p7_mem_12_cpy(p, ptr, stats, n1)
+                    p7_insert_node(p, stats, i0)
+                } else {
+                    p7_split_block(p, stats, i0, i1)
+                }
+            }
+        }
+    }
+
+    p7_ctx_set_sf(p, mc, (sum_freq + esc_freq - (esc_freq >> 1)) as u16)
+    p.found_state = p7_ctx_stats(p, mc)
+}
+
+fn p7_make_esc_freq(p: *Ppmd7, num_masked: u32, out_esc: *u32) -> i32 {
+    let mc = p.min_ctx
+    let ns = p7_ctx_ns(p, mc) as u32
+    if ns != 256 {
+        let non_masked = ns - num_masked
+        let suf_ns = p7_ctx_ns(p, p7_ctx_suffix(p, mc)) as u32
+        let sf = p7_ctx_sf(p, mc) as u32
+        var idx = (p.ns2_indx[(non_masked - 1) as usize] as usize) * 16 + (p.hi_bits_flag as usize)
+        if non_masked < suf_ns - ns { idx += 1 }
+        if sf < 11 * ns { idx += 2 }
+        if num_masked > non_masked { idx += 4 }
+        let summ = p.see_summ[idx] as u32
+        let r = summ >> (p.see_shift[idx] as u32)
+        p.see_summ[idx] = (summ - r) as u16
+        if r == 0 { *out_esc = 1 } else { *out_esc = r }
+        return idx as i32
+    }
+    *out_esc = 1
+    return -1
+}
+
+fn p7_next_context(p: *Ppmd7) -> void {
+    let c = p7_st_succ(p, p.found_state)
+    if p.order_fall == 0 && c > p.text {
+        p.max_ctx = c
+        p.min_ctx = c
+    } else {
+        p7_update_model(p)
+    }
+}
+
+fn p7_update1(p: *Ppmd7) -> void {
+    var s = p.found_state
+    let freq = (p7_st_freq(p, s) as u32) + 4
+    p7_ctx_set_sf(p, p.min_ctx, ((p7_ctx_sf(p, p.min_ctx) as u32) + 4) as u16)
+    p7_st_set_freq(p, s, freq as u8)
+    if freq > (p7_st_freq(p, s - 6) as u32) {
+        p7_st_swap(p, s, s - 6)
+        s -= 6
+        p.found_state = s
+        if freq > PPMD7_MAX_FREQ { p7_rescale(p) }
+    }
+    p7_next_context(p)
+}
+
+fn p7_update1_0(p: *Ppmd7) -> void {
+    let s = p.found_state
+    let mc = p.min_ctx
+    var freq = p7_st_freq(p, s) as u32
+    let sf = p7_ctx_sf(p, mc) as u32
+    if 2 * freq > sf { p.prev_success = 1 } else { p.prev_success = 0 }
+    p.run_length += p.prev_success as i32
+    p7_ctx_set_sf(p, mc, (sf + 4) as u16)
+    freq += 4
+    p7_st_set_freq(p, s, freq as u8)
+    if freq > PPMD7_MAX_FREQ { p7_rescale(p) }
+    p7_next_context(p)
+}
+
+fn p7_update2(p: *Ppmd7) -> void {
+    let s = p.found_state
+    let freq = (p7_st_freq(p, s) as u32) + 4
+    p.run_length = p.init_rl
+    p7_ctx_set_sf(p, p.min_ctx, ((p7_ctx_sf(p, p.min_ctx) as u32) + 4) as u16)
+    p7_st_set_freq(p, s, freq as u8)
+    if freq > PPMD7_MAX_FREQ { p7_rescale(p) }
+    p7_update_model(p)
+}
+
+fn p7_bin_summ_idx(p: *Ppmd7) -> usize {
+    let mc = p.min_ctx
+    let os = p7_one_state(mc)
+    let freq = p7_st_freq(p, os) as usize
+    var rl_flag: usize = 0
+    if p.run_length < 0 { rl_flag = 32 }
+    let suf_ns = p7_ctx_ns(p, p7_ctx_suffix(p, mc)) as usize
+    let hb = p7_hibits3(p7_st_sym(p, p.found_state))
+    p.hi_bits_flag = hb
+    let col = (p.prev_success as usize) + rl_flag +
+              (p.ns2bs_indx[suf_ns - 1] as usize) +
+              (p7_hibits4(p7_st_sym(p, os)) as usize) +
+              (hb as usize)
+    return (freq - 1) * 64 + col
+}
+
+// ── 7-Zip Range Decoder ─────────────────────────────────────────────
+
+fn p7_read_byte(p: *Ppmd7) -> u8 {
+    if p.in_pos >= p.in_len { return 0 }
+    let b = p.in_src[p.in_pos]
+    p.in_pos += 1
+    return b
+}
+
+fn p7_dec_init(p: *Ppmd7) -> bool {
+    p.dec_code = 0
+    p.dec_range = 0xFFFFFFFF
+    if p7_read_byte(p) != 0 { return false }
+    var i: i32 = 0
+    while i < 4 {
+        p.dec_code = (p.dec_code << 8) | (p7_read_byte(p) as u32)
+        i += 1
+    }
+    return p.dec_code < 0xFFFFFFFF
+}
+
+fn p7_dec_norm(p: *Ppmd7) -> void {
+    if p.dec_range < PPMD7_TOP {
+        p.dec_code = (p.dec_code << 8) | (p7_read_byte(p) as u32)
+        p.dec_range = p.dec_range << 8
+        if p.dec_range < PPMD7_TOP {
+            p.dec_code = (p.dec_code << 8) | (p7_read_byte(p) as u32)
+            p.dec_range = p.dec_range << 8
+        }
+    }
+}
+
+fn p7_decode_symbol(p: *Ppmd7) -> i32 {
+    var mask: [256]u8 = [0; 256]
+    let mc0 = p.min_ctx
+    let ns0 = p7_ctx_ns(p, mc0) as u32
+
+    if ns0 != 1 {
+        var s = p7_ctx_stats(p, mc0)
+        let sf = p7_ctx_sf(p, mc0) as u32
+        p.dec_range = p.dec_range / sf
+        let thresh = p.dec_code / p.dec_range
+        var count = thresh
+
+        var f0 = p7_st_freq(p, s) as u32
+        if count < f0 {
+            p.dec_range = p.dec_range * f0
+            p7_dec_norm(p)
+            p.found_state = s
+            let sym = p7_st_sym(p, s) as i32
+            p7_update1_0(p)
+            return sym
+        }
+        count -= f0
+        p.prev_success = 0
+        var i = ns0 - 1
+        while i > 0 {
+            s += 6
+            let fi = p7_st_freq(p, s) as u32
+            if count < fi {
+                let st_pos = thresh - count
+                p.dec_code = p.dec_code - (st_pos * p.dec_range)
+                p.dec_range = p.dec_range * fi
+                p7_dec_norm(p)
+                p.found_state = s
+                let sym = p7_st_sym(p, s) as i32
+                p7_update1(p)
+                return sym
+            }
+            count -= fi
+            i -= 1
+        }
+        if thresh >= sf { return PPMD7_SYM_ERROR }
+        let hi_cnt = thresh - count
+        p.dec_code = p.dec_code - (hi_cnt * p.dec_range)
+        p.dec_range = p.dec_range * (sf - hi_cnt)
+
+        p.hi_bits_flag = p7_hibits3(p7_st_sym(p, p.found_state))
+        var z: usize = 0
+        while z < 256 { mask[z] = 255; z += 1 }
+        var s2 = p7_ctx_stats(p, mc0)
+        while s2 <= s {
+            mask[p7_st_sym(p, s2) as usize] = 0
+            s2 += 6
+        }
+    } else {
+        let s = p7_one_state(mc0)
+        let pidx = p7_bin_summ_idx(p)
+        var pr = p.bin_summ[pidx] as u32
+        let size0 = (p.dec_range >> 14) * pr
+        pr = pr - p7_get_mean(pr)
+        if p.dec_code < size0 {
+            p.bin_summ[pidx] = (pr + 128) as u16
+            p.dec_range = size0
+            if p.dec_range < PPMD7_TOP {
+                p.dec_code = (p.dec_code << 8) | (p7_read_byte(p) as u32)
+                p.dec_range = p.dec_range << 8
+            }
+            let freq = p7_st_freq(p, s)
+            let c = p7_st_succ(p, s)
+            let sym = p7_st_sym(p, s) as i32
+            p.found_state = s
+            p.prev_success = 1
+            p.run_length += 1
+            if freq < 128 { p7_st_set_freq(p, s, (freq + 1) as u8) }
+            if p.order_fall == 0 && c > p.text {
+                p.max_ctx = c
+                p.min_ctx = c
+            } else {
+                p7_update_model(p)
+            }
+            return sym
+        }
+        p.bin_summ[pidx] = pr as u16
+        p.init_esc = p.exp_escape[(pr >> 10) as usize] as u32
+        p.dec_code = p.dec_code - size0
+        p.dec_range = p.dec_range - size0
+
+        var z: usize = 0
+        while z < 256 { mask[z] = 255; z += 1 }
+        mask[p7_st_sym(p, s) as usize] = 0
+        p.prev_success = 0
+    }
+
+    while true {
+        p7_dec_norm(p)
+        var mc = p.min_ctx
+        let num_masked = p7_ctx_ns(p, mc) as u32
+        while true {
+            p.order_fall += 1
+            let suf = p7_ctx_suffix(p, mc)
+            if suf == 0 { return PPMD7_SYM_END }
+            mc = suf
+            if (p7_ctx_ns(p, mc) as u32) != num_masked { break }
+        }
+        p.min_ctx = mc
+
+        let ns = p7_ctx_ns(p, mc) as u32
+        var s = p7_ctx_stats(p, mc)
+        var hi_cnt: u32 = 0
+        var j: u32 = 0
+        while j < ns {
+            let mval = mask[p7_st_sym(p, s) as usize] as u32
+            hi_cnt += (p7_st_freq(p, s) as u32) & mval
+            s += 6
+            j += 1
+        }
+
+        var esc_freq: u32 = 0
+        let see_idx = p7_make_esc_freq(p, num_masked, &esc_freq)
+        let freq_sum = hi_cnt + esc_freq
+        p.dec_range = p.dec_range / freq_sum
+        let thresh = p.dec_code / p.dec_range
+
+        if thresh < hi_cnt {
+            s = p7_ctx_stats(p, mc)
+            var acc: u32 = 0
+            while true {
+                let sf_i = p7_st_freq(p, s) as u32
+                let f = sf_i & (mask[p7_st_sym(p, s) as usize] as u32)
+                if acc + f > thresh {
+                    p.dec_code = p.dec_code - (acc * p.dec_range)
+                    p.dec_range = p.dec_range * sf_i
+                    p7_dec_norm(p)
+                    p7_see_update(p, see_idx)
+                    p.found_state = s
+                    let sym = p7_st_sym(p, s) as i32
+                    p7_update2(p)
+                    return sym
+                }
+                acc += f
+                s += 6
+            }
+        }
+        if thresh >= freq_sum { return PPMD7_SYM_ERROR }
+
+        p.dec_code = p.dec_code - (hi_cnt * p.dec_range)
+        p.dec_range = p.dec_range * (freq_sum - hi_cnt)
+        if see_idx >= 0 {
+            p.see_summ[see_idx as usize] = ((p.see_summ[see_idx as usize] as u32) + freq_sum) as u16
+        }
+        s = p7_ctx_stats(p, mc)
+        j = 0
+        while j < ns {
+            mask[p7_st_sym(p, s) as usize] = 0
+            s += 6
+            j += 1
+        }
+    }
+    return PPMD7_SYM_ERROR
+}
+
+// ── 7-Zip Range Encoder ─────────────────────────────────────────────
+
+fn p7_enc_init(p: *Ppmd7) -> void {
+    p.enc_low = 0
+    p.enc_range = 0xFFFFFFFF
+    p.enc_cache = 0
+    p.enc_cache_size = 1
+}
+
+fn p7_enc_shift_low(p: *Ppmd7) -> void {
+    let low_lo = (p.enc_low & 0xFFFFFFFF) as u32
+    let low_hi = (p.enc_low >> 32) as u32
+    if low_lo < 0xFF000000 || low_hi != 0 {
+        var temp = p.enc_cache
+        while true {
+            if cbuf_push(p.out_buf, ((temp as u32) + low_hi) as u8) != CODEC_OK {
+                p.out_oom = true
+            }
+            temp = 0xFF
+            p.enc_cache_size -= 1
+            if p.enc_cache_size == 0 { break }
+        }
+        p.enc_cache = (low_lo >> 24) as u8
+    }
+    p.enc_cache_size += 1
+    p.enc_low = ((low_lo << 8) as u64)
+}
+
+fn p7_enc_norm(p: *Ppmd7) -> void {
+    if p.enc_range < PPMD7_TOP {
+        p.enc_range = p.enc_range << 8
+        p7_enc_shift_low(p)
+        if p.enc_range < PPMD7_TOP {
+            p.enc_range = p.enc_range << 8
+            p7_enc_shift_low(p)
+        }
+    }
+}
+
+fn p7_enc_flush(p: *Ppmd7) -> void {
+    var i: i32 = 0
+    while i < 5 {
+        p7_enc_shift_low(p)
+        i += 1
+    }
+}
+
+fn p7_encode_symbol(p: *Ppmd7, symbol: i32) -> void {
+    var mask: [256]u8 = [0; 256]
+    let mc0 = p.min_ctx
+    let ns0 = p7_ctx_ns(p, mc0) as u32
+
+    if ns0 != 1 {
+        var s = p7_ctx_stats(p, mc0)
+        let sf = p7_ctx_sf(p, mc0) as u32
+        p.enc_range = p.enc_range / sf
+        if (p7_st_sym(p, s) as i32) == symbol {
+            let f0 = p7_st_freq(p, s) as u32
+            p.enc_range = p.enc_range * f0
+            p7_enc_norm(p)
+            p.found_state = s
+            p7_update1_0(p)
+            return
+        }
+        p.prev_success = 0
+        var sum = p7_st_freq(p, s) as u32
+        var i = ns0 - 1
+        while i > 0 {
+            s += 6
+            if (p7_st_sym(p, s) as i32) == symbol {
+                let fi = p7_st_freq(p, s) as u32
+                p.enc_low = p.enc_low + ((sum * p.enc_range) as u64)
+                p.enc_range = p.enc_range * fi
+                p7_enc_norm(p)
+                p.found_state = s
+                p7_update1(p)
+                return
+            }
+            sum += p7_st_freq(p, s) as u32
+            i -= 1
+        }
+        p.enc_low = p.enc_low + ((sum * p.enc_range) as u64)
+        p.enc_range = p.enc_range * (sf - sum)
+
+        p.hi_bits_flag = p7_hibits3(p7_st_sym(p, p.found_state))
+        var z: usize = 0
+        while z < 256 { mask[z] = 255; z += 1 }
+        var s2 = p7_ctx_stats(p, mc0)
+        while s2 <= s {
+            mask[p7_st_sym(p, s2) as usize] = 0
+            s2 += 6
+        }
+    } else {
+        let pidx = p7_bin_summ_idx(p)
+        let s = p7_one_state(mc0)
+        var pr = p.bin_summ[pidx] as u32
+        let bound = (p.enc_range >> 14) * pr
+        pr = pr - p7_get_mean(pr)
+        if (p7_st_sym(p, s) as i32) == symbol {
+            p.bin_summ[pidx] = (pr + 128) as u16
+            p.enc_range = bound
+            if p.enc_range < PPMD7_TOP {
+                p.enc_range = p.enc_range << 8
+                p7_enc_shift_low(p)
+            }
+            let freq = p7_st_freq(p, s)
+            let c = p7_st_succ(p, s)
+            p.found_state = s
+            p.prev_success = 1
+            p.run_length += 1
+            if freq < 128 { p7_st_set_freq(p, s, (freq + 1) as u8) }
+            if p.order_fall == 0 && c > p.text {
+                p.max_ctx = c
+                p.min_ctx = c
+            } else {
+                p7_update_model(p)
+            }
+            return
+        }
+        p.bin_summ[pidx] = pr as u16
+        p.init_esc = p.exp_escape[(pr >> 10) as usize] as u32
+        p.enc_low = p.enc_low + (bound as u64)
+        p.enc_range = p.enc_range - bound
+
+        var z: usize = 0
+        while z < 256 { mask[z] = 255; z += 1 }
+        mask[p7_st_sym(p, s) as usize] = 0
+        p.prev_success = 0
+    }
+
+    while true {
+        p7_enc_norm(p)
+        var mc = p.min_ctx
+        let num_masked = p7_ctx_ns(p, mc) as u32
+        while true {
+            p.order_fall += 1
+            let suf = p7_ctx_suffix(p, mc)
+            if suf == 0 { return } // EndMarker
+            mc = suf
+            if (p7_ctx_ns(p, mc) as u32) != num_masked { break }
+        }
+        p.min_ctx = mc
+
+        let ns = p7_ctx_ns(p, mc) as u32
+        var esc_freq: u32 = 0
+        let see_idx = p7_make_esc_freq(p, num_masked, &esc_freq)
+
+        var s = p7_ctx_stats(p, mc)
+        var sum: u32 = 0
+        var i: u32 = ns
+        while i > 0 {
+            let cur = p7_st_sym(p, s)
+            if (cur as i32) == symbol {
+                let low = sum
+                let freq = p7_st_freq(p, s) as u32
+                p7_see_update(p, see_idx)
+                p.found_state = s
+                sum += esc_freq
+                while i > 0 {
+                    let cs = p7_st_sym(p, s) as usize
+                    sum += (p7_st_freq(p, s) as u32) & (mask[cs] as u32)
+                    s += 6
+                    i -= 1
+                }
+                p.enc_range = p.enc_range / sum
+                p.enc_low = p.enc_low + ((low * p.enc_range) as u64)
+                p.enc_range = p.enc_range * freq
+                p7_enc_norm(p)
+                p7_update2(p)
+                return
+            }
+            sum += (p7_st_freq(p, s) as u32) & (mask[cur as usize] as u32)
+            s += 6
+            i -= 1
+        }
+
+        let total = sum + esc_freq
+        if see_idx >= 0 {
+            p.see_summ[see_idx as usize] = ((p.see_summ[see_idx as usize] as u32) + total) as u16
+        }
+        p.enc_range = p.enc_range / total
+        p.enc_low = p.enc_low + ((sum * p.enc_range) as u64)
+        p.enc_range = p.enc_range * esc_freq
+
+        var s2 = p7_ctx_stats(p, mc)
+        var j: u32 = 0
+        while j < ns {
+            mask[p7_st_sym(p, s2) as usize] = 0
+            s2 += 6
+            j += 1
+        }
+    }
+}
+
+// ── Public API (Raw 7z stream + 5-byte [order, mem_size LE] framed helpers) ──
+
+fn ppmd7_compress_raw(src: *u8, len: usize, order: u32, mem_size: u32, out: *CodecBuf) -> i32 {
+    if order < PPMD7_MIN_ORDER || order > PPMD7_MAX_ORDER || mem_size < PPMD7_MIN_MEM_SIZE {
+        return CODEC_ERR_INVALID_ARG
+    }
+    var p = Ppmd7{}
+    p7_construct(&p)
+    p.out_buf = out
+    p.out_oom = false
+    if !p7_alloc(&p, mem_size) { return CODEC_ERR_OOM }
+    p7_init(&p, order)
+    p7_enc_init(&p)
+
+    var i: usize = 0
+    while i < len && !p.out_oom {
+        p7_encode_symbol(&p, src[i] as i32)
+        i += 1
+    }
+    if !p.out_oom { p7_enc_flush(&p) }
+    p7_free(&p)
+    if p.out_oom { return CODEC_ERR_OOM }
+    return CODEC_OK
+}
+
+fn ppmd7_decompress_raw(src: *u8, src_len: usize, unpack_size: usize, order: u32, mem_size: u32, out: *CodecBuf) -> i32 {
+    let max_out: usize = 512 * 1024 * 1024
+    let max_mem: u32 = 512 * 1024 * 1024
+    if unpack_size > max_out || order < PPMD7_MIN_ORDER || order > PPMD7_MAX_ORDER ||
+       mem_size < PPMD7_MIN_MEM_SIZE || mem_size > max_mem {
+        return CODEC_ERR_FORMAT
+    }
+    if unpack_size == 0 { return CODEC_OK }
+    if cbuf_reserve(out, unpack_size) != CODEC_OK { return CODEC_ERR_OOM }
+
+    var p = Ppmd7{}
+    p7_construct(&p)
+    p.in_src = src
+    p.in_len = src_len
+    p.in_pos = 0
+    if !p7_alloc(&p, mem_size) { return CODEC_ERR_OOM }
+    p7_init(&p, order)
+    if !p7_dec_init(&p) {
+        p7_free(&p)
+        return CODEC_ERR_FORMAT
+    }
+
+    var i: usize = 0
+    while i < unpack_size {
+        let sym = p7_decode_symbol(&p)
+        if sym < 0 {
+            p7_free(&p)
+            return CODEC_ERR_FORMAT
+        }
+        out.data[out.len + i] = sym as u8
+        i += 1
+    }
+    p7_free(&p)
+    out.len += unpack_size
+    return CODEC_OK
+}
+
+fn ppmd7_compress(src: *u8, len: usize, order_in: u32, out: *CodecBuf) -> i32 {
+    var order = order_in
+    if order < PPMD7_MIN_ORDER { order = 6 }
+    if order > PPMD7_MAX_ORDER { order = PPMD7_MAX_ORDER }
+    var mem_size: u32 = 16 * 1024 * 1024
+    if order <= 4 { mem_size = 4 * 1024 * 1024 }
+    var hdr: [5]u8 = [order as u8, 0, 0, 0, 0]
+    cwrite_u32_le(cptr_add(&hdr[0], 1), mem_size)
+    let st = cbuf_append(out, &hdr[0], 5)
+    if st != CODEC_OK { return st }
+    return ppmd7_compress_raw(src, len, order, mem_size, out)
+}
+
+fn ppmd7_decompress(src: *u8, src_len: usize, unpack_size: usize, out: *CodecBuf) -> i32 {
+    if src_len < 5 { return CODEC_ERR_FORMAT }
+    let order = src[0] as u32
+    let mem_size = cread_u32_le(cptr_add(src, 1))
+    return ppmd7_decompress_raw(cptr_add(src, 5), src_len - 5, unpack_size, order, mem_size, out)
+}

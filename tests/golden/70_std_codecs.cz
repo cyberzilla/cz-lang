@@ -6,6 +6,7 @@ use std.deflate
 use std.bzip2
 use std.zstd
 use std.lzma2
+use std.ppmd7
 use std.ppmd8
 use std.brotli
 use std.rar_common
@@ -59,6 +60,11 @@ fn main() -> i32 {
     cbuf_clear(&c); cbuf_clear(&d)
     if lzma2_compress(sp, sl, &c) != CODEC_OK || lzma2_decompress(c.data, c.len, &d) != CODEC_OK || d.len != sl || !check_eq(sp, d.data, sl) {
         println("FAIL lzma2"); return 7
+    }
+    // ppmd7 (7-Zip PPMdH)
+    cbuf_clear(&c); cbuf_clear(&d)
+    if ppmd7_compress(sp, sl, 6, &c) != CODEC_OK || ppmd7_decompress(c.data, c.len, sl, &d) != CODEC_OK || d.len != sl || !check_eq(sp, d.data, sl) {
+        println("FAIL ppmd7"); return 14
     }
     // ppmd8
     cbuf_clear(&c); cbuf_clear(&d)
