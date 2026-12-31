@@ -66,6 +66,7 @@ bool direct_emit_macho_arm64(const IrModule *mod, uint32_t opt_level, DirectBin 
     bool ok = (fn_offs && lbl_offs);
     size_t s_exit = 0, s_read = 0, s_write = 0, s_open = 0, s_close = 0;
     size_t s_unlink = 0, s_rename = 0, s_mkdir = 0, s_mmap = 0, s_munm = 0, s_lseek = 0;
+    size_t s_gtod = 0, s_gdent = 0;
 
     if (ok) {
         if (!is_dylib) {
@@ -86,10 +87,12 @@ bool direct_emit_macho_arm64(const IrModule *mod, uint32_t opt_level, DirectBin 
         s_close  = a64m_emit_bsd_stub(&code, 6u, false);
         s_unlink = a64m_emit_bsd_stub(&code, 10u, false);
         s_munm   = a64m_emit_bsd_stub(&code, 73u, false);
+        s_gtod   = a64m_emit_bsd_stub(&code, 116u, false);
         s_rename = a64m_emit_bsd_stub(&code, 128u, false);
         s_mkdir  = a64m_emit_bsd_stub(&code, 136u, false);
         s_mmap   = a64m_emit_bsd_stub(&code, 197u, false);
         s_lseek  = a64m_emit_bsd_stub(&code, 199u, false);
+        s_gdent  = a64m_emit_bsd_stub(&code, 344u, false);
 
         if (mod->needs_fmt_rt) a64_emit_fmt_stubs(&code, &fl, &fmt_offs);
         ok = a64_emit_ir_funcs(mod, opt_level, &code, &fl, fn_offs, lbl_offs, &fmt_offs, &ui_offs, &lines, diags);
@@ -156,6 +159,8 @@ bool direct_emit_macho_arm64(const IrModule *mod, uint32_t opt_level, DirectBin 
                 else if (str_eq_cstr(sn, "cz_linux_mmap"))   t_off = s_mmap;
                 else if (str_eq_cstr(sn, "cz_linux_munmap")) t_off = s_munm;
                 else if (str_eq_cstr(sn, "cz_linux_lseek"))  t_off = s_lseek;
+                else if (str_eq_cstr(sn, "cz_linux_gettimeofday"))    t_off = s_gtod;
+                else if (str_eq_cstr(sn, "cz_linux_getdirentries64")) t_off = s_gdent;
                 else if (reach && fx->fn_idx < mod->func_count && !reach[fx->fn_idx]) t_off = s_exit;
                 else found = false;
                 if (!found) {

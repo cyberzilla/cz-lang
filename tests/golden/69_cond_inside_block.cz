@@ -1,0 +1,39 @@
+// Golden test: #if target.* / #elif / #else / #endif inside function bodies
+use std.sys
+
+fn pick_os() -> i32 {
+    var code: i32 = 0
+#if target.os == "windows"
+    if true { code = 11 }
+#elif target.os == "linux"
+    if true { code = 22 }
+#else
+    if true { code = 33 }
+#endif
+    return code
+}
+
+fn pick_nested() -> i32 {
+    var v: i32 = 0
+#if target.arch != "mips"
+    v = 7
+#if target.os == "nonexistent"
+    { let _unused = nope_symbol_here() }
+#else
+    v = v + 3
+#endif
+#endif
+    return v
+}
+
+fn main() -> i32 {
+    let a = pick_os()
+    let b = pick_nested()
+    if a == 11 || a == 22 || a == 33 {
+        println("COND_BLOCK_OS_OK")
+    } else {
+        println("FAIL")
+    }
+    println("NESTED={b}")
+    return 0
+}

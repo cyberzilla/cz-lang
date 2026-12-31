@@ -167,6 +167,7 @@ int8_t dra_find(size_t neg_off);
 void dra_clear(void);
 
 void emit_fmt_stubs(DirectBin *c, FixList *fixes, FmtStubOffs *out);
+bool emit_asm_block(DirectBin *code, StrView raw, DiagList *diags);
 bool emit_direct_code(
     const IrModule *mod, bool is_win, uint32_t opt_level,
     DirectBin *code, FixList *fixes, size_t *fn_offs, size_t **lbl_offs,

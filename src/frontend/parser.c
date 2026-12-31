@@ -906,10 +906,22 @@ static Stmt *parse_block_impl(Parser *p) {
     Stmt **tmp = NULL;
     size_t count = 0;
     size_t cap = 0;
+    uint32_t base_cond = p->cond_depth;
 
     ps_skip_terms(p);
-    while (!ps_check(p, TOK_RBRACE) && !ps_at_eof(p)) {
+    while (!ps_at_eof(p)) {
         size_t before = p->pos;
+        if (handle_cond_directive(p)) {
+            if (p->panic) sync_stmt(p);
+            if (p->pos == before && !ps_at_eof(p)) ps_advance(p);
+            ps_skip_terms(p);
+            continue;
+        }
+        if (p->cond_depth > base_cond && !is_cond_active(p)) {
+            ps_advance(p);
+            continue;
+        }
+        if (ps_check(p, TOK_RBRACE)) break;
         Stmt *st = parse_stmt(p);
         if (st) {
             if (count == cap) {
@@ -924,6 +936,11 @@ static Stmt *parse_block_impl(Parser *p) {
         if (p->panic) sync_stmt(p);
         if (p->pos == before && !ps_at_eof(p)) ps_advance(p);
         ps_skip_terms(p);
+    }
+
+    if (p->cond_depth > base_cond) {
+        ps_err_at(p, 14, ps_cur(p)->span, "direktif #if tidak ditutup dengan #endif");
+        p->cond_depth = base_cond;
     }
 
     ps_expect(p, TOK_RBRACE, 11, "diharapkan '}' penutup blok");

@@ -65,10 +65,28 @@ typedef struct A64FmtOffs {
 void a64_fix(A64FixList *fl, enum A64FixKind k, size_t off, uint32_t fi, uint32_t t, uint32_t r);
 void a64_i(DirectBin *c, uint32_t insn);
 void a64_movz(DirectBin *c, uint32_t rd, uint16_t imm, uint32_t hw);
+void a64_movk(DirectBin *c, uint32_t rd, uint16_t imm, uint32_t hw);
+void a64_mov_imm64(DirectBin *c, uint32_t rd, uint64_t val);
+void a64_mov_reg(DirectBin *c, uint32_t rd, uint32_t rn);
+void a64_add_imm(DirectBin *c, uint32_t rd, uint32_t rn, uint32_t imm12);
+void a64_sub_imm(DirectBin *c, uint32_t rd, uint32_t rn, uint32_t imm12);
+void a64_add_reg(DirectBin *c, uint32_t rd, uint32_t rn, uint32_t rm);
+void a64_sub_reg(DirectBin *c, uint32_t rd, uint32_t rn, uint32_t rm);
+size_t a64_b_ph(DirectBin *c);
+size_t a64_bcond_ph(DirectBin *c, uint32_t cond);
+size_t a64_cbz_ph(DirectBin *c, uint32_t rt);
+size_t a64_cbnz_ph(DirectBin *c, uint32_t rt);
+void a64_b_to(DirectBin *c, size_t tgt);
+void a64_bl_to(DirectBin *c, size_t tgt);
+void a64_adr_sym(DirectBin *c, A64FixList *fl, uint32_t rd, uint32_t sym_id);
 void a64_patch_b(DirectBin *c, size_t off, size_t tgt);
 void a64_patch_cb(DirectBin *c, size_t off, size_t tgt);
 void a64_patch_adrp_add(DirectBin *c, size_t off, uint64_t pc_va, uint64_t target_va, uint32_t rd);
 void a64_emit_fmt_stubs(DirectBin *c, A64FixList *fl, A64FmtOffs *out);
+void a64_emit_lx_ui_stubs(
+    DirectBin *c, A64FixList *fl, const DirectUiLayout *ul,
+    UiStubOffs *out, size_t *paint_off_out
+);
 void a64_emit_lx_cairo_ui_stubs(
     DirectBin *c, A64FixList *fl, const DirectUiLayout *ul,
     const CairoRoLayout *lay, uint32_t ui_mode,
