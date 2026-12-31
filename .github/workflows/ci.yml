@@ -88,6 +88,28 @@ jobs:
           ./build_cz_linux build examples/ui_form/main.cz --target=linux-x64 --ui=cairo -o /tmp/cz_ex/form_c
           ./build_cz_linux build examples/notes_app/main.cz --target=linux-x64 --ui=cairo -o /tmp/cz_ex/notes_c
           ./build_cz_linux build examples/sci_calc/main.cz --target=linux-x64 --ui=cairo -o /tmp/cz_ex/calc_c
+          cat <<'EOF' > /tmp/cz_ex/libt.cz
+          fn add_nums(a: i64, b: i64) -> i64 { return a + b }
+          fn secret_fn() -> i64 { return 99 }
+          EOF
+          cat <<'EOF' > /tmp/cz_ex/host_so.c
+          #include <dlfcn.h>
+          #include <stdio.h>
+          #include <stdint.h>
+          int main(void) {
+            void *h = dlopen("/tmp/cz_ex/libt.so", RTLD_NOW);
+            if (!h) { fprintf(stderr, "dlopen: %s\n", dlerror()); return 1; }
+            int64_t (*add_nums)(int64_t, int64_t) = dlsym(h, "add_nums");
+            if (!add_nums || add_nums(19, 23) != 42) return 2;
+            if (dlsym(h, "secret_fn") != NULL) return 3;
+            dlclose(h);
+            return 0;
+          }
+          EOF
+          ./build_cz_linux build /tmp/cz_ex/libt.cz --target=linux-x64 --mode=so --exports=add_nums -o /tmp/cz_ex/libt.so
+          readelf -lW /tmp/cz_ex/libt.so | grep -q 'GNU_STACK.*RW '
+          gcc -std=c11 -Wall -Wextra -Werror /tmp/cz_ex/host_so.c -ldl -o /tmp/cz_ex/host_so
+          /tmp/cz_ex/host_so
           rm -rf /tmp/cz_ex
       - name: Run C11 fuzz suite (ASan/LSan/UBSan)
         run: |

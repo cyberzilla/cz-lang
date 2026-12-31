@@ -35,10 +35,12 @@ Backend Emitter (--direct zero-tool default / asm opt-in):
   ├─ PE64  (direct_pe64.c + direct_rsrc.c + direct_pdb.c)
   ├─ PE32  (direct_pe32.c + direct_x86.c + direct_rsrc.c)
   ├─ PE64 ARM64 (direct_pe_arm64.c + direct_rsrc.c)
-  ├─ ELF64 x64 (direct_elf_x64.c + direct_elf_x64_cairo.c)
-  ├─ ELF32 x86 (direct_elf_x86.c + direct_elf_x86_cairo.c)
-  ├─ ELF64 ARM64 (direct_elf_arm64.c + direct_elf_arm64_cairo.c)
-  └─ Wasm32 (direct_wasm32.c)
+  ├─ ELF64 x64 (direct_elf_x64.c + direct_elf_x64_cairo.c + direct_elf_dyn.c)
+  ├─ ELF32 x86 (direct_elf_x86.c + direct_elf_x86_cairo.c + direct_elf_dyn.c)
+  ├─ ELF64 ARM64 (direct_elf_arm64.c + direct_elf_arm64_cairo.c + direct_elf_dyn.c)
+  ├─ Mach-O 64 x64 / ARM64 (direct_macho_x64.c + direct_macho_arm64.c)
+  ├─ Shared libraries (.dll/.so/.dylib via direct_shared.c, --mode=dll|so|dylib|shared, --exports=...)
+  └─ Wasm32 (direct_wasm32.c + direct_wasm32_bindgen.c)
 ```
 
 ---
@@ -51,6 +53,7 @@ Backend Emitter (--direct zero-tool default / asm opt-in):
   - Linux `x64`: raw syscall `SYS_exit(60)`.
   - Linux `x86`: `int 0x80` `SYS_exit(1)`.
   - Linux `arm64`: raw syscall `SYS_exit(93)`.
+  - macOS (`macos-x64`, `macos-arm64`): raw BSD syscalls (`exit`, `read`, `write`, `open`, `close`, `unlink`, `rename`, `mkdir`, `mmap`, `munmap`, `lseek`).
 - **Recommended memory patterns**:
   1. Fixed-size stack arrays (`var buf: [256]u8 = [0; 256]`) for short-lived scratch data.
   2. `std.arena` for grouped allocations reset all at once.
@@ -120,12 +123,22 @@ The Cz-lang compiler subset written in Cz-lang itself (`compiler/cz_bootstrap.cz
 
 ---
 
-## 7. Current Platform Limitations & Open Areas
+## 7. Native Shared Libraries (`.dll` / `.so` / `.dylib`)
 
-For transparency, the following items are outside local verification scope as of `v7.7.0`:
+- Supports `--mode=dll|so|dylib|shared` with optional `--exports=sym1,sym2,...` (no `fn main()` required; `cz run` rejects shared libraries).
+- **Windows (`PE64`/`PE32`/`PE64 ARM64`)**: emits `IMAGE_FILE_DLL`, sorted export directory (`DataDirectory[0]`) for binary search in `GetProcAddress`, optional PE32 `.reloc`, and companion `.def` file.
+- **Linux (`ELF64`/`ELF32`/`ELF64 ARM64`)**: emits `ET_DYN` with `DT_SONAME`, SysV `.hash`, section headers, and `DT_TEXTREL`/`R_386_RELATIVE` on x86.
+- **macOS (`Mach-O 64 x64`/`ARM64`)**: emits `MH_DYLIB` with `LC_ID_DYLIB`, `LC_SYMTAB`/`LC_DYSYMTAB`, and ad-hoc SHA-256 `LC_CODE_SIGNATURE`.
 
-- **`win-arm64`**: PE64 headers, IAT, and `.rsrc` are structurally validated, not yet live-executed (GUI mode not yet implemented: `CZ055`).
-- **macOS (`Mach-O`)**: not yet supported.
+---
+
+## 8. Current Platform Limitations & Open Areas
+
+For transparency, the following items are outside local verification scope as of `v8.5.0`:
+
+- **`win-arm64`, `linux-arm64`, `macos-x64`, `macos-arm64`**: executable/dylib headers, exports, and syscalls are structurally validated (and `linux-x64`/`linux-x86` executables plus `win-x64`/`win-x86`/`linux-x64` shared libraries are live-executed via native/WOW64/WSL), while physical ARM64/macOS hardware execution is untested.
+- **macOS direct backend syscalls**: `getdirentries64` and `clock_gettime` BSD syscall stubs are not yet wired in `direct_macho_*.c`.
+- **Conditional compilation (`#if`)**: `#if target.*` is currently supported at top-level declarations, not inside function bodies.
 - **Physical hardware & mainnet endpoints**: not live-tested on physical Windows 7, native 32-bit x86 CPUs, physical USB/GPIO/I2C/SPI/camera/printer/biometric devices, or public Web3 mainnet RPC endpoints.
 - **PDB / CodeView**: MSF `7.00` + `RSDS` binary layout is structurally validated (matching GUID, `S_PUB32`, `DEBUG_S_LINES`), but not yet opened directly inside WinDbg / `cdb` / `llvm-pdbutil`.
 - **Inline `--direct` UI vs full runtime**: clipboard `Ctrl+C/V/X` & `WM_MOUSEWHEEL` scrollbars are fully active in `pal/win/cz_ui_win.c` and `cz preview`; inline machine-code `--direct` (`pe64`/`pe32`/Cairo) supports `Tab`, `Up`/`Down`, and `Ctrl+Backspace` clear.

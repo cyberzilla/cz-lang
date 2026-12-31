@@ -64,7 +64,8 @@ bool direct_emit_macho_arm64(const IrModule *mod, uint32_t opt_level, DirectBin 
     A64FmtOffs fmt_offs; memset(&fmt_offs, 0, sizeof(fmt_offs));
     UiStubOffs ui_offs; memset(&ui_offs, 0, sizeof(ui_offs));
     bool ok = (fn_offs && lbl_offs);
-    size_t s_exit = 0, s_read = 0, s_write = 0, s_open = 0, s_close = 0, s_mmap = 0, s_munm = 0;
+    size_t s_exit = 0, s_read = 0, s_write = 0, s_open = 0, s_close = 0;
+    size_t s_unlink = 0, s_rename = 0, s_mkdir = 0, s_mmap = 0, s_munm = 0, s_lseek = 0;
 
     if (ok) {
         if (!is_dylib) {
@@ -78,13 +79,17 @@ bool direct_emit_macho_arm64(const IrModule *mod, uint32_t opt_level, DirectBin 
             a64_i(&code, 0xD4200000u); /* brk #0 */
         }
 
-        s_exit  = a64m_emit_bsd_stub(&code, 1u, true);
-        s_read  = a64m_emit_bsd_stub(&code, 3u, false);
-        s_write = a64m_emit_bsd_stub(&code, 4u, false);
-        s_open  = a64m_emit_bsd_stub(&code, 5u, false);
-        s_close = a64m_emit_bsd_stub(&code, 6u, false);
-        s_mmap  = a64m_emit_bsd_stub(&code, 197u, false);
-        s_munm  = a64m_emit_bsd_stub(&code, 73u, false);
+        s_exit   = a64m_emit_bsd_stub(&code, 1u, true);
+        s_read   = a64m_emit_bsd_stub(&code, 3u, false);
+        s_write  = a64m_emit_bsd_stub(&code, 4u, false);
+        s_open   = a64m_emit_bsd_stub(&code, 5u, false);
+        s_close  = a64m_emit_bsd_stub(&code, 6u, false);
+        s_unlink = a64m_emit_bsd_stub(&code, 10u, false);
+        s_munm   = a64m_emit_bsd_stub(&code, 73u, false);
+        s_rename = a64m_emit_bsd_stub(&code, 128u, false);
+        s_mkdir  = a64m_emit_bsd_stub(&code, 136u, false);
+        s_mmap   = a64m_emit_bsd_stub(&code, 197u, false);
+        s_lseek  = a64m_emit_bsd_stub(&code, 199u, false);
 
         if (mod->needs_fmt_rt) a64_emit_fmt_stubs(&code, &fl, &fmt_offs);
         ok = a64_emit_ir_funcs(mod, opt_level, &code, &fl, fn_offs, lbl_offs, &fmt_offs, &ui_offs, &lines, diags);
@@ -145,8 +150,12 @@ bool direct_emit_macho_arm64(const IrModule *mod, uint32_t opt_level, DirectBin 
                 else if (str_eq_cstr(sn, "cz_linux_write"))  t_off = s_write;
                 else if (str_eq_cstr(sn, "cz_linux_open"))   t_off = s_open;
                 else if (str_eq_cstr(sn, "cz_linux_close"))  t_off = s_close;
+                else if (str_eq_cstr(sn, "cz_linux_unlink")) t_off = s_unlink;
+                else if (str_eq_cstr(sn, "cz_linux_rename")) t_off = s_rename;
+                else if (str_eq_cstr(sn, "cz_linux_mkdir"))  t_off = s_mkdir;
                 else if (str_eq_cstr(sn, "cz_linux_mmap"))   t_off = s_mmap;
                 else if (str_eq_cstr(sn, "cz_linux_munmap")) t_off = s_munm;
+                else if (str_eq_cstr(sn, "cz_linux_lseek"))  t_off = s_lseek;
                 else if (reach && fx->fn_idx < mod->func_count && !reach[fx->fn_idx]) t_off = s_exit;
                 else found = false;
                 if (!found) {

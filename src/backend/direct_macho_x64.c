@@ -69,7 +69,8 @@ bool direct_emit_macho_x64(const IrModule *mod, uint32_t opt_level, DirectBin *o
 
     size_t entry_off = 0;
     size_t stub_exit = 0, stub_read = 0, stub_write = 0, stub_open = 0;
-    size_t stub_close = 0, stub_mmap = 0, stub_munmap = 0;
+    size_t stub_close = 0, stub_unlink = 0, stub_rename = 0, stub_mkdir = 0;
+    size_t stub_mmap = 0, stub_munmap = 0, stub_lseek = 0;
 
     if (ok) {
         if (!is_dylib) {
@@ -86,8 +87,12 @@ bool direct_emit_macho_x64(const IrModule *mod, uint32_t opt_level, DirectBin *o
         stub_write  = emit_bsd_syscall_stub(&code, 0x02000004u, false);
         stub_open   = emit_bsd_syscall_stub(&code, 0x02000005u, false);
         stub_close  = emit_bsd_syscall_stub(&code, 0x02000006u, false);
-        stub_mmap   = emit_bsd_syscall_stub(&code, 0x020000C5u, false);
+        stub_unlink = emit_bsd_syscall_stub(&code, 0x0200000Au, false);
         stub_munmap = emit_bsd_syscall_stub(&code, 0x02000049u, false);
+        stub_rename = emit_bsd_syscall_stub(&code, 0x02000080u, false);
+        stub_mkdir  = emit_bsd_syscall_stub(&code, 0x02000088u, false);
+        stub_mmap   = emit_bsd_syscall_stub(&code, 0x020000C5u, false);
+        stub_lseek  = emit_bsd_syscall_stub(&code, 0x020000C7u, false);
 
         if (mod->needs_fmt_rt) emit_fmt_stubs(&code, &fixes, &fmt_offs);
         ok = emit_direct_code(mod, false, opt_level, &code, &fixes, fn_offs, lbl_offs, &lines, diags);
@@ -153,8 +158,12 @@ bool direct_emit_macho_x64(const IrModule *mod, uint32_t opt_level, DirectBin *o
                 else if (str_eq_cstr(sn, "cz_linux_write"))  target_va = (int64_t)(text_va + code_file_off + stub_write);
                 else if (str_eq_cstr(sn, "cz_linux_open"))   target_va = (int64_t)(text_va + code_file_off + stub_open);
                 else if (str_eq_cstr(sn, "cz_linux_close"))  target_va = (int64_t)(text_va + code_file_off + stub_close);
+                else if (str_eq_cstr(sn, "cz_linux_unlink")) target_va = (int64_t)(text_va + code_file_off + stub_unlink);
+                else if (str_eq_cstr(sn, "cz_linux_rename")) target_va = (int64_t)(text_va + code_file_off + stub_rename);
+                else if (str_eq_cstr(sn, "cz_linux_mkdir"))  target_va = (int64_t)(text_va + code_file_off + stub_mkdir);
                 else if (str_eq_cstr(sn, "cz_linux_mmap"))   target_va = (int64_t)(text_va + code_file_off + stub_mmap);
                 else if (str_eq_cstr(sn, "cz_linux_munmap")) target_va = (int64_t)(text_va + code_file_off + stub_munmap);
+                else if (str_eq_cstr(sn, "cz_linux_lseek"))  target_va = (int64_t)(text_va + code_file_off + stub_lseek);
                 else if (reach && fx->fn_idx < mod->func_count && !reach[fx->fn_idx]) {
                     target_va = (int64_t)(text_va + code_file_off + stub_exit);
                 } else {
