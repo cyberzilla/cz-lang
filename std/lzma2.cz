@@ -347,7 +347,7 @@ fn lzma_lit_prob_ptr(s: *LzmaState, out_pos: usize, prev_byte: u8) -> *u16 {
     return ((s.lit_probs as usize) + idx * LZMA_NUM_LIT_PROBS * 2) as *u16
 }
 
-fn lzma_decode_chunk(s: *LzmaState, src: *u8, src_len: usize, out: *CodecBuf, expect_unpack: usize, check_eos: bool) -> i32 {
+fn lzma_decode_chunk_at(s: *LzmaState, src: *u8, src_len: usize, out: *CodecBuf, stream_pos_start: usize, expect_unpack: usize, check_eos: bool) -> i32 {
     var rd = LzmaRangeDec{}
     if !lrd_init(&rd, src, src_len) { return CODEC_ERR_FORMAT }
     let pb_mask = ((1 as usize) << (s.pb as usize)) - 1
@@ -356,15 +356,16 @@ fn lzma_decode_chunk(s: *LzmaState, src: *u8, src_len: usize, out: *CodecBuf, ex
     if expect_unpack > 0 && cbuf_reserve(out, expect_unpack) != CODEC_OK { return CODEC_ERR_OOM }
 
     while check_eos || produced < expect_unpack {
-        let pos_st = produced & pb_mask
+        let cur_pos = stream_pos_start + produced
+        let pos_st = cur_pos & pb_mask
         let im_idx = (s.st << 4) + pos_st
         if lrd_bit(&rd, &s.is_match[im_idx]) == 0 {
             var prev_b: u8 = 0
-            if produced > 0 { prev_b = out.data[out.len - 1] }
-            let probs = lzma_lit_prob_ptr(s, produced, prev_b)
+            if cur_pos > 0 && out.len > 0 { prev_b = out.data[out.len - 1] }
+            let probs = lzma_lit_prob_ptr(s, cur_pos, prev_b)
             var sym: u32 = 1
             if s.st >= 7 {
-                if (s.rep0 as usize) >= produced && (s.rep0 as usize) >= out.len { return CODEC_ERR_FORMAT }
+                if (s.rep0 as usize) >= out.len { return CODEC_ERR_FORMAT }
                 var match_b = out.data[out.len - 1 - (s.rep0 as usize)] as u32
                 while true {
                     let match_bit = (match_b >> 7) & 1
@@ -456,6 +457,10 @@ fn lzma_decode_chunk(s: *LzmaState, src: *u8, src_len: usize, out: *CodecBuf, ex
 }
 
 // ======================= LZMA1 (.lzma / 7z) & LZMA2 (framed stream) =======================
+
+fn lzma_decode_chunk(s: *LzmaState, src: *u8, src_len: usize, out: *CodecBuf, expect_unpack: usize, check_eos: bool) -> i32 {
+    return lzma_decode_chunk_at(s, src, src_len, out, 0, expect_unpack, check_eos)
+}
 
 fn lzma_decompress_raw(props5: *u8, src: *u8, src_len: usize, unpack_size: usize, has_size: bool, out: *CodecBuf) -> i32 {
     let dict_sz = cread_u32_le(cptr_add(props5, 1))
@@ -641,6 +646,7 @@ fn lzma2_decompress(src: *u8, src_len: usize, out: *CodecBuf) -> i32 {
     var pos: usize = 0
     var s = LzmaState{}
     var inited: bool = false
+    let base_out = out.len
     while pos < src_len {
         let ctrl = src[pos]
         pos += 1
@@ -665,10 +671,14 @@ fn lzma2_decompress(src: *u8, src_len: usize, out: *CodecBuf) -> i32 {
                 inited = true
             } else {
                 if !inited { return CODEC_ERR_FORMAT }
-                if reset_mode == 1 { lzma_state_reset_probs(&s) }
+                if reset_mode == 1 {
+                    lzma_state_reset_probs(&s)
+                    s.st = 0
+                    s.rep0 = 0; s.rep1 = 0; s.rep2 = 0; s.rep3 = 0
+                }
             }
             if src_len - pos < pack_sz { lzma_state_free(&s); return CODEC_ERR_FORMAT }
-            let st = lzma_decode_chunk(&s, cptr_add(src, pos), pack_sz, out, unp_sz, false)
+            let st = lzma_decode_chunk_at(&s, cptr_add(src, pos), pack_sz, out, out.len - base_out, unp_sz, false)
             if st != CODEC_OK { lzma_state_free(&s); return st }
             pos += pack_sz
         } else {
