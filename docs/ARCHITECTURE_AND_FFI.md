@@ -129,7 +129,9 @@ The Cz-lang compiler subset written in Cz-lang itself (`compiler/cz_bootstrap.cz
 - Supports `--mode=dll|so|dylib|shared` with optional `--exports=sym1,sym2,...` (no `fn main()` required; `cz run` rejects shared libraries).
 - **Windows (`PE64`/`PE32`/`PE64 ARM64`)**: emits `IMAGE_FILE_DLL`, sorted export directory (`DataDirectory[0]`) for binary search in `GetProcAddress`, optional PE32 `.reloc`, and companion `.def` file.
 - **Linux (`ELF64`/`ELF32`/`ELF64 ARM64`)**: emits `ET_DYN` with `DT_SONAME`, SysV `.hash`, section headers, and `DT_TEXTREL`/`R_386_RELATIVE` on x86.
+- **Android (`android-arm64`/`android-x64`)**: emits 16 KB (`0x4000`) page-aligned Bionic `ET_DYN` `.so` (`libc.so`, `liblog.so`, `DT_SONAME`) with zero NDK/Gradle; `scripts/build_apk.ps1` wraps Java/JNI via `javac` + `d8` + `aapt2` + `zipalign -P 16` + `apksigner`. Non-`.so` Android executables emit `PT_INTERP` `/system/bin/linker64`.
 - **macOS (`Mach-O 64 x64`/`ARM64`)**: emits `MH_DYLIB` with `LC_ID_DYLIB`, `LC_SYMTAB`/`LC_DYSYMTAB`, and ad-hoc SHA-256 `LC_CODE_SIGNATURE`.
+- **Indirect calls (`call_ptr` / `IR_CALL_IND`)**: paired with `fn_addr()`, enables pure-Cz COM vtable servers/clients (`std.com`) and direct `JNIEnv*` slot dispatch (e.g., `NewStringUTF` slot `167`) across `x64`, `ARM64`, and `x86` backends.
 
 ---
 
@@ -138,6 +140,7 @@ The Cz-lang compiler subset written in Cz-lang itself (`compiler/cz_bootstrap.cz
 For transparency, the following items are outside local verification scope as of `v8.5.0`:
 
 - **`win-arm64`, `linux-arm64`, `macos-x64`, `macos-arm64`**: executable/dylib headers, exports, and syscalls are structurally validated (and `linux-x64`/`linux-x86` executables plus `win-x64`/`win-x86`/`linux-x64` shared libraries are live-executed via native/WOW64/WSL), while physical ARM64/macOS hardware execution is untested.
+- **Android (`android-arm64` / `android-x64`)**: `examples/android_hello/main.cz` packaged via `scripts/build_apk.ps1` (`~136 KB` dual-ABI APK) is **live-verified on a physical ARM64 Android device** (`Hello from Cz-lang ARM64 (zero-NDK)!`, `czAdd(19, 23) = 42`). `android-x64` is verified via `readelf`/`objdump`/`zipalign`/`apksigner` only. Release store packaging (`d8 --release` + custom release keystore) is not yet automated in `scripts/build_apk.ps1`.
 - **Conditional compilation (`#if`)**: `#if target.*` / `#elif` / `#else` / `#endif` are supported both at top-level declarations and inside function bodies/blocks.
 - **Physical hardware & mainnet endpoints**: not live-tested on physical Windows 7, native 32-bit x86 CPUs, physical USB/GPIO/I2C/SPI/camera/printer/biometric devices, or public Web3 mainnet RPC endpoints.
 - **PDB / CodeView**: MSF `7.00` + `RSDS` binary layout is structurally validated (matching GUID, `S_PUB32`, `DEBUG_S_LINES`), but not yet opened directly inside WinDbg / `cdb` / `llvm-pdbutil`.

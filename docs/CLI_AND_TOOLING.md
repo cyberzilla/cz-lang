@@ -104,8 +104,8 @@ utils = "./vendor/utils"
 | `linux-x64` | ELF64 (`EM_X86_64`) | `SYS_exit(60)` | Wire X11 / Cairo / Auto + `_NET_WM_ICON` | `.symtab` + DWARF v4 `.debug_line` |
 | `linux-x86` | ELF32 (`EM_386`) | `int 0x80` `SYS_exit(1)` | Wire X11 / Cairo / Auto + `_NET_WM_ICON` | `.symtab` + DWARF v4 `.debug_line` |
 | `linux-arm64` | ELF64 (`EM_AARCH64`) | `SYS_exit(93)` | Wire X11 / Cairo / Auto + `_NET_WM_ICON` | `.symtab` + DWARF v4 `.debug_line` |
-| `android-arm64` | ELF64 (`EM_AARCH64`, 16 KB align) | Bionic `.so` (`--mode=so`) + `scripts/build_apk.ps1` | JNI / `liblog.so` *(APK verified via `zipalign`/`apksigner`/`readelf`; untested on physical device/emulator)* | — |
-| `android-x64` | ELF64 (`EM_X86_64`, 16 KB align) | Bionic `.so` (`--mode=so`) + `scripts/build_apk.ps1` | JNI / `liblog.so` *(APK verified via `zipalign`/`apksigner`/`readelf`; untested on physical device/emulator)* | — |
+| `android-arm64` | ELF64 (`EM_AARCH64`, 16 KB align) | Bionic `.so` (`--mode=so`) + `scripts/build_apk.ps1` | JNI / `liblog.so` *(verified live on physical ARM64 Android device)* | — |
+| `android-x64` | ELF64 (`EM_X86_64`, 16 KB align) | Bionic `.so` (`--mode=so`) + `scripts/build_apk.ps1` | JNI / `liblog.so` *(verified via `zipalign`/`apksigner`/`readelf`; untested on x86_64 emulator)* | — |
 | `macos-x64` | Mach-O 64 (`0x01000007`) | BSD `SYS_exit(0x02000001)` *(experimental: header & SHA-256 ad-hoc `LC_CODE_SIGNATURE` validated; untested on macOS hardware)* | Not yet (`CZ055`) | Ad-hoc `CodeDirectory` v0x20400 |
 | `macos-arm64` | Mach-O 64 (`0x0100000C`) | BSD `SYS_exit(1)` *(experimental Apple Silicon: 16 KB pages & SHA-256 ad-hoc `LC_CODE_SIGNATURE` validated; untested on macOS hardware)* | Not yet (`CZ055`) | Ad-hoc `CodeDirectory` v0x20400 |
 | `wasm32` | WebAssembly | Exports / WASI / `--bindgen` (`.js` + `.d.ts`) | — | — |

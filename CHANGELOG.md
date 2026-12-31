@@ -1,5 +1,24 @@
 # Changelog — Cz-lang
 
+## [8.5.0] - 2026-12-31
+
+**Cz-lang v8.5.0 — Zero-NDK/Zero-Gradle Android APKs, `call_ptr` / COM Vtables, Cross-OS Desktop Shell & Pure-Cz Codec Suite (`73` Embedded Modules, `72` Golden Tests)**:
+- **Android targets (`android-arm64`, `android-x64`) & zero-NDK/zero-Gradle APK pipeline**:
+  - Added `--target=android-arm64` and `--target=android-x64` in `src/driver/build.c` / `src/main.c` (`ir.is_android` in `src/ir/ir.h`).
+  - Emits **16 KB (`0x4000`) page-aligned** Bionic `ELF64` `.so` (`PT_LOAD` aligned for Android 15+/16+, default `libc.so`, `DT_SONAME`, `liblog.so`) and `/system/bin/linker64` `PT_INTERP` for non-`.so` executables.
+  - Added [`scripts/build_apk.ps1`](scripts/build_apk.ps1) (`cz.exe` → `javac` → `d8` → `aapt2` → uncompressed `.so` zip → `zipalign -P 16` → `apksigner` v2+v3) and sample [`examples/android_hello/main.cz`](examples/android_hello/main.cz).
+  - **Verified live on a physical ARM64 Android device** (`~136 KB` dual-ABI APK, `Hello from Cz-lang ARM64 (zero-NDK)!`, `czAdd(19, 23) = 42`). Note: currently uses auto-generated debug keystore and `d8` without `--release`.
+- **Indirect function pointer calls (`call_ptr` / `IR_CALL_IND`)**:
+  - Added `call_ptr(fn_ptr, ...args)` across `sema_expr.c`, `ir.h`, `ir_gen.c`, `ir_opt.c`, `regalloc.c`, `direct_buf.c` (x64 Win/Linux), `direct_elf_arm64.c`, `direct_x86.c`, and text asm emitters (`emit_x64_win.c`, `emit_x64_linux.c`, `emit_arm64.c`), with safe handling on `wasm32` and preview VMs.
+- **New embedded stdlib modules (`std/com.cz` & `std/desktop.cz`, total `73` modules)**:
+  - [`std/com.cz`](std/com.cz): `Guid`, `guid_eq`, `guid_format_braced`, `HRESULT` constants, `iid_iunknown`/`iid_iclassfactory`, COM vtable helpers (`com_vtbl_slot`, `com_query_interface`, `com_add_ref`, `com_release`), and Windows `ole32.dll`/`advapi32.dll`/`shell32.dll` (`CoInitializeEx`, `CoCreateInstance`, `CoTaskMemAlloc`/`Free`, per-user `HKCU` `InprocServer32` registration helpers).
+  - [`std/desktop.cz`](std/desktop.cz): Windows `ShellExecuteA` (`desktop_open`, `desktop_reveal`), Linux shell-free `fork`+`execvp("xdg-open")`, Android `liblog.so` (`android_log_info`), macOS stub.
+  - Added golden test [`tests/golden/72_std_com_desktop.cz`](tests/golden/72_std_com_desktop.cz) (Windows PE64 + Linux ELF64 ASan/UBSan).
+- **Earlier `v8.5.0` codec & shared-library milestones (on `main`)**:
+  - Native shared libraries (`.dll`/`.so`/`.dylib`) with `--mode=dll|so|dylib|shared`, `--exports=`, and companion `.def` files.
+  - Pure-Cz compression & archive codec suite: `codec_common`, `xxh64`, `deflate`, `bzip2`, `zstd`, `lzma2` (with cross-chunk stream position & `reset_mode == 1` fix), full RFC 7932 `brotli` decoder + `brotli_dict`, `ppmd7` (7-Zip PPMdH), `ppmd8`, and `rar_common`/`rar1`/`rar2`/`rar3`/`rar5` (`70`–`71` golden tests).
+  - Conditional compilation `#if` inside function blocks, Darwin time/dir syscalls, and `src/driver/embedded_std.h` comment stripping.
+
 ## [7.7.0] - 2026-12-30
 
 **Cz-lang v7.7.0 — `wasm32` Aggregate-Return Fix & Full `--bindgen` Parity (`initSync`, `str` Return, JSON & Host Stubs)**:

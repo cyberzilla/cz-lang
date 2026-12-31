@@ -1,20 +1,21 @@
-# Standard Library Reference (`std/*.cz` — 56 Embedded Modules)
+# Standard Library Reference (`std/*.cz` — 73 Embedded Modules)
 
-All **56 `std/*.cz` modules** are embedded directly inside the compiler binary (`src/driver/embedded_std.h`). No external stdlib files need to be shipped alongside the compiler, and whole-program *tree-shaking* (`ir_shake_unused()` under `--opt=1`) eliminates unreachable functions, globals, externs, and strings so `hello.cz` stays `<= 2 KB` (`--no-rsrc`).
+All **73 `std/*.cz` modules** are embedded directly inside the compiler binary (`src/driver/embedded_std.h`, comment-stripped). No external stdlib files need to be shipped alongside the compiler, and whole-program *tree-shaking* (`ir_shake_unused()` under `--opt=1`) eliminates unreachable functions, globals, externs, and strings so `hello.cz` stays `<= 2 KB` (`--no-rsrc`).
 
-All `56/56` modules are verified to import simultaneously in a single program and compile cleanly across all native targets (`win-x64`, `win-x86`, `win-arm64`, `linux-x64`, `linux-x86`, `linux-arm64`).
+All `73/73` modules compile across native targets (`win-x64`, `win-x86`, `win-arm64`, `linux-x64`, `linux-x86`, `linux-arm64`, plus `#if target.os == "android"` / `"macos"` guards where applicable).
 
 ---
 
-## Category Summary (Total: `56` Modules)
+## Category Summary (Total: `73` Modules)
 
 | Category | Count | Modules |
 | :--- | ---: | :--- |
 | 1. Core, Collections, Threads & Scheduler | 16 | `arena`, `encoding`, `fmt`, `fs`, `map`, `math`, `mem`, `result`, `sched`, `simd`, `strbuf`, `sync`, `sys`, `thread`, `time`, `vec` |
-| 2. UI, Dialog, WebView, Image & Data | 12 | `barcode`, `compress`, `csv`, `dialog`, `image`, `json`, `matrix2d`, `regex`, `sqlite`, `toml`, `ui`, `webview` |
+| 2. UI, Dialog, COM/Desktop, WebView, Image & Data | 14 | `barcode`, `com`, `compress`, `csv`, `desktop`, `dialog`, `image`, `json`, `matrix2d`, `regex`, `sqlite`, `toml`, `ui`, `webview` |
 | 3. Networking, Web & ORM | 7 | `http`, `mqtt`, `net`, `orm`, `tls`, `web`, `ws` |
 | 4. Cryptography, PQC & Web3 | 10 | `aead`, `crypto`, `csprng`, `ed25519`, `pqc`, `secp256k1`, `u256`, `wallet`, `web3`, `x25519` |
 | 5. Hardware & IoT | 11 | `biometric`, `bt`, `camera`, `device`, `gpio`, `i2c`, `printer`, `serial`, `spi`, `usb`, `wifi` |
+| 6. Codecs & Archive Compression | 15 | `brotli`, `brotli_dict`, `bzip2`, `codec_common`, `deflate`, `lzma2`, `ppmd7`, `ppmd8`, `rar1`, `rar2`, `rar3`, `rar5`, `rar_common`, `xxh64`, `zstd` |
 
 ### Stability Tiers
 
@@ -72,11 +73,13 @@ fn main() -> i32 {
 
 ---
 
-## 2. UI, Dialog, WebView, Image & Data (`12` Modules)
+## 2. UI, Dialog, COM/Desktop, WebView, Image & Data (`14` Modules)
 
 | Module | Status | Key Functions / Purpose |
 | :--- | :--- | :--- |
 | `std.ui` | `[stable: pure-Cz]` | Theme constants, layout nodes, and dimension helpers (`ui_default_window_size`, `ui_default_padding`, `ui_clamp_dim`). |
+| `std.com` | `[stable: pure-Cz + Windows FFI]` | Pure-Cz COM vtable helpers, `Guid`, `HRESULT` constants, `iid_iunknown`, `iid_iclassfactory`, `guid_format_braced`, `com_vtbl_slot`, `com_query_interface`, `com_add_ref`, `com_release` (via `fn_addr` + `call_ptr`), plus Windows `ole32.dll`/`advapi32.dll`/`shell32.dll` (`CoInitializeEx`, `CoCreateInstance`, `CoTaskMemAlloc`/`Free`, per-user `HKCU` `com_reg_inproc_hkcu`/`com_unreg_clsid_hkcu`, `com_notify_assoc_changed`). |
+| `std.desktop` | `[stable: OS-native FFI]` | Cross-OS desktop shell integration: Windows `ShellExecuteA` (`desktop_open`, `desktop_reveal`), Linux shell-free `fork`+`execvp("xdg-open")`, Android `liblog.so` (`android_log_info` via `__android_log_write`), macOS stub. |
 | `std.dialog` | `[stable: OS-native FFI]` | Native OS dialogs (Windows `MessageBoxW` + `comdlg32.dll` `OPENFILENAMEW`, safe Linux fallback): `dlg_msgbox`, `dlg_info`, `dlg_confirm`, `dlg_open_file`, `dlg_save_file`. |
 | `std.webview` | `[stable: OS-native FFI]` | Cross-platform zero-CRT WebView runtime discovery (Windows Edge WebView2 Registry + `EmbeddedBrowserWebView.dll` / `WebView2Loader.dll` matching `czwebview.c`; Linux multiarch `libwebkit2gtk-4.1`/`4.0` zero-libc via `openat`; `wasm32` stub), app-window launcher, and two-way JS ↔ Cz-lang loopback HTTP IPC (`127.0.0.1`): `wv_backend_kind`, `wv_is_available`, `wv_runtime_version`, `wv_runtime_path`, `wv_write_temp_html`, `wv_open_url`, `wv_open_html`, `wv_bridge_start`, `wv_bridge_stop`, `wv_bridge_poll`, `wv_bridge_send_html`, `wv_bridge_reply_text`, `wv_bridge_reply_json`, `wv_bridge_js_helper`. |
 | `std.json` | `[stable: pure-Cz]` | Zero-allocation depth-aware JSON reader (prevents nested key shadowing): `json_byte`, `json_is_ws`, `json_skip_string`, `json_key_matches`, `json_find_key_val_pos`, `json_get_i64`, `json_get_bool`, `json_copy_str`. |
@@ -137,3 +140,22 @@ fn main() -> i32 {
 | `std.camera` | `[experimental: FFI binding]` | Cross-OS camera capture (Linux V4L2 `/dev/video*` & Windows Media Foundation; not live-tested on physical camera): `cam_open_v4l2`, `cam_query_cap`, `cam_set_format`, `cam_stream_on`, `cam_stream_off`, `cam_close`, `cam_mf_init`, `cam_mf_shutdown`. |
 | `std.printer` | `[experimental: FFI binding]` | Thermal **ESC/POS**, dot-matrix **ESC/P**, label **ZPL** & **TSPL** encoders (pure-Cz) + TCP 9100 / `winspool.drv` / CUPS transport (not live-tested on physical printers): `escpos_*`, `escp_*`, `zpl_*`, `tspl_*`, `printer_send_tcp_ipv4`, `printer_send_raw`, `printer_cups_print_file`. |
 | `std.biometric` | `[experimental: FFI binding]` | Fingerprint readers & document scanners (WinBio/WIA Windows, libfprint/SANE Linux; not live-tested on physical devices): `bio_fingerprint_unit_count`, `scanner_com_init`, `scanner_sane_init`. |
+
+---
+
+## 6. Codecs & Archive Compression (`15` Modules)
+
+| Module | Status | Key Functions / Purpose |
+| :--- | :--- | :--- |
+| `std.codec_common` | `[stable: pure-Cz]` | Shared bit-readers/writers, CRC/checksum helpers, and common codec buffer utilities. |
+| `std.xxh64` | `[stable: pure-Cz]` | Pure XXH64 fast non-cryptographic 64-bit hash (used by Zstd frames & checksums). |
+| `std.deflate` | `[stable: pure-Cz]` | Pure RFC 1951 DEFLATE encoder & decoder (stored, fixed Huffman, dynamic Huffman). |
+| `std.bzip2` | `[stable: pure-Cz]` | Pure BZip2 (BWT + MTF + Huffman) encoder & decoder. |
+| `std.zstd` | `[stable: pure-Cz]` | Pure Zstandard (RFC 8878) frame encoder & decoder. |
+| `std.lzma2` | `[stable: pure-Cz]` | Pure LZMA1/LZMA2 range coder encoder & decoder with cumulative stream-position tracking and `reset_mode == 1` state reset across chunks. |
+| `std.brotli` | `[stable: pure-Cz]` | Full RFC 7932 Brotli decoder (`WBITS` 10..24, 1/2-level Huffman, context maps, `kCmdLut`, `dist_rb`, LZ77, static dictionary + transforms) + uncompressed framing encoder. |
+| `std.brotli_dict` | `[stable: pure-Cz]` | RFC 7932 static dictionary (122,784 B Base64), prefix/suffix table, 121 transforms, and 2,048-byte context LUT. |
+| `std.ppmd7` | `[stable: pure-Cz]` | Pure 7-Zip PPMdH (PPMd7) range coder encoder & decoder (with `GlueFreeBlocks` + `RestartModel`). |
+| `std.ppmd8` | `[stable: pure-Cz]` | Pure PPMd8 (PPMdI) range coder codec. |
+| `std.rar_common` | `[stable: pure-Cz]` | Shared RAR decoder structures, bitstreams, and tables. |
+| `std.rar1` / `rar2` / `rar3` / `rar5` | `[stable: pure-Cz]` | Pure-Cz RAR1.5, RAR2, RAR3, and RAR5 decompression handlers. |
