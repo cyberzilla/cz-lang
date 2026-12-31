@@ -1,0 +1,268 @@
+// std/com.cz — Pure-Cz COM (Component Object Model) vtable helpers, GUID, HRESULT & Win32 Shell Registry API.
+// [stable: pure-Cz cross-OS core (Guid, HRESULT, vtable dispatch via fn_addr + call_ptr); Win32 ole32/advapi32/shell32 FFI on Windows]
+
+const S_OK: i32 = 0
+const S_FALSE: i32 = 1
+const E_UNEXPECTED: i32 = -2147418113        // 0x8000FFFF
+const E_NOTIMPL: i32 = -2147467263           // 0x80004001
+const E_OUTOFMEMORY: i32 = -2147024882       // 0x8007000E
+const E_INVALIDARG: i32 = -2147024809        // 0x80070057
+const E_NOINTERFACE: i32 = -2147467262       // 0x80004002
+const E_POINTER: i32 = -2147467261           // 0x80004003
+const E_FAIL: i32 = -2147467259              // 0x80004005
+const CLASS_E_NOAGGREGATION: i32 = -2147221232   // 0x80040110
+const CLASS_E_CLASSNOTAVAILABLE: i32 = -2147221231 // 0x80040111
+const REGDB_E_CLASSNOTREG: i32 = -2147221164     // 0x80040154
+
+const COINIT_MULTITHREADED: u32 = 0x0
+const COINIT_APARTMENTTHREADED: u32 = 0x2
+const COINIT_DISABLE_OLE1DDE: u32 = 0x4
+
+const CLSCTX_INPROC_SERVER: u32 = 0x1
+const CLSCTX_LOCAL_SERVER: u32 = 0x4
+const CLSCTX_ALL: u32 = 0x17
+
+struct Guid {
+    data1: u32,
+    data2: u16,
+    data3: u16,
+    data4: [8]u8
+}
+
+fn guid_init(
+    d1: u32, d2: u16, d3: u16,
+    b0: u8, b1: u8, b2: u8, b3: u8,
+    b4: u8, b5: u8, b6: u8, b7: u8
+) -> Guid {
+    var g = Guid { data1: d1, data2: d2, data3: d3, data4: [0; 8] }
+    g.data4[0] = b0
+    g.data4[1] = b1
+    g.data4[2] = b2
+    g.data4[3] = b3
+    g.data4[4] = b4
+    g.data4[5] = b5
+    g.data4[6] = b6
+    g.data4[7] = b7
+    return g
+}
+
+fn guid_eq(a: *Guid, b: *Guid) -> bool {
+    if (a as usize) == 0 || (b as usize) == 0 { return false }
+    if a.data1 != b.data1 || a.data2 != b.data2 || a.data3 != b.data3 { return false }
+    var i: usize = 0
+    while i < 8 {
+        if a.data4[i] != b.data4[i] { return false }
+        i += 1
+    }
+    return true
+}
+
+fn guid_is_zero(g: *Guid) -> bool {
+    if (g as usize) == 0 { return true }
+    if g.data1 != 0 || g.data2 != 0 || g.data3 != 0 { return false }
+    var i: usize = 0
+    while i < 8 {
+        if g.data4[i] != 0 { return false }
+        i += 1
+    }
+    return true
+}
+
+fn com_hex_char(v: u8) -> u8 {
+    let n = v & 0x0F
+    if n < 10 { return 48 + n }
+    return 65 + (n - 10)
+}
+
+fn com_put_hex_byte(dst: *u8, pos: usize, b: u8) -> usize {
+    dst[pos] = com_hex_char(b >> 4)
+    dst[pos + 1] = com_hex_char(b & 0x0F)
+    return pos + 2
+}
+
+fn guid_format_braced(g: *Guid, dst: *u8, cap: usize) -> usize {
+    // Needs 38 chars + NUL = 39 bytes: {XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX}
+    if cap < 39 || (g as usize) == 0 { return 0 }
+    var p: usize = 0
+    dst[p] = 123 // '{'
+    p += 1
+    p = com_put_hex_byte(dst, p, ((g.data1 >> 24) & 0xFF) as u8)
+    p = com_put_hex_byte(dst, p, ((g.data1 >> 16) & 0xFF) as u8)
+    p = com_put_hex_byte(dst, p, ((g.data1 >> 8) & 0xFF) as u8)
+    p = com_put_hex_byte(dst, p, (g.data1 & 0xFF) as u8)
+    dst[p] = 45 // '-'
+    p += 1
+    p = com_put_hex_byte(dst, p, ((g.data2 >> 8) & 0xFF) as u8)
+    p = com_put_hex_byte(dst, p, (g.data2 & 0xFF) as u8)
+    dst[p] = 45
+    p += 1
+    p = com_put_hex_byte(dst, p, ((g.data3 >> 8) & 0xFF) as u8)
+    p = com_put_hex_byte(dst, p, (g.data3 & 0xFF) as u8)
+    dst[p] = 45
+    p += 1
+    p = com_put_hex_byte(dst, p, g.data4[0])
+    p = com_put_hex_byte(dst, p, g.data4[1])
+    dst[p] = 45
+    p += 1
+    var i: usize = 2
+    while i < 8 {
+        p = com_put_hex_byte(dst, p, g.data4[i])
+        i += 1
+    }
+    dst[p] = 125 // '}'
+    p += 1
+    dst[p] = 0
+    return p
+}
+
+fn hr_succeeded(hr: i32) -> bool {
+    return hr >= 0
+}
+
+fn hr_failed(hr: i32) -> bool {
+    return hr < 0
+}
+
+fn iid_iunknown() -> Guid {
+    return guid_init(0x00000000, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46)
+}
+
+fn iid_iclassfactory() -> Guid {
+    return guid_init(0x00000001, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46)
+}
+
+// Read vtable function pointer at slot index `idx` from COM object `obj` (*obj -> lpVtbl -> slot[idx]).
+fn com_vtbl_slot(obj: ptr, idx: usize) -> ptr {
+    if obj == null { return null }
+    let p_vtbl = obj as *ptr
+    let vtbl = *p_vtbl
+    if vtbl == null { return null }
+    let slot_addr = (vtbl as usize) + (idx * sizeof(ptr))
+    let p_fn = slot_addr as *ptr
+    return *p_fn
+}
+
+fn com_set_vtbl_slot(vtbl: *ptr, idx: usize, fn_p: ptr) -> void {
+    let slot_addr = (vtbl as usize) + (idx * sizeof(ptr))
+    let p_fn = slot_addr as *ptr
+    *p_fn = fn_p
+}
+
+fn com_init_iunknown_vtbl(vtbl: *ptr, qi_fn: ptr, addref_fn: ptr, release_fn: ptr) -> void {
+    com_set_vtbl_slot(vtbl, 0, qi_fn)
+    com_set_vtbl_slot(vtbl, 1, addref_fn)
+    com_set_vtbl_slot(vtbl, 2, release_fn)
+}
+
+// IUnknown dispatch (works identically for native Win32 COM objects and pure-Cz COM servers).
+fn com_query_interface(obj: ptr, riid: *Guid, out_obj: *ptr) -> i32 {
+    if obj == null || out_obj == null { return E_POINTER }
+    let fn_p = com_vtbl_slot(obj, 0)
+    if fn_p == null { return E_FAIL }
+    return call_ptr(fn_p, obj, riid as ptr, out_obj as ptr) as i32
+}
+
+fn com_add_ref(obj: ptr) -> u32 {
+    if obj == null { return 0 }
+    let fn_p = com_vtbl_slot(obj, 1)
+    if fn_p == null { return 0 }
+    return call_ptr(fn_p, obj) as u32
+}
+
+fn com_release(obj: ptr) -> u32 {
+    if obj == null { return 0 }
+    let fn_p = com_vtbl_slot(obj, 2)
+    if fn_p == null { return 0 }
+    return call_ptr(fn_p, obj) as u32
+}
+
+#if target.os == "windows"
+const COM_HKCU: usize = 0x80000001
+const COM_REG_SZ: u32 = 1
+const COM_KEY_WRITE: u32 = 0x20006
+const COM_SHCNE_ASSOCCHANGED: u32 = 0x08000000
+const COM_SHCNF_IDLIST: u32 = 0x0000
+
+extern "ole32.dll" fn CoInitializeEx(reserved: ptr, coinit: u32) -> i32
+extern "ole32.dll" fn CoUninitialize() -> void
+extern "ole32.dll" fn CoCreateInstance(rclsid: *Guid, punk_outer: ptr, cls_ctx: u32, riid: *Guid, out_ppv: *ptr) -> i32
+extern "ole32.dll" fn CoTaskMemAlloc(cb: usize) -> ptr
+extern "ole32.dll" fn CoTaskMemFree(pv: ptr) -> void
+extern "ole32.dll" fn CoFreeUnusedLibraries() -> void
+extern "advapi32.dll" fn RegCreateKeyExA(hkey: ptr, subkey: ptr, res: u32, cls: ptr, opts: u32, sam: u32, sa: ptr, out_hk: *ptr, disp: *u32) -> i32
+extern "advapi32.dll" fn RegSetValueExA(hkey: ptr, val_name: ptr, res: u32, typ: u32, data: ptr, cb: u32) -> i32
+extern "advapi32.dll" fn RegDeleteTreeA(hkey: ptr, subkey: ptr) -> i32
+extern "advapi32.dll" fn RegCloseKey(hkey: ptr) -> i32
+extern "shell32.dll" fn SHChangeNotify(event_id: u32, flags: u32, item1: ptr, item2: ptr) -> void
+
+fn com_init_sta() -> i32 {
+    return CoInitializeEx(null, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE)
+}
+
+fn com_init_mta() -> i32 {
+    return CoInitializeEx(null, COINIT_MULTITHREADED)
+}
+
+fn com_uninit() -> void {
+    CoUninitialize()
+}
+
+fn com_cstr_len(p: *u8) -> usize {
+    if (p as usize) == 0 { return 0 }
+    var n: usize = 0
+    while p[n] != 0 { n += 1 }
+    return n
+}
+
+fn com_reg_set_sz(subkey_z: *u8, val_name_z: *u8, data_z: *u8) -> bool {
+    var hk: ptr = null
+    var disp: u32 = 0
+    let rc = RegCreateKeyExA(COM_HKCU as ptr, subkey_z as ptr, 0, null, 0, COM_KEY_WRITE, null, &hk, &disp)
+    if rc != 0 || hk == null { return false }
+    let dlen = (com_cstr_len(data_z) + 1) as u32
+    let rc2 = RegSetValueExA(hk, val_name_z as ptr, 0, COM_REG_SZ, data_z as ptr, dlen)
+    let _c = RegCloseKey(hk)
+    return rc2 == 0
+}
+
+// Per-user (no admin required) HKCU\Software\Classes\CLSID\{...}\InprocServer32 registration.
+fn com_reg_inproc_hkcu(clsid_braced_z: *u8, display_name_z: *u8, dll_path_z: *u8, threading_z: *u8) -> bool {
+    var key: [512]u8 = [0; 512]
+    let pfx = "Software\\Classes\\CLSID\\"
+    var pos: usize = 0
+    var i: usize = 0
+    while i < pfx.len { key[pos] = pfx.ptr[i]; pos += 1; i += 1 }
+    let clen = com_cstr_len(clsid_braced_z)
+    if pos + clen + 24 >= 512 { return false }
+    i = 0
+    while i < clen { key[pos] = clsid_braced_z[i]; pos += 1; i += 1 }
+    key[pos] = 0
+    if !com_reg_set_sz(&key[0], null, display_name_z) { return false }
+    let sfx = "\\InprocServer32"
+    i = 0
+    while i < sfx.len { key[pos] = sfx.ptr[i]; pos += 1; i += 1 }
+    key[pos] = 0
+    if !com_reg_set_sz(&key[0], null, dll_path_z) { return false }
+    if !com_reg_set_sz(&key[0], "ThreadingModel".ptr as *u8, threading_z) { return false }
+    return true
+}
+
+fn com_unreg_clsid_hkcu(clsid_braced_z: *u8) -> bool {
+    var key: [512]u8 = [0; 512]
+    let pfx = "Software\\Classes\\CLSID\\"
+    var pos: usize = 0
+    var i: usize = 0
+    while i < pfx.len { key[pos] = pfx.ptr[i]; pos += 1; i += 1 }
+    let clen = com_cstr_len(clsid_braced_z)
+    if pos + clen + 2 >= 512 { return false }
+    i = 0
+    while i < clen { key[pos] = clsid_braced_z[i]; pos += 1; i += 1 }
+    key[pos] = 0
+    let rc = RegDeleteTreeA(COM_HKCU as ptr, &key[0] as ptr)
+    return rc == 0 || rc == 2 // ERROR_SUCCESS or ERROR_FILE_NOT_FOUND
+}
+
+fn com_notify_assoc_changed() -> void {
+    SHChangeNotify(COM_SHCNE_ASSOCCHANGED, COM_SHCNF_IDLIST, null, null)
+}
+#endif

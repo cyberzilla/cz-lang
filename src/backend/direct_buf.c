@@ -642,7 +642,7 @@ bool emit_direct_code(
         dxra_bind(fn, &xra, offs);
         uint32_t max_args = 0;
         for (uint32_t i = 0; i < fn->instr_count; i++) {
-            if ((fn->instrs[i].op == IR_CALL || fn->instrs[i].op == IR_EXTERN_CALL) &&
+            if ((fn->instrs[i].op == IR_CALL || fn->instrs[i].op == IR_EXTERN_CALL || fn->instrs[i].op == IR_CALL_IND) &&
                 fn->instrs[i].arg_count > max_args) {
                 max_args = fn->instrs[i].arg_count;
             }
@@ -815,7 +815,7 @@ bool emit_direct_code(
                             slot_nonimm_uses[in2->b]++;
                         }
                     }
-                    if (in2->op == IR_CALL || in2->op == IR_EXTERN_CALL || in2->op == IR_ATOMIC_CAS) {
+                    if (in2->op == IR_CALL || in2->op == IR_EXTERN_CALL || in2->op == IR_CALL_IND || in2->op == IR_ATOMIC_CAS) {
                         for (uint32_t k = 0; k < in2->arg_count; k++) {
                             if (in2->args[k] >= 0 && (uint32_t)in2->args[k] < fn->slot_count) {
                                 slot_uses[in2->args[k]]++;
@@ -1392,6 +1392,7 @@ bool emit_direct_code(
                     break;
                 }
                 case IR_CALL:
+                case IR_CALL_IND:
                 case IR_EXTERN_CALL: {
                     bool call_sret = type_needs_indirect_abi(ins->type);
                     uint32_t gpr = call_sret ? 1u : 0u;
@@ -1467,6 +1468,9 @@ bool emit_direct_code(
                         db_u8(code, 0xE8);
                         fix_push(fixes, FIX_CALL_FN, code->len, code->len + 4u, fi, ins->sym_index);
                         db_u32(code, 0);
+                    } else if (ins->op == IR_CALL_IND) {
+                        em_load_rax_rbp(code, NULL, offs[ins->a]);
+                        db_bytes(code, "\xFF\xD0", 2); /* call rax */
                     } else if (is_win) {
                         db_u8(code, 0xFF); db_u8(code, 0x15); /* call qword ptr [rip + iat] */
                         fix_push(fixes, FIX_CALL_EXTERN_IAT, code->len, code->len + 4u, fi, ins->sym_index);

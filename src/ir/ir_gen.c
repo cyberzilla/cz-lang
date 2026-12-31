@@ -92,6 +92,7 @@ const char *ir_op_name(IrOp op) {
         case IR_JMP_IF:         return "JMP_IF";
         case IR_JMP_UNLESS:     return "JMP_UNLESS";
         case IR_CALL:           return "CALL";
+        case IR_CALL_IND:       return "CALL_IND";
         case IR_EXTERN_CALL:    return "EXTERN_CALL";
         case IR_RET:            return "RET";
         case IR_LOAD_GLOBAL:    return "LOAD_GLOBAL";
@@ -1302,6 +1303,27 @@ static int32_t lower_expr(IrGenCtx *ctx, const Expr *e) {
                 IrInstr *ins = emit(fn, IR_ADDR_FN);
                 ins->dst = dst; ins->type = ctx->sema->ty_ptr;
                 ins->sym_index = ctx->sym_to_fn[fsym];
+                return dst;
+            }
+            if (e->sym_id < 0 && e->as.call.callee && e->as.call.callee->kind == EXPR_IDENT &&
+                str_eq_cstr(e->as.call.callee->as.ident.name, "call_ptr")) {
+                uint32_t argc = (uint32_t)e->as.call.arg_count;
+                int32_t fn_slot = lower_expr(ctx, e->as.call.args[0].value);
+                uint32_t call_argc = argc - 1u;
+                int32_t *arg_slots = NULL;
+                if (call_argc > 0) {
+                    arg_slots = (int32_t *)arena_alloc(ctx->mod->arena, call_argc * sizeof(int32_t), 4u);
+                    for (uint32_t i = 0; i < call_argc; i++) {
+                        arg_slots[i] = lower_expr(ctx, e->as.call.args[i + 1u].value);
+                    }
+                }
+                int32_t dst = new_slot(fn, ctx->sema->ty_i64, false, 0);
+                IrInstr *ins = emit(fn, IR_CALL_IND);
+                ins->dst = dst;
+                ins->a = fn_slot;
+                ins->type = ctx->sema->ty_i64;
+                ins->args = arg_slots;
+                ins->arg_count = call_argc;
                 return dst;
             }
             uint32_t argc = (uint32_t)e->as.call.arg_count;

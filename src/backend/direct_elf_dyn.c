@@ -122,7 +122,8 @@ bool elf_dyn_push(ElfDynTable *t, uint32_t ext_id, StrView lib_name, size_t stub
     t->dyn_jmp_offs[k] = jmp_off;
     t->sym_str_offs[k] = 0u;
     bool is_libc = (lib_name.len == 0 || str_eq_cstr(lib_name, "linux"));
-    return elf_dyn_add_lib(t, is_libc ? "libc.so.6" : lib_name.data, is_libc ? 9u : lib_name.len);
+    const char *def_libc = t->is_android ? "libc.so" : "libc.so.6";
+    return elf_dyn_add_lib(t, is_libc ? def_libc : lib_name.data, is_libc ? strlen(def_libc) : lib_name.len);
 }
 
 bool elf_dyn_push_raw(ElfDynTable *t, const char *sym_name, const char *lib_name, size_t stub_off, size_t jmp_off) {

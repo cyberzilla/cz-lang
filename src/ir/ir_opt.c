@@ -200,7 +200,7 @@ static bool bb_copy_and_cse(IrFunc *fn, const bool *addr_taken) {
                 changed = true;
             }
         }
-        if (ins->op == IR_CALL || ins->op == IR_EXTERN_CALL || ins->op == IR_ATOMIC_CAS) {
+        if (ins->op == IR_CALL || ins->op == IR_EXTERN_CALL || ins->op == IR_CALL_IND || ins->op == IR_ATOMIC_CAS) {
             for (uint32_t k = 0; k < ins->arg_count; k++) {
                 int32_t ak = ins->args[k];
                 if (ak >= 0 && (uint32_t)ak < fn->slot_count && copy_of[ak] >= 0) {
@@ -690,7 +690,7 @@ static bool optimize_func(IrFunc *fn) {
             if (ins->op == IR_NOP) continue;
             if (ins->a >= 0) used[ins->a] = true;
             if (ins->b >= 0) used[ins->b] = true;
-            if (ins->op == IR_CALL || ins->op == IR_EXTERN_CALL || ins->op == IR_ATOMIC_CAS) {
+            if (ins->op == IR_CALL || ins->op == IR_EXTERN_CALL || ins->op == IR_CALL_IND || ins->op == IR_ATOMIC_CAS) {
                 for (uint32_t k = 0; k < ins->arg_count; k++) {
                     if (ins->args[k] >= 0) used[ins->args[k]] = true;
                 }
@@ -746,7 +746,7 @@ static bool can_inline_leaf(const IrFunc *cal, uint32_t max_instrs) {
     for (uint32_t i = 0; i < cal->instr_count; i++) {
         IrOp op = cal->instrs[i].op;
         if (op == IR_LABEL || op == IR_JMP || op == IR_JMP_IF || op == IR_JMP_UNLESS ||
-            op == IR_CALL || op == IR_EXTERN_CALL || op == IR_ASM || op == IR_ADDR_OF ||
+            op == IR_CALL || op == IR_EXTERN_CALL || op == IR_CALL_IND || op == IR_ASM || op == IR_ADDR_OF ||
             op == IR_ZERO_MEM || op == IR_FMT_BEGIN || op == IR_FMT_APPEND_STR ||
             op == IR_FMT_APPEND_INT || op == IR_FMT_FINISH ||
             op == IR_UI_SET_TEXT || op == IR_UI_GET_TEXT || op == IR_UI_SET_VALUE ||

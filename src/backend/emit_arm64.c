@@ -656,6 +656,7 @@ static bool emit_arm64_function(StrBuf *out, const IrModule *mod, uint32_t fn_id
                 break;
             }
             case IR_CALL:
+            case IR_CALL_IND:
             case IR_EXTERN_CALL: {
                 bool call_sret = type_needs_indirect_abi(ins->type);
                 ArmArgLoc *locs = ins->arg_count ? (ArmArgLoc *)calloc(ins->arg_count, sizeof(ArmArgLoc)) : NULL;
@@ -693,6 +694,9 @@ static bool emit_arm64_function(StrBuf *out, const IrModule *mod, uint32_t fn_id
                 if (ins->op == IR_CALL) {
                     const IrFunc *callee = &mod->funcs[ins->sym_index];
                     strbuf_push_fmt(out, "    bl cz_fn_%.*s\n", (int)callee->name.len, callee->name.data);
+                } else if (ins->op == IR_CALL_IND) {
+                    emit_load_slot_ra(out, &ra, offsets, ins->a, fn->slots[ins->a].type, "x16", "w16");
+                    strbuf_push_cstr(out, "    blr x16\n");
                 } else {
                     const IrExtern *ext = &mod->externs[ins->sym_index];
                     strbuf_push_fmt(out, "    bl %.*s\n", (int)ext->sym_name.len, ext->sym_name.data);

@@ -160,7 +160,7 @@ bool regalloc_linear_scan_ex(const IrFunc *fn, uint32_t max_regs, bool allow_64b
         if (ins->dst >= 0) { record_pos(eligible, seen, first, last, ins->dst, i); if (eligible[ins->dst]) refs[ins->dst] += w; }
         if (ins->a >= 0)   { record_pos(eligible, seen, first, last, ins->a, i);   if (eligible[ins->a])   refs[ins->a] += w; }
         if (ins->b >= 0)   { record_pos(eligible, seen, first, last, ins->b, i);   if (eligible[ins->b])   refs[ins->b] += w; }
-        if (ins->op == IR_CALL || ins->op == IR_EXTERN_CALL || ins->op == IR_ATOMIC_CAS) {
+        if (ins->op == IR_CALL || ins->op == IR_EXTERN_CALL || ins->op == IR_CALL_IND || ins->op == IR_ATOMIC_CAS) {
             for (uint32_t k = 0; k < ins->arg_count; k++) {
                 int32_t ak = ins->args[k];
                 if (ak >= 0) { record_pos(eligible, seen, first, last, ak, i); if (eligible[ak]) refs[ak] += w; }
@@ -345,7 +345,7 @@ bool regalloc_linear_scan_x64_full(const IrFunc *fn, RegAllocResult *out) {
         if (ins->dst >= 0) { record_pos(eligible, seen, first, last, ins->dst, i); if (eligible[ins->dst]) refs[ins->dst]++; }
         if (ins->a >= 0)   { record_pos(eligible, seen, first, last, ins->a, i);   if (eligible[ins->a])   refs[ins->a]++; }
         if (ins->b >= 0)   { record_pos(eligible, seen, first, last, ins->b, i);   if (eligible[ins->b])   refs[ins->b]++; }
-        if (ins->op == IR_CALL || ins->op == IR_EXTERN_CALL || ins->op == IR_ATOMIC_CAS) {
+        if (ins->op == IR_CALL || ins->op == IR_EXTERN_CALL || ins->op == IR_CALL_IND || ins->op == IR_ATOMIC_CAS) {
             for (uint32_t k = 0; k < ins->arg_count; k++) {
                 int32_t ak = ins->args[k];
                 if (ak >= 0 && (uint32_t)ak < sn) eligible[ak] = false;
@@ -485,7 +485,7 @@ bool regalloc_linear_scan_xmm(const IrFunc *fn, RegAllocResult *out) {
         if (ins->dst >= 0) { record_pos(eligible, seen, first, last, ins->dst, i); if (eligible[ins->dst]) refs[ins->dst] += w; }
         if (ins->a >= 0)   { record_pos(eligible, seen, first, last, ins->a, i);   if (eligible[ins->a])   refs[ins->a] += w; }
         if (ins->b >= 0)   { record_pos(eligible, seen, first, last, ins->b, i);   if (eligible[ins->b])   refs[ins->b] += w; }
-        if (ins->op == IR_CALL || ins->op == IR_EXTERN_CALL || ins->op == IR_ATOMIC_CAS) {
+        if (ins->op == IR_CALL || ins->op == IR_EXTERN_CALL || ins->op == IR_CALL_IND || ins->op == IR_ATOMIC_CAS) {
             for (uint32_t k = 0; k < ins->arg_count; k++) {
                 int32_t ak = ins->args[k];
                 if (ak >= 0 && (uint32_t)ak < fn->slot_count) eligible[ak] = false;
@@ -515,7 +515,7 @@ bool regalloc_linear_scan_xmm(const IrFunc *fn, RegAllocResult *out) {
     /* Exclude any interval that spans a call (xmm8-xmm15 are caller-saved on SysV x64). */
     for (uint32_t i = 0; i < fn->instr_count; i++) {
         const IrInstr *ins = &fn->instrs[i];
-        if (ins->op == IR_CALL || ins->op == IR_EXTERN_CALL || ins->op == IR_ATOMIC_CAS) {
+        if (ins->op == IR_CALL || ins->op == IR_EXTERN_CALL || ins->op == IR_CALL_IND || ins->op == IR_ATOMIC_CAS) {
             for (uint32_t s = 0; s < fn->slot_count; s++) {
                 if (seen[s] && eligible[s] && first[s] <= i && last[s] >= i) {
                     eligible[s] = false;

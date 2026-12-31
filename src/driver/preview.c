@@ -1045,6 +1045,11 @@ static uint64_t vm_exec_func(
                 memcpy(mem + offs[ins->dst], &zero, 8);
                 break;
             }
+            case IR_CALL_IND: {
+                uint64_t zero = 0;
+                if (ins->dst >= 0) memcpy(mem + offs[ins->dst], &zero, 8);
+                break;
+            }
             case IR_FMT_BEGIN: {
                 if (p->fmt_pos > p->fmt_cap / 2u) p->fmt_pos = 0;
                 uint64_t base = (uint64_t)(uintptr_t)(p->fmt_buf + p->fmt_pos);

@@ -1,0 +1,67 @@
+use std.sys
+use std.com
+
+struct FakeComObj {
+    vtbl: ptr,
+    refs: i32,
+    tag: i32
+}
+
+state g_qi_hits: i32 = 0
+
+fn fake_qi(this_p: ptr, riid: *Guid, out_ppv: *ptr) -> i32 {
+    let unk = iid_iunknown()
+    if guid_eq(riid, &unk) {
+        g_qi_hits += 1
+        *out_ppv = this_p
+        let _r = fake_addref(this_p)
+        return S_OK
+    }
+    *out_ppv = null
+    return E_NOINTERFACE
+}
+
+fn fake_addref(this_p: ptr) -> u32 {
+    let obj = this_p as *FakeComObj
+    obj.refs += 1
+    return obj.refs as u32
+}
+
+fn fake_release(this_p: ptr) -> u32 {
+    let obj = this_p as *FakeComObj
+    if obj.refs > 0 { obj.refs -= 1 }
+    return obj.refs as u32
+}
+
+fn main() -> i32 {
+    let unk = iid_iunknown()
+    let cf = iid_iclassfactory()
+    if guid_eq(&unk, &cf) { return 1 }
+    if guid_is_zero(&unk) { return 2 }
+    if !hr_succeeded(S_OK) || hr_succeeded(E_NOINTERFACE) { return 3 }
+    if !hr_failed(E_FAIL) { return 4 }
+
+    var gbuf: [48]u8 = [0; 48]
+    let n = guid_format_braced(&cf, &gbuf[0], 48)
+    if n != 38 { return 5 }
+    let gstr = str { ptr: &gbuf[0] as ptr, len: n }
+    println(gstr)
+
+    var vtbl: [3]ptr = [null; 3]
+    com_init_iunknown_vtbl(&vtbl[0], fn_addr(fake_qi), fn_addr(fake_addref), fn_addr(fake_release))
+    var obj = FakeComObj { vtbl: &vtbl[0] as ptr, refs: 1, tag: 42 }
+
+    var out_p: ptr = null
+    let hr_ok = com_query_interface(&obj as ptr, &unk, &out_p)
+    if hr_ok != S_OK || out_p != (&obj as ptr) || obj.refs != 2 { return 6 }
+    let hr_bad = com_query_interface(&obj as ptr, &cf, &out_p)
+    if hr_bad != E_NOINTERFACE || out_p != null { return 7 }
+
+    let r1 = com_add_ref(&obj as ptr)
+    let r2 = com_release(&obj as ptr)
+    let r3 = com_release(&obj as ptr)
+    if r1 != 3 || r2 != 2 || r3 != 1 || g_qi_hits != 1 { return 8 }
+
+    println("COM_VTABLE_OK")
+    return 0
+}

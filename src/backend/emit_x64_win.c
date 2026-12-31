@@ -896,12 +896,16 @@ static bool emit_function(
             }
 
             case IR_CALL:
+            case IR_CALL_IND:
             case IR_EXTERN_CALL: {
                 bool call_sret = type_needs_indirect_abi(ins->type);
                 emit_call_args(out, d, fn, offsets, ra, ins, call_sret);
                 if (ins->op == IR_CALL) {
                     const IrFunc *callee = &mod->funcs[ins->sym_index];
                     strbuf_push_fmt(out, "    call cz_fn_%.*s\n", (int)callee->name.len, callee->name.data);
+                } else if (ins->op == IR_CALL_IND) {
+                    emit_load_slot(out, d, "rax", fn, offsets, ra, ins->a);
+                    strbuf_push_cstr(out, "    call rax\n");
                 } else {
                     const IrExtern *ext = &mod->externs[ins->sym_index];
                     strbuf_push_fmt(out, "    call %.*s\n", (int)ext->sym_name.len, ext->sym_name.data);

@@ -78,6 +78,7 @@ typedef enum IrOp {
 
     /* Calls & return */
     IR_CALL,
+    IR_CALL_IND,       /* dst = (*a)(args[0..arg_count-1]) (indirect fn pointer call) */
     IR_EXTERN_CALL,
     IR_RET,
 
@@ -202,6 +203,7 @@ typedef struct IrModule {
     bool needs_fmt_rt;
     bool export_roots_only;
     bool is_shared_lib;
+    bool is_android;
     const char *shared_lib_name;
     const char *exports_filter;
     CzAppMeta app_meta;

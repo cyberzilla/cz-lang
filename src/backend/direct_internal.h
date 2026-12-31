@@ -136,6 +136,7 @@ typedef struct ElfDynTable {
     uint32_t *lib_str_offs;
     uint32_t lib_cnt;
     uint32_t lib_cap;
+    bool is_android;
 } ElfDynTable;
 
 extern const uint8_t X11_KEYMAP_NORM[54];

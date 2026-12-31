@@ -713,6 +713,14 @@ static bool target_is_macos_arm64(const BuildOptions *opts) {
     return opts->target && strcmp(opts->target, "macos-arm64") == 0;
 }
 
+static bool target_is_android(const BuildOptions *opts) {
+    return opts->target && (strcmp(opts->target, "android-arm64") == 0 || strcmp(opts->target, "android-x64") == 0);
+}
+
+static bool target_is_android_arm64(const BuildOptions *opts) {
+    return opts->target && strcmp(opts->target, "android-arm64") == 0;
+}
+
 static bool compile_internal(
     const BuildOptions *opts,
     const char *input_path,
@@ -722,10 +730,11 @@ static bool compile_internal(
 ) {
     bool is_wasm = target_is_wasm(opts);
     bool is_macos = target_is_macos(opts);
+    bool is_android = target_is_android(opts);
     bool is_x86 = target_is_x86(opts);
     bool is_win_arm64 = target_is_win_arm64(opts);
-    const BackendTarget *backend = (is_wasm || is_macos || is_x86 || is_win_arm64) ? NULL : backend_find(opts->target);
-    if (!is_wasm && !is_macos && !is_x86 && !is_win_arm64 && !backend) {
+    const BackendTarget *backend = (is_wasm || is_macos || is_android || is_x86 || is_win_arm64) ? NULL : backend_find(opts->target);
+    if (!is_wasm && !is_macos && !is_android && !is_x86 && !is_win_arm64 && !backend) {
         SourceSpan sp = { str_from_cstr(input_path), 1, 1, 0, 1 };
         diag_error(diags_out, 50, sp, str_view("", 0), "target belum didukung: %s", opts->target ? opts->target : "<null>");
         return false;
@@ -753,10 +762,11 @@ static bool compile_internal(
 
     bool is_linux = target_is_linux(opts);
     bool is_arm64 = target_is_arm64(opts);
+    bool is_android_arm64 = target_is_android_arm64(opts);
     bool is_macos_arm64 = target_is_macos_arm64(opts);
     TargetInfo tinfo = {
-        is_wasm ? "wasm" : (is_macos ? "macos" : (is_linux ? "linux" : "windows")),
-        is_wasm ? "wasm32" : (is_x86 ? "x86" : ((is_arm64 || is_win_arm64 || is_macos_arm64) ? "aarch64" : "x86_64"))
+        is_wasm ? "wasm" : (is_macos ? "macos" : (is_android ? "android" : (is_linux ? "linux" : "windows"))),
+        is_wasm ? "wasm32" : (is_x86 ? "x86" : ((is_arm64 || is_android_arm64 || is_win_arm64 || is_macos_arm64) ? "aarch64" : "x86_64"))
     };
     StrView file_view = str_from_cstr(input_path);
     StrView src_view = str_view("", 0);
@@ -838,6 +848,7 @@ static bool compile_internal(
         }
     }
     ir.is_shared_lib = (opts->subsystem == SUBSYSTEM_SHARED);
+    ir.is_android = is_android;
     ir.exports_filter = opts->exports_filter;
     if (ir.is_shared_lib && ir.exports_filter && ir.exports_filter[0] != '\0') {
         SourceSpan sp = { file_view, 1, 1, 0, 1 };
@@ -904,10 +915,10 @@ static bool compile_internal(
 #endif
 
     if (opts->cmd == CMD_BUILD || opts->cmd == CMD_RUN) {
-        if (ir.is_shared_lib || is_wasm || is_macos || is_x86 || is_win_arm64 || opts->asm_tool == ASM_TOOL_DIRECT) {
+        if (ir.is_shared_lib || is_wasm || is_macos || is_android || is_x86 || is_win_arm64 || opts->asm_tool == ASM_TOOL_DIRECT) {
             const char *def_ext = ir.is_shared_lib
-                ? (is_macos ? ".dylib" : (is_linux ? ".so" : ".dll"))
-                : (is_wasm ? ".wasm" : (is_macos ? ".macho" : (is_linux ? ".elf" : ".exe")));
+                ? (is_macos ? ".dylib" : ((is_linux || is_android) ? ".so" : ".dll"))
+                : (is_wasm ? ".wasm" : (is_macos ? ".macho" : ((is_linux || is_android) ? ".elf" : ".exe")));
             if (out_exe_override) { strbuf_clear(out_exe_path); strbuf_push_cstr(out_exe_path, out_exe_override); }
             else if (opts->out_path) { strbuf_clear(out_exe_path); strbuf_push_cstr(out_exe_path, opts->out_path); }
             else derive_path(input_path, def_ext, out_exe_path);
@@ -920,7 +931,7 @@ static bool compile_internal(
             StrBuf pdb_name_buf;
             strbuf_init(&map_buf);
             strbuf_init(&pdb_name_buf);
-            if (opts->debug_info && !is_linux && !is_macos && !is_wasm && !is_x86 && !is_win_arm64) {
+            if (opts->debug_info && !is_linux && !is_android && !is_macos && !is_wasm && !is_x86 && !is_win_arm64) {
                 const char *bn = out_exe_path->data;
                 for (const char *p = out_exe_path->data; *p; p++) {
                     if (*p == '/' || *p == '\\') bn = p + 1;
@@ -940,8 +951,8 @@ static bool compile_internal(
                      : is_x86   ? direct_emit_pe32(&ir, opts->opt_level,
                                                    opts->mode_explicit ? (opts->subsystem == SUBSYSTEM_WINDOWS ? 2u : 3u) : 0u,
                                                    opts->aslr, &dbin, &map_buf, diags_out)
-                     : is_arm64 ? direct_emit_elf64_arm64_ui(&ir, opts->opt_level, (uint32_t)opts->ui_mode, &dbin, diags_out)
-                     : is_linux ? direct_emit_elf64_x64_ui(&ir, opts->opt_level, (uint32_t)opts->ui_mode, &dbin, diags_out)
+                     : (is_arm64 || is_android_arm64) ? direct_emit_elf64_arm64_ui(&ir, opts->opt_level, (uint32_t)opts->ui_mode, &dbin, diags_out)
+                     : (is_linux || is_android) ? direct_emit_elf64_x64_ui(&ir, opts->opt_level, (uint32_t)opts->ui_mode, &dbin, diags_out)
                                 : direct_emit_pe64_pdb(&ir, opts->opt_level,
                                                        opts->mode_explicit ? (opts->subsystem == SUBSYSTEM_WINDOWS ? 2u : 3u) : 0u,
                                                        &dbin, &map_buf, opts->debug_info ? &pdb_bin : NULL, diags_out);
@@ -956,12 +967,12 @@ static bool compile_internal(
                 goto win_cleanup;
             }
 #ifndef _WIN32
-            if (is_linux || is_macos) chmod(out_exe_path->data, 0755);
+            if (is_linux || is_android || is_macos) chmod(out_exe_path->data, 0755);
 #endif
-            if (ir.is_shared_lib && !is_linux && !is_macos && !is_wasm) {
+            if (ir.is_shared_lib && !is_linux && !is_android && !is_macos && !is_wasm) {
                 (void)cz_write_def_file(out_exe_path->data, &ir, ir.shared_lib_name);
             }
-            if (!is_linux && !is_macos && !is_wasm && pdb_bin.len > 0) {
+            if (!is_linux && !is_android && !is_macos && !is_wasm && pdb_bin.len > 0) {
                 StrBuf pdb_path;
                 strbuf_init(&pdb_path);
                 size_t ol = strlen(out_exe_path->data);
@@ -970,7 +981,7 @@ static bool compile_internal(
                 (void)write_entire_file(pdb_path.data, (const char *)pdb_bin.data, pdb_bin.len);
                 strbuf_destroy(&pdb_path);
             }
-            if (!is_linux && !is_macos && !is_wasm && map_buf.len > 0) {
+            if (!is_linux && !is_android && !is_macos && !is_wasm && map_buf.len > 0) {
                 StrBuf map_path;
                 strbuf_init(&map_path);
                 strbuf_push_fmt(&map_path, "%s.cz.map", out_exe_path->data);

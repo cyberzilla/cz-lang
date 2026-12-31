@@ -521,6 +521,7 @@ bool direct_emit_elf64_arm64_ui(const IrModule *mod, uint32_t opt_level, uint32_
     }
     ElfDynTable dt;
     memset(&dt, 0, sizeof(dt));
+    dt.is_android = mod->is_android;
     bool *reach = elf_compute_reachable(mod);
     bool *ext_used = (bool *)calloc(mod->extern_count ? mod->extern_count : 1u, sizeof(bool));
     if (!reach || !ext_used || !elf_dyn_init(&dt, mod->extern_count)) {
@@ -616,7 +617,7 @@ bool a64_emit_ir_funcs(
         dra_bind(fn, &ra, offs);
         uint32_t max_args = 0;
         for (uint32_t i = 0; i < fn->instr_count; i++) {
-            if ((fn->instrs[i].op == IR_CALL || fn->instrs[i].op == IR_EXTERN_CALL) && fn->instrs[i].arg_count > max_args) {
+            if ((fn->instrs[i].op == IR_CALL || fn->instrs[i].op == IR_EXTERN_CALL || fn->instrs[i].op == IR_CALL_IND) && fn->instrs[i].arg_count > max_args) {
                 max_args = fn->instrs[i].arg_count;
             }
         }
@@ -943,7 +944,7 @@ bool a64_emit_ir_funcs(
                 case IR_UI_MARK_DIRTY:
                     a64_mov_imm64(&code, 0, ins->imm_u64);
                     a64_bl_to(&code, ui_offs.mark_dirty_off); break;
-                case IR_CALL: case IR_EXTERN_CALL: {
+                case IR_CALL: case IR_CALL_IND: case IR_EXTERN_CALL: {
                     bool call_sret = type_needs_indirect_abi(ins->type);
                     uint32_t pg_c = 0, pf_c = 0, ps_c = 0;
                     for (uint32_t a = 0; a < ins->arg_count; a++) {
@@ -964,9 +965,9 @@ bool a64_emit_ir_funcs(
                         }
                     }
                     if (call_sret && ins->dst >= 0) a64_sub_fp(&code, 8, offs[ins->dst]);
-                    if (ins->op == IR_CALL) a64_fix(&fl, A64F_BL_FN, code.len, fi, ins->sym_index, 0);
-                    else                    a64_fix(&fl, A64F_BL_SYS, code.len, fi, ins->sym_index, 0);
-                    a64_i(&code, 0x94000000u);
+                    if (ins->op == IR_CALL) { a64_fix(&fl, A64F_BL_FN, code.len, fi, ins->sym_index, 0); a64_i(&code, 0x94000000u); }
+                    else if (ins->op == IR_CALL_IND) { a64_ld_slot(&code, 16, NULL, offs[ins->a]); a64_i(&code, 0xD63F0200u); /* blr x16 */ }
+                    else { a64_fix(&fl, A64F_BL_SYS, code.len, fi, ins->sym_index, 0); a64_i(&code, 0x94000000u); }
                     if (ins->dst >= 0 && !call_sret) {
                         if (type_is_float(ins->type)) a64_st_fp(&code, 0, ins->type, offs[ins->dst]);
                         else { a64_mov_reg(&code, 9, 0); a64_narrow_x9(&code, ins->type); a64_st_slot(&code, 9, ins->type, offs[ins->dst]); }
@@ -1033,11 +1034,12 @@ static bool a64_elf64_emit_finish(
 ) {
     bool ok = true;
     bool is_so = mod->is_shared_lib;
+    uint64_t page_align = mod->is_android ? 0x4000ULL : 0x1000ULL;
     uint64_t base_va = is_so ? 0ULL : 0x400000ULL;
-    uint64_t text_va = base_va + 0x1000ULL;
-    size_t text_file_off = 0x1000u;
-    size_t ro_file_off = text_file_off + align_up(code.len, 0x1000u);
-    uint64_t ro_va = text_va + align_up(code.len, 0x1000u);
+    uint64_t text_va = base_va + page_align;
+    size_t text_file_off = (size_t)page_align;
+    size_t ro_file_off = text_file_off + align_up(code.len, (size_t)page_align);
+    uint64_t ro_va = text_va + align_up(code.len, page_align);
 
     DirectBin ro; memset(&ro, 0, sizeof(ro));
     uint64_t *str_vas = (uint64_t *)calloc(mod->string_count ? mod->string_count : 1u, sizeof(uint64_t));
@@ -1077,10 +1079,15 @@ static bool a64_elf64_emit_finish(
     uint32_t *exp_idx = NULL, exp_cnt = 0u;
     if (is_so) (void)cz_collect_exports(mod, &exp_idx, &exp_cnt);
     bool emit_dyn = is_so || (dt.dyn_cnt > 0);
-    size_t interp_off = 0, dynstr_off = 0, dynstr_sz = 0, dynsym_off = 0, dynsym_sz = 0;
+    size_t interp_off = 0, interp_len = 0, dynstr_off = 0, dynstr_sz = 0, dynsym_off = 0, dynsym_sz = 0;
     size_t hash_off = 0, hash_sz = 0, rela_off = 0, soname_off = 0;
     if (emit_dyn) {
-        if (!is_so && dt.dyn_cnt > 0) { interp_off = ro.len; db_bytes(&ro, "/lib/ld-linux-aarch64.so.1\0", 27); }
+        if (!is_so && dt.dyn_cnt > 0) {
+            interp_off = ro.len;
+            const char *ip = mod->is_android ? "/system/bin/linker64" : "/lib/ld-linux-aarch64.so.1";
+            interp_len = strlen(ip) + 1u;
+            db_bytes(&ro, ip, interp_len);
+        }
         dynstr_off = ro.len; db_u8(&ro, 0);
         if (is_so && mod->shared_lib_name && mod->shared_lib_name[0]) {
             soname_off = ro.len - dynstr_off; db_bytes(&ro, mod->shared_lib_name, strlen(mod->shared_lib_name) + 1u);
@@ -1126,8 +1133,8 @@ static bool a64_elf64_emit_finish(
         if (dt.dyn_cnt > 0) { db_pad_to(&ro, 8u); rela_off = ro.len; db_zeros(&ro, (size_t)dt.dyn_cnt * 24u); }
     }
 
-    size_t rw_file_off = ro_file_off + align_up(ro.len, 0x1000u);
-    uint64_t rw_va = ro_va + align_up(ro.len, 0x1000u);
+    size_t rw_file_off = ro_file_off + align_up(ro.len, (size_t)page_align);
+    uint64_t rw_va = ro_va + align_up(ro.len, page_align);
     DirectBin rw; memset(&rw, 0, sizeof(rw));
     uint64_t *glob_vas = (uint64_t *)calloc(mod->global_count ? mod->global_count : 1u, sizeof(uint64_t));
     for (uint32_t i = 0; i < mod->global_count; i++) {
@@ -1256,25 +1263,25 @@ static bool a64_elf64_emit_finish(
             db_u64(out, (uint64_t)phnum * 56ULL); db_u64(out, (uint64_t)phnum * 56ULL); db_u64(out, 8u);
             db_u32(out, 3u); db_u32(out, 4u);
             db_u64(out, ro_file_off + interp_off); db_u64(out, ro_va + interp_off); db_u64(out, ro_va + interp_off);
-            db_u64(out, 27u); db_u64(out, 27u); db_u64(out, 1u);
+            db_u64(out, interp_len); db_u64(out, interp_len); db_u64(out, 1u);
         }
         if (emit_dyn) {
             db_u32(out, 1u); db_u32(out, 4u);
             db_u64(out, 0u); db_u64(out, base_va); db_u64(out, base_va);
-            db_u64(out, 0x1000u); db_u64(out, 0x1000u); db_u64(out, 0x1000u);
+            db_u64(out, page_align); db_u64(out, page_align); db_u64(out, page_align);
         }
         /* PT_LOAD: RX .text */
         db_u32(out, 1u); db_u32(out, 5u);
         db_u64(out, text_file_off); db_u64(out, text_va); db_u64(out, text_va);
-        db_u64(out, code.len); db_u64(out, code.len); db_u64(out, 0x1000u);
+        db_u64(out, code.len); db_u64(out, code.len); db_u64(out, page_align);
         /* PT_LOAD: R .rodata */
         db_u32(out, 1u); db_u32(out, 4u);
         db_u64(out, ro_file_off); db_u64(out, ro_va); db_u64(out, ro_va);
-        db_u64(out, ro.len ? ro.len : 1u); db_u64(out, ro.len ? ro.len : 1u); db_u64(out, 0x1000u);
+        db_u64(out, ro.len ? ro.len : 1u); db_u64(out, ro.len ? ro.len : 1u); db_u64(out, page_align);
         /* PT_LOAD: RW .data/.bss */
         db_u32(out, 1u); db_u32(out, 6u);
         db_u64(out, rw_file_off); db_u64(out, rw_va); db_u64(out, rw_va);
-        db_u64(out, rw_filesz); db_u64(out, rw_memsz); db_u64(out, 0x1000u);
+        db_u64(out, rw_filesz); db_u64(out, rw_memsz); db_u64(out, page_align);
         if (emit_dyn) {
             db_u32(out, 2u); db_u32(out, 6u);
             db_u64(out, rw_file_off + dyn_off); db_u64(out, rw_va + dyn_off); db_u64(out, rw_va + dyn_off);

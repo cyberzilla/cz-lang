@@ -188,6 +188,29 @@ static Type *check_call(SemaCtx *ctx, Expr *e, Type *expected) {
             e->sym_id = -1;
             return ctx->res->ty_ptr;
         }
+        if (str_eq_cstr(bn, "call_ptr")) {
+            if (e->as.call.arg_count < 1u || e->as.call.arg_count > 11u) {
+                diag_error(ctx->diags, 24, e->span, ctx->source_text,
+                           "call_ptr() membutuhkan 1..11 argumen (fn_ptr + 0..10 arg)");
+                return ctx->res->ty_error;
+            }
+            Type *ft = sema_check_expr(ctx, e->as.call.args[0].value, ctx->res->ty_ptr);
+            if (!type_is_ptr(ft) && !type_is_int(ft)) {
+                diag_error(ctx->diags, 22, e->as.call.args[0].value->span, ctx->source_text,
+                           "argumen pertama call_ptr() harus berupa pointer fungsi");
+                return ctx->res->ty_error;
+            }
+            for (size_t i = 1u; i < e->as.call.arg_count; i++) {
+                Type *at = sema_check_expr(ctx, e->as.call.args[i].value, NULL);
+                if (at->kind == TY_STRUCT || at->kind == TY_ENUM || at->kind == TY_ARRAY || at->kind == TY_STR || type_is_float(at)) {
+                    diag_error(ctx->diags, 22, e->as.call.args[i].value->span, ctx->source_text,
+                               "call_ptr() hanya mendukung argumen skalar integer/bool/pointer");
+                    return ctx->res->ty_error;
+                }
+            }
+            e->sym_id = -1;
+            return ctx->res->ty_i64;
+        }
         if (str_eq_cstr(bn, "atomic_fence")) {
             if (e->as.call.arg_count != 0u) {
                 diag_error(ctx->diags, 24, e->span, ctx->source_text, "atomic_fence() tidak menerima argumen");

@@ -803,6 +803,26 @@ bool x32_emit_module(
                     db_u8(code, 0xB8u); x32_fix_push(fl, X32F_ABS_FN, code->len, fi, in->sym_index); db_u32(code, 0);
                     x32_st32(code, &ra, in->dst, sd);
                     break;
+                case IR_CALL_IND: {
+                    uint32_t abytes = 0;
+                    for (int32_t a = (int32_t)in->arg_count - 1; a >= 0; a--) {
+                        int32_t as = in->args[a];
+                        const Type *pt = fn->slots[as].type;
+                        if (x32_is_i64(pt) || x32_is_f64(pt)) {
+                            db_bytes(code, "\xFF\xB5", 2); db_u32(code, (uint32_t)(soff[as] + 4));
+                            db_bytes(code, "\xFF\xB5", 2); db_u32(code, (uint32_t)soff[as]);
+                            abytes += 8u;
+                        } else {
+                            x32_push32(code, &ra, as, soff[as]);
+                            abytes += 4u;
+                        }
+                    }
+                    x32_ld32(code, &ra, in->a, sa);
+                    db_bytes(code, "\xFF\xD0", 2); /* call eax */
+                    if (!is_win_stdcall && abytes > 0) { db_bytes(code, "\x81\xC4", 2); db_u32(code, abytes); }
+                    if (in->dst >= 0) { x32_emit_store_slot64(code, sd); }
+                    break;
+                }
                 case IR_CALL: {
                     const IrFunc *callee = &mod->funcs[in->sym_index];
                     bool csret = x32_is_agg(callee->ret_type);

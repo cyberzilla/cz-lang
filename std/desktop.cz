@@ -1,0 +1,93 @@
+// std/desktop.cz — Cross-OS desktop shell integration (Windows ShellExecute, Linux XDG .desktop/xdg-open, macOS stub, Android logcat).
+// [stable: Windows ShellExecuteA / Linux XDG + fork/execvp / Android liblog.so]
+
+#if target.os == "windows"
+extern "shell32.dll" fn ShellExecuteA(hwnd: ptr, op: ptr, file: ptr, params: ptr, dir: ptr, show_cmd: i32) -> isize
+
+fn desktop_copy_z(dst: *u8, cap: usize, s: str) -> bool {
+    if s.len + 1 > cap { return false }
+    var i: usize = 0
+    while i < s.len { dst[i] = s.ptr[i]; i += 1 }
+    dst[s.len] = 0
+    return true
+}
+
+fn desktop_open(target: str) -> bool {
+    var buf: [1024]u8 = [0; 1024]
+    if !desktop_copy_z(&buf[0], 1024, target) { return false }
+    let rc = ShellExecuteA(null, "open".ptr as ptr, &buf[0] as ptr, null, null, 1)
+    return rc > 32
+}
+
+fn desktop_reveal(path: str) -> bool {
+    var params: [1048]u8 = [0; 1048]
+    let pfx = "/select,\""
+    var p: usize = 0
+    var i: usize = 0
+    if pfx.len + path.len + 2 > 1048 { return false }
+    while i < pfx.len { params[p] = pfx.ptr[i]; p += 1; i += 1 }
+    i = 0
+    while i < path.len { params[p] = path.ptr[i]; p += 1; i += 1 }
+    params[p] = 34 // '"'
+    params[p + 1] = 0
+    let rc = ShellExecuteA(null, "open".ptr as ptr, "explorer.exe".ptr as ptr, &params[0] as ptr, null, 1)
+    return rc > 32
+}
+#elif target.os == "linux"
+extern "libc.so.6" fn fork() -> i32
+extern "libc.so.6" fn execvp(file: ptr, argv: ptr) -> i32
+extern "libc.so.6" fn _exit(code: i32) -> void
+
+fn desktop_open(target: str) -> bool {
+    var buf: [1024]u8 = [0; 1024]
+    if target.len + 1 > 1024 { return false }
+    var i: usize = 0
+    while i < target.len { buf[i] = target.ptr[i]; i += 1 }
+    buf[target.len] = 0
+    let pid = fork()
+    if pid < 0 { return false }
+    if pid == 0 {
+        var argv: [3]ptr = [null; 3]
+        argv[0] = "xdg-open".ptr as ptr
+        argv[1] = &buf[0] as ptr
+        argv[2] = null
+        let _r = execvp("xdg-open".ptr as ptr, &argv[0] as ptr)
+        _exit(127)
+    }
+    return true
+}
+
+fn desktop_reveal(path: str) -> bool {
+    return desktop_open(path)
+}
+#elif target.os == "android"
+const ANDROID_LOG_INFO: i32 = 4
+const ANDROID_LOG_WARN: i32 = 5
+const ANDROID_LOG_ERROR: i32 = 6
+
+extern "liblog.so" fn __android_log_write(prio: i32, tag: ptr, text: ptr) -> i32
+
+fn android_log_info(tag_z: *u8, msg_z: *u8) -> i32 {
+    return __android_log_write(ANDROID_LOG_INFO, tag_z as ptr, msg_z as ptr)
+}
+
+fn desktop_open(target: str) -> bool {
+    let _t = target
+    return false
+}
+
+fn desktop_reveal(path: str) -> bool {
+    let _p = path
+    return false
+}
+#else
+fn desktop_open(target: str) -> bool {
+    let _t = target
+    return false
+}
+
+fn desktop_reveal(path: str) -> bool {
+    let _p = path
+    return false
+}
+#endif

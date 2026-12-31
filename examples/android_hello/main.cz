@@ -1,0 +1,26 @@
+// examples/android_hello/main.cz — Zero-NDK Android JNI shared library (libczapp.so, ARM64 / x64).
+// Build APK: pwsh -ExecutionPolicy Bypass -File scripts\build_apk.ps1 -InputFile examples\android_hello\main.cz -OutApk examples\android_hello\hello.apk
+use std.desktop
+
+// JNINativeInterface::NewStringUTF is slot 167 (offset 1336 on 64-bit).
+fn jni_new_string_utf(env: ptr, utf8_z: *u8) -> ptr {
+    let p_tbl = env as *ptr
+    let tbl = *p_tbl
+    let p_fn = ((tbl as usize) + (167 * sizeof(ptr))) as *ptr
+    let fn_new_utf = *p_fn
+    return call_ptr(fn_new_utf, env, utf8_z as ptr) as ptr
+}
+
+fn Java_com_czlang_hello_MainActivity_czAdd(env: ptr, thiz: ptr, a: i32, b: i32) -> i32 {
+    let _e = env
+    let _t = thiz
+    return a + b
+}
+
+fn Java_com_czlang_hello_MainActivity_czGreeting(env: ptr, thiz: ptr) -> ptr {
+    let _t = thiz
+    #if target.os == "android"
+    let _l = android_log_info("CzLang".ptr as *u8, "Hello from Cz-lang ARM64 zero-NDK!".ptr as *u8)
+    #endif
+    return jni_new_string_utf(env, "Hello from Cz-lang ARM64 (zero-NDK)!".ptr as *u8)
+}
