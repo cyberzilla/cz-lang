@@ -1,0 +1,276 @@
+// std/codec_common.cz — [stable: pure-Cz] Shared buffer, endian, CRC32 & status helpers for std codecs
+use std.sys
+
+const CODEC_OK: i32 = 0
+const CODEC_ERR_INVALID_ARG: i32 = -1
+const CODEC_ERR_OOM: i32 = -2
+const CODEC_ERR_FORMAT: i32 = -4
+const CODEC_ERR_CRC: i32 = -5
+const CODEC_ERR_UNSUPPORTED: i32 = -8
+const CODEC_ERR_OVERFLOW: i32 = -10
+
+fn cptr_add(p: *u8, off: usize) -> *u8 {
+    return ((p as usize) + off) as *u8
+}
+
+fn cmem_zero(dst: *u8, len: usize) -> void {
+    var i: usize = 0
+    while i < len {
+        dst[i] = 0
+        i += 1
+    }
+}
+
+fn cmem_copy(dst: *u8, src: *u8, len: usize) -> void {
+    var i: usize = 0
+    while i + 8 <= len {
+        let d = ((dst as usize) + i) as *u64
+        let s = ((src as usize) + i) as *u64
+        *d = *s
+        i += 8
+    }
+    while i < len {
+        dst[i] = src[i]
+        i += 1
+    }
+}
+
+fn cmem_move(dst: *u8, src: *u8, len: usize) -> void {
+    if (dst as usize) <= (src as usize) || (dst as usize) >= (src as usize) + len {
+        cmem_copy(dst, src, len)
+        return
+    }
+    var i: usize = len
+    while i > 0 {
+        i -= 1
+        dst[i] = src[i]
+    }
+}
+
+fn cmem_eq(a: *u8, b: *u8, len: usize) -> bool {
+    var i: usize = 0
+    while i < len {
+        if a[i] != b[i] { return false }
+        i += 1
+    }
+    return true
+}
+
+fn cread_u16_le(p: *u8) -> u16 {
+    return ((p[0] as u32) | ((p[1] as u32) << 8)) as u16
+}
+
+fn cread_u32_le(p: *u8) -> u32 {
+    return (p[0] as u32) |
+           ((p[1] as u32) << 8) |
+           ((p[2] as u32) << 16) |
+           ((p[3] as u32) << 24)
+}
+
+fn cread_u64_le(p: *u8) -> u64 {
+    return (cread_u32_le(p) as u64) |
+           ((cread_u32_le(cptr_add(p, 4)) as u64) << 32)
+}
+
+fn cwrite_u16_le(p: *u8, v: u16) -> void {
+    let x = v as u32
+    p[0] = (x & 0xFF) as u8
+    p[1] = ((x >> 8) & 0xFF) as u8
+}
+
+fn cwrite_u32_le(p: *u8, v: u32) -> void {
+    p[0] = (v & 0xFF) as u8
+    p[1] = ((v >> 8) & 0xFF) as u8
+    p[2] = ((v >> 16) & 0xFF) as u8
+    p[3] = ((v >> 24) & 0xFF) as u8
+}
+
+fn cwrite_u64_le(p: *u8, v: u64) -> void {
+    cwrite_u32_le(p, (v & 0xFFFFFFFF) as u32)
+    cwrite_u32_le(cptr_add(p, 4), ((v >> 32) & 0xFFFFFFFF) as u32)
+}
+
+fn cread_u16_be(p: *u8) -> u16 {
+    return (((p[0] as u32) << 8) | (p[1] as u32)) as u16
+}
+
+fn cread_u32_be(p: *u8) -> u32 {
+    return ((p[0] as u32) << 24) |
+           ((p[1] as u32) << 16) |
+           ((p[2] as u32) << 8) |
+           (p[3] as u32)
+}
+
+fn cwrite_u32_be(p: *u8, v: u32) -> void {
+    p[0] = ((v >> 24) & 0xFF) as u8
+    p[1] = ((v >> 16) & 0xFF) as u8
+    p[2] = ((v >> 8) & 0xFF) as u8
+    p[3] = (v & 0xFF) as u8
+}
+
+fn cbytes_alloc(size: usize) -> *u8 {
+    var sz = size
+    if sz == 0 { sz = 1 }
+    return sys_alloc(sz) as *u8
+}
+
+fn cbytes_free(p: *u8, cap: usize) -> void {
+    if (p as usize) != 0 {
+        let _ok = sys_free_sized(p as ptr, cap)
+    }
+}
+
+struct CodecBuf {
+    data: *u8,
+    len: usize,
+    cap: usize
+}
+
+fn cbuf_init(b: *CodecBuf) -> void {
+    b.data = null as *u8
+    b.len = 0
+    b.cap = 0
+}
+
+fn cbuf_free(b: *CodecBuf) -> void {
+    if (b.data as usize) != 0 {
+        let _ok = sys_free_sized(b.data as ptr, b.cap)
+    }
+    b.data = null as *u8
+    b.len = 0
+    b.cap = 0
+}
+
+fn cbuf_clear(b: *CodecBuf) -> void {
+    b.len = 0
+}
+
+fn cbuf_reserve(b: *CodecBuf, additional: usize) -> i32 {
+    if additional > (0x7FFFFFFFFFFFFFFF as usize) - b.len {
+        return CODEC_ERR_OVERFLOW
+    }
+    let need = b.len + additional
+    if need <= b.cap { return CODEC_OK }
+    var new_cap = b.cap
+    if new_cap == 0 { new_cap = 4096 }
+    while new_cap < need {
+        if new_cap > (0x3FFFFFFFFFFFFFFF as usize) {
+            new_cap = need
+            break
+        }
+        new_cap = new_cap * 2
+    }
+    let np = sys_alloc(new_cap) as *u8
+    if (np as usize) == 0 { return CODEC_ERR_OOM }
+    if b.len > 0 {
+        cmem_copy(np, b.data, b.len)
+    }
+    if (b.data as usize) != 0 {
+        let _ok = sys_free_sized(b.data as ptr, b.cap)
+    }
+    b.data = np
+    b.cap = new_cap
+    return CODEC_OK
+}
+
+fn cbuf_resize(b: *CodecBuf, new_len: usize) -> i32 {
+    if new_len > b.len {
+        let st = cbuf_reserve(b, new_len - b.len)
+        if st != CODEC_OK { return st }
+        cmem_zero(cptr_add(b.data, b.len), new_len - b.len)
+    }
+    b.len = new_len
+    return CODEC_OK
+}
+
+fn cbuf_push(b: *CodecBuf, byte: u8) -> i32 {
+    if b.len >= b.cap {
+        let st = cbuf_reserve(b, 1)
+        if st != CODEC_OK { return st }
+    }
+    b.data[b.len] = byte
+    b.len += 1
+    return CODEC_OK
+}
+
+fn cbuf_append(b: *CodecBuf, src: *u8, len: usize) -> i32 {
+    if len == 0 { return CODEC_OK }
+    let st = cbuf_reserve(b, len)
+    if st != CODEC_OK { return st }
+    cmem_copy(cptr_add(b.data, b.len), src, len)
+    b.len += len
+    return CODEC_OK
+}
+
+fn cbuf_append_u16_le(b: *CodecBuf, v: u16) -> i32 {
+    var tmp: [2]u8 = [0; 2]
+    cwrite_u16_le(&tmp[0], v)
+    return cbuf_append(b, &tmp[0], 2)
+}
+
+fn cbuf_append_u32_le(b: *CodecBuf, v: u32) -> i32 {
+    var tmp: [4]u8 = [0; 4]
+    cwrite_u32_le(&tmp[0], v)
+    return cbuf_append(b, &tmp[0], 4)
+}
+
+// Slice-by-8 IEEE 802.3 CRC32
+struct CodecCrc32Table {
+    t: [2048]u32
+}
+
+fn ccrc32_table_init(tbl: *CodecCrc32Table) -> void {
+    var i: usize = 0
+    while i < 256 {
+        var c: u32 = i as u32
+        var k: i32 = 0
+        while k < 8 {
+            if (c & 1) != 0 {
+                c = 0xEDB88320 ^ (c >> 1)
+            } else {
+                c = c >> 1
+            }
+            k += 1
+        }
+        tbl.t[i] = c
+        i += 1
+    }
+    var layer: usize = 1
+    while layer < 8 {
+        i = 0
+        while i < 256 {
+            let prev = tbl.t[(layer - 1) * 256 + i]
+            tbl.t[layer * 256 + i] = (prev >> 8) ^ tbl.t[(prev & 0xFF) as usize]
+            i += 1
+        }
+        layer += 1
+    }
+}
+
+fn ccrc32_update_fast(tbl: *CodecCrc32Table, crc_in: u32, data: *u8, len: usize) -> u32 {
+    if len == 0 { return crc_in }
+    var c: u32 = crc_in ^ 0xFFFFFFFF
+    var pos: usize = 0
+    while pos + 8 <= len {
+        let lo = cread_u32_le(cptr_add(data, pos)) ^ c
+        let hi = cread_u32_le(cptr_add(data, pos + 4))
+        c = tbl.t[7 * 256 + ((lo & 0xFF) as usize)] ^
+            tbl.t[6 * 256 + (((lo >> 8) & 0xFF) as usize)] ^
+            tbl.t[5 * 256 + (((lo >> 16) & 0xFF) as usize)] ^
+            tbl.t[4 * 256 + (((lo >> 24) & 0xFF) as usize)] ^
+            tbl.t[3 * 256 + ((hi & 0xFF) as usize)] ^
+            tbl.t[2 * 256 + (((hi >> 8) & 0xFF) as usize)] ^
+            tbl.t[1 * 256 + (((hi >> 16) & 0xFF) as usize)] ^
+            tbl.t[0 * 256 + (((hi >> 24) & 0xFF) as usize)]
+        pos += 8
+    }
+    while pos < len {
+        c = (c >> 8) ^ tbl.t[((c ^ (data[pos] as u32)) & 0xFF) as usize]
+        pos += 1
+    }
+    return c ^ 0xFFFFFFFF
+}
+
+fn ccrc32_fast(tbl: *CodecCrc32Table, data: *u8, len: usize) -> u32 {
+    return ccrc32_update_fast(tbl, 0, data, len)
+}

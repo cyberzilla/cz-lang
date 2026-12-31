@@ -1,4 +1,5 @@
 // std/compress.cz — [stable: pure-Cz] Zero-CRT lossless RLE + DEFLATE-stored/zlib-adler32 codec (zero-alloc)
+// For full dynamic-buffer codecs, see std.deflate, std.bzip2, std.zstd, std.lzma2, std.ppmd8, std.brotli, std.rar1..5, and std.xxh64.
 
 fn adler32(data: *u8, len: usize) -> u32 {
     var s1: u32 = 1

@@ -1,0 +1,186 @@
+// std/brotli.cz — [experimental: pure-Cz] RFC 7932 Brotli framing & uncompressed meta-block codec
+use std.codec_common
+
+// LSB-first bit writer/reader matching RFC 7932 §1.5
+struct BrBW {
+    buf: *CodecBuf,
+    acc: u64,
+    bits: u32
+}
+
+fn br_bw_init(w: *BrBW, buf: *CodecBuf) -> void {
+    w.buf = buf; w.acc = 0; w.bits = 0
+}
+
+fn br_bw_put(w: *BrBW, val: u32, n: u32) -> void {
+    if n == 0 { return }
+    let mask = ((1 as u64) << (n as u64)) - 1
+    w.acc = w.acc | (((val as u64) & mask) << (w.bits as u64))
+    w.bits += n
+    while w.bits >= 8 {
+        let _p = cbuf_push(w.buf, (w.acc & 0xFF) as u8)
+        w.acc = w.acc >> 8
+        w.bits -= 8
+    }
+}
+
+fn br_bw_align(w: *BrBW) -> void {
+    let rem = w.bits & 7
+    if rem > 0 { br_bw_put(w, 0, 8 - rem) }
+}
+
+struct BrBR {
+    src: *u8,
+    len: usize,
+    pos: usize,
+    acc: u64,
+    bits: u32
+}
+
+fn br_br_init(r: *BrBR, src: *u8, len: usize) -> void {
+    r.src = src; r.len = len; r.pos = 0; r.acc = 0; r.bits = 0
+}
+
+fn br_br_read(r: *BrBR, n: u32, ok: *bool) -> u32 {
+    if n == 0 { return 0 }
+    while r.bits < n && r.pos < r.len {
+        r.acc = r.acc | ((r.src[r.pos] as u64) << (r.bits as u64))
+        r.pos += 1
+        r.bits += 8
+    }
+    if r.bits < n { *ok = false; return 0 }
+    let mask = (((1 as u64) << (n as u64)) - 1) as u32
+    let v = (r.acc as u32) & mask
+    r.acc = r.acc >> (n as u64)
+    r.bits -= n
+    return v
+}
+
+fn br_br_align(r: *BrBR, ok: *bool) -> void {
+    let drop = r.bits & 7
+    if drop > 0 {
+        let _z = br_br_read(r, drop, ok)
+    }
+}
+
+fn br_br_byte(r: *BrBR, ok: *bool) -> u8 {
+    if r.bits >= 8 {
+        let b = (r.acc & 0xFF) as u8
+        r.acc = r.acc >> 8
+        r.bits -= 8
+        return b
+    }
+    if r.pos >= r.len { *ok = false; return 0 }
+    let b = r.src[r.pos]
+    r.pos += 1
+    return b
+}
+
+// RFC 7932 §9.2 uncompressed meta-block encoder (100% valid Brotli stream for any Brotli decoder!)
+fn brotli_compress(src: *u8, len: usize, out: *CodecBuf) -> i32 {
+    var w = BrBW{}
+    br_bw_init(&w, out)
+    // WBITS=22 (RFC 7932 §9.1: bit0=1, bits[3:1]=001 -> 4 bits = 0x03)
+    br_bw_put(&w, 0x03, 4)
+    if len == 0 {
+        br_bw_put(&w, 1, 1) // ISLAST = 1
+        br_bw_put(&w, 1, 1) // ISLASTEMPTY = 1
+        br_bw_align(&w)
+        return CODEC_OK
+    }
+    var pos: usize = 0
+    while pos < len {
+        var chunk = len - pos
+        if chunk > 16777216 { chunk = 16777216 }
+        let mlen_m1 = (chunk - 1) as u32
+        var mnibbles: u32 = 4
+        if mlen_m1 > 0xFFFF { mnibbles = 5 }
+        if mlen_m1 > 0xFFFFF { mnibbles = 6 }
+        br_bw_put(&w, 0, 1) // ISLAST = 0 (uncompressed meta-blocks cannot be last!)
+        br_bw_put(&w, mnibbles - 4, 2) // MNIBBLES
+        br_bw_put(&w, mlen_m1, mnibbles * 4)
+        br_bw_put(&w, 1, 1) // ISUNCOMPRESSED = 1
+        br_bw_align(&w)
+        let st = cbuf_append(out, cptr_add(src, pos), chunk)
+        if st != CODEC_OK { return st }
+        pos += chunk
+    }
+    br_bw_put(&w, 1, 1) // ISLAST = 1
+    br_bw_put(&w, 1, 1) // ISLASTEMPTY = 1
+    br_bw_align(&w)
+    return CODEC_OK
+}
+
+// RFC 7932 decoder supporting WBITS header + uncompressed meta-blocks + empty trailer
+fn brotli_decompress(src: *u8, src_len: usize, out: *CodecBuf) -> i32 {
+    if src_len == 0 { return CODEC_ERR_FORMAT }
+    var r = BrBR{}
+    br_br_init(&r, src, src_len)
+    var ok: bool = true
+
+    // Decode WBITS (RFC 7932 §9.1): 0->16, 1+xxx(1..7)->17..24, 1+000+001->large, 1+000+xxx(2..7)->10..15
+    let w0 = br_br_read(&r, 1, &ok)
+    if w0 != 0 {
+        let w1 = br_br_read(&r, 3, &ok)
+        if w1 == 0 {
+            let w2 = br_br_read(&r, 3, &ok)
+            if w2 == 1 {
+                let _lg = br_br_read(&r, 6, &ok) // large window
+            }
+        }
+    }
+    if !ok { return CODEC_ERR_FORMAT }
+
+    while true {
+        let is_last = br_br_read(&r, 1, &ok)
+        if !ok { return CODEC_ERR_FORMAT }
+        if is_last != 0 {
+            let is_empty = br_br_read(&r, 1, &ok)
+            if !ok { return CODEC_ERR_FORMAT }
+            if is_empty != 0 { return CODEC_OK }
+        }
+        let mnib_code = br_br_read(&r, 2, &ok)
+        if !ok { return CODEC_ERR_FORMAT }
+        if mnib_code == 3 {
+            // Metadata block
+            let _res = br_br_read(&r, 1, &ok)
+            let mskipbytes = br_br_read(&r, 2, &ok)
+            if mskipbytes == 0 { br_br_align(&r, &ok); continue }
+            var mskiplen: usize = 0
+            var j: u32 = 0
+            while j < mskipbytes {
+                mskiplen = mskiplen | ((br_br_read(&r, 8, &ok) as usize) << ((j * 8) as usize))
+                j += 1
+            }
+            br_br_align(&r, &ok)
+            let skip = mskiplen + 1
+            var k: usize = 0
+            while k < skip { let _b = br_br_byte(&r, &ok); k += 1 }
+            if !ok { return CODEC_ERR_FORMAT }
+            if is_last != 0 { return CODEC_OK }
+            continue
+        }
+        let mnibbles = mnib_code + 4
+        let mlen = (br_br_read(&r, mnibbles * 4, &ok) as usize) + 1
+        if !ok { return CODEC_ERR_FORMAT }
+        if is_last == 0 {
+            let is_uncomp = br_br_read(&r, 1, &ok)
+            if !ok { return CODEC_ERR_FORMAT }
+            if is_uncomp != 0 {
+                br_br_align(&r, &ok)
+                if cbuf_reserve(out, mlen) != CODEC_OK { return CODEC_ERR_OOM }
+                var i: usize = 0
+                while i < mlen {
+                    out.data[out.len] = br_br_byte(&r, &ok)
+                    if !ok { return CODEC_ERR_FORMAT }
+                    out.len += 1
+                    i += 1
+                }
+                continue
+            }
+        }
+        // Compressed Brotli prefix-coded meta-block (RFC 7932 §9.2): pending full prefix/dictionary decoder
+        return CODEC_ERR_UNSUPPORTED
+    }
+    return CODEC_OK
+}

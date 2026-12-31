@@ -1,0 +1,503 @@
+// std/rar_common.cz — [stable: pure-Cz] Shared RAR bitstream, Huffman & sliding-window primitives
+use std.codec_common
+
+// ======================= MSB-FIRST BIT WRITER =======================
+
+struct RarBitWriter {
+    buf: CodecBuf,
+    bit_pos: u32,
+    acc: u32,
+    oom: bool
+}
+
+fn rbw_init(bw: *RarBitWriter) -> void {
+    cbuf_init(&bw.buf)
+    bw.bit_pos = 0
+    bw.acc = 0
+    bw.oom = false
+}
+
+fn rbw_free(bw: *RarBitWriter) -> void {
+    cbuf_free(&bw.buf)
+    bw.bit_pos = 0
+    bw.acc = 0
+    bw.oom = false
+}
+
+fn rbw_write(bw: *RarBitWriter, val: u32, nb: u32) -> void {
+    if bw.oom || nb == 0 { return }
+    var i: u32 = 0
+    while i < nb {
+        bw.acc = (bw.acc << 1) | ((val >> (nb - 1 - i)) & 1)
+        bw.bit_pos += 1
+        if bw.bit_pos == 8 {
+            if cbuf_push(&bw.buf, (bw.acc & 0xFF) as u8) != CODEC_OK {
+                bw.oom = true
+                return
+            }
+            bw.bit_pos = 0
+            bw.acc = 0
+        }
+        i += 1
+    }
+}
+
+fn rbw_write_byte(bw: *RarBitWriter, v: u8) -> void {
+    if bw.oom { return }
+    if cbuf_push(&bw.buf, v) != CODEC_OK { bw.oom = true }
+}
+
+fn rbw_flush(bw: *RarBitWriter) -> void {
+    if bw.oom { return }
+    if bw.bit_pos > 0 {
+        bw.acc = bw.acc << (8 - bw.bit_pos)
+        if cbuf_push(&bw.buf, (bw.acc & 0xFF) as u8) != CODEC_OK {
+            bw.oom = true
+        }
+        bw.bit_pos = 0
+        bw.acc = 0
+    }
+}
+
+fn rbw_align(bw: *RarBitWriter) -> void {
+    rbw_flush(bw)
+}
+
+// ======================= MSB-FIRST BIT READER (4-byte BE peek window) =======================
+
+struct RarBitReader {
+    data: *u8,
+    len: usize,
+    pos: usize,
+    bit_pos: u32,
+    value: u32,
+    total_bits: usize,
+    bits_read: usize
+}
+
+fn rbr_normalize(br: *RarBitReader) -> void {
+    var v: u32 = 0
+    var i: usize = 0
+    while i < 4 {
+        var b: u8 = 0
+        if br.pos + i < br.len { b = br.data[br.pos + i] }
+        v = v | ((b as u32) << (24 - (i as u32) * 8))
+        i += 1
+    }
+    br.value = v
+}
+
+fn rbr_init(br: *RarBitReader, data: *u8, len: usize) -> void {
+    br.data = data; br.len = len; br.pos = 0; br.bit_pos = 0
+    br.value = 0; br.total_bits = 0x7FFFFFFFFFFFFFFF as usize; br.bits_read = 0
+    rbr_normalize(br)
+}
+
+fn rbr_init_limit(br: *RarBitReader, data: *u8, len: usize, total_bits: usize) -> void {
+    br.data = data; br.len = len; br.pos = 0; br.bit_pos = 0
+    br.value = 0; br.total_bits = total_bits; br.bits_read = 0
+    rbr_normalize(br)
+}
+
+fn rbr_get_value(br: *RarBitReader, num_bits: u32) -> u32 {
+    if num_bits == 0 { return 0 }
+    var shifted = br.value << br.bit_pos
+    if br.bit_pos > 0 {
+        let next_idx = br.pos + 4
+        if next_idx < br.len {
+            shifted = shifted | ((br.data[next_idx] as u32) >> (8 - br.bit_pos))
+        }
+    }
+    return shifted >> (32 - num_bits)
+}
+
+fn rbr_move_pos(br: *RarBitReader, num_bits: u32) -> void {
+    br.bit_pos += num_bits
+    br.bits_read += num_bits as usize
+    while br.bit_pos >= 8 {
+        br.bit_pos -= 8
+        br.pos += 1
+    }
+    rbr_normalize(br)
+}
+
+fn rbr_read_bits(br: *RarBitReader, num_bits: u32) -> u32 {
+    if num_bits == 0 { return 0 }
+    let v = rbr_get_value(br, num_bits)
+    rbr_move_pos(br, num_bits)
+    return v
+}
+
+fn rbr_is_finished(br: *RarBitReader) -> bool {
+    if br.total_bits != (0x7FFFFFFFFFFFFFFF as usize) {
+        return br.bits_read >= br.total_bits
+    }
+    return (br.pos * 8 + (br.bit_pos as usize)) >= (br.len * 8)
+}
+
+// ======================= LZ SLIDING WINDOW =======================
+
+struct RarLzWindow {
+    buf: *u8,
+    buf_cap: usize,
+    pos: usize,
+    mask: usize,
+    output: CodecBuf
+}
+
+fn rlz_init(w: *RarLzWindow, win_size: usize, expected_cap: usize) -> bool {
+    let mem = cbytes_alloc(win_size)
+    if (mem as usize) == 0 { return false }
+    cmem_zero(mem, win_size)
+    w.buf = mem; w.buf_cap = win_size; w.pos = 0; w.mask = win_size - 1
+    cbuf_init(&w.output)
+    if expected_cap > 0 { let _r = cbuf_reserve(&w.output, expected_cap) }
+    return true
+}
+
+fn rlz_free(w: *RarLzWindow) -> void {
+    if (w.buf as usize) != 0 {
+        cbytes_free(w.buf, w.buf_cap)
+        w.buf = null as *u8
+    }
+    cbuf_free(&w.output)
+}
+
+fn rlz_put_byte(w: *RarLzWindow, b: u8) -> bool {
+    w.buf[w.pos & w.mask] = b
+    w.pos += 1
+    return cbuf_push(&w.output, b) == CODEC_OK
+}
+
+fn rlz_copy_block(w: *RarLzWindow, dist: usize, len: usize) -> bool {
+    if dist > w.pos { return false }
+    let src_start = w.pos - (dist + 1)
+    var i: usize = 0
+    while i < len {
+        let b = w.buf[(src_start + i) & w.mask]
+        w.buf[w.pos & w.mask] = b
+        w.pos += 1
+        if cbuf_push(&w.output, b) != CODEC_OK { return false }
+        i += 1
+    }
+    return true
+}
+
+// ======================= HASH-CHAIN MATCH FINDER =======================
+
+const RMF_HASH_SIZE: usize = 131072 // 1 << 17
+
+struct RarMatchFinder {
+    data: *u8,
+    len: usize,
+    hash_head: *u32,
+    hash_prev: *u32,
+    prev_cap: usize
+}
+
+fn rmf_hash(data: *u8, pos: usize) -> usize {
+    var h = (data[pos] as u32) * 0x9E3779B1
+    h = (h + (data[pos + 1] as u32) * 0x7F4A7C15) as u32
+    h = (h + (data[pos + 2] as u32)) as u32
+    return (h >> 15) as usize
+}
+
+fn rmf_init(mf: *RarMatchFinder, data: *u8, len: usize) -> bool {
+    mf.data = data; mf.len = len
+    let h_bytes: usize = RMF_HASH_SIZE * 4
+    var p_cnt = len
+    if p_cnt == 0 { p_cnt = 1 }
+    let p_bytes: usize = p_cnt * 4
+    let hh = cbytes_alloc(h_bytes) as *u32
+    let hp = cbytes_alloc(p_bytes) as *u32
+    if (hh as usize) == 0 || (hp as usize) == 0 {
+        cbytes_free(hh as *u8, h_bytes)
+        cbytes_free(hp as *u8, p_bytes)
+        return false
+    }
+    var i: usize = 0
+    while i < RMF_HASH_SIZE { hh[i] = 0xFFFFFFFF; i += 1 }
+    i = 0
+    while i < p_cnt { hp[i] = 0xFFFFFFFF; i += 1 }
+    mf.hash_head = hh
+    mf.hash_prev = hp
+    mf.prev_cap = p_cnt
+    return true
+}
+
+fn rmf_free(mf: *RarMatchFinder) -> void {
+    cbytes_free(mf.hash_head as *u8, RMF_HASH_SIZE * 4)
+    cbytes_free(mf.hash_prev as *u8, mf.prev_cap * 4)
+    mf.hash_head = null as *u32
+    mf.hash_prev = null as *u32
+}
+
+fn rmf_insert(mf: *RarMatchFinder, pos: usize) -> void {
+    let h = rmf_hash(mf.data, pos)
+    mf.hash_prev[pos] = mf.hash_head[h]
+    mf.hash_head[h] = pos as u32
+}
+
+fn rmf_find(mf: *RarMatchFinder, pos: usize, max_len: usize, win_size: usize, max_chain: u32,
+            out_len: *usize, out_dist: *usize) -> bool {
+    if pos + 2 >= mf.len { return false }
+    let h = rmf_hash(mf.data, pos)
+    var cur = mf.hash_head[h]
+    var lim = mf.len - pos
+    if max_len < lim { lim = max_len }
+    if 258 < lim { lim = 258 }
+    var best_len: usize = 0
+    var best_dist: usize = 0
+    var chain_left = max_chain
+    while cur != 0xFFFFFFFF && chain_left > 0 {
+        chain_left -= 1
+        let cp = cur as usize
+        let dist = pos - cp
+        if dist == 0 || dist > win_size {
+            cur = mf.hash_prev[cp]
+            continue
+        }
+        if mf.data[cp + best_len] == mf.data[pos + best_len] {
+            var ml: usize = 0
+            while ml < lim && mf.data[cp + ml] == mf.data[pos + ml] { ml += 1 }
+            if ml > best_len && ml >= 2 {
+                best_len = ml
+                best_dist = dist
+            }
+        }
+        if best_len >= lim { break }
+        cur = mf.hash_prev[cp]
+    }
+    if best_len >= 2 {
+        *out_len = best_len
+        *out_dist = best_dist
+        return true
+    }
+    return false
+}
+
+fn rmf_level_to_chain(level: u32) -> u32 {
+    if level <= 1 { return 4 }
+    if level == 2 { return 16 }
+    if level == 3 { return 64 }
+    if level == 4 { return 128 }
+    if level == 5 { return 256 }
+    return 64
+}
+
+// ======================= CANONICAL HUFFMAN =======================
+
+const RAR_MAX_HUFF_SYMS: usize = 512
+
+struct RarHuffTable {
+    code: [512]u32,
+    len: [512]u8
+}
+
+fn rar_build_lens(freq: *u32, n: usize, lens: *u8, max_bits: u32) -> void {
+    cmem_zero(lens, n)
+    var sorted: [512]usize = [0; 512]
+    var used_cnt: usize = 0
+    var i: usize = 0
+    while i < n && i < RAR_MAX_HUFF_SYMS {
+        if freq[i] > 0 {
+            let f = freq[i]
+            var pos = used_cnt
+            while pos > 0 && freq[sorted[pos - 1]] > f {
+                sorted[pos] = sorted[pos - 1]
+                pos -= 1
+            }
+            sorted[pos] = i
+            used_cnt += 1
+        }
+        i += 1
+    }
+    if used_cnt == 0 { return }
+    if used_cnt == 1 {
+        lens[sorted[0]] = 1
+        var dummy: usize = 0
+        if sorted[0] == 0 { dummy = 1 }
+        if dummy < n { lens[dummy] = 1 }
+        return
+    }
+    var nf: [1024]u32 = [0; 1024]
+    var nl: [1024]u32 = [0; 1024]
+    var nr: [1024]u32 = [0; 1024]
+    var nleaf: [1024]u8 = [0; 1024]
+    var dep: [1024]u32 = [0; 1024]
+    i = 0
+    while i < used_cnt {
+        nf[i] = freq[sorted[i]]
+        nleaf[i] = 1
+        i += 1
+    }
+    var next = used_cnt
+    let none: usize = 0xFFFFFFFF
+    while true {
+        var m1 = none
+        var m2 = none
+        i = 0
+        while i < next {
+            if nf[i] == 0xFFFFFFFF { i += 1; continue }
+            if m1 == none {
+                m1 = i
+            } else if nf[i] < nf[m1] {
+                m2 = m1; m1 = i
+            } else if m2 == none || nf[i] < nf[m2] {
+                m2 = i
+            }
+            i += 1
+        }
+        if m1 == none || m2 == none { break }
+        nf[next] = nf[m1] + nf[m2]
+        nl[next] = m1 as u32
+        nr[next] = m2 as u32
+        nleaf[next] = 0
+        dep[next] = 0
+        nf[m1] = 0xFFFFFFFF
+        nf[m2] = 0xFFFFFFFF
+        next += 1
+        var live: u32 = 0
+        i = 0
+        while i < next {
+            if nf[i] != 0xFFFFFFFF { live += 1 }
+            i += 1
+        }
+        if live <= 1 { break }
+    }
+    let root = next - 1
+    dep[root] = 0
+    i = next
+    while i > 0 {
+        i -= 1
+        if nleaf[i] == 0 {
+            dep[nl[i] as usize] = dep[i] + 1
+            dep[nr[i] as usize] = dep[i] + 1
+        }
+    }
+    i = 0
+    while i < used_cnt {
+        var d = dep[i]
+        if d > max_bits { d = max_bits }
+        lens[sorted[i]] = d as u8
+        i += 1
+    }
+    let km = (1 as u64) << (max_bits as u64)
+    var ks: u64 = 0
+    i = 0
+    while i < n {
+        if lens[i] > 0 { ks += km >> (lens[i] as u64) }
+        i += 1
+    }
+    while ks > km {
+        var changed: bool = false
+        i = 0
+        while i < n {
+            if lens[i] > 0 && (lens[i] as u32) < max_bits {
+                let old_c = km >> (lens[i] as u64)
+                lens[i] += 1
+                let new_c = km >> (lens[i] as u64)
+                ks = ks - old_c + new_c
+                changed = true
+                if ks <= km { break }
+            }
+            i += 1
+        }
+        if !changed { break }
+    }
+}
+
+fn rar_build_codes(ht: *RarHuffTable, n: usize) -> void {
+    var bl: [16]u32 = [0; 16]
+    var nc: [16]u32 = [0; 16]
+    var i: usize = 0
+    while i < n {
+        let l = ht.len[i] as usize
+        if l < 16 { bl[l] += 1 }
+        i += 1
+    }
+    var c: u32 = 0
+    bl[0] = 0
+    var bits: usize = 1
+    while bits <= 15 {
+        c = (c + bl[bits - 1]) << 1
+        nc[bits] = c
+        bits += 1
+    }
+    i = 0
+    while i < n {
+        let l = ht.len[i] as usize
+        if l > 0 {
+            ht.code[i] = nc[l]
+            nc[l] += 1
+        } else {
+            ht.code[i] = 0
+        }
+        i += 1
+    }
+}
+
+struct RarHuffDecoder {
+    max_code: [16]u32,
+    offset: [16]usize,
+    min_code: [16]u32,
+    symbols: [512]u16,
+    total_syms: usize
+}
+
+fn rhd_build(hd: *RarHuffDecoder, lens: *u8, n: usize) -> bool {
+    var i: usize = 0
+    while i < 16 { hd.max_code[i] = 0; hd.offset[i] = 0; hd.min_code[i] = 0; i += 1 }
+    hd.total_syms = 0
+    var bl_count: [16]u32 = [0; 16]
+    i = 0
+    while i < n {
+        let l = lens[i] as usize
+        if l > 0 && l < 16 { bl_count[l] += 1 }
+        i += 1
+    }
+    var code: u32 = 0
+    var total: usize = 0
+    var bits: usize = 1
+    while bits < 16 {
+        code = (code + bl_count[bits - 1]) << 1
+        hd.min_code[bits] = code
+        hd.max_code[bits] = code + bl_count[bits]
+        hd.offset[bits] = total
+        total += bl_count[bits] as usize
+        bits += 1
+    }
+    hd.total_syms = total
+    var cur_off: [16]usize = [0; 16]
+    i = 0
+    while i < 16 { cur_off[i] = hd.offset[i]; i += 1 }
+    var sym: usize = 0
+    while sym < n {
+        let l = lens[sym] as usize
+        if l > 0 && l < 16 {
+            let idx = cur_off[l]
+            if idx < RAR_MAX_HUFF_SYMS { hd.symbols[idx] = sym as u16 }
+            cur_off[l] = idx + 1
+        }
+        sym += 1
+    }
+    return total > 0
+}
+
+fn rhd_decode(hd: *RarHuffDecoder, br: *RarBitReader) -> usize {
+    let peek = rbr_get_value(br, 15)
+    var len: u32 = 1
+    while len <= 15 {
+        let code = peek >> (15 - len)
+        if code < hd.max_code[len as usize] {
+            let sym_off = hd.offset[len as usize] + ((code - hd.min_code[len as usize]) as usize)
+            rbr_move_pos(br, len)
+            if sym_off < hd.total_syms && sym_off < RAR_MAX_HUFF_SYMS {
+                return hd.symbols[sym_off] as usize
+            }
+            return 0x7FFFFFFFFFFFFFFF as usize
+        }
+        len += 1
+    }
+    return 0x7FFFFFFFFFFFFFFF as usize
+}

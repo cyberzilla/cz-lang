@@ -1,0 +1,787 @@
+// std/bzip2.cz — [stable: pure-Cz] BZip2 (BWT + MTF + canonical Huffman) codec
+use std.codec_common
+
+// BZip2 uses MSB-first big-endian CRC-32 polynomial 0x04C11DB7
+fn bz_crc32_init(tbl: *u32) -> void {
+    var i: usize = 0
+    while i < 256 {
+        var c: u32 = (i as u32) << 24
+        var k: i32 = 0
+        while k < 8 {
+            if (c & 0x80000000) != 0 {
+                c = (c << 1) ^ 0x04C11DB7
+            } else {
+                c = c << 1
+            }
+            k += 1
+        }
+        tbl[i] = c
+        i += 1
+    }
+}
+
+fn bz_crc32_byte(tbl: *u32, crc: u32, b: u8) -> u32 {
+    return (crc << 8) ^ tbl[(((crc >> 24) ^ (b as u32)) & 0xFF) as usize]
+}
+
+// MSB-first bit reader/writer
+struct BzBitReader {
+    src: *u8,
+    len: usize,
+    pos: usize,
+    acc: u64,
+    bits: u32
+}
+
+fn bbr_init(r: *BzBitReader, src: *u8, len: usize) -> void {
+    r.src = src; r.len = len; r.pos = 0; r.acc = 0; r.bits = 0
+}
+
+fn bbr_read(r: *BzBitReader, n: u32, ok: *bool) -> u32 {
+    if n == 0 { return 0 }
+    while r.bits < n && r.pos < r.len {
+        r.acc = (r.acc << 8) | (r.src[r.pos] as u64)
+        r.pos += 1
+        r.bits += 8
+    }
+    if r.bits < n { *ok = false; return 0 }
+    let sh = (r.bits - n) as u64
+    let mask = (((1 as u64) << (n as u64)) - 1) as u32
+    let v = ((r.acc >> sh) as u32) & mask
+    r.bits -= n
+    return v
+}
+
+struct BzBitWriter {
+    buf: *CodecBuf,
+    acc: u64,
+    bits: u32
+}
+
+fn bbw_init(w: *BzBitWriter, buf: *CodecBuf) -> void {
+    w.buf = buf; w.acc = 0; w.bits = 0
+}
+
+fn bbw_put(w: *BzBitWriter, val: u32, n: u32) -> i32 {
+    if n == 0 { return CODEC_OK }
+    let mask = ((1 as u64) << (n as u64)) - 1
+    w.acc = (w.acc << (n as u64)) | ((val as u64) & mask)
+    w.bits += n
+    while w.bits >= 8 {
+        let sh = (w.bits - 8) as u64
+        let st = cbuf_push(w.buf, ((w.acc >> sh) & 0xFF) as u8)
+        if st != CODEC_OK { return st }
+        w.bits -= 8
+    }
+    return CODEC_OK
+}
+
+fn bbw_flush(w: *BzBitWriter) -> i32 {
+    if w.bits > 0 {
+        let pad = 8 - w.bits
+        let st = cbuf_push(w.buf, ((w.acc << (pad as u64)) & 0xFF) as u8)
+        w.acc = 0; w.bits = 0
+        return st
+    }
+    return CODEC_OK
+}
+
+// ======================= BZIP2 DECODER =======================
+
+struct BzHuffDec {
+    limit: [24]i32,
+    base: [24]i32,
+    perm: [260]u16,
+    min_len: u32,
+    max_len: u32
+}
+
+fn bz_build_huff_dec(hd: *BzHuffDec, lens: *u8, alpha: usize) -> bool {
+    var min_l: u32 = 32
+    var max_l: u32 = 0
+    var i: usize = 0
+    while i < alpha {
+        let l = lens[i] as u32
+        if l > 20 { return false }
+        if l < min_l { min_l = l }
+        if l > max_l { max_l = l }
+        i += 1
+    }
+    if min_l > max_l || max_l == 0 { return false }
+    hd.min_len = min_l
+    hd.max_len = max_l
+    var pp: usize = 0
+    var l: u32 = min_l
+    while l <= max_l {
+        i = 0
+        while i < alpha {
+            if (lens[i] as u32) == l {
+                hd.perm[pp] = i as u16
+                pp += 1
+            }
+            i += 1
+        }
+        l += 1
+    }
+    i = 0
+    while i < 23 { hd.base[i] = 0; hd.limit[i] = 0; i += 1 }
+    i = 0
+    while i < alpha {
+        hd.base[(lens[i] as usize) + 1] += 1
+        i += 1
+    }
+    i = 1
+    while i < 23 { hd.base[i] += hd.base[i - 1]; i += 1 }
+    var vec: i32 = 0
+    l = min_l
+    while l <= max_l {
+        vec += hd.base[(l + 1) as usize] - hd.base[l as usize]
+        hd.limit[l as usize] = vec - 1
+        vec = vec << 1
+        l += 1
+    }
+    l = min_l + 1
+    while l <= max_l {
+        hd.base[l as usize] = ((hd.limit[(l - 1) as usize] + 1) << 1) - hd.base[l as usize]
+        l += 1
+    }
+    return true
+}
+
+fn bz_rle_push(out: *CodecBuf, crc_tbl: *u32, crc: *u32, b: u8, rle_prev: *i32, rle_run: *i32, rle_wait: *bool) -> void {
+    if *rle_wait {
+        var rep = b as i32
+        while rep > 0 {
+            let pb = (*rle_prev) as u8
+            let _p = cbuf_push(out, pb)
+            *crc = bz_crc32_byte(crc_tbl, *crc, pb)
+            rep -= 1
+        }
+        *rle_wait = false
+        *rle_prev = -1
+        *rle_run = 0
+        return
+    }
+    let _p = cbuf_push(out, b)
+    *crc = bz_crc32_byte(crc_tbl, *crc, b)
+    if (b as i32) == *rle_prev {
+        *rle_run += 1
+        if *rle_run == 4 { *rle_wait = true }
+    } else {
+        *rle_prev = b as i32
+        *rle_run = 1
+    }
+}
+
+fn bzip2_decompress(src: *u8, src_len: usize, out: *CodecBuf) -> i32 {
+    if src_len < 10 { return CODEC_ERR_FORMAT }
+    if src[0] != 66 || src[1] != 90 || src[2] != 104 { return CODEC_ERR_FORMAT } // "BZh"
+    let bsz_ch = src[3]
+    if bsz_ch < 49 || bsz_ch > 57 { return CODEC_ERR_FORMAT } // '1'..'9'
+    let max_blk = ((bsz_ch - 48) as usize) * 100000
+
+    var crc_tbl: [256]u32 = [0; 256]
+    bz_crc32_init(&crc_tbl[0])
+
+    var br = BzBitReader{}
+    bbr_init(&br, cptr_add(src, 4), src_len - 4)
+    var ok: bool = true
+    var stream_crc: u32 = 0
+
+    let tt_bytes = max_blk * 4
+    let tt = cbytes_alloc(tt_bytes) as *u32
+    if (tt as usize) == 0 { return CODEC_ERR_OOM }
+
+    while true {
+        let mh = bbr_read(&br, 24, &ok)
+        let ml = bbr_read(&br, 24, &ok)
+        if !ok { cbytes_free(tt as *u8, tt_bytes); return CODEC_ERR_FORMAT }
+        if mh == 0x177245 && ml == 0x385090 {
+            // End of stream
+            let stored_scrc = bbr_read(&br, 32, &ok)
+            cbytes_free(tt as *u8, tt_bytes)
+            if !ok { return CODEC_ERR_FORMAT }
+            if stored_scrc != stream_crc { return CODEC_ERR_CRC }
+            return CODEC_OK
+        }
+        if mh != 0x314159 || ml != 0x265359 {
+            cbytes_free(tt as *u8, tt_bytes)
+            return CODEC_ERR_FORMAT
+        }
+        let stored_bcrc = bbr_read(&br, 32, &ok)
+        let randomised = bbr_read(&br, 1, &ok)
+        let orig_ptr = bbr_read(&br, 24, &ok) as usize
+        if !ok || randomised != 0 {
+            cbytes_free(tt as *u8, tt_bytes)
+            return CODEC_ERR_FORMAT
+        }
+
+        // Symbol map (inUse16 + inUse)
+        let in_use16 = bbr_read(&br, 16, &ok)
+        var seq_to_unseq: [256]u8 = [0; 256]
+        var n_in_use: usize = 0
+        var g: usize = 0
+        while g < 16 {
+            if ((in_use16 >> ((15 - g) as u32)) & 1) != 0 {
+                let sub = bbr_read(&br, 16, &ok)
+                var j: usize = 0
+                while j < 16 {
+                    if ((sub >> ((15 - j) as u32)) & 1) != 0 {
+                        seq_to_unseq[n_in_use] = (g * 16 + j) as u8
+                        n_in_use += 1
+                    }
+                    j += 1
+                }
+            }
+            g += 1
+        }
+        if !ok || n_in_use == 0 { cbytes_free(tt as *u8, tt_bytes); return CODEC_ERR_FORMAT }
+        let alpha = n_in_use + 2
+        let eob = n_in_use + 1
+
+        let n_groups = bbr_read(&br, 3, &ok) as usize
+        let n_selectors = bbr_read(&br, 15, &ok) as usize
+        if !ok || n_groups < 2 || n_groups > 6 || n_selectors < 1 {
+            cbytes_free(tt as *u8, tt_bytes)
+            return CODEC_ERR_FORMAT
+        }
+
+        let sel_cap: usize = n_selectors
+        let selectors = cbytes_alloc(sel_cap)
+        if (selectors as usize) == 0 { cbytes_free(tt as *u8, tt_bytes); return CODEC_ERR_OOM }
+        var sel_mtf: [6]u8 = [0, 1, 2, 3, 4, 5]
+        var si: usize = 0
+        while si < n_selectors {
+            var j: usize = 0
+            while bbr_read(&br, 1, &ok) != 0 {
+                j += 1
+                if !ok || j >= n_groups {
+                    cbytes_free(selectors, sel_cap)
+                    cbytes_free(tt as *u8, tt_bytes)
+                    return CODEC_ERR_FORMAT
+                }
+            }
+            let tmp = sel_mtf[j]
+            var k = j
+            while k > 0 { sel_mtf[k] = sel_mtf[k - 1]; k -= 1 }
+            sel_mtf[0] = tmp
+            selectors[si] = tmp
+            si += 1
+        }
+
+        var decs: [6]BzHuffDec = [
+            BzHuffDec{}, BzHuffDec{}, BzHuffDec{}, BzHuffDec{}, BzHuffDec{}, BzHuffDec{}
+        ]
+        var gi: usize = 0
+        var lens: [260]u8 = [0; 260]
+        while gi < n_groups {
+            var curr = bbr_read(&br, 5, &ok) as i32
+            var ci: usize = 0
+            while ci < alpha {
+                while bbr_read(&br, 1, &ok) != 0 {
+                    if bbr_read(&br, 1, &ok) != 0 { curr -= 1 } else { curr += 1 }
+                    if !ok || curr < 1 || curr > 20 {
+                        cbytes_free(selectors, sel_cap)
+                        cbytes_free(tt as *u8, tt_bytes)
+                        return CODEC_ERR_FORMAT
+                    }
+                }
+                lens[ci] = curr as u8
+                ci += 1
+            }
+            if !ok || !bz_build_huff_dec(&decs[gi], &lens[0], alpha) {
+                cbytes_free(selectors, sel_cap)
+                cbytes_free(tt as *u8, tt_bytes)
+                return CODEC_ERR_FORMAT
+            }
+            gi += 1
+        }
+
+        // Decode MTF + RUNA/RUNB symbols into BWT column (in tt[0..nblock])
+        var mtf: [256]u8 = [0; 256]
+        var mi: usize = 0
+        while mi < n_in_use { mtf[mi] = seq_to_unseq[mi]; mi += 1 }
+        var unzftab: [256]u32 = [0; 256]
+        var nblock: usize = 0
+        var group_no: usize = 0
+        var group_pos: usize = 0
+        var g_sel: usize = selectors[0] as usize
+        var es: i32 = -1
+        var n_run: usize = 1
+
+        while true {
+            if group_pos == 0 {
+                if group_no >= n_selectors {
+                    cbytes_free(selectors, sel_cap); cbytes_free(tt as *u8, tt_bytes); return CODEC_ERR_FORMAT
+                }
+                g_sel = selectors[group_no] as usize
+                group_no += 1
+                group_pos = 50
+            }
+            group_pos -= 1
+            let hd = &decs[g_sel]
+            var zn = hd.min_len
+            var zvec = bbr_read(&br, zn, &ok) as i32
+            if !ok { cbytes_free(selectors, sel_cap); cbytes_free(tt as *u8, tt_bytes); return CODEC_ERR_FORMAT }
+            while zvec > hd.limit[zn as usize] {
+                zn += 1
+                if zn > hd.max_len {
+                    cbytes_free(selectors, sel_cap); cbytes_free(tt as *u8, tt_bytes); return CODEC_ERR_FORMAT
+                }
+                zvec = (zvec << 1) | (bbr_read(&br, 1, &ok) as i32)
+                if !ok { cbytes_free(selectors, sel_cap); cbytes_free(tt as *u8, tt_bytes); return CODEC_ERR_FORMAT }
+            }
+            let pidx = zvec - hd.base[zn as usize]
+            let next_sym = hd.perm[pidx as usize] as usize
+
+            if next_sym == 0 || next_sym == 1 {
+                if es == -1 { es = 0; n_run = 1 }
+                if next_sym == 0 { es += n_run as i32 }
+                else { es += (2 * n_run) as i32 }
+                n_run = n_run << 1
+                continue
+            }
+            if es != -1 {
+                let uc = mtf[0]
+                unzftab[uc as usize] += es as u32
+                while es > 0 {
+                    if nblock >= max_blk {
+                        cbytes_free(selectors, sel_cap); cbytes_free(tt as *u8, tt_bytes); return CODEC_ERR_FORMAT
+                    }
+                    tt[nblock] = uc as u32
+                    nblock += 1
+                    es -= 1
+                }
+                es = -1
+            }
+            if next_sym == eob { break }
+            if next_sym > n_in_use {
+                cbytes_free(selectors, sel_cap); cbytes_free(tt as *u8, tt_bytes); return CODEC_ERR_FORMAT
+            }
+            let idx_m = next_sym - 1
+            let uc = mtf[idx_m]
+            var km = idx_m
+            while km > 0 { mtf[km] = mtf[km - 1]; km -= 1 }
+            mtf[0] = uc
+            unzftab[uc as usize] += 1
+            if nblock >= max_blk {
+                cbytes_free(selectors, sel_cap); cbytes_free(tt as *u8, tt_bytes); return CODEC_ERR_FORMAT
+            }
+            tt[nblock] = uc as u32
+            nblock += 1
+        }
+        cbytes_free(selectors, sel_cap)
+
+        if orig_ptr >= nblock && nblock > 0 {
+            cbytes_free(tt as *u8, tt_bytes)
+            return CODEC_ERR_FORMAT
+        }
+
+        // Build LF-mapping in tt (upper 24 bits = next index, low 8 bits = byte)
+        var cftab: [257]u32 = [0; 257]
+        var ci2: usize = 1
+        while ci2 <= 256 { cftab[ci2] = cftab[ci2 - 1] + unzftab[ci2 - 1]; ci2 += 1 }
+        var i2: usize = 0
+        while i2 < nblock {
+            let uc = (tt[i2] & 0xFF) as usize
+            let dst_i = cftab[uc]
+            cftab[uc] += 1
+            tt[dst_i as usize] = tt[dst_i as usize] | ((i2 as u32) << 8)
+            i2 += 1
+        }
+
+        // Inverse BWT + RLE1 decode
+        var blk_crc: u32 = 0xFFFFFFFF
+        var rle_prev: i32 = -1
+        var rle_run: i32 = 0
+        var rle_wait: bool = false
+        var tpos: usize = orig_ptr
+        var out_n: usize = 0
+        if nblock > 0 {
+            tpos = (tt[tpos] >> 8) as usize
+            while out_n < nblock {
+                let entry = tt[tpos]
+                let b = (entry & 0xFF) as u8
+                tpos = (entry >> 8) as usize
+                bz_rle_push(out, &crc_tbl[0], &blk_crc, b, &rle_prev, &rle_run, &rle_wait)
+                out_n += 1
+            }
+        }
+        blk_crc = blk_crc ^ 0xFFFFFFFF
+        if blk_crc != stored_bcrc {
+            cbytes_free(tt as *u8, tt_bytes)
+            return CODEC_ERR_CRC
+        }
+        stream_crc = ((stream_crc << 1) | (stream_crc >> 31)) ^ blk_crc
+    }
+    cbytes_free(tt as *u8, tt_bytes)
+    return CODEC_OK
+}
+
+// ======================= BZIP2 ENCODER (BWT + MTF + canonical Huffman) =======================
+
+struct BzHuffEnc {
+    lens: [260]u8,
+    codes: [260]u32
+}
+
+fn bz_build_huff_enc(he: *BzHuffEnc, freq: *u32, alpha: usize) -> void {
+    // Simple package/merge-free length assignment capped to <= 20 bits (guaranteed valid Kraft sum)
+    var weight: [520]u64 = [0; 520]
+    var parent: [520]i32 = [0; 520]
+    var i: usize = 0
+    while i < 520 { weight[i] = 0; parent[i] = -1; i += 1 }
+    var n_nodes = alpha
+    i = 0
+    while i < alpha {
+        var f = freq[i]
+        if f == 0 { f = 1 }
+        weight[i] = (f as u64)
+        i += 1
+    }
+    while true {
+        // Build Huffman tree (alpha <= 258, so O(alpha^2) is < 66K ops and super clean)
+        var used: [520]u8 = [0; 520]
+        n_nodes = alpha
+        i = 0
+        while i < 520 { parent[i] = -1; i += 1 }
+        while true {
+            var m1: i32 = -1
+            var m2: i32 = -1
+            var w1: u64 = 0xFFFFFFFFFFFFFFFF
+            var w2: u64 = 0xFFFFFFFFFFFFFFFF
+            var k: usize = 0
+            while k < n_nodes {
+                if used[k] == 0 {
+                    let w = weight[k]
+                    if w < w1 {
+                        w2 = w1; m2 = m1
+                        w1 = w; m1 = k as i32
+                    } else if w < w2 {
+                        w2 = w; m2 = k as i32
+                    }
+                }
+                k += 1
+            }
+            if m2 == -1 { break }
+            used[m1 as usize] = 1
+            used[m2 as usize] = 1
+            parent[m1 as usize] = n_nodes as i32
+            parent[m2 as usize] = n_nodes as i32
+            weight[n_nodes] = w1 + w2
+            n_nodes += 1
+        }
+        var too_long: bool = false
+        i = 0
+        while i < alpha {
+            var depth: u32 = 0
+            var cur = i as i32
+            while parent[cur as usize] >= 0 {
+                depth += 1
+                cur = parent[cur as usize]
+            }
+            if depth == 0 { depth = 1 }
+            if depth > 20 { too_long = true }
+            he.lens[i] = depth as u8
+            i += 1
+        }
+        if !too_long { break }
+        // Flatten weights and retry until max depth <= 20
+        i = 0
+        while i < alpha {
+            var nw = (weight[i] >> 1) + 1
+            if nw == 0 { nw = 1 }
+            weight[i] = nw
+            i += 1
+        }
+    }
+    // Canonical code assignment (same order as bzip2 decoder)
+    var code: u32 = 0
+    var l: u32 = 1
+    while l <= 20 {
+        i = 0
+        while i < alpha {
+            if (he.lens[i] as u32) == l {
+                he.codes[i] = code
+                code += 1
+            }
+            i += 1
+        }
+        code = code << 1
+        l += 1
+    }
+}
+
+fn bz_bwt_cmp(data: *u8, n: usize, a: usize, b: usize) -> i32 {
+    if a == b { return 0 }
+    var k: usize = 0
+    var max_cmp = n
+    if max_cmp > 1024 { max_cmp = 1024 }
+    while k < max_cmp {
+        let ca = data[(a + k) % n]
+        let cb = data[(b + k) % n]
+        if ca < cb { return -1 }
+        if ca > cb { return 1 }
+        k += 1
+    }
+    while k < n {
+        let ca = data[(a + k) % n]
+        let cb = data[(b + k) % n]
+        if ca < cb { return -1 }
+        if ca > cb { return 1 }
+        k += 1
+    }
+    return 0
+}
+
+fn bz_bwt_sort(data: *u8, n: usize, idx: *u32, lo_in: isize, hi_in: isize) -> void {
+    // Iterative quicksort using small explicit stack
+    var stack_lo: [128]isize = [0; 128]
+    var stack_hi: [128]isize = [0; 128]
+    var sp: usize = 0
+    stack_lo[0] = lo_in; stack_hi[0] = hi_in; sp = 1
+    while sp > 0 {
+        sp -= 1
+        let lo = stack_lo[sp]
+        let hi = stack_hi[sp]
+        if hi <= lo { continue }
+        if hi - lo <= 16 {
+            var i = lo + 1
+            while i <= hi {
+                let key = idx[i as usize]
+                var j = i - 1
+                while j >= lo && bz_bwt_cmp(data, n, idx[j as usize] as usize, key as usize) > 0 {
+                    idx[(j + 1) as usize] = idx[j as usize]
+                    j -= 1
+                }
+                idx[(j + 1) as usize] = key
+                i += 1
+            }
+            continue
+        }
+        let mid = lo + ((hi - lo) >> 1)
+        let piv = idx[mid as usize]
+        var lt = lo
+        var gt = hi
+        var i = lo
+        while i <= gt {
+            let c = bz_bwt_cmp(data, n, idx[i as usize] as usize, piv as usize)
+            if c < 0 {
+                let t = idx[lt as usize]; idx[lt as usize] = idx[i as usize]; idx[i as usize] = t
+                lt += 1; i += 1
+            } else if c > 0 {
+                let t = idx[i as usize]; idx[i as usize] = idx[gt as usize]; idx[gt as usize] = t
+                gt -= 1
+            } else {
+                i += 1
+            }
+        }
+        if sp + 2 < 128 {
+            stack_lo[sp] = lo; stack_hi[sp] = lt - 1; sp += 1
+            stack_lo[sp] = gt + 1; stack_hi[sp] = hi; sp += 1
+        }
+    }
+}
+
+fn bz_rle1_encode(src: *u8, len: usize, crc_tbl: *u32, out_crc: *u32, out: *CodecBuf) -> void {
+    var crc: u32 = 0xFFFFFFFF
+    var i: usize = 0
+    while i < len {
+        let b = src[i]
+        var run: usize = 1
+        while i + run < len && src[i + run] == b && run < 259 {
+            run += 1
+        }
+        var k: usize = 0
+        while k < run { crc = bz_crc32_byte(crc_tbl, crc, b); k += 1 }
+        if run <= 3 {
+            k = 0
+            while k < run { let _p = cbuf_push(out, b); k += 1 }
+        } else {
+            let _p0 = cbuf_push(out, b)
+            let _p1 = cbuf_push(out, b)
+            let _p2 = cbuf_push(out, b)
+            let _p3 = cbuf_push(out, b)
+            let _p4 = cbuf_push(out, (run - 4) as u8)
+        }
+        i += run
+    }
+    *out_crc = crc ^ 0xFFFFFFFF
+}
+
+fn bzip2_compress(src: *u8, len: usize, out: *CodecBuf) -> i32 {
+    var crc_tbl: [256]u32 = [0; 256]
+    bz_crc32_init(&crc_tbl[0])
+
+    var bw = BzBitWriter{}
+    bbw_init(&bw, out)
+    let _m0 = cbuf_push(out, 66) // 'B'
+    let _m1 = cbuf_push(out, 90) // 'Z'
+    let _m2 = cbuf_push(out, 104) // 'h'
+    let _m3 = cbuf_push(out, 49) // '1' (100KB block)
+
+    var stream_crc: u32 = 0
+    let max_in: usize = 90000
+    var pos: usize = 0
+    while pos < len {
+        var chunk = len - pos
+        if chunk > max_in { chunk = max_in }
+        var rle1 = CodecBuf{}; cbuf_init(&rle1)
+        var blk_crc: u32 = 0
+        bz_rle1_encode(cptr_add(src, pos), chunk, &crc_tbl[0], &blk_crc, &rle1)
+        stream_crc = ((stream_crc << 1) | (stream_crc >> 31)) ^ blk_crc
+        let n = rle1.len
+
+        // BWT
+        let idx_bytes = n * 4
+        let idx = cbytes_alloc(idx_bytes) as *u32
+        var i: usize = 0
+        while i < n { idx[i] = i as u32; i += 1 }
+        bz_bwt_sort(rle1.data, n, idx, 0, (n as isize) - 1)
+        var orig_ptr: u32 = 0
+        var last_col = CodecBuf{}; cbuf_init(&last_col)
+        let _rl = cbuf_resize(&last_col, n)
+        var in_use: [256]u8 = [0; 256]
+        i = 0
+        while i < n {
+            let p = idx[i] as usize
+            if p == 0 { orig_ptr = i as u32 }
+            let ch = rle1.data[(p + n - 1) % n]
+            last_col.data[i] = ch
+            in_use[ch as usize] = 1
+            i += 1
+        }
+        cbytes_free(idx as *u8, idx_bytes)
+        cbuf_free(&rle1)
+
+        // Symbol map
+        var mtf: [256]u8 = [0; 256]
+        var n_in_use: usize = 0
+        i = 0
+        while i < 256 {
+            if in_use[i] != 0 {
+                mtf[n_in_use] = i as u8
+                n_in_use += 1
+            }
+            i += 1
+        }
+        let alpha = n_in_use + 2
+        let eob = n_in_use + 1
+
+        // MTF + RUNA/RUNB
+        var syms = CodecBuf{}; cbuf_init(&syms)
+        var freq: [260]u32 = [0; 260]
+        var z_run: usize = 0
+        i = 0
+        while i < n {
+            let b = last_col.data[i]
+            var mi: usize = 0
+            while mtf[mi] != b { mi += 1 }
+            var k = mi
+            while k > 0 { mtf[k] = mtf[k - 1]; k -= 1 }
+            mtf[0] = b
+            if mi == 0 {
+                z_run += 1
+            } else {
+                while z_run > 0 {
+                    z_run -= 1
+                    let rb = (z_run & 1) as u16
+                    let _ap = cbuf_append_u16_le(&syms, rb)
+                    freq[rb as usize] += 1
+                    z_run = z_run >> 1
+                }
+                let sym = (mi + 1) as u16
+                let _ap2 = cbuf_append_u16_le(&syms, sym)
+                freq[sym as usize] += 1
+            }
+            i += 1
+        }
+        while z_run > 0 {
+            z_run -= 1
+            let rb = (z_run & 1) as u16
+            let _ap = cbuf_append_u16_le(&syms, rb)
+            freq[rb as usize] += 1
+            z_run = z_run >> 1
+        }
+        let _ae = cbuf_append_u16_le(&syms, eob as u16)
+        freq[eob] += 1
+        cbuf_free(&last_col)
+
+        let n_syms = syms.len / 2
+        let sym_arr = syms.data as *u16
+        let n_selectors = (n_syms + 49) / 50
+
+        // Write block header
+        let _bh0 = bbw_put(&bw, 0x314159, 24)
+        let _bh1 = bbw_put(&bw, 0x265359, 24)
+        let _bc = bbw_put(&bw, blk_crc, 32)
+        let _br = bbw_put(&bw, 0, 1) // not randomised
+        let _bo = bbw_put(&bw, orig_ptr, 24)
+
+        var in_use16: u32 = 0
+        var g: usize = 0
+        while g < 16 {
+            var any: bool = false
+            var j: usize = 0
+            while j < 16 {
+                if in_use[g * 16 + j] != 0 { any = true }
+                j += 1
+            }
+            if any { in_use16 = in_use16 | ((1 as u32) << ((15 - g) as u32)) }
+            g += 1
+        }
+        let _iu = bbw_put(&bw, in_use16, 16)
+        g = 0
+        while g < 16 {
+            if ((in_use16 >> ((15 - g) as u32)) & 1) != 0 {
+                var sub: u32 = 0
+                var j: usize = 0
+                while j < 16 {
+                    if in_use[g * 16 + j] != 0 { sub = sub | ((1 as u32) << ((15 - j) as u32)) }
+                    j += 1
+                }
+                let _is = bbw_put(&bw, sub, 16)
+            }
+            g += 1
+        }
+
+        // BZip2 requires n_groups in 2..6; use 2 identical tables for clean compatibility
+        var he = BzHuffEnc{}
+        bz_build_huff_enc(&he, &freq[0], alpha)
+        let _ng = bbw_put(&bw, 2, 3)
+        let _ns = bbw_put(&bw, n_selectors as u32, 15)
+        var si: usize = 0
+        while si < n_selectors {
+            let _sb = bbw_put(&bw, 0, 1) // selector 0 in MTF unary
+            si += 1
+        }
+        var gi: usize = 0
+        while gi < 2 {
+            var curr = he.lens[0] as i32
+            let _sc = bbw_put(&bw, curr as u32, 5)
+            var ci: usize = 0
+            while ci < alpha {
+                let target = he.lens[ci] as i32
+                while curr < target { let _u1 = bbw_put(&bw, 2, 2); curr += 1 } // 10 = +1
+                while curr > target { let _u2 = bbw_put(&bw, 3, 2); curr -= 1 } // 11 = -1
+                let _u0 = bbw_put(&bw, 0, 1)
+                ci += 1
+            }
+            gi += 1
+        }
+        var k2: usize = 0
+        while k2 < n_syms {
+            let s = sym_arr[k2] as usize
+            let _wc = bbw_put(&bw, he.codes[s], he.lens[s] as u32)
+            k2 += 1
+        }
+        cbuf_free(&syms)
+        pos += chunk
+    }
+
+    // Stream trailer: 0x177245385090 + combined CRC
+    let _t0 = bbw_put(&bw, 0x177245, 24)
+    let _t1 = bbw_put(&bw, 0x385090, 24)
+    let _tc = bbw_put(&bw, stream_crc, 32)
+    return bbw_flush(&bw)
+}

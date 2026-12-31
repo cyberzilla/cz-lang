@@ -1,0 +1,618 @@
+// std/rar5.cz — [stable: pure-Cz] RAR 5.0 codec & archive container helpers
+use std.codec_common
+use std.rar_common
+
+const R5_WINDOW: usize = 4194304
+const R5_LEVEL_SIZE: usize = 20
+const R5_NUM_REPS: usize = 4
+const R5_LEN_SIZE: usize = 44
+const R5_MAIN_SIZE: usize = 306
+const R5_DIST_SIZE: usize = 64
+const R5_ALIGN_SIZE: usize = 16
+const R5_TABLES_SUM: usize = 430
+const R5_SYM_REP: usize = 258
+const R5_SYM_MATCH: usize = 262
+const R5_MAX_ML: usize = 258
+const R5_BLOCK_IN: usize = 131072
+
+fn r5_len_plus(dn: u32) -> i32 {
+    if dn < 4 || dn >= 40 { return 0 }
+    var t: [40]u8 = [
+        0,0,0,0,0,0,0,1,1,1,1,1,2,2,2,2,2,3,3,3,
+        3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3
+    ]
+    return t[dn as usize] as i32
+}
+
+struct R5Token {
+    len: u32,
+    dist: u32
+}
+
+struct R5RleSym {
+    sym: u8,
+    pad0: u8,
+    pad1: u8,
+    pad2: u8,
+    extra: u32,
+    extra_bits: u32
+}
+
+fn r5_len_to_slot(len: u32, out_s: *u32, out_ex: *u32, out_nb: *u32) -> void {
+    if len < 8 { *out_s = len; *out_ex = 0; *out_nb = 0; return }
+    var s: u32 = 8
+    while s < (R5_LEN_SIZE as u32) {
+        let nb = (s >> 2) - 1
+        let base = (4 | (s & 3)) << nb
+        if len >= base && len < base + ((1 as u32) << nb) {
+            *out_s = s; *out_ex = len - base; *out_nb = nb; return
+        }
+        s += 1
+    }
+    let last: u32 = (R5_LEN_SIZE as u32) - 1
+    let nb = (last >> 2) - 1
+    let base = (4 | (last & 3)) << nb
+    *out_s = last; *out_ex = len - base; *out_nb = nb
+}
+
+fn r5_dist_to_slot(dist: u32, out_s: *u32, out_ex: *u32, out_nb: *u32) -> void {
+    if dist <= 4 { *out_s = dist - 1; *out_ex = 0; *out_nb = 0; return }
+    var s: u32 = 4
+    while s < 64 {
+        let nb = (s - 2) >> 1
+        let base = ((2 | (s & 1)) << nb) + 1
+        if dist >= base && dist < base + ((1 as u32) << nb) {
+            *out_s = s; *out_ex = dist - base; *out_nb = nb; return
+        }
+        s += 1
+    }
+    let nb: u32 = 30
+    let base: u32 = ((2 as u32 | 1) << nb) + 1
+    *out_s = 63; *out_ex = dist - base; *out_nb = nb
+}
+
+fn r5_rle_encode_lens(all_lens: *u8, n: usize, out: *R5RleSym) -> usize {
+    var cnt: usize = 0
+    var i: usize = 0
+    while i < n {
+        let v = all_lens[i]
+        var run: usize = 1
+        while i + run < n && all_lens[i + run] == v { run += 1 }
+        if v == 0 {
+            var rem = run
+            while rem > 0 {
+                if rem >= 11 {
+                    var c = rem; if c > 138 { c = 138 }
+                    out[cnt] = R5RleSym{ sym: 19, extra: (c - 11) as u32, extra_bits: 7 }
+                    cnt += 1; rem -= c
+                } else if rem >= 3 {
+                    var c = rem; if c > 10 { c = 10 }
+                    out[cnt] = R5RleSym{ sym: 18, extra: (c - 3) as u32, extra_bits: 3 }
+                    cnt += 1; rem -= c
+                } else {
+                    out[cnt] = R5RleSym{ sym: 0, extra: 0, extra_bits: 0 }
+                    cnt += 1; rem -= 1
+                }
+            }
+        } else {
+            out[cnt] = R5RleSym{ sym: v, extra: 0, extra_bits: 0 }
+            cnt += 1
+            var rem = run - 1
+            while rem > 0 {
+                if rem >= 11 {
+                    var c = rem; if c > 138 { c = 138 }
+                    out[cnt] = R5RleSym{ sym: 17, extra: (c - 11) as u32, extra_bits: 7 }
+                    cnt += 1; rem -= c
+                } else if rem >= 3 {
+                    var c = rem; if c > 10 { c = 10 }
+                    out[cnt] = R5RleSym{ sym: 16, extra: (c - 3) as u32, extra_bits: 3 }
+                    cnt += 1; rem -= c
+                } else {
+                    out[cnt] = R5RleSym{ sym: v, extra: 0, extra_bits: 0 }
+                    cnt += 1; rem -= 1
+                }
+            }
+        }
+        i += run
+    }
+    return cnt
+}
+
+fn r5_emit_block(bw: *RarBitWriter, tokens: *R5Token, tok_cnt: usize, is_last: bool) -> void {
+    var freq_m: [306]u32 = [0; 306]
+    var freq_d: [64]u32 = [0; 64]
+    var freq_a: [16]u32 = [0; 16]
+    var freq_l: [44]u32 = [0; 44]
+    var i: usize = 0
+    while i < tok_cnt {
+        let t = tokens[i]
+        if t.len == 0 {
+            freq_m[t.dist as usize] += 1
+        } else {
+            var ds: u32 = 0; var de: u32 = 0; var dn: u32 = 0
+            var ls: u32 = 0; var le: u32 = 0; var ln: u32 = 0
+            r5_dist_to_slot(t.dist, &ds, &de, &dn)
+            let lp = r5_len_plus(dn)
+            let adj_len = ((t.len as i32) - 2 - lp) as u32
+            r5_len_to_slot(adj_len, &ls, &le, &ln)
+            freq_m[R5_SYM_MATCH + (ls as usize)] += 1
+            freq_d[ds as usize] += 1
+            if dn >= 4 { freq_a[(de & 15) as usize] += 1 }
+        }
+        i += 1
+    }
+    var any_m: bool = false
+    i = 0
+    while i < R5_MAIN_SIZE { if freq_m[i] != 0 { any_m = true; break }; i += 1 }
+    if !any_m { freq_m[0] = 1 }
+
+    var ht_m = RarHuffTable{}; var ht_d = RarHuffTable{}
+    var ht_a = RarHuffTable{}; var ht_l = RarHuffTable{}; var ht_lev = RarHuffTable{}
+    rar_build_lens(&freq_m[0], R5_MAIN_SIZE, &ht_m.len[0], 15); rar_build_codes(&ht_m, R5_MAIN_SIZE)
+    rar_build_lens(&freq_d[0], R5_DIST_SIZE, &ht_d.len[0], 15); rar_build_codes(&ht_d, R5_DIST_SIZE)
+    rar_build_lens(&freq_a[0], R5_ALIGN_SIZE, &ht_a.len[0], 15); rar_build_codes(&ht_a, R5_ALIGN_SIZE)
+    rar_build_lens(&freq_l[0], R5_LEN_SIZE, &ht_l.len[0], 15); rar_build_codes(&ht_l, R5_LEN_SIZE)
+
+    var all_lens: [430]u8 = [0; 430]
+    var off: usize = 0
+    cmem_copy(&all_lens[0], &ht_m.len[0], R5_MAIN_SIZE); off += R5_MAIN_SIZE
+    cmem_copy(cptr_add(&all_lens[0], off), &ht_d.len[0], R5_DIST_SIZE); off += R5_DIST_SIZE
+    cmem_copy(cptr_add(&all_lens[0], off), &ht_a.len[0], R5_ALIGN_SIZE); off += R5_ALIGN_SIZE
+    cmem_copy(cptr_add(&all_lens[0], off), &ht_l.len[0], R5_LEN_SIZE)
+
+    var rle_syms: [430]R5RleSym = [R5RleSym{}; 430]
+    let rle_cnt = r5_rle_encode_lens(&all_lens[0], R5_TABLES_SUM, &rle_syms[0])
+    var lev_f: [20]u32 = [0; 20]
+    i = 0
+    while i < rle_cnt {
+        if (rle_syms[i].sym as usize) < R5_LEVEL_SIZE { lev_f[rle_syms[i].sym as usize] += 1 }
+        i += 1
+    }
+    rar_build_lens(&lev_f[0], R5_LEVEL_SIZE, &ht_lev.len[0], 15); rar_build_codes(&ht_lev, R5_LEVEL_SIZE)
+
+    let hdr_pos = bw.buf.len
+    i = 0
+    while i < 5 { rbw_write_byte(bw, 0); i += 1 }
+    let data_start = bw.buf.len
+
+    i = 0
+    while i < R5_LEVEL_SIZE {
+        let v = ht_lev.len[i] as u32
+        if v == 15 { rbw_write(bw, 15, 4); rbw_write(bw, 0, 4) }
+        else { rbw_write(bw, v, 4) }
+        i += 1
+    }
+    i = 0
+    while i < rle_cnt {
+        let s = rle_syms[i].sym as usize
+        rbw_write(bw, ht_lev.code[s], ht_lev.len[s] as u32)
+        if rle_syms[i].extra_bits > 0 { rbw_write(bw, rle_syms[i].extra, rle_syms[i].extra_bits) }
+        i += 1
+    }
+    i = 0
+    while i < tok_cnt && !bw.oom {
+        let t = tokens[i]
+        if t.len == 0 {
+            let s = t.dist as usize
+            rbw_write(bw, ht_m.code[s], ht_m.len[s] as u32)
+        } else {
+            var ds: u32 = 0; var de: u32 = 0; var dn: u32 = 0
+            var ls: u32 = 0; var le: u32 = 0; var ln: u32 = 0
+            r5_dist_to_slot(t.dist, &ds, &de, &dn)
+            let lp = r5_len_plus(dn)
+            let adj_len = ((t.len as i32) - 2 - lp) as u32
+            r5_len_to_slot(adj_len, &ls, &le, &ln)
+            let sym = R5_SYM_MATCH + (ls as usize)
+            rbw_write(bw, ht_m.code[sym], ht_m.len[sym] as u32)
+            if ln > 0 { rbw_write(bw, le, ln) }
+            rbw_write(bw, ht_d.code[ds as usize], ht_d.len[ds as usize] as u32)
+            if dn > 0 {
+                if dn >= 4 {
+                    if dn > 4 { rbw_write(bw, de >> 4, dn - 4) }
+                    let al = (de & 15) as usize
+                    rbw_write(bw, ht_a.code[al], ht_a.len[al] as u32)
+                } else {
+                    rbw_write(bw, de, dn)
+                }
+            }
+        }
+        i += 1
+    }
+    if bw.oom { return }
+
+    let bit_rem = bw.bit_pos
+    var flag_low: u8 = 7
+    if bit_rem > 0 {
+        rbw_flush(bw)
+        if bw.oom { return }
+        flag_low = (bit_rem - 1) as u8
+    }
+    let stored = bw.buf.len - data_start
+    var flag_high: u8 = 0x80
+    if is_last { flag_high = 0xC0 }
+    if stored <= 0xFF {
+        let flags = (flag_high | flag_low) as u8
+        let ss = stored as u8
+        let chk = (0x5A ^ flags ^ ss) as u8
+        cmem_move(cptr_add(bw.buf.data, hdr_pos + 3), cptr_add(bw.buf.data, data_start), stored)
+        bw.buf.data[hdr_pos] = flags
+        bw.buf.data[hdr_pos + 1] = chk
+        bw.buf.data[hdr_pos + 2] = ss
+        bw.buf.len = hdr_pos + 3 + stored
+    } else if stored <= 0xFFFF {
+        let lo = (stored & 0xFF) as u8
+        let hi = ((stored >> 8) & 0xFF) as u8
+        let flags = (flag_high | 0x08 | flag_low) as u8
+        let chk = (0x5A ^ flags ^ lo ^ hi) as u8
+        cmem_move(cptr_add(bw.buf.data, hdr_pos + 4), cptr_add(bw.buf.data, data_start), stored)
+        bw.buf.data[hdr_pos] = flags
+        bw.buf.data[hdr_pos + 1] = chk
+        bw.buf.data[hdr_pos + 2] = lo
+        bw.buf.data[hdr_pos + 3] = hi
+        bw.buf.len = hdr_pos + 4 + stored
+    } else {
+        let b0 = (stored & 0xFF) as u8
+        let b1 = ((stored >> 8) & 0xFF) as u8
+        let b2 = ((stored >> 16) & 0xFF) as u8
+        let flags = (flag_high | 0x10 | flag_low) as u8
+        let chk = (0x5A ^ flags ^ b0 ^ b1 ^ b2) as u8
+        bw.buf.data[hdr_pos] = flags
+        bw.buf.data[hdr_pos + 1] = chk
+        bw.buf.data[hdr_pos + 2] = b0
+        bw.buf.data[hdr_pos + 3] = b1
+        bw.buf.data[hdr_pos + 4] = b2
+    }
+}
+
+fn rar5_encode(src: *u8, len: usize, level: u32, out: *CodecBuf) -> i32 {
+    if len == 0 { return CODEC_ERR_INVALID_ARG }
+    let max_chain = rmf_level_to_chain(level)
+    var mf = RarMatchFinder{}
+    if !rmf_init(&mf, src, len) { return CODEC_ERR_OOM }
+    var tok_buf = CodecBuf{}; cbuf_init(&tok_buf)
+    var tok_cnt: usize = 0
+    var block_in: usize = 0
+    var bw = RarBitWriter{}; rbw_init(&bw)
+    var pos: usize = 0
+    while pos < len && !bw.oom {
+        let rem = len - pos
+        var max_l = rem; if max_l > R5_MAX_ML { max_l = R5_MAX_ML }
+        if pos + 2 >= len {
+            var i: usize = 0
+            while i < rem {
+                var tk = R5Token{ len: 0, dist: src[pos + i] as u32 }
+                let _a = cbuf_append(&tok_buf, &tk as *u8, 8)
+                tok_cnt += 1; block_in += 1; i += 1
+            }
+            pos = len; break
+        }
+        rmf_insert(&mf, pos)
+        var bl: usize = 0; var bd: usize = 0
+        var matched: bool = false
+        if rmf_find(&mf, pos, max_l, R5_WINDOW, max_chain, &bl, &bd) && bl >= 2 && bd > 0 {
+            var ds: u32 = 0; var de: u32 = 0; var dn: u32 = 0
+            r5_dist_to_slot(bd as u32, &ds, &de, &dn)
+            let lp = r5_len_plus(dn)
+            if (bl as i32) - 2 - lp >= 0 {
+                var tk = R5Token{ len: bl as u32, dist: bd as u32 }
+                let _a = cbuf_append(&tok_buf, &tk as *u8, 8)
+                tok_cnt += 1; block_in += bl
+                var j: usize = 1
+                while j < bl {
+                    if pos + j + 2 < len { rmf_insert(&mf, pos + j) }
+                    j += 1
+                }
+                pos += bl
+                matched = true
+            }
+        }
+        if !matched {
+            var tk = R5Token{ len: 0, dist: src[pos] as u32 }
+            let _a = cbuf_append(&tok_buf, &tk as *u8, 8)
+            tok_cnt += 1; block_in += 1; pos += 1
+        }
+        if block_in >= R5_BLOCK_IN && pos < len {
+            r5_emit_block(&bw, tok_buf.data as *R5Token, tok_cnt, false)
+            cbuf_clear(&tok_buf); tok_cnt = 0; block_in = 0
+        }
+    }
+    rmf_free(&mf)
+    if !bw.oom && tok_cnt > 0 {
+        r5_emit_block(&bw, tok_buf.data as *R5Token, tok_cnt, true)
+    }
+    cbuf_free(&tok_buf)
+    if bw.oom { rbw_free(&bw); return CODEC_ERR_OOM }
+    let st = cbuf_append(out, bw.buf.data, bw.buf.len)
+    rbw_free(&bw)
+    return st
+}
+
+// ======================= RAR5 DECODER & FILTERS =======================
+
+struct R5Filter {
+    start: usize,
+    size: u32,
+    ftype: u32,
+    channels: u32,
+    pad: u32
+}
+
+fn r5_slot_to_len(br: *RarBitReader, slot: u32) -> u32 {
+    if slot < 8 { return slot }
+    let nb = (slot >> 2) - 1
+    return ((4 | (slot & 3)) << nb) + rbr_read_bits(br, nb)
+}
+
+fn r5_read_filt_u32(br: *RarBitReader) -> u32 {
+    let nb = rbr_read_bits(br, 2) + 1
+    var v: u32 = 0
+    var i: u32 = 0
+    while i < nb {
+        v = v | (rbr_read_bits(br, 8) << (i * 8))
+        i += 1
+    }
+    return v
+}
+
+fn r5_read_tables(br: *RarBitReader, main_dec: *RarHuffDecoder, dist_dec: *RarHuffDecoder,
+                  align_dec: *RarHuffDecoder, len_dec: *RarHuffDecoder) -> bool {
+    var ll: [20]u8 = [0; 20]
+    var i: usize = 0
+    while i < R5_LEVEL_SIZE {
+        let val = rbr_read_bits(br, 4) as u8
+        if val == 15 {
+            let ex = rbr_read_bits(br, 4) as usize
+            if ex == 0 { ll[i] = 15; i += 1 }
+            else {
+                var end = i + ex + 2; if end > R5_LEVEL_SIZE { end = R5_LEVEL_SIZE }
+                while i < end { ll[i] = 0; i += 1 }
+            }
+        } else { ll[i] = val; i += 1 }
+    }
+    var lev_dec = RarHuffDecoder{}
+    if !rhd_build(&lev_dec, &ll[0], R5_LEVEL_SIZE) { return false }
+    var lens: [430]u8 = [0; 430]
+    var idx: usize = 0
+    let bad = 0x7FFFFFFFFFFFFFFF as usize
+    while idx < R5_TABLES_SUM {
+        if rbr_is_finished(br) { return false }
+        let sym = rhd_decode(&lev_dec, br)
+        if sym == bad { return false }
+        if sym < 16 {
+            lens[idx] = sym as u8; idx += 1
+        } else {
+            let num_init = ((sym & 1) * 4) as u32
+            let ex_bits = num_init + 3
+            let cnt = (num_init + num_init + 3 + rbr_read_bits(br, ex_bits)) as usize
+            var end = idx + cnt; if end > R5_TABLES_SUM { end = R5_TABLES_SUM }
+            var v: u8 = 0
+            if sym < 18 {
+                if idx == 0 { return false }
+                v = lens[idx - 1]
+            }
+            while idx < end { lens[idx] = v; idx += 1 }
+        }
+    }
+    var off: usize = 0
+    if !rhd_build(main_dec, &lens[0], R5_MAIN_SIZE) { return false }
+    off += R5_MAIN_SIZE
+    let _d = rhd_build(dist_dec, cptr_add(&lens[0], off), R5_DIST_SIZE); off += R5_DIST_SIZE
+    let _a = rhd_build(align_dec, cptr_add(&lens[0], off), R5_ALIGN_SIZE); off += R5_ALIGN_SIZE
+    let _l = rhd_build(len_dec, cptr_add(&lens[0], off), R5_LEN_SIZE)
+    return true
+}
+
+fn r5_copy_match(out: *CodecBuf, dist: usize, len: usize) -> bool {
+    let start = out.len
+    if dist == 0 || dist > start { return false }
+    if cbuf_reserve(out, len) != CODEC_OK { return false }
+    let src = start - dist
+    if dist >= len {
+        cmem_copy(cptr_add(out.data, start), cptr_add(out.data, src), len)
+    } else {
+        var i: usize = 0
+        while i < len { out.data[start + i] = out.data[src + (i % dist)]; i += 1 }
+    }
+    out.len = start + len
+    return true
+}
+
+fn r5_apply_filter(data: *u8, data_len: usize, f: *R5Filter) -> i32 {
+    let start = f.start
+    let size = f.size as usize
+    if size == 0 || start > data_len || size > data_len - start { return CODEC_OK }
+    if f.ftype == 0 {
+        // Delta
+        if f.channels == 0 { return CODEC_ERR_FORMAT }
+        let dest = cbytes_alloc(size)
+        if (dest as usize) == 0 { return CODEC_ERR_OOM }
+        cmem_zero(dest, size)
+        var src_pos: usize = 0
+        var ch: usize = 0
+        while ch < (f.channels as usize) {
+            var prev: u8 = 0
+            var dst_pos = ch
+            while dst_pos < size && src_pos < size {
+                prev = (prev - data[start + src_pos]) as u8
+                dest[dst_pos] = prev
+                src_pos += 1
+                dst_pos += f.channels as usize
+            }
+            ch += 1
+        }
+        cmem_copy(cptr_add(data, start), dest, size)
+        cbytes_free(dest, size)
+        return CODEC_OK
+    } else if f.ftype == 1 || f.ftype == 2 {
+        // E8 / E8E9
+        if size <= 4 { return CODEC_OK }
+        let inc_e9 = (f.ftype == 2)
+        let fsz: u32 = 16777216
+        let end = start + size - 4
+        var i = start
+        while i < end {
+            let b = data[i]; i += 1
+            if b == 0xE8 || (inc_e9 && b == 0xE9) {
+                if i + 4 > data_len { break }
+                let addr = cread_u32_le(cptr_add(data, i))
+                let off = ((i - start) as u32) & (fsz - 1)
+                var na: u32 = 0
+                if addr < fsz { na = (addr - off) as u32 }
+                else if addr > (0xFFFFFFFF ^ off) { na = (addr + fsz) as u32 }
+                else { i += 4; continue }
+                cwrite_u32_le(cptr_add(data, i), na)
+                i += 4
+            }
+        }
+        return CODEC_OK
+    } else if f.ftype == 3 {
+        // ARM
+        let aligned = size & ((0 as usize) - 4)
+        let end = start + aligned
+        let pc: u32 = ((start as u32) - 4) as u32
+        var i = start
+        while i < end {
+            if i + 3 < data_len && data[i + 3] == 0xEB {
+                let v = cread_u32_le(cptr_add(data, i))
+                let cur_pc = pc + ((i - start + 4) as u32)
+                let nv = ((v - (cur_pc >> 2)) & 0x00FFFFFF) | 0xEB000000
+                cwrite_u32_le(cptr_add(data, i), nv)
+            }
+            i += 4
+        }
+        return CODEC_OK
+    }
+    return CODEC_ERR_UNSUPPORTED
+}
+
+fn rar5_decode(src: *u8, len: usize, unpack_size: usize, out: *CodecBuf) -> i32 {
+    if len == 0 || unpack_size == 0 { return CODEC_ERR_INVALID_ARG }
+    var icap = unpack_size; if icap > 1048576 { icap = 1048576 }
+    if cbuf_reserve(out, icap) != CODEC_OK { return CODEC_ERR_OOM }
+    var main_dec = RarHuffDecoder{}; var dist_dec = RarHuffDecoder{}
+    var align_dec = RarHuffDecoder{}; var len_dec = RarHuffDecoder{}
+    var reps: [4]u32 = [0; 4]
+    var last_len: u32 = 0
+    var filt_buf = CodecBuf{}; cbuf_init(&filt_buf)
+    var filt_cnt: usize = 0
+    var bpos: usize = 0
+    var st = CODEC_OK
+    let bad = 0x7FFFFFFFFFFFFFFF as usize
+    let out_start = out.len
+
+    while (out.len - out_start) < unpack_size && bpos < len && st == CODEC_OK {
+        let flags = src[bpos]; bpos += 1
+        let has_tbl = (flags & 0x80) != 0
+        let is_last = (flags & 0x40) != 0
+        if bpos >= len { st = CODEC_ERR_FORMAT; break }
+        let chk = src[bpos]; bpos += 1
+        let htype = (flags >> 3) & 3
+        var stored: usize = 0
+        var exp_chk = (0x5A ^ flags) as u8
+        if htype == 0 {
+            if bpos >= len { st = CODEC_ERR_FORMAT; break }
+            let b0 = src[bpos]; bpos += 1
+            exp_chk = (exp_chk ^ b0) as u8; stored = b0 as usize
+        } else if htype == 1 {
+            if bpos + 1 >= len { st = CODEC_ERR_FORMAT; break }
+            let b0 = src[bpos]; let b1 = src[bpos + 1]; bpos += 2
+            exp_chk = (exp_chk ^ b0 ^ b1) as u8
+            stored = (b0 as usize) | ((b1 as usize) << 8)
+        } else if htype == 2 {
+            if bpos + 2 >= len { st = CODEC_ERR_FORMAT; break }
+            let b0 = src[bpos]; let b1 = src[bpos + 1]; let b2 = src[bpos + 2]; bpos += 3
+            exp_chk = (exp_chk ^ b0 ^ b1 ^ b2) as u8
+            stored = (b0 as usize) | ((b1 as usize) << 8) | ((b2 as usize) << 16)
+        } else { st = CODEC_ERR_FORMAT; break }
+        if chk != exp_chk || stored == 0 || stored > len - bpos { st = CODEC_ERR_FORMAT; break }
+
+        let last_bits = ((flags & 7) as u32) + 1
+        let blk_end = bpos + stored
+        let tot_bits = (stored - 1) * 8 + (last_bits as usize)
+        var br = RarBitReader{}; rbr_init_limit(&br, cptr_add(src, bpos), stored, tot_bits)
+        if has_tbl {
+            if !r5_read_tables(&br, &main_dec, &dist_dec, &align_dec, &len_dec) { st = CODEC_ERR_FORMAT; break }
+        }
+        while (out.len - out_start) < unpack_size && !rbr_is_finished(&br) {
+            let sym = rhd_decode(&main_dec, &br)
+            if sym == bad { st = CODEC_ERR_FORMAT; break }
+            if sym < 256 {
+                if cbuf_push(out, sym as u8) != CODEC_OK { st = CODEC_ERR_OOM; break }
+                continue
+            }
+            if sym == 256 {
+                let bs = r5_read_filt_u32(&br) as usize
+                let fs = r5_read_filt_u32(&br)
+                let ft = rbr_read_bits(&br, 3)
+                var ch: u32 = 0
+                if ft == 0 { ch = rbr_read_bits(&br, 5) + 1 }
+                var flt = R5Filter{ start: (out.len - out_start) + bs, size: fs, ftype: ft, channels: ch, pad: 0 }
+                let _af = cbuf_append(&filt_buf, &flt as *u8, 24)
+                filt_cnt += 1
+                continue
+            }
+            if sym == 257 {
+                if last_len == 0 || reps[0] == 0 { continue }
+                if !r5_copy_match(out, reps[0] as usize, last_len as usize) { st = CODEC_ERR_FORMAT; break }
+                continue
+            }
+            if sym >= R5_SYM_REP && sym < R5_SYM_MATCH {
+                let ri = sym - R5_SYM_REP
+                if ri == 1 { let t = reps[0]; reps[0] = reps[1]; reps[1] = t }
+                else if ri == 2 { let d = reps[2]; reps[2] = reps[1]; reps[1] = reps[0]; reps[0] = d }
+                else if ri == 3 { let d = reps[3]; reps[3] = reps[2]; reps[2] = reps[1]; reps[1] = reps[0]; reps[0] = d }
+                let ls_s = rhd_decode(&len_dec, &br)
+                if ls_s >= R5_LEN_SIZE { st = CODEC_ERR_FORMAT; break }
+                let ls = ls_s as u32
+                var l = ls; if ls >= 8 { l = r5_slot_to_len(&br, ls) }
+                l += 2; last_len = l
+                if !r5_copy_match(out, reps[0] as usize, l as usize) { st = CODEC_ERR_FORMAT; break }
+                continue
+            }
+            if sym >= R5_SYM_MATCH && sym < R5_MAIN_SIZE {
+                var l = r5_slot_to_len(&br, (sym - R5_SYM_MATCH) as u32)
+                let dsym = rhd_decode(&dist_dec, &br)
+                if dsym >= R5_DIST_SIZE { st = CODEC_ERR_FORMAT; break }
+                var dist: u32 = 0; var dn: u32 = 0
+                if dsym < 4 { dist = (dsym + 1) as u32; dn = 0 }
+                else {
+                    let nb = ((dsym as u32) - 2) >> 1
+                    let base = ((2 | ((dsym as u32) & 1)) << nb) + 1
+                    dn = nb
+                    if nb >= 4 {
+                        var high: u32 = 0
+                        if nb > 4 { high = rbr_read_bits(&br, nb - 4) }
+                        let low_s = rhd_decode(&align_dec, &br)
+                        if low_s >= R5_ALIGN_SIZE { st = CODEC_ERR_FORMAT; break }
+                        dist = base + (high << 4) + (low_s as u32)
+                    } else {
+                        dist = base + rbr_read_bits(&br, nb)
+                    }
+                }
+                l = ((l as i32) + r5_len_plus(dn) + 2) as u32
+                reps[3] = reps[2]; reps[2] = reps[1]; reps[1] = reps[0]; reps[0] = dist
+                last_len = l
+                if !r5_copy_match(out, dist as usize, l as usize) { st = CODEC_ERR_FORMAT; break }
+                continue
+            }
+            break
+        }
+        bpos = blk_end
+        if is_last { break }
+    }
+    if st == CODEC_OK {
+        if out.len - out_start > unpack_size { out.len = out_start + unpack_size }
+        let flts = filt_buf.data as *R5Filter
+        var i: usize = 0
+        while i < filt_cnt && st == CODEC_OK {
+            let fl = flts[i]
+            let dec_len = out.len - out_start
+            if fl.start <= dec_len && (fl.size as usize) <= dec_len - fl.start {
+                st = r5_apply_filter(cptr_add(out.data, out_start), dec_len, &fl)
+            }
+            i += 1
+        }
+    }
+    cbuf_free(&filt_buf)
+    return st
+}

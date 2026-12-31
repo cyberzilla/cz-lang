@@ -1,0 +1,531 @@
+// std/rar1.cz — [stable: pure-Cz] RAR 1.5 codec
+use std.codec_common
+use std.rar_common
+
+const R1_HISTORY_SIZE: usize = 65536
+
+fn r1_dec_l1(i: usize) -> u32 { var t: [11]u32 = [0x8000,0xa000,0xc000,0xd000,0xe000,0xea00,0xee00,0xf000,0xf200,0xf200,0xffff]; return t[i] }
+fn r1_pos_l1(i: usize) -> u32 { var t: [13]u32 = [0,0,0,2,3,5,7,11,16,20,24,32,32]; return t[i] }
+fn r1_dec_l2(i: usize) -> u32 { var t: [10]u32 = [0xa000,0xc000,0xd000,0xe000,0xea00,0xee00,0xf000,0xf200,0xf240,0xffff]; return t[i] }
+fn r1_pos_l2(i: usize) -> u32 { var t: [13]u32 = [0,0,0,0,5,7,9,13,18,22,26,34,36]; return t[i] }
+fn r1_dec_hf0(i: usize) -> u32 { var t: [9]u32 = [0x8000,0xc000,0xe000,0xf200,0xf200,0xf200,0xf200,0xf200,0xffff]; return t[i] }
+fn r1_pos_hf0(i: usize) -> u32 { var t: [13]u32 = [0,0,0,0,0,8,16,24,33,33,33,33,33]; return t[i] }
+fn r1_dec_hf1(i: usize) -> u32 { var t: [8]u32 = [0x2000,0xc000,0xe000,0xf000,0xf200,0xf200,0xf7e0,0xffff]; return t[i] }
+fn r1_pos_hf1(i: usize) -> u32 { var t: [13]u32 = [0,0,0,0,0,0,4,44,60,76,80,80,127]; return t[i] }
+fn r1_dec_hf2(i: usize) -> u32 { var t: [8]u32 = [0x1000,0x2400,0x8000,0xc000,0xfa00,0xffff,0xffff,0xffff]; return t[i] }
+fn r1_pos_hf2(i: usize) -> u32 { var t: [13]u32 = [0,0,0,0,0,0,2,7,53,117,233,0,0]; return t[i] }
+fn r1_dec_hf3(i: usize) -> u32 { var t: [7]u32 = [0x800,0x2400,0xee00,0xfe80,0xffff,0xffff,0xffff]; return t[i] }
+fn r1_pos_hf3(i: usize) -> u32 { var t: [13]u32 = [0,0,0,0,0,0,0,2,16,218,251,0,0]; return t[i] }
+fn r1_dec_hf4(i: usize) -> u32 { var t: [6]u32 = [0xff00,0xffff,0xffff,0xffff,0xffff,0xffff]; return t[i] }
+fn r1_pos_hf4(i: usize) -> u32 { var t: [13]u32 = [0,0,0,0,0,0,0,0,0,255,0,0,0]; return t[i] }
+
+fn r1_dec_tab(kind: i32, i: usize) -> u32 {
+    if kind == 0 { return r1_dec_l1(i) }
+    if kind == 1 { return r1_dec_l2(i) }
+    if kind == 2 { return r1_dec_hf0(i) }
+    if kind == 3 { return r1_dec_hf1(i) }
+    if kind == 4 { return r1_dec_hf2(i) }
+    if kind == 5 { return r1_dec_hf3(i) }
+    return r1_dec_hf4(i)
+}
+
+fn r1_pos_tab(kind: i32, i: usize) -> u32 {
+    if kind == 0 { return r1_pos_l1(i) }
+    if kind == 1 { return r1_pos_l2(i) }
+    if kind == 2 { return r1_pos_hf0(i) }
+    if kind == 3 { return r1_pos_hf1(i) }
+    if kind == 4 { return r1_pos_hf2(i) }
+    if kind == 5 { return r1_pos_hf3(i) }
+    return r1_pos_hf4(i)
+}
+
+fn r1_corr_huff(cs: *u16, ntp: *u8) -> void {
+    var pos: usize = 0
+    var i: i32 = 7
+    while i >= 0 {
+        var j: i32 = 0
+        while j < 32 {
+            cs[pos] = ((cs[pos] as u32 & 0xFF00) | (i as u32)) as u16
+            pos += 1
+            j += 1
+        }
+        i -= 1
+    }
+    cmem_zero(ntp, 256)
+    i = 6
+    while i >= 0 {
+        ntp[i as usize] = ((7 - i) * 32) as u8
+        i -= 1
+    }
+}
+
+fn r1_encode_num(bw: *RarBitWriter, target: u32, start_pos: u32, kind: i32, dec_len: usize) -> void {
+    var bit_len = start_pos
+    var prev_dec: u32 = 0
+    var i: usize = 0
+    while i < dec_len {
+        if bit_len >= 13 { break }
+        let cur_dec = r1_dec_tab(kind, i)
+        var eff_dec = cur_dec
+        if cur_dec == 0xFFFF { eff_dec = 0x10000 }
+        let band_start = r1_pos_tab(kind, bit_len as usize)
+        let band_width = (eff_dec - prev_dec) >> (16 - bit_len)
+        if band_width > 0 && target >= band_start && target < band_start + band_width {
+            let idx = target - band_start
+            let num = prev_dec + (idx << (16 - bit_len))
+            rbw_write(bw, num >> (16 - bit_len), bit_len)
+            return
+        }
+        prev_dec = cur_dec
+        bit_len += 1
+        i += 1
+    }
+    var last_bl = start_pos + (dec_len as u32) - 1
+    if last_bl > 12 { last_bl = 12 }
+    rbw_write(bw, ((1 as u32) << last_bl) - 1, last_bl)
+}
+
+struct R1EncState {
+    ch_set: [256]u16,
+    ch_set_c: [256]u16,
+    n_to_pl: [256]u8,
+    n_to_pl_c: [256]u8,
+    avr_plc: u32,
+    num_huf: i32,
+    nhfb: u32,
+    nlzb: u32,
+    st_mode: i32
+}
+
+fn r1_find_place(arr: *u16, byte: u8) -> u32 {
+    let target = (byte as u32) << 8
+    var i: usize = 0
+    while i < 256 {
+        if ((arr[i] as u32) & 0xFF00) == target { return i as u32 }
+        i += 1
+    }
+    return 0
+}
+
+fn r1_enc_flag_byte(s: *R1EncState, bw: *RarBitWriter, fb: u8) -> void {
+    var fp = r1_find_place(&s.ch_set_c[0], fb) as usize
+    r1_encode_num(bw, fp as u32, 5, 4, 8)
+    while true {
+        var flags = s.ch_set_c[fp] as u32
+        let idx = (flags & 0xFF) as usize
+        let new_fp = s.n_to_pl_c[idx] as usize
+        s.n_to_pl_c[idx] = (s.n_to_pl_c[idx] + 1) as u8
+        flags = (flags + 1) & 0xFFFF
+        if (flags & 0xFF) != 0 {
+            s.ch_set_c[fp] = s.ch_set_c[new_fp]
+            s.ch_set_c[new_fp] = flags as u16
+            break
+        }
+        r1_corr_huff(&s.ch_set_c[0], &s.n_to_pl_c[0])
+    }
+}
+
+fn r1_enc_huff_lit(s: *R1EncState, bw: *RarBitWriter, b: u8) -> void {
+    var start: u32 = 4; var kind: i32 = 2; var dlen: usize = 9
+    if s.avr_plc > 0x75ff { start = 8; kind = 6; dlen = 6 }
+    else if s.avr_plc > 0x5dff { start = 6; kind = 5; dlen = 7 }
+    else if s.avr_plc > 0x35ff { start = 5; kind = 4; dlen = 8 }
+    else if s.avr_plc > 0x0dff { start = 5; kind = 3; dlen = 8 }
+    let bp_raw = r1_find_place(&s.ch_set[0], b)
+    if s.st_mode != 0 {
+        r1_encode_num(bw, bp_raw + 1, start, kind, dlen)
+    } else {
+        r1_encode_num(bw, bp_raw, start, kind, dlen)
+    }
+    let bp = (bp_raw & 0xFF) as usize
+    s.avr_plc += bp as u32
+    s.avr_plc -= s.avr_plc >> 8
+    s.nhfb += 16
+    if s.nhfb > 0xFF { s.nhfb = 0x90; s.nlzb = s.nlzb >> 1 }
+    while true {
+        var cur = s.ch_set[bp] as u32
+        let idx = (cur & 0xFF) as usize
+        let new_bp = s.n_to_pl[idx] as usize
+        s.n_to_pl[idx] = (s.n_to_pl[idx] + 1) as u8
+        cur = (cur + 1) & 0xFFFF
+        if (cur & 0xFF) > 0xA1 {
+            r1_corr_huff(&s.ch_set[0], &s.n_to_pl[0])
+        } else {
+            s.ch_set[bp] = s.ch_set[new_bp]
+            s.ch_set[new_bp] = cur as u16
+            break
+        }
+    }
+}
+
+fn rar1_encode(src: *u8, len: usize, out: *CodecBuf) -> i32 {
+    if len == 0 { return CODEC_ERR_INVALID_ARG }
+    var bw = RarBitWriter{}; rbw_init(&bw)
+    var s = R1EncState{}
+    var i: usize = 0
+    while i < 256 {
+        s.ch_set[i] = ((i as u32) << 8) as u16
+        let c = (((0 as u32) - (i as u32)) & 0xFF)
+        s.ch_set_c[i] = (c << 8) as u16
+        i += 1
+    }
+    s.avr_plc = 0x3500; s.nhfb = 0x80; s.nlzb = 0x80
+    var pos: usize = 0
+    r1_enc_flag_byte(&s, &bw, 0xFF)
+    var flags_cnt: i32 = 8
+    while pos < len && s.st_mode == 0 && !bw.oom {
+        flags_cnt -= 1
+        if flags_cnt < 0 {
+            r1_enc_flag_byte(&s, &bw, 0xFF)
+            flags_cnt = 7
+        }
+        r1_enc_huff_lit(&s, &bw, src[pos])
+        let old = s.num_huf
+        s.num_huf += 1
+        if old >= 16 && flags_cnt == 0 { s.st_mode = 1 }
+        pos += 1
+    }
+    while pos < len && !bw.oom {
+        r1_enc_huff_lit(&s, &bw, src[pos])
+        pos += 1
+    }
+    rbw_flush(&bw)
+    if bw.oom { rbw_free(&bw); return CODEC_ERR_OOM }
+    if bw.buf.len >= len { rbw_free(&bw); return CODEC_ERR_FORMAT }
+    let st = cbuf_append(out, bw.buf.data, bw.buf.len)
+    rbw_free(&bw)
+    return st
+}
+
+// ======================= RAR1 DECODER =======================
+
+fn r1_decode_num(br: *RarBitReader, start_pos: u32, kind: i32, dec_len: usize) -> u32 {
+    let num = rbr_get_value(br, 16) & 0xFFF0
+    var sp = start_pos
+    var i: usize = 0
+    while i < dec_len && r1_dec_tab(kind, i) <= num {
+        sp += 1
+        i += 1
+    }
+    rbr_move_pos(br, sp)
+    var prev: u32 = 0
+    if i > 0 { prev = r1_dec_tab(kind, i - 1) }
+    return ((num - prev) >> (16 - sp)) + r1_pos_tab(kind, sp as usize)
+}
+
+struct R1DecState {
+    br: *RarBitReader,
+    win: *RarLzWindow,
+    ch_set: [256]u16,
+    ch_set_a: [256]u16,
+    ch_set_b: [256]u16,
+    ch_set_c: [256]u16,
+    n_to_pl: [256]u8,
+    n_to_pl_b: [256]u8,
+    n_to_pl_c: [256]u8,
+    st_mode: i32,
+    flags_cnt: i32,
+    flag_buf: u32,
+    num_huf: i32,
+    l_count: u32,
+    avr_plc: u32,
+    avr_plc_b: u32,
+    avr_ln1: u32,
+    avr_ln2: u32,
+    avr_ln3: u32,
+    buf60: u32,
+    nhfb: u32,
+    nlzb: u32,
+    max_dist3: u32,
+    last_dist: u32,
+    last_length: u32,
+    old_dist: [4]u32,
+    old_dist_ptr: u32,
+    remaining: i64
+}
+
+fn r1_get_flags_buf(s: *R1DecState) -> u32 {
+    let fp = r1_decode_num(s.br, 5, 4, 8) as usize
+    if fp >= 256 { return 0 }
+    while true {
+        var flags = s.ch_set_c[fp] as u32
+        let val = flags >> 8
+        let idx = (flags & 0xFF) as usize
+        let new_fp = s.n_to_pl_c[idx] as usize
+        s.n_to_pl_c[idx] = (s.n_to_pl_c[idx] + 1) as u8
+        flags = (flags + 1) & 0xFFFF
+        if (flags & 0xFF) != 0 {
+            s.ch_set_c[fp] = s.ch_set_c[new_fp]
+            s.ch_set_c[new_fp] = flags as u16
+            return val
+        }
+        r1_corr_huff(&s.ch_set_c[0], &s.n_to_pl_c[0])
+    }
+    return 0
+}
+
+fn r1_huff_decode(s: *R1DecState) -> void {
+    let bit_field = rbr_get_value(s.br, 16)
+    var start: u32 = 4; var kind: i32 = 2; var dlen: usize = 9
+    if s.avr_plc > 0x75ff { start = 8; kind = 6; dlen = 6 }
+    else if s.avr_plc > 0x5dff { start = 6; kind = 5; dlen = 7 }
+    else if s.avr_plc > 0x35ff { start = 5; kind = 4; dlen = 8 }
+    else if s.avr_plc > 0x0dff { start = 5; kind = 3; dlen = 8 }
+    var byte_place = (r1_decode_num(s.br, start, kind, dlen) & 0xFF) as i32
+    if s.st_mode != 0 {
+        if byte_place == 0 && bit_field > 0xfff { byte_place = 0x100 }
+        byte_place -= 1
+        if byte_place == -1 {
+            let bf2 = rbr_get_value(s.br, 16)
+            rbr_move_pos(s.br, 1)
+            if (bf2 & 0x8000) != 0 { s.num_huf = 0; s.st_mode = 0; return }
+            var length: u32 = 3
+            if (bf2 & 0x4000) != 0 { length = 4 }
+            rbr_move_pos(s.br, 1)
+            let dist_raw = r1_decode_num(s.br, 5, 4, 8)
+            let dist = (dist_raw << 5) | (rbr_get_value(s.br, 16) >> 11)
+            rbr_move_pos(s.br, 5)
+            if dist > 0 { let _c = rlz_copy_block(s.win, (dist - 1) as usize, length as usize) }
+            s.remaining -= length as i64
+            s.last_length = length; s.last_dist = dist
+            return
+        }
+    } else {
+        let old = s.num_huf
+        s.num_huf += 1
+        if old >= 16 && s.flags_cnt == 0 { s.st_mode = 1 }
+    }
+    let bp = byte_place as usize
+    s.avr_plc += bp as u32
+    s.avr_plc -= s.avr_plc >> 8
+    s.nhfb += 16
+    if s.nhfb > 0xFF { s.nhfb = 0x90; s.nlzb = s.nlzb >> 1 }
+    let out_b = (s.ch_set[bp] >> 8) as u8
+    let _p = rlz_put_byte(s.win, out_b)
+    s.remaining -= 1
+    while true {
+        var cur = s.ch_set[bp] as u32
+        let idx = (cur & 0xFF) as usize
+        let new_bp = s.n_to_pl[idx] as usize
+        s.n_to_pl[idx] = (s.n_to_pl[idx] + 1) as u8
+        cur = (cur + 1) & 0xFFFF
+        if (cur & 0xFF) > 0xA1 {
+            r1_corr_huff(&s.ch_set[0], &s.n_to_pl[0])
+        } else {
+            s.ch_set[bp] = s.ch_set[new_bp]
+            s.ch_set[new_bp] = cur as u16
+            break
+        }
+    }
+}
+
+fn r1_short_lz(s: *R1DecState) -> void {
+    var sx1: [15]u32 = [0,0xa0,0xd0,0xe0,0xf0,0xf8,0xfc,0xfe,0xff,0xc0,0x80,0x90,0x98,0x9c,0xb0]
+    var sl1: [16]u32 = [1,3,4,4,5,6,7,8,8,4,4,5,6,6,4,0]
+    var sx2: [15]u32 = [0,0x40,0x60,0xa0,0xd0,0xe0,0xf0,0xf8,0xfc,0xc0,0x80,0x90,0x98,0x9c,0xb0]
+    var sl2: [16]u32 = [2,3,3,3,4,4,5,6,6,4,4,5,6,6,4,0]
+
+    s.num_huf = 0
+    let bit_field = rbr_get_value(s.br, 16)
+    if s.l_count == 2 {
+        rbr_move_pos(s.br, 1)
+        if bit_field >= 0x8000 {
+            let _c = rlz_copy_block(s.win, s.last_dist as usize, s.last_length as usize)
+            s.remaining -= s.last_length as i64
+            return
+        }
+        s.l_count = 0
+    }
+    let bf8 = bit_field >> 8
+    var length: u32 = 0
+    var l: usize = 0
+    if s.avr_ln1 < 37 {
+        while true {
+            var slen = sl1[l]
+            if l == 1 { slen = s.buf60 + 3 }
+            if slen == 0 || ((bf8 ^ sx1[l]) & (0xFFFFFFFF ^ (0xFF >> slen))) == 0 {
+                rbr_move_pos(s.br, slen)
+                length = l as u32
+                break
+            }
+            if l >= 14 { rbr_move_pos(s.br, sl1[15]); length = 15; break }
+            l += 1
+        }
+    } else {
+        while true {
+            var slen = sl2[l]
+            if l == 3 { slen = s.buf60 + 3 }
+            if slen == 0 || ((bf8 ^ sx2[l]) & (0xFFFFFFFF ^ (0xFF >> slen))) == 0 {
+                rbr_move_pos(s.br, slen)
+                length = l as u32
+                break
+            }
+            if l >= 14 { rbr_move_pos(s.br, sl2[15]); length = 15; break }
+            l += 1
+        }
+    }
+    if length >= 9 {
+        if length == 9 {
+            s.l_count += 1
+            let _c = rlz_copy_block(s.win, s.last_dist as usize, s.last_length as usize)
+            s.remaining -= s.last_length as i64
+            return
+        }
+        if length == 14 {
+            s.l_count = 0
+            let ml = r1_decode_num(s.br, 3, 1, 10) + 5
+            let dist = (rbr_get_value(s.br, 16) >> 1) | 0x8000
+            rbr_move_pos(s.br, 15)
+            s.last_length = ml; s.last_dist = dist
+            let _c = rlz_copy_block(s.win, dist as usize, ml as usize)
+            s.remaining -= ml as i64
+            return
+        }
+        s.l_count = 0
+        let dist = s.old_dist[((s.old_dist_ptr - (length - 9)) & 3) as usize]
+        var ml = r1_decode_num(s.br, 2, 0, 11) + 2
+        if ml == 0x101 && length == 10 { s.buf60 = s.buf60 ^ 1; return }
+        if dist > 256 { ml += 1 }
+        if dist >= s.max_dist3 { ml += 1 }
+        s.old_dist[s.old_dist_ptr as usize] = dist
+        s.old_dist_ptr = (s.old_dist_ptr + 1) & 3
+        s.last_length = ml; s.last_dist = dist
+        let _c = rlz_copy_block(s.win, dist as usize, ml as usize)
+        s.remaining -= ml as i64
+        return
+    }
+    s.l_count = 0
+    s.avr_ln1 += length
+    s.avr_ln1 -= s.avr_ln1 >> 4
+    let dp = (r1_decode_num(s.br, 5, 4, 8) & 0xFF) as usize
+    var dist = s.ch_set_a[dp] as u32
+    if dp > 0 {
+        let prev = s.ch_set_a[dp - 1]
+        s.ch_set_a[dp] = prev
+        s.ch_set_a[dp - 1] = dist as u16
+    }
+    let ml = length + 2
+    dist += 1
+    s.old_dist[s.old_dist_ptr as usize] = dist
+    s.old_dist_ptr = (s.old_dist_ptr + 1) & 3
+    s.last_length = ml; s.last_dist = dist
+    let _c = rlz_copy_block(s.win, dist as usize, ml as usize)
+    s.remaining -= ml as i64
+}
+
+fn r1_long_lz(s: *R1DecState) -> void {
+    s.num_huf = 0
+    s.nlzb += 16
+    if s.nlzb > 0xFF { s.nlzb = 0x90; s.nhfb = s.nhfb >> 1 }
+    let old_avr2 = s.avr_ln2
+    let bf = rbr_get_value(s.br, 16)
+    var length: u32 = 0
+    if s.avr_ln2 >= 122 {
+        length = r1_decode_num(s.br, 3, 1, 10)
+    } else if s.avr_ln2 >= 64 {
+        length = r1_decode_num(s.br, 2, 0, 11)
+    } else if bf < 0x100 {
+        length = bf
+        rbr_move_pos(s.br, 16)
+    } else {
+        var l: u32 = 0
+        while ((bf << l) & 0x8000) == 0 && l < 16 { l += 1 }
+        rbr_move_pos(s.br, l + 1)
+        length = l
+    }
+    s.avr_ln2 += length
+    s.avr_ln2 -= s.avr_ln2 >> 5
+    var start: u32 = 4; var kind: i32 = 2; var dlen: usize = 9
+    if s.avr_plc_b > 0x28ff { start = 5; kind = 4; dlen = 8 }
+    else if s.avr_plc_b > 0x6ff { start = 5; kind = 3; dlen = 8 }
+    let dist_place = r1_decode_num(s.br, start, kind, dlen)
+    s.avr_plc_b += dist_place
+    s.avr_plc_b -= s.avr_plc_b >> 8
+    let dp = (dist_place & 0xFF) as usize
+    var dist_val: u32 = 0
+    while true {
+        dist_val = s.ch_set_b[dp] as u32
+        let idx = (dist_val & 0xFF) as usize
+        let new_dp = s.n_to_pl_b[idx] as usize
+        s.n_to_pl_b[idx] = (s.n_to_pl_b[idx] + 1) as u8
+        dist_val = (dist_val + 1) & 0xFFFF
+        if (dist_val & 0xFF) == 0 {
+            r1_corr_huff(&s.ch_set_b[0], &s.n_to_pl_b[0])
+        } else {
+            s.ch_set_b[dp] = s.ch_set_b[new_dp]
+            s.ch_set_b[new_dp] = dist_val as u16
+            break
+        }
+    }
+    let dist = ((dist_val & 0xFF00) | (rbr_get_value(s.br, 16) >> 8)) >> 1
+    rbr_move_pos(s.br, 7)
+    let old_avr3 = s.avr_ln3
+    if length != 1 && length != 4 {
+        if length == 0 && dist <= s.max_dist3 {
+            s.avr_ln3 += 1; s.avr_ln3 -= s.avr_ln3 >> 8
+        } else if s.avr_ln3 > 0 { s.avr_ln3 -= 1 }
+    }
+    var ml = length + 3
+    if dist >= s.max_dist3 { ml += 1 }
+    if dist <= 256 { ml += 8 }
+    if old_avr3 > 0xB0 || (s.avr_plc >= 0x2A00 && old_avr2 < 0x40) {
+        s.max_dist3 = 0x7F00
+    } else {
+        s.max_dist3 = 0x2001
+    }
+    s.old_dist[s.old_dist_ptr as usize] = dist
+    s.old_dist_ptr = (s.old_dist_ptr + 1) & 3
+    s.last_length = ml; s.last_dist = dist
+    let _c = rlz_copy_block(s.win, dist as usize, ml as usize)
+    s.remaining -= ml as i64
+}
+
+fn rar1_decode(src: *u8, len: usize, unpack_size: usize, out: *CodecBuf) -> i32 {
+    if len == 0 || unpack_size == 0 { return CODEC_ERR_INVALID_ARG }
+    var br = RarBitReader{}; rbr_init(&br, src, len)
+    var win = RarLzWindow{}
+    if !rlz_init(&win, R1_HISTORY_SIZE, unpack_size) { return CODEC_ERR_OOM }
+    var s = R1DecState{}
+    s.br = &br; s.win = &win
+    var i: usize = 0
+    while i < 256 {
+        s.ch_set[i] = ((i as u32) << 8) as u16
+        s.ch_set_b[i] = ((i as u32) << 8) as u16
+        s.ch_set_a[i] = i as u16
+        let c = (((0 as u32) - (i as u32)) & 0xFF)
+        s.ch_set_c[i] = (c << 8) as u16
+        i += 1
+    }
+    r1_corr_huff(&s.ch_set_b[0], &s.n_to_pl_b[0])
+    s.avr_plc = 0x3500; s.nhfb = 0x80; s.nlzb = 0x80; s.max_dist3 = 0x2001
+    s.remaining = (unpack_size as i64) - 1
+    if s.remaining >= 0 {
+        s.flag_buf = r1_get_flags_buf(&s)
+        s.flags_cnt = 8
+    }
+    while s.remaining >= 0 && !rbr_is_finished(&br) {
+        if s.st_mode != 0 { r1_huff_decode(&s); continue }
+        s.flags_cnt -= 1
+        if s.flags_cnt < 0 { s.flag_buf = r1_get_flags_buf(&s); s.flags_cnt = 7 }
+        if (s.flag_buf & 0x80) != 0 {
+            s.flag_buf = s.flag_buf << 1
+            if s.nlzb > s.nhfb { r1_long_lz(&s) } else { r1_huff_decode(&s) }
+        } else {
+            s.flag_buf = s.flag_buf << 1
+            s.flags_cnt -= 1
+            if s.flags_cnt < 0 { s.flag_buf = r1_get_flags_buf(&s); s.flags_cnt = 7 }
+            if (s.flag_buf & 0x80) != 0 {
+                s.flag_buf = s.flag_buf << 1
+                if s.nlzb > s.nhfb { r1_huff_decode(&s) } else { r1_long_lz(&s) }
+            } else {
+                s.flag_buf = s.flag_buf << 1
+                r1_short_lz(&s)
+            }
+        }
+    }
+    var n = win.output.len
+    if n > unpack_size { n = unpack_size }
+    let st = cbuf_append(out, win.output.data, n)
+    rlz_free(&win)
+    return st
+}

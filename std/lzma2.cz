@@ -1,0 +1,733 @@
+// std/lzma2.cz — [stable: pure-Cz] LZMA2 multi-chunk range-coded encoder/decoder
+use std.codec_common
+
+const LZMA_NUM_STATES: usize = 12
+const LZMA_NUM_POS_BITS_MAX: usize = 4
+const LZMA_NUM_LEN_TO_POS_STATES: usize = 4
+const LZMA_NUM_ALIGN_BITS: usize = 4
+const LZMA_START_POS_MODEL_INDEX: usize = 4
+const LZMA_END_POS_MODEL_INDEX: usize = 14
+const LZMA_NUM_FULL_DISTANCES: usize = 128
+const LZMA_NUM_LIT_PROBS: usize = 768 // 0x300
+const LZMA_K_TOP: u32 = 16777216 // 1 << 24
+const LZMA_K_BITS: u32 = 11
+const LZMA_PROB_INIT: u16 = 1024 // 1 << 10
+
+// ======================= RANGE DECODER / ENCODER =======================
+
+struct LzmaRangeDec {
+    src: *u8,
+    len: usize,
+    pos: usize,
+    range: u32,
+    code: u32,
+    corrupted: bool
+}
+
+fn lrd_read_byte(rd: *LzmaRangeDec) -> u8 {
+    if rd.pos >= rd.len { return 0 }
+    let b = rd.src[rd.pos]
+    rd.pos += 1
+    return b
+}
+
+fn lrd_init(rd: *LzmaRangeDec, src: *u8, len: usize) -> bool {
+    if len < 5 { return false }
+    rd.src = src
+    rd.len = len
+    rd.pos = 0
+    rd.range = 0xFFFFFFFF
+    rd.code = 0
+    rd.corrupted = false
+    let b0 = lrd_read_byte(rd)
+    if b0 != 0 { return false }
+    var i: i32 = 0
+    while i < 4 {
+        rd.code = (rd.code << 8) | (lrd_read_byte(rd) as u32)
+        i += 1
+    }
+    return true
+}
+
+fn lrd_norm(rd: *LzmaRangeDec) -> void {
+    if rd.range < LZMA_K_TOP {
+        rd.range = rd.range << 8
+        rd.code = (rd.code << 8) | (lrd_read_byte(rd) as u32)
+    }
+}
+
+fn lrd_bit(rd: *LzmaRangeDec, prob: *u16) -> u32 {
+    let p = *prob as u32
+    let bound = (rd.range >> LZMA_K_BITS) * p
+    var bit: u32 = 0
+    if rd.code < bound {
+        rd.range = bound
+        *prob = (p + ((2048 - p) >> 5)) as u16
+        bit = 0
+    } else {
+        rd.range = rd.range - bound
+        rd.code = rd.code - bound
+        *prob = (p - (p >> 5)) as u16
+        bit = 1
+    }
+    lrd_norm(rd)
+    return bit
+}
+
+fn lrd_direct(rd: *LzmaRangeDec, nb_in: u32) -> u32 {
+    var res: u32 = 0
+    var nb = nb_in
+    while nb > 0 {
+        rd.range = rd.range >> 1
+        rd.code = rd.code - rd.range
+        let t = (0 - (rd.code >> 31)) as u32
+        rd.code = rd.code + (rd.range & t)
+        if rd.code == rd.range { rd.corrupted = true }
+        res = (res << 1) | ((1 - (t & 1)) & 1)
+        lrd_norm(rd)
+        nb -= 1
+    }
+    return res
+}
+
+fn lrd_btree(rd: *LzmaRangeDec, probs: *u16, nb: u32) -> u32 {
+    var m: u32 = 1
+    var i: u32 = 0
+    while i < nb {
+        m = (m << 1) | lrd_bit(rd, ((probs as usize) + (m as usize) * 2) as *u16)
+        i += 1
+    }
+    return m - ((1 as u32) << nb)
+}
+
+fn lrd_btree_rev(rd: *LzmaRangeDec, probs: *u16, nb: u32) -> u32 {
+    var m: u32 = 1
+    var sym: u32 = 0
+    var i: u32 = 0
+    while i < nb {
+        let bit = lrd_bit(rd, ((probs as usize) + (m as usize) * 2) as *u16)
+        m = (m << 1) | bit
+        sym = sym | (bit << i)
+        i += 1
+    }
+    return sym
+}
+
+struct LzmaRangeEnc {
+    buf: *CodecBuf,
+    low: u64,
+    range: u32,
+    cache_size: u64,
+    cache: u8
+}
+
+fn lre_init(re: *LzmaRangeEnc, buf: *CodecBuf) -> void {
+    re.buf = buf
+    re.low = 0
+    re.range = 0xFFFFFFFF
+    re.cache_size = 1
+    re.cache = 0
+}
+
+fn lre_shift_low(re: *LzmaRangeEnc) -> void {
+    let low_hi = (re.low >> 32) as u32
+    if (re.low as u32) < 0xFF000000 || low_hi != 0 {
+        var temp = re.cache
+        while true {
+            let _p = cbuf_push(re.buf, ((temp as u32) + low_hi) as u8)
+            temp = 0xFF
+            re.cache_size -= 1
+            if re.cache_size == 0 { break }
+        }
+        re.cache = ((re.low >> 24) & 0xFF) as u8
+    }
+    re.cache_size += 1
+    re.low = (re.low & 0x00FFFFFF) << 8
+}
+
+fn lre_norm(re: *LzmaRangeEnc) -> void {
+    if re.range < LZMA_K_TOP {
+        re.range = re.range << 8
+        lre_shift_low(re)
+    }
+}
+
+fn lre_bit(re: *LzmaRangeEnc, prob: *u16, bit: u32) -> void {
+    let p = *prob as u32
+    let bound = (re.range >> LZMA_K_BITS) * p
+    if bit == 0 {
+        re.range = bound
+        *prob = (p + ((2048 - p) >> 5)) as u16
+    } else {
+        re.low = re.low + (bound as u64)
+        re.range = re.range - bound
+        *prob = (p - (p >> 5)) as u16
+    }
+    lre_norm(re)
+}
+
+fn lre_direct(re: *LzmaRangeEnc, val: u32, nb_in: u32) -> void {
+    var i: i32 = (nb_in as i32) - 1
+    while i >= 0 {
+        re.range = re.range >> 1
+        if ((val >> (i as u32)) & 1) != 0 {
+            re.low = re.low + (re.range as u64)
+        }
+        lre_norm(re)
+        i -= 1
+    }
+}
+
+fn lre_btree(re: *LzmaRangeEnc, probs: *u16, nb: u32, sym: u32) -> void {
+    var m: u32 = 1
+    var i: i32 = (nb as i32) - 1
+    while i >= 0 {
+        let bit = (sym >> (i as u32)) & 1
+        lre_bit(re, ((probs as usize) + (m as usize) * 2) as *u16, bit)
+        m = (m << 1) | bit
+        i -= 1
+    }
+}
+
+fn lre_btree_rev(re: *LzmaRangeEnc, probs: *u16, nb: u32, sym: u32) -> void {
+    var m: u32 = 1
+    var i: u32 = 0
+    while i < nb {
+        let bit = (sym >> i) & 1
+        lre_bit(re, ((probs as usize) + (m as usize) * 2) as *u16, bit)
+        m = (m << 1) | bit
+        i += 1
+    }
+}
+
+fn lre_flush(re: *LzmaRangeEnc) -> void {
+    var i: i32 = 0
+    while i < 5 {
+        lre_shift_low(re)
+        i += 1
+    }
+}
+
+// ======================= LZMA PROBABILITY STATE =======================
+
+struct LzmaLenModel {
+    choice: u16,
+    choice2: u16,
+    low: [128]u16,  // 16 * 8
+    mid: [128]u16,  // 16 * 8
+    high: [256]u16
+}
+
+struct LzmaState {
+    lc: u32,
+    lp: u32,
+    pb: u32,
+    dict_size: u32,
+    lit_probs: *u16,
+    lit_probs_bytes: usize,
+    is_match: [192]u16,      // 12 * 16
+    is_rep: [12]u16,
+    is_rep_g0: [12]u16,
+    is_rep_g1: [12]u16,
+    is_rep_g2: [12]u16,
+    is_rep0_long: [192]u16,  // 12 * 16
+    pos_slot: [256]u16,      // 4 * 64
+    spec_pos: [115]u16,
+    align_p: [16]u16,
+    len_dec: LzmaLenModel,
+    rep_len_dec: LzmaLenModel,
+    st: usize,
+    rep0: u32,
+    rep1: u32,
+    rep2: u32,
+    rep3: u32
+}
+
+fn prob_fill(p: *u16, count: usize) -> void {
+    var i: usize = 0
+    while i < count { p[i] = LZMA_PROB_INIT; i += 1 }
+}
+
+fn lzma_len_init(lm: *LzmaLenModel) -> void {
+    lm.choice = LZMA_PROB_INIT
+    lm.choice2 = LZMA_PROB_INIT
+    prob_fill(&lm.low[0], 128)
+    prob_fill(&lm.mid[0], 128)
+    prob_fill(&lm.high[0], 256)
+}
+
+fn lzma_state_init_props(s: *LzmaState, prop_byte: u8, dict_size: u32) -> bool {
+    var d = prop_byte as u32
+    if d >= 225 { return false }
+    let lc = d % 9
+    d = d / 9
+    let lp = d % 5
+    let pb = d / 5
+    s.lc = lc; s.lp = lp; s.pb = pb
+    s.dict_size = dict_size
+    let lit_n = LZMA_NUM_LIT_PROBS << ((lc + lp) as usize)
+    let need_bytes = lit_n * 2
+    if (s.lit_probs as usize) == 0 || s.lit_probs_bytes != need_bytes {
+        if (s.lit_probs as usize) != 0 { cbytes_free(s.lit_probs as *u8, s.lit_probs_bytes) }
+        let mem = cbytes_alloc(need_bytes)
+        if (mem as usize) == 0 { s.lit_probs = null as *u16; s.lit_probs_bytes = 0; return false }
+        s.lit_probs = mem as *u16
+        s.lit_probs_bytes = need_bytes
+    }
+    return true
+}
+
+fn lzma_state_reset_probs(s: *LzmaState) -> void {
+    let lit_n = s.lit_probs_bytes / 2
+    prob_fill(s.lit_probs, lit_n)
+    prob_fill(&s.is_match[0], 192)
+    prob_fill(&s.is_rep[0], 12)
+    prob_fill(&s.is_rep_g0[0], 12)
+    prob_fill(&s.is_rep_g1[0], 12)
+    prob_fill(&s.is_rep_g2[0], 12)
+    prob_fill(&s.is_rep0_long[0], 192)
+    prob_fill(&s.pos_slot[0], 256)
+    prob_fill(&s.spec_pos[0], 115)
+    prob_fill(&s.align_p[0], 16)
+    lzma_len_init(&s.len_dec)
+    lzma_len_init(&s.rep_len_dec)
+}
+
+fn lzma_state_reset_all(s: *LzmaState) -> void {
+    lzma_state_reset_probs(s)
+    s.st = 0
+    s.rep0 = 0; s.rep1 = 0; s.rep2 = 0; s.rep3 = 0
+}
+
+fn lzma_state_free(s: *LzmaState) -> void {
+    if (s.lit_probs as usize) != 0 {
+        cbytes_free(s.lit_probs as *u8, s.lit_probs_bytes)
+        s.lit_probs = null as *u16
+        s.lit_probs_bytes = 0
+    }
+}
+
+fn lzma_up_lit(st: usize) -> usize {
+    if st < 4 { return 0 }
+    if st < 10 { return st - 3 }
+    return st - 6
+}
+fn lzma_up_match(st: usize) -> usize { if st < 7 { return 7 } return 10 }
+fn lzma_up_rep(st: usize) -> usize { if st < 7 { return 8 } return 11 }
+fn lzma_up_srep(st: usize) -> usize { if st < 7 { return 9 } return 11 }
+
+fn lzma_decode_len(rd: *LzmaRangeDec, lm: *LzmaLenModel, pos_st: usize) -> u32 {
+    if lrd_bit(rd, &lm.choice) == 0 {
+        return lrd_btree(rd, &lm.low[pos_st * 8], 3)
+    }
+    if lrd_bit(rd, &lm.choice2) == 0 {
+        return 8 + lrd_btree(rd, &lm.mid[pos_st * 8], 3)
+    }
+    return 16 + lrd_btree(rd, &lm.high[0], 8)
+}
+
+fn lzma_encode_len(re: *LzmaRangeEnc, lm: *LzmaLenModel, pos_st: usize, len_in: u32) -> void {
+    if len_in < 8 {
+        lre_bit(re, &lm.choice, 0)
+        lre_btree(re, &lm.low[pos_st * 8], 3, len_in)
+    } else if len_in < 16 {
+        lre_bit(re, &lm.choice, 1)
+        lre_bit(re, &lm.choice2, 0)
+        lre_btree(re, &lm.mid[pos_st * 8], 3, len_in - 8)
+    } else {
+        lre_bit(re, &lm.choice, 1)
+        lre_bit(re, &lm.choice2, 1)
+        lre_btree(re, &lm.high[0], 8, len_in - 16)
+    }
+}
+
+fn lzma_lit_prob_ptr(s: *LzmaState, out_pos: usize, prev_byte: u8) -> *u16 {
+    let lp_mask = ((1 as usize) << (s.lp as usize)) - 1
+    let idx = ((out_pos & lp_mask) << (s.lc as usize)) + ((prev_byte as usize) >> ((8 - s.lc) as usize))
+    return ((s.lit_probs as usize) + idx * LZMA_NUM_LIT_PROBS * 2) as *u16
+}
+
+fn lzma_decode_chunk(s: *LzmaState, src: *u8, src_len: usize, out: *CodecBuf, expect_unpack: usize, check_eos: bool) -> i32 {
+    var rd = LzmaRangeDec{}
+    if !lrd_init(&rd, src, src_len) { return CODEC_ERR_FORMAT }
+    let pb_mask = ((1 as usize) << (s.pb as usize)) - 1
+    let start_len = out.len
+    var produced: usize = 0
+    if expect_unpack > 0 && cbuf_reserve(out, expect_unpack) != CODEC_OK { return CODEC_ERR_OOM }
+
+    while check_eos || produced < expect_unpack {
+        let pos_st = produced & pb_mask
+        let im_idx = (s.st << 4) + pos_st
+        if lrd_bit(&rd, &s.is_match[im_idx]) == 0 {
+            var prev_b: u8 = 0
+            if produced > 0 { prev_b = out.data[out.len - 1] }
+            let probs = lzma_lit_prob_ptr(s, produced, prev_b)
+            var sym: u32 = 1
+            if s.st >= 7 {
+                if (s.rep0 as usize) >= produced && (s.rep0 as usize) >= out.len { return CODEC_ERR_FORMAT }
+                var match_b = out.data[out.len - 1 - (s.rep0 as usize)] as u32
+                while true {
+                    let match_bit = (match_b >> 7) & 1
+                    match_b = (match_b << 1) & 0xFF
+                    let bit = lrd_bit(&rd, ((probs as usize) + ((((1 + match_bit) << 8) + sym) as usize) * 2) as *u16)
+                    sym = (sym << 1) | bit
+                    if match_bit != bit { break }
+                    if sym >= 0x100 { break }
+                }
+            }
+            while sym < 0x100 {
+                sym = (sym << 1) | lrd_bit(&rd, ((probs as usize) + (sym as usize) * 2) as *u16)
+            }
+            if cbuf_push(out, (sym & 0xFF) as u8) != CODEC_OK { return CODEC_ERR_OOM }
+            s.st = lzma_up_lit(s.st)
+            produced += 1
+        } else {
+            var mlen: u32 = 0
+            if lrd_bit(&rd, &s.is_rep[s.st]) != 0 {
+                if lrd_bit(&rd, &s.is_rep_g0[s.st]) == 0 {
+                    if lrd_bit(&rd, &s.is_rep0_long[im_idx]) == 0 {
+                        s.st = lzma_up_srep(s.st)
+                        if (s.rep0 as usize) >= out.len { return CODEC_ERR_FORMAT }
+                        let b = out.data[out.len - 1 - (s.rep0 as usize)]
+                        if cbuf_push(out, b) != CODEC_OK { return CODEC_ERR_OOM }
+                        produced += 1
+                        continue
+                    }
+                } else {
+                    var dist: u32 = 0
+                    if lrd_bit(&rd, &s.is_rep_g1[s.st]) == 0 {
+                        dist = s.rep1
+                    } else {
+                        if lrd_bit(&rd, &s.is_rep_g2[s.st]) == 0 {
+                            dist = s.rep2
+                        } else {
+                            dist = s.rep3
+                            s.rep3 = s.rep2
+                        }
+                        s.rep2 = s.rep1
+                    }
+                    s.rep1 = s.rep0
+                    s.rep0 = dist
+                }
+                mlen = lzma_decode_len(&rd, &s.rep_len_dec, pos_st) + 2
+                s.st = lzma_up_rep(s.st)
+            } else {
+                s.rep3 = s.rep2; s.rep2 = s.rep1; s.rep1 = s.rep0
+                mlen = lzma_decode_len(&rd, &s.len_dec, pos_st) + 2
+                s.st = lzma_up_match(s.st)
+                var lps = (mlen - 2) as usize
+                if lps >= LZMA_NUM_LEN_TO_POS_STATES { lps = LZMA_NUM_LEN_TO_POS_STATES - 1 }
+                let pos_slot = lrd_btree(&rd, &s.pos_slot[lps * 64], 6)
+                if pos_slot >= 4 {
+                    let num_d = (pos_slot >> 1) - 1
+                    var r0 = (2 | (pos_slot & 1)) << num_d
+                    if pos_slot < 14 {
+                        r0 += lrd_btree_rev(&rd, ((&s.spec_pos[0] as usize) + ((r0 - pos_slot) as usize) * 2) as *u16, num_d)
+                    } else {
+                        r0 += lrd_direct(&rd, num_d - 4) << 4
+                        r0 += lrd_btree_rev(&rd, &s.align_p[0], 4)
+                    }
+                    s.rep0 = r0
+                } else {
+                    s.rep0 = pos_slot
+                }
+                if s.rep0 == 0xFFFFFFFF {
+                    // End of stream marker
+                    if rd.code != 0 { return CODEC_ERR_FORMAT }
+                    let _ign = start_len
+                    return CODEC_OK
+                }
+            }
+            let dist = (s.rep0 as usize) + 1
+            if dist == 0 || dist > out.len { return CODEC_ERR_FORMAT }
+            if cbuf_reserve(out, mlen as usize) != CODEC_OK { return CODEC_ERR_OOM }
+            var mi: u32 = 0
+            while mi < mlen {
+                out.data[out.len] = out.data[out.len - dist]
+                out.len += 1
+                mi += 1
+            }
+            produced += mlen as usize
+        }
+        if rd.corrupted { return CODEC_ERR_FORMAT }
+    }
+    if !check_eos && produced != expect_unpack { return CODEC_ERR_FORMAT }
+    return CODEC_OK
+}
+
+// ======================= LZMA1 (.lzma / 7z) & LZMA2 (framed stream) =======================
+
+fn lzma_decompress_raw(props5: *u8, src: *u8, src_len: usize, unpack_size: usize, has_size: bool, out: *CodecBuf) -> i32 {
+    let dict_sz = cread_u32_le(cptr_add(props5, 1))
+    var s = LzmaState{}
+    if !lzma_state_init_props(&s, props5[0], dict_sz) { return CODEC_ERR_FORMAT }
+    lzma_state_reset_all(&s)
+    let st = lzma_decode_chunk(&s, src, src_len, out, unpack_size, !has_size)
+    lzma_state_free(&s)
+    return st
+}
+
+fn lzma_get_pos_slot(dist: u32) -> u32 {
+    if dist < 4 { return dist }
+    var v = dist
+    var b: u32 = 0
+    if v >= 65536 { v = v >> 16; b += 16 }
+    if v >= 256   { v = v >> 8;  b += 8 }
+    if v >= 16    { v = v >> 4;  b += 4 }
+    if v >= 4     { v = v >> 2;  b += 2 }
+    if v >= 2     { b += 1 }
+    return (b << 1) | ((dist >> (b - 1)) & 1)
+}
+
+fn lzma_encode_chunk(s: *LzmaState, src: *u8, len: usize, write_eos: bool, out: *CodecBuf) -> i32 {
+    var re = LzmaRangeEnc{}
+    lre_init(&re, out)
+    let pb_mask = ((1 as usize) << (s.pb as usize)) - 1
+
+    let ht_bytes: usize = 32768 * 4
+    let pr_bytes: usize = 32768 * 4
+    let ht = cbytes_alloc(ht_bytes) as *i32
+    let prev = cbytes_alloc(pr_bytes) as *i32
+    if (ht as usize) == 0 || (prev as usize) == 0 {
+        cbytes_free(ht as *u8, ht_bytes); cbytes_free(prev as *u8, pr_bytes)
+        return CODEC_ERR_OOM
+    }
+    var hi: usize = 0
+    while hi < 32768 { ht[hi] = -1; prev[hi] = -1; hi += 1 }
+
+    var pos: usize = 0
+    while pos < len {
+        let pos_st = pos & pb_mask
+        let im_idx = (s.st << 4) + pos_st
+        var best_ml: usize = 0
+        var best_dist: usize = 0
+        if pos + 2 <= len {
+            let h = (((src[pos] as u32) | ((src[pos + 1] as u32) << 8)) * 2654435761 >> 17) as usize & 32767
+            var cand = ht[h]
+            prev[pos & 32767] = cand
+            ht[h] = pos as i32
+            var chain: i32 = 0
+            while cand >= 0 && chain < 24 {
+                let cp = cand as usize
+                let dist = pos - cp
+                if dist == 0 || dist > 65536 { break }
+                if src[cp] == src[pos] && src[cp + 1] == src[pos + 1] {
+                    var max_ml = len - pos
+                    if max_ml > 273 { max_ml = 273 }
+                    var ml: usize = 2
+                    while ml < max_ml && src[cp + ml] == src[pos + ml] { ml += 1 }
+                    if ml >= 3 && ml > best_ml {
+                        best_ml = ml
+                        best_dist = dist
+                        if ml == max_ml { break }
+                    }
+                }
+                cand = prev[cp & 32767]
+                if (cand as usize) >= cp { break }
+                chain += 1
+            }
+        }
+        if best_ml >= 3 {
+            lre_bit(&re, &s.is_match[im_idx], 1)
+            let d0 = (best_dist - 1) as u32
+            if d0 == s.rep0 || d0 == s.rep1 || d0 == s.rep2 || d0 == s.rep3 {
+                lre_bit(&re, &s.is_rep[s.st], 1)
+                if d0 == s.rep0 {
+                    lre_bit(&re, &s.is_rep_g0[s.st], 0)
+                    lre_bit(&re, &s.is_rep0_long[im_idx], 1)
+                } else {
+                    lre_bit(&re, &s.is_rep_g0[s.st], 1)
+                    if d0 == s.rep1 {
+                        lre_bit(&re, &s.is_rep_g1[s.st], 0)
+                        s.rep1 = s.rep0; s.rep0 = d0
+                    } else if d0 == s.rep2 {
+                        lre_bit(&re, &s.is_rep_g1[s.st], 1)
+                        lre_bit(&re, &s.is_rep_g2[s.st], 0)
+                        s.rep2 = s.rep1; s.rep1 = s.rep0; s.rep0 = d0
+                    } else {
+                        lre_bit(&re, &s.is_rep_g1[s.st], 1)
+                        lre_bit(&re, &s.is_rep_g2[s.st], 1)
+                        s.rep3 = s.rep2; s.rep2 = s.rep1; s.rep1 = s.rep0; s.rep0 = d0
+                    }
+                }
+                lzma_encode_len(&re, &s.rep_len_dec, pos_st, (best_ml - 2) as u32)
+                s.st = lzma_up_rep(s.st)
+            } else {
+                lre_bit(&re, &s.is_rep[s.st], 0)
+                s.rep3 = s.rep2; s.rep2 = s.rep1; s.rep1 = s.rep0; s.rep0 = d0
+                lzma_encode_len(&re, &s.len_dec, pos_st, (best_ml - 2) as u32)
+                s.st = lzma_up_match(s.st)
+                var lps = best_ml - 2
+                if lps >= LZMA_NUM_LEN_TO_POS_STATES { lps = LZMA_NUM_LEN_TO_POS_STATES - 1 }
+                let ps = lzma_get_pos_slot(d0)
+                lre_btree(&re, &s.pos_slot[lps * 64], 6, ps)
+                if ps >= 4 {
+                    let num_d = (ps >> 1) - 1
+                    let base = (2 | (ps & 1)) << num_d
+                    let dist_rem = d0 - base
+                    if ps < 14 {
+                        lre_btree_rev(&re, ((&s.spec_pos[0] as usize) + ((base - ps) as usize) * 2) as *u16, num_d, dist_rem)
+                    } else {
+                        lre_direct(&re, dist_rem >> 4, num_d - 4)
+                        lre_btree_rev(&re, &s.align_p[0], 4, dist_rem & 0xF)
+                    }
+                }
+            }
+            var step: usize = 1
+            while step < best_ml {
+                let np = pos + step
+                if np + 2 <= len {
+                    let hh = (((src[np] as u32) | ((src[np + 1] as u32) << 8)) * 2654435761 >> 17) as usize & 32767
+                    prev[np & 32767] = ht[hh]
+                    ht[hh] = np as i32
+                }
+                step += 1
+            }
+            pos += best_ml
+        } else {
+            lre_bit(&re, &s.is_match[im_idx], 0)
+            var prev_b: u8 = 0
+            if pos > 0 { prev_b = src[pos - 1] }
+            let probs = lzma_lit_prob_ptr(s, pos, prev_b)
+            let cur_b = src[pos] as u32
+            var sym: u32 = 1
+            if s.st >= 7 {
+                var mb = 0 as u32
+                if (s.rep0 as usize) < pos { mb = src[pos - 1 - (s.rep0 as usize)] as u32 }
+                var same: bool = true
+                var bi: i32 = 7
+                while bi >= 0 {
+                    let bit = (cur_b >> (bi as u32)) & 1
+                    if same {
+                        let mbit = (mb >> (bi as u32)) & 1
+                        lre_bit(&re, ((probs as usize) + ((((1 + mbit) << 8) + sym) as usize) * 2) as *u16, bit)
+                        if mbit != bit { same = false }
+                    } else {
+                        lre_bit(&re, ((probs as usize) + (sym as usize) * 2) as *u16, bit)
+                    }
+                    sym = (sym << 1) | bit
+                    bi -= 1
+                }
+            } else {
+                var bi: i32 = 7
+                while bi >= 0 {
+                    let bit = (cur_b >> (bi as u32)) & 1
+                    lre_bit(&re, ((probs as usize) + (sym as usize) * 2) as *u16, bit)
+                    sym = (sym << 1) | bit
+                    bi -= 1
+                }
+            }
+            s.st = lzma_up_lit(s.st)
+            pos += 1
+        }
+    }
+    cbytes_free(ht as *u8, ht_bytes); cbytes_free(prev as *u8, pr_bytes)
+    if write_eos {
+        let pos_st = pos & pb_mask
+        let im_idx = (s.st << 4) + pos_st
+        lre_bit(&re, &s.is_match[im_idx], 1)
+        lre_bit(&re, &s.is_rep[s.st], 0)
+        lzma_encode_len(&re, &s.len_dec, pos_st, 0)
+        var lps: usize = 0
+        lre_btree(&re, &s.pos_slot[lps * 64], 6, 63)
+        lre_direct(&re, 0x3FFFFFF, 26)
+        lre_btree_rev(&re, &s.align_p[0], 4, 15)
+    }
+    lre_flush(&re)
+    return CODEC_OK
+}
+
+fn lzma2_decompress(src: *u8, src_len: usize, out: *CodecBuf) -> i32 {
+    var pos: usize = 0
+    var s = LzmaState{}
+    var inited: bool = false
+    while pos < src_len {
+        let ctrl = src[pos]
+        pos += 1
+        if ctrl == 0 {
+            lzma_state_free(&s)
+            return CODEC_OK
+        }
+        if ctrl >= 0x80 {
+            // Compressed LZMA chunk
+            if pos + 4 > src_len { lzma_state_free(&s); return CODEC_ERR_FORMAT }
+            let unp_sz = ((((ctrl & 0x1F) as usize) << 16) | (cread_u16_be(cptr_add(src, pos)) as usize)) + 1
+            pos += 2
+            let pack_sz = (cread_u16_be(cptr_add(src, pos)) as usize) + 1
+            pos += 2
+            let reset_mode = (ctrl >> 5) & 3
+            if reset_mode >= 2 {
+                if pos >= src_len { lzma_state_free(&s); return CODEC_ERR_FORMAT }
+                let prop = src[pos]
+                pos += 1
+                if !lzma_state_init_props(&s, prop, 8388608) { return CODEC_ERR_FORMAT }
+                lzma_state_reset_all(&s)
+                inited = true
+            } else {
+                if !inited { return CODEC_ERR_FORMAT }
+                if reset_mode == 1 { lzma_state_reset_probs(&s) }
+            }
+            if src_len - pos < pack_sz { lzma_state_free(&s); return CODEC_ERR_FORMAT }
+            let st = lzma_decode_chunk(&s, cptr_add(src, pos), pack_sz, out, unp_sz, false)
+            if st != CODEC_OK { lzma_state_free(&s); return st }
+            pos += pack_sz
+        } else {
+            // Uncompressed chunk (0x01 resets dict, 0x02 keeps dict)
+            if ctrl != 1 && ctrl != 2 { lzma_state_free(&s); return CODEC_ERR_FORMAT }
+            if pos + 2 > src_len { lzma_state_free(&s); return CODEC_ERR_FORMAT }
+            let unp_sz = (cread_u16_be(cptr_add(src, pos)) as usize) + 1
+            pos += 2
+            if src_len - pos < unp_sz { lzma_state_free(&s); return CODEC_ERR_FORMAT }
+            if cbuf_append(out, cptr_add(src, pos), unp_sz) != CODEC_OK { lzma_state_free(&s); return CODEC_ERR_OOM }
+            pos += unp_sz
+        }
+    }
+    lzma_state_free(&s)
+    return CODEC_OK
+}
+
+fn lzma2_compress(src: *u8, len: usize, out: *CodecBuf) -> i32 {
+    if len == 0 {
+        return cbuf_push(out, 0)
+    }
+    var s = LzmaState{}
+    let prop: u8 = 0x5D // lc=3, lp=0, pb=2 (standard LZMA default)
+    if !lzma_state_init_props(&s, prop, 8388608) { return CODEC_ERR_OOM }
+    var first: bool = true
+    var pos: usize = 0
+    while pos < len {
+        var chunk = len - pos
+        if chunk > 65536 { chunk = 65536 }
+        lzma_state_reset_all(&s)
+        var tmp = CodecBuf{}; cbuf_init(&tmp)
+        let _ec = lzma_encode_chunk(&s, cptr_add(src, pos), chunk, false, &tmp)
+        if tmp.len < chunk && tmp.len <= 65536 {
+            let unp_m1 = (chunk - 1) as u32
+            let pack_m1 = (tmp.len - 1) as u32
+            var ctrl: u8 = 0xE0 // reset dict + state + probs + props (mode 3)
+            if first { ctrl = 0xE0 }
+            ctrl = (ctrl | ((unp_m1 >> 16) as u8)) as u8
+            let _c0 = cbuf_push(out, ctrl)
+            let _c1 = cbuf_push(out, ((unp_m1 >> 8) & 0xFF) as u8)
+            let _c2 = cbuf_push(out, (unp_m1 & 0xFF) as u8)
+            let _c3 = cbuf_push(out, ((pack_m1 >> 8) & 0xFF) as u8)
+            let _c4 = cbuf_push(out, (pack_m1 & 0xFF) as u8)
+            let _cp = cbuf_push(out, prop)
+            let _ab = cbuf_append(out, tmp.data, tmp.len)
+            first = false
+        } else {
+            let unp_m1 = (chunk - 1) as u32
+            var ctrl: u8 = 2
+            if first { ctrl = 1 }
+            let _u0 = cbuf_push(out, ctrl)
+            let _u1 = cbuf_push(out, ((unp_m1 >> 8) & 0xFF) as u8)
+            let _u2 = cbuf_push(out, (unp_m1 & 0xFF) as u8)
+            let _ab = cbuf_append(out, cptr_add(src, pos), chunk)
+            first = false
+        }
+        cbuf_free(&tmp)
+        pos += chunk
+    }
+    lzma_state_free(&s)
+    return cbuf_push(out, 0)
+}

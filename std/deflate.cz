@@ -1,0 +1,575 @@
+// std/deflate.cz — [stable: pure-Cz] DEFLATE (RFC 1951), Zlib (RFC 1950) & Gzip (RFC 1952) codec
+use std.codec_common
+
+// ======================= LSB-FIRST BIT READER & WRITER =======================
+
+struct DefBitReader {
+    src: *u8,
+    len: usize,
+    pos: usize,
+    acc: u64,
+    bits: u32
+}
+
+fn dbr_init(r: *DefBitReader, src: *u8, len: usize) -> void {
+    r.src = src
+    r.len = len
+    r.pos = 0
+    r.acc = 0
+    r.bits = 0
+}
+
+fn dbr_fill(r: *DefBitReader, need: u32) -> bool {
+    while r.bits < need && r.pos < r.len {
+        r.acc = r.acc | ((r.src[r.pos] as u64) << (r.bits as u64))
+        r.pos += 1
+        r.bits += 8
+    }
+    return r.bits >= need
+}
+
+fn dbr_read(r: *DefBitReader, n: u32, ok: *bool) -> u32 {
+    if n == 0 { return 0 }
+    if !dbr_fill(r, n) { *ok = false; return 0 }
+    let mask = (((1 as u64) << (n as u64)) - 1) as u32
+    let v = (r.acc as u32) & mask
+    r.acc = r.acc >> (n as u64)
+    r.bits -= n
+    return v
+}
+
+fn dbr_align_byte(r: *DefBitReader) -> void {
+    let drop = r.bits & 7
+    if drop > 0 {
+        r.acc = r.acc >> (drop as u64)
+        r.bits -= drop
+    }
+}
+
+fn dbr_read_byte_aligned(r: *DefBitReader, ok: *bool) -> u8 {
+    if r.bits >= 8 {
+        let b = (r.acc & 0xFF) as u8
+        r.acc = r.acc >> 8
+        r.bits -= 8
+        return b
+    }
+    if r.pos >= r.len { *ok = false; return 0 }
+    let b = r.src[r.pos]
+    r.pos += 1
+    return b
+}
+
+struct DefBitWriter {
+    buf: *CodecBuf,
+    acc: u64,
+    bits: u32
+}
+
+fn dbw_init(w: *DefBitWriter, buf: *CodecBuf) -> void {
+    w.buf = buf
+    w.acc = 0
+    w.bits = 0
+}
+
+fn dbw_put(w: *DefBitWriter, val: u32, n: u32) -> i32 {
+    if n == 0 { return CODEC_OK }
+    let mask = (((1 as u64) << (n as u64)) - 1)
+    w.acc = w.acc | (((val as u64) & mask) << (w.bits as u64))
+    w.bits += n
+    while w.bits >= 8 {
+        let st = cbuf_push(w.buf, (w.acc & 0xFF) as u8)
+        if st != CODEC_OK { return st }
+        w.acc = w.acc >> 8
+        w.bits -= 8
+    }
+    return CODEC_OK
+}
+
+fn dbw_align_flush(w: *DefBitWriter) -> i32 {
+    if w.bits > 0 {
+        let st = cbuf_push(w.buf, (w.acc & 0xFF) as u8)
+        w.acc = 0
+        w.bits = 0
+        return st
+    }
+    return CODEC_OK
+}
+
+// ======================= CANONICAL HUFFMAN (BIT-REVERSED) =======================
+
+struct DefHuff {
+    counts: [16]u16,
+    symbols: [288]u16,
+    max_bits: u32
+}
+
+fn def_bit_rev(code: u32, len: u32) -> u32 {
+    var r: u32 = 0
+    var c = code
+    var i: u32 = 0
+    while i < len {
+        r = (r << 1) | (c & 1)
+        c = c >> 1
+        i += 1
+    }
+    return r
+}
+
+fn def_huff_build(h: *DefHuff, lens: *u8, n: usize) -> bool {
+    var i: usize = 0
+    while i < 16 { h.counts[i] = 0; i += 1 }
+    var max_b: u32 = 0
+    i = 0
+    while i < n {
+        let l = lens[i] as u32
+        if l > 15 { return false }
+        if l > 0 {
+            h.counts[l as usize] += 1
+            if l > max_b { max_b = l }
+        }
+        i += 1
+    }
+    h.max_bits = max_b
+    var left: i32 = 1
+    var b: usize = 1
+    while b <= 15 {
+        left = left * 2 - (h.counts[b] as i32)
+        if left < 0 { return false }
+        b += 1
+    }
+    var offs: [16]u16 = [0; 16]
+    b = 1
+    while b < 15 {
+        offs[b + 1] = (offs[b] + h.counts[b]) as u16
+        b += 1
+    }
+    i = 0
+    while i < n {
+        let l = lens[i] as usize
+        if l > 0 {
+            let idx = offs[l] as usize
+            h.symbols[idx] = i as u16
+            offs[l] = (offs[l] + 1) as u16
+        }
+        i += 1
+    }
+    return true
+}
+
+fn def_huff_decode(h: *DefHuff, r: *DefBitReader, ok: *bool) -> u32 {
+    var code: u32 = 0
+    var first: i32 = 0
+    var index: usize = 0
+    var len: usize = 1
+    while len <= 15 {
+        code = code | dbr_read(r, 1, ok)
+        if !(*ok) { return 0 }
+        let count = h.counts[len] as i32
+        if ((code as i32) - count) < first {
+            return h.symbols[index + (((code as i32) - first) as usize)] as u32
+        }
+        index += count as usize
+        first = (first + count) * 2
+        code = code << 1
+        len += 1
+    }
+    *ok = false
+    return 0
+}
+
+fn def_len_base(sym: usize) -> u32 {
+    var t: [29]u16 = [
+        3,4,5,6,7,8,9,10, 11,13,15,17,19,23,27,31,
+        35,43,51,59,67,83,99,115, 131,163,195,227,258
+    ]
+    return t[sym] as u32
+}
+
+fn def_len_extra(sym: usize) -> u32 {
+    var t: [29]u8 = [
+        0,0,0,0,0,0,0,0, 1,1,1,1,2,2,2,2,
+        3,3,3,3,4,4,4,4, 5,5,5,5,0
+    ]
+    return t[sym] as u32
+}
+
+fn def_dist_base(sym: usize) -> u32 {
+    var t: [30]u16 = [
+        1,2,3,4,5,7,9,13, 17,25,33,49,65,97,129,193,
+        257,385,513,769,1025,1537,2049,3073, 4097,6145,8193,12289,16385,24577
+    ]
+    return t[sym] as u32
+}
+
+fn def_dist_extra(sym: usize) -> u32 {
+    var t: [30]u8 = [
+        0,0,0,0,1,1,2,2, 3,3,4,4,5,5,6,6,
+        7,7,8,8,9,9,10,10, 11,11,12,12,13,13
+    ]
+    return t[sym] as u32
+}
+
+fn def_build_fixed(ll: *DefHuff, dist: *DefHuff) -> void {
+    var ll_lens: [288]u8 = [0; 288]
+    var i: usize = 0
+    while i < 144 { ll_lens[i] = 8; i += 1 }
+    while i < 256 { ll_lens[i] = 9; i += 1 }
+    while i < 280 { ll_lens[i] = 7; i += 1 }
+    while i < 288 { ll_lens[i] = 8; i += 1 }
+    let _ok1 = def_huff_build(ll, &ll_lens[0], 288)
+    var d_lens: [32]u8 = [0; 32]
+    i = 0
+    while i < 32 { d_lens[i] = 5; i += 1 }
+    let _ok2 = def_huff_build(dist, &d_lens[0], 32)
+}
+
+// ======================= INFLATE (DECODER) =======================
+
+fn deflate_decompress_ex(src: *u8, src_len: usize, out: *CodecBuf, out_consumed: *usize) -> i32 {
+    var r = DefBitReader{}
+    dbr_init(&r, src, src_len)
+    var ok: bool = true
+    var bfinal: u32 = 0
+    var ll_h = DefHuff{}
+    var d_h = DefHuff{}
+
+    while bfinal == 0 {
+        bfinal = dbr_read(&r, 1, &ok)
+        let btype = dbr_read(&r, 2, &ok)
+        if !ok { return CODEC_ERR_FORMAT }
+        if btype == 0 {
+            dbr_align_byte(&r)
+            let l0 = dbr_read_byte_aligned(&r, &ok) as u32
+            let l1 = dbr_read_byte_aligned(&r, &ok) as u32
+            let n0 = dbr_read_byte_aligned(&r, &ok) as u32
+            let n1 = dbr_read_byte_aligned(&r, &ok) as u32
+            if !ok { return CODEC_ERR_FORMAT }
+            let blen = (l0 | (l1 << 8)) as usize
+            let nlen = n0 | (n1 << 8)
+            if ((l0 | (l1 << 8)) ^ nlen) != 0xFFFF { return CODEC_ERR_FORMAT }
+            if cbuf_reserve(out, blen) != CODEC_OK { return CODEC_ERR_OOM }
+            var i: usize = 0
+            while i < blen {
+                out.data[out.len] = dbr_read_byte_aligned(&r, &ok)
+                if !ok { return CODEC_ERR_FORMAT }
+                out.len += 1
+                i += 1
+            }
+        } else if btype == 1 || btype == 2 {
+            if btype == 1 {
+                def_build_fixed(&ll_h, &d_h)
+            } else {
+                let hlit = (dbr_read(&r, 5, &ok) as usize) + 257
+                let hdist = (dbr_read(&r, 5, &ok) as usize) + 1
+                let hclen = (dbr_read(&r, 4, &ok) as usize) + 4
+                if !ok || hlit > 286 || hdist > 30 { return CODEC_ERR_FORMAT }
+                var order: [19]u8 = [16,17,18,0,8,7,9,6,10,5,11,4,12,3,13,2,14,1,15]
+                var cl_lens: [19]u8 = [0; 19]
+                var i: usize = 0
+                while i < hclen {
+                    cl_lens[order[i] as usize] = dbr_read(&r, 3, &ok) as u8
+                    i += 1
+                }
+                if !ok { return CODEC_ERR_FORMAT }
+                var cl_h = DefHuff{}
+                if !def_huff_build(&cl_h, &cl_lens[0], 19) { return CODEC_ERR_FORMAT }
+                var lens: [320]u8 = [0; 320]
+                let total = hlit + hdist
+                var idx: usize = 0
+                while idx < total {
+                    let sym = def_huff_decode(&cl_h, &r, &ok)
+                    if !ok { return CODEC_ERR_FORMAT }
+                    if sym < 16 {
+                        lens[idx] = sym as u8
+                        idx += 1
+                    } else {
+                        var rep: usize = 0
+                        var val: u8 = 0
+                        if sym == 16 {
+                            if idx == 0 { return CODEC_ERR_FORMAT }
+                            val = lens[idx - 1]
+                            rep = (dbr_read(&r, 2, &ok) as usize) + 3
+                        } else if sym == 17 {
+                            rep = (dbr_read(&r, 3, &ok) as usize) + 3
+                        } else if sym == 18 {
+                            rep = (dbr_read(&r, 7, &ok) as usize) + 11
+                        } else {
+                            return CODEC_ERR_FORMAT
+                        }
+                        if !ok || idx + rep > total { return CODEC_ERR_FORMAT }
+                        var k: usize = 0
+                        while k < rep { lens[idx + k] = val; k += 1 }
+                        idx += rep
+                    }
+                }
+                if lens[256] == 0 { return CODEC_ERR_FORMAT }
+                if !def_huff_build(&ll_h, &lens[0], hlit) { return CODEC_ERR_FORMAT }
+                if !def_huff_build(&d_h, cptr_add(&lens[0], hlit), hdist) { return CODEC_ERR_FORMAT }
+            }
+            while true {
+                let sym = def_huff_decode(&ll_h, &r, &ok)
+                if !ok { return CODEC_ERR_FORMAT }
+                if sym < 256 {
+                    if cbuf_push(out, sym as u8) != CODEC_OK { return CODEC_ERR_OOM }
+                } else if sym == 256 {
+                    break
+                } else if sym <= 285 {
+                    let li = (sym - 257) as usize
+                    let mlen = (def_len_base(li) + dbr_read(&r, def_len_extra(li), &ok)) as usize
+                    let dsym = def_huff_decode(&d_h, &r, &ok)
+                    if !ok || dsym > 29 { return CODEC_ERR_FORMAT }
+                    let dist = (def_dist_base(dsym as usize) + dbr_read(&r, def_dist_extra(dsym as usize), &ok)) as usize
+                    if !ok || dist == 0 || dist > out.len { return CODEC_ERR_FORMAT }
+                    if cbuf_reserve(out, mlen) != CODEC_OK { return CODEC_ERR_OOM }
+                    var m: usize = 0
+                    while m < mlen {
+                        out.data[out.len] = out.data[out.len - dist]
+                        out.len += 1
+                        m += 1
+                    }
+                } else {
+                    return CODEC_ERR_FORMAT
+                }
+            }
+        } else {
+            return CODEC_ERR_FORMAT
+        }
+    }
+    dbr_align_byte(&r)
+    *out_consumed = r.pos - ((r.bits / 8) as usize)
+    return CODEC_OK
+}
+
+fn deflate_decompress(src: *u8, src_len: usize, out: *CodecBuf) -> i32 {
+    var cons: usize = 0
+    return deflate_decompress_ex(src, src_len, out, &cons)
+}
+
+// ======================= DEFLATE ENCODER (LZ77 + Fixed Huffman, stored fallback) =======================
+
+fn def_write_fixed_lit(w: *DefBitWriter, sym: u32) -> i32 {
+    if sym < 144 {
+        return dbw_put(w, def_bit_rev(48 + sym, 8), 8)
+    } else if sym < 256 {
+        return dbw_put(w, def_bit_rev(400 + (sym - 144), 9), 9)
+    } else if sym < 280 {
+        return dbw_put(w, def_bit_rev(sym - 256, 7), 7)
+    }
+    return dbw_put(w, def_bit_rev(192 + (sym - 280), 8), 8)
+}
+
+fn def_write_len(w: *DefBitWriter, mlen: u32) -> i32 {
+    var sym: usize = 28
+    var i: usize = 0
+    while i < 28 {
+        if mlen < def_len_base(i + 1) { sym = i; break }
+        i += 1
+    }
+    let st = def_write_fixed_lit(w, (257 + sym) as u32)
+    if st != CODEC_OK { return st }
+    let eb = def_len_extra(sym)
+    if eb > 0 { return dbw_put(w, mlen - def_len_base(sym), eb) }
+    return CODEC_OK
+}
+
+fn def_write_dist(w: *DefBitWriter, dist: u32) -> i32 {
+    var sym: usize = 29
+    var i: usize = 0
+    while i < 29 {
+        if dist < def_dist_base(i + 1) { sym = i; break }
+        i += 1
+    }
+    let st = dbw_put(w, def_bit_rev(sym as u32, 5), 5)
+    if st != CODEC_OK { return st }
+    let eb = def_dist_extra(sym)
+    if eb > 0 { return dbw_put(w, dist - def_dist_base(sym), eb) }
+    return CODEC_OK
+}
+
+fn def_hash3(p: *u8) -> usize {
+    let v = (p[0] as u32) | ((p[1] as u32) << 8) | ((p[2] as u32) << 16)
+    return (((v * 2654435761) >> 17) & 32767) as usize
+}
+
+fn deflate_compress_stored(src: *u8, len: usize, out: *CodecBuf) -> i32 {
+    if len == 0 {
+        var z: [5]u8 = [1, 0, 0, 0xFF, 0xFF]
+        return cbuf_append(out, &z[0], 5)
+    }
+    var pos: usize = 0
+    while pos < len {
+        var chunk = len - pos
+        if chunk > 65535 { chunk = 65535 }
+        var hdr: u8 = 0
+        if pos + chunk >= len { hdr = 1 }
+        let _p = cbuf_push(out, hdr)
+        let _l = cbuf_append_u16_le(out, chunk as u16)
+        let _nl = cbuf_append_u16_le(out, ((chunk as u32) ^ 0xFFFF) as u16)
+        let st = cbuf_append(out, cptr_add(src, pos), chunk)
+        if st != CODEC_OK { return st }
+        pos += chunk
+    }
+    return CODEC_OK
+}
+
+fn deflate_compress(src: *u8, len: usize, out: *CodecBuf) -> i32 {
+    if len < 16 { return deflate_compress_stored(src, len, out) }
+    var tmp = CodecBuf{}; cbuf_init(&tmp)
+    var w = DefBitWriter{}; dbw_init(&w, &tmp)
+    let _bh = dbw_put(&w, 3, 3) // BFINAL=1, BTYPE=01 (fixed Huffman)
+
+    let ht_bytes: usize = 32768 * 4
+    let pr_bytes: usize = 32768 * 4
+    let ht = cbytes_alloc(ht_bytes) as *i32
+    let prev = cbytes_alloc(pr_bytes) as *i32
+    if (ht as usize) == 0 || (prev as usize) == 0 {
+        cbytes_free(ht as *u8, ht_bytes)
+        cbytes_free(prev as *u8, pr_bytes)
+        cbuf_free(&tmp)
+        return deflate_compress_stored(src, len, out)
+    }
+    var i: usize = 0
+    while i < 32768 { ht[i] = -1; prev[i] = -1; i += 1 }
+
+    var pos: usize = 0
+    while pos < len {
+        var best_ml: usize = 0
+        var best_dist: usize = 0
+        if pos + 3 <= len {
+            let h = def_hash3(cptr_add(src, pos))
+            var cand = ht[h]
+            prev[pos & 32767] = cand
+            ht[h] = pos as i32
+            var chain: i32 = 0
+            while cand >= 0 && chain < 32 {
+                let cp = cand as usize
+                let dist = pos - cp
+                if dist == 0 || dist > 32768 { break }
+                if src[cp] == src[pos] && src[cp + 1] == src[pos + 1] && src[cp + 2] == src[pos + 2] {
+                    var max_ml = len - pos
+                    if max_ml > 258 { max_ml = 258 }
+                    var ml: usize = 3
+                    while ml < max_ml && src[cp + ml] == src[pos + ml] { ml += 1 }
+                    if ml > best_ml {
+                        best_ml = ml
+                        best_dist = dist
+                        if ml == max_ml { break }
+                    }
+                }
+                cand = prev[cp & 32767]
+                if (cand as usize) >= cp { break }
+                chain += 1
+            }
+        }
+        if best_ml >= 3 {
+            let _wl = def_write_len(&w, best_ml as u32)
+            let _wd = def_write_dist(&w, best_dist as u32)
+            var step: usize = 1
+            while step < best_ml {
+                let np = pos + step
+                if np + 3 <= len {
+                    let hh = def_hash3(cptr_add(src, np))
+                    prev[np & 32767] = ht[hh]
+                    ht[hh] = np as i32
+                }
+                step += 1
+            }
+            pos += best_ml
+        } else {
+            let _wc = def_write_fixed_lit(&w, src[pos] as u32)
+            pos += 1
+        }
+    }
+    cbytes_free(ht as *u8, ht_bytes)
+    cbytes_free(prev as *u8, pr_bytes)
+
+    let _eob = def_write_fixed_lit(&w, 256)
+    let _fl = dbw_align_flush(&w)
+
+    if tmp.len >= len + 5 {
+        cbuf_free(&tmp)
+        return deflate_compress_stored(src, len, out)
+    }
+    let st = cbuf_append(out, tmp.data, tmp.len)
+    cbuf_free(&tmp)
+    return st
+}
+
+// ======================= ADLER-32, ZLIB (RFC 1950), GZIP (RFC 1952) =======================
+
+fn deflate_adler32(data: *u8, len: usize) -> u32 {
+    var a: u32 = 1
+    var b: u32 = 0
+    var i: usize = 0
+    while i < len {
+        a = (a + (data[i] as u32)) % 65521
+        b = (b + a) % 65521
+        i += 1
+    }
+    return (b << 16) | a
+}
+
+fn zlib_compress(src: *u8, len: usize, out: *CodecBuf) -> i32 {
+    let _h0 = cbuf_push(out, 0x78)
+    let _h1 = cbuf_push(out, 0x9C)
+    let st = deflate_compress(src, len, out)
+    if st != CODEC_OK { return st }
+    let ad = deflate_adler32(src, len)
+    var t: [4]u8 = [0; 4]
+    cwrite_u32_be(&t[0], ad)
+    return cbuf_append(out, &t[0], 4)
+}
+
+fn zlib_decompress(src: *u8, len: usize, out: *CodecBuf) -> i32 {
+    if len < 6 { return CODEC_ERR_FORMAT }
+    if (src[0] & 0x0F) != 8 { return CODEC_ERR_FORMAT }
+    if (((src[0] as u32) * 256 + (src[1] as u32)) % 31) != 0 { return CODEC_ERR_FORMAT }
+    var off: usize = 2
+    if (src[1] & 0x20) != 0 { off += 4 }
+    if off + 4 > len { return CODEC_ERR_FORMAT }
+    let start = out.len
+    var cons: usize = 0
+    let st = deflate_decompress_ex(cptr_add(src, off), len - off - 4, out, &cons)
+    if st != CODEC_OK { return st }
+    let stored = cread_u32_be(cptr_add(src, len - 4))
+    if deflate_adler32(cptr_add(out.data, start), out.len - start) != stored { return CODEC_ERR_CRC }
+    return CODEC_OK
+}
+
+fn gzip_compress(tbl: *CodecCrc32Table, src: *u8, len: usize, out: *CodecBuf) -> i32 {
+    var hdr: [10]u8 = [0x1F, 0x8B, 8, 0, 0, 0, 0, 0, 0, 0xFF]
+    var st = cbuf_append(out, &hdr[0], 10)
+    if st != CODEC_OK { return st }
+    st = deflate_compress(src, len, out)
+    if st != CODEC_OK { return st }
+    let crc = ccrc32_fast(tbl, src, len)
+    st = cbuf_append_u32_le(out, crc)
+    if st != CODEC_OK { return st }
+    return cbuf_append_u32_le(out, (len & 0xFFFFFFFF) as u32)
+}
+
+fn gzip_decompress(tbl: *CodecCrc32Table, src: *u8, len: usize, out: *CodecBuf) -> i32 {
+    if len < 18 { return CODEC_ERR_FORMAT }
+    if src[0] != 0x1F || src[1] != 0x8B || src[2] != 8 { return CODEC_ERR_FORMAT }
+    let flg = src[3]
+    var pos: usize = 10
+    if (flg & 4) != 0 {
+        if pos + 2 > len { return CODEC_ERR_FORMAT }
+        let xlen = cread_u16_le(cptr_add(src, pos)) as usize
+        pos += 2 + xlen
+    }
+    if (flg & 8) != 0 { while pos < len && src[pos] != 0 { pos += 1 }; pos += 1 }
+    if (flg & 16) != 0 { while pos < len && src[pos] != 0 { pos += 1 }; pos += 1 }
+    if (flg & 2) != 0 { pos += 2 }
+    if pos + 8 > len { return CODEC_ERR_FORMAT }
+    let start = out.len
+    var cons: usize = 0
+    let st = deflate_decompress_ex(cptr_add(src, pos), len - pos - 8, out, &cons)
+    if st != CODEC_OK { return st }
+    let crc_exp = cread_u32_le(cptr_add(src, len - 8))
+    let sz_exp = cread_u32_le(cptr_add(src, len - 4))
+    let dec_len = out.len - start
+    if (dec_len & 0xFFFFFFFF) != (sz_exp as usize) { return CODEC_ERR_FORMAT }
+    if ccrc32_fast(tbl, cptr_add(out.data, start), dec_len) != crc_exp { return CODEC_ERR_CRC }
+    return CODEC_OK
+}

@@ -1,0 +1,428 @@
+// std/rar3.cz — [stable: pure-Cz] RAR 3.0 codec
+use std.codec_common
+use std.rar_common
+
+const R3_WINDOW: usize = 4194304
+const R3_BC: usize = 20
+const R3_NUM_REPS: usize = 4
+const R3_NUM_LEN2_SYMS: usize = 8
+const R3_LEN_TABLE_SIZE: usize = 28
+const R3_MAIN_TABLE_SIZE: usize = 299
+const R3_DIST_TABLE_SIZE: usize = 60
+const R3_ALIGN_TABLE_SIZE: usize = 17
+const R3_TABLES_SUM: usize = 404
+const R3_SYM_EOB: usize = 256
+const R3_SYM_REP_BASE: usize = 259
+const R3_SYM_LEN2_BASE: usize = 263
+const R3_SYM_MATCH_BASE: usize = 271
+
+fn r3_dist_bits(s: usize) -> u32 {
+    var t: [60]u8 = [
+        0,0,0,0,1,1,2,2,3,3,4,4,5,5,6,6,7,7,8,8,9,9,10,10,11,11,12,12,13,13,14,14,
+        15,15,16,16,16,16,16,16,16,16,16,16,16,16,16,16,
+        18,18,18,18,18,18,18,18,18,18,18,18
+    ]
+    return t[s] as u32
+}
+
+fn r3_init_dist_start(ds: *u32) -> void {
+    var s: u32 = 0
+    var i: usize = 0
+    while i < R3_DIST_TABLE_SIZE {
+        ds[i] = s
+        s += (1 as u32) << r3_dist_bits(i)
+        i += 1
+    }
+}
+
+fn r3_len2_start(s: usize) -> u32 {
+    var t: [8]u8 = [0, 4, 8, 16, 32, 64, 128, 192]
+    return t[s] as u32
+}
+
+fn r3_len2_bits(s: usize) -> u32 {
+    var t: [8]u8 = [2, 2, 3, 4, 5, 6, 6, 6]
+    return t[s] as u32
+}
+
+struct R3Token {
+    ty: u8,
+    lit: u8,
+    rep_idx: u8,
+    pad0: u8,
+    mlen: u16,
+    pad1: u16,
+    mdist: u32
+}
+
+fn r3_enc_norm_len(raw_len: u32, out_s: *u32, out_ex: *u32, out_nb: *u32) -> void {
+    if raw_len < 8 { *out_s = raw_len; *out_ex = 0; *out_nb = 0; return }
+    var s: u32 = 27
+    while s >= 8 {
+        let nb = (s >> 2) - 1
+        let base = (4 | (s & 3)) << nb
+        if raw_len >= base { *out_s = s; *out_ex = raw_len - base; *out_nb = nb; return }
+        s -= 1
+    }
+    *out_s = raw_len; *out_ex = 0; *out_nb = 0
+}
+
+fn r3_enc_dist(dist: u32, ds_tab: *u32, out_s: *u32, out_ex: *u32, out_nb: *u32) -> void {
+    var s: usize = R3_DIST_TABLE_SIZE - 1
+    while s >= 1 {
+        if dist >= ds_tab[s] {
+            *out_s = s as u32; *out_ex = dist - ds_tab[s]; *out_nb = r3_dist_bits(s); return
+        }
+        s -= 1
+    }
+    *out_s = 0; *out_ex = dist; *out_nb = 0
+}
+
+fn rar3_encode(src: *u8, len: usize, level: u32, out: *CodecBuf) -> i32 {
+    if len == 0 { return CODEC_ERR_INVALID_ARG }
+    var dist_start: [60]u32 = [0; 60]
+    r3_init_dist_start(&dist_start[0])
+    let max_chain = rmf_level_to_chain(level)
+    var mf = RarMatchFinder{}
+    if !rmf_init(&mf, src, len) { return CODEC_ERR_OOM }
+    var bw = RarBitWriter{}; rbw_init(&bw)
+    var reps: [4]u32 = [0; 4]
+    var pos: usize = 0
+    var tok_buf = CodecBuf{}; cbuf_init(&tok_buf)
+
+    while pos < len && !bw.oom {
+        cbuf_clear(&tok_buf)
+        var tok_cnt: usize = 0
+        while pos < len && tok_cnt < 1048576 {
+            let rem = len - pos
+            var bl: usize = 0; var bd: usize = 0
+            if rem >= 2 { let _f = rmf_find(&mf, pos, rem, R3_WINDOW, max_chain, &bl, &bd) }
+            var tok = R3Token{}
+            var is_rep: bool = false
+            var r: usize = 0
+            while r < R3_NUM_REPS {
+                if pos > (reps[r] as usize) {
+                    let sp = pos - (reps[r] as usize) - 1
+                    var mx = rem; if mx > 257 { mx = 257 }
+                    var ml: usize = 0
+                    while ml < mx && src[pos + ml] == src[sp + ml] { ml += 1 }
+                    if ml >= 2 && ml > bl {
+                        bl = ml; bd = (reps[r] as usize) + 1
+                        tok.ty = 2; tok.rep_idx = r as u8; tok.mlen = ml as u16; tok.mdist = reps[r]
+                        is_rep = true
+                        break
+                    }
+                }
+                r += 1
+            }
+            if !is_rep {
+                var r3d0: u32 = 0
+                if bd > 0 { r3d0 = (bd - 1) as u32 }
+                var adj: u32 = 0
+                if r3d0 > 8190 { adj += 1 }
+                if r3d0 > 262142 { adj += 1 }
+                if bl >= 3 && bl >= ((3 + adj) as usize) {
+                    tok.ty = 1; tok.mlen = bl as u16; tok.mdist = r3d0
+                    reps[3] = reps[2]; reps[2] = reps[1]; reps[1] = reps[0]; reps[0] = r3d0
+                } else if bl == 2 && bd > 0 && bd - 1 < 256 {
+                    tok.ty = 3; tok.mlen = 2; tok.mdist = (bd - 1) as u32
+                } else {
+                    tok.ty = 0; tok.lit = src[pos]; bl = 1
+                }
+            }
+            if tok.ty == 2 {
+                let tmp = reps[tok.rep_idx as usize]
+                var k = tok.rep_idx as usize
+                while k >= 1 { reps[k] = reps[k - 1]; k -= 1 }
+                reps[0] = tmp
+            } else if tok.ty == 3 {
+                reps[3] = reps[2]; reps[2] = reps[1]; reps[1] = reps[0]; reps[0] = tok.mdist
+            }
+            let _at = cbuf_append(&tok_buf, &tok as *u8, 12)
+            tok_cnt += 1
+            var k: usize = 0
+            while k < bl {
+                if pos + k + 2 < len { rmf_insert(&mf, pos + k) }
+                k += 1
+            }
+            pos += bl
+        }
+
+        let tokens = tok_buf.data as *R3Token
+        var main_f: [299]u32 = [0; 299]
+        var dist_f: [60]u32 = [0; 60]
+        var align_f: [17]u32 = [0; 17]
+        var len_f: [28]u32 = [0; 28]
+        var level_f: [20]u32 = [0; 20]
+        main_f[R3_SYM_EOB] = 1
+        var i: usize = 0
+        while i < tok_cnt {
+            let t = tokens[i]
+            if t.ty == 0 { main_f[t.lit as usize] += 1 }
+            else if t.ty == 1 {
+                var adj: u32 = 0
+                if t.mdist > 8190 { adj += 1 }
+                if t.mdist > 262142 { adj += 1 }
+                var sl: u32 = 0; var ex: u32 = 0; var nb: u32 = 0
+                var ds: u32 = 0; var de: u32 = 0; var dn: u32 = 0
+                r3_enc_norm_len((t.mlen as u32) - 3 - adj, &sl, &ex, &nb)
+                main_f[R3_SYM_MATCH_BASE + (sl as usize)] += 1
+                r3_enc_dist(t.mdist, &dist_start[0], &ds, &de, &dn)
+                dist_f[ds as usize] += 1
+                if ds >= 10 { align_f[(de & 15) as usize] += 1 }
+            } else if t.ty == 2 {
+                main_f[R3_SYM_REP_BASE + (t.rep_idx as usize)] += 1
+                var sl: u32 = 0; var ex: u32 = 0; var nb: u32 = 0
+                r3_enc_norm_len((t.mlen as u32) - 2, &sl, &ex, &nb)
+                len_f[sl as usize] += 1
+            } else {
+                var s: i32 = 7
+                while s >= 0 {
+                    if t.mdist >= r3_len2_start(s as usize) {
+                        main_f[R3_SYM_LEN2_BASE + (s as usize)] += 1
+                        break
+                    }
+                    s -= 1
+                }
+            }
+            i += 1
+        }
+        var main_ht = RarHuffTable{}; var dist_ht = RarHuffTable{}
+        var align_ht = RarHuffTable{}; var len_ht = RarHuffTable{}; var level_ht = RarHuffTable{}
+        rar_build_lens(&main_f[0], R3_MAIN_TABLE_SIZE, &main_ht.len[0], 15)
+        rar_build_codes(&main_ht, R3_MAIN_TABLE_SIZE)
+        rar_build_lens(&dist_f[0], R3_DIST_TABLE_SIZE, &dist_ht.len[0], 15)
+        rar_build_codes(&dist_ht, R3_DIST_TABLE_SIZE)
+        rar_build_lens(&align_f[0], R3_ALIGN_TABLE_SIZE, &align_ht.len[0], 15)
+        rar_build_codes(&align_ht, R3_ALIGN_TABLE_SIZE)
+        rar_build_lens(&len_f[0], R3_LEN_TABLE_SIZE, &len_ht.len[0], 15)
+        rar_build_codes(&len_ht, R3_LEN_TABLE_SIZE)
+        var all_lens: [404]u8 = [0; 404]
+        var off: usize = 0
+        cmem_copy(&all_lens[0], &main_ht.len[0], R3_MAIN_TABLE_SIZE); off += R3_MAIN_TABLE_SIZE
+        cmem_copy(cptr_add(&all_lens[0], off), &dist_ht.len[0], R3_DIST_TABLE_SIZE); off += R3_DIST_TABLE_SIZE
+        cmem_copy(cptr_add(&all_lens[0], off), &align_ht.len[0], R3_ALIGN_TABLE_SIZE); off += R3_ALIGN_TABLE_SIZE
+        cmem_copy(cptr_add(&all_lens[0], off), &len_ht.len[0], R3_LEN_TABLE_SIZE)
+        i = 0
+        while i < R3_TABLES_SUM {
+            if (all_lens[i] as usize) < R3_BC { level_f[all_lens[i] as usize] += 1 }
+            i += 1
+        }
+        rar_build_lens(&level_f[0], R3_BC, &level_ht.len[0], 15)
+        rar_build_codes(&level_ht, R3_BC)
+
+        rbw_align(&bw)
+        rbw_write(&bw, 0, 1) // isPPM = 0
+        rbw_write(&bw, 0, 1) // keepOld = 0
+        i = 0
+        while i < R3_BC {
+            let l = level_ht.len[i] as u32
+            if l == 15 { rbw_write(&bw, 15, 4); rbw_write(&bw, 0, 4) }
+            else { rbw_write(&bw, l, 4) }
+            i += 1
+        }
+        i = 0
+        while i < R3_TABLES_SUM {
+            let sym = all_lens[i] as usize
+            rbw_write(&bw, level_ht.code[sym], level_ht.len[sym] as u32)
+            i += 1
+        }
+        i = 0
+        while i < tok_cnt && !bw.oom {
+            let t = tokens[i]
+            if t.ty == 0 {
+                let s = t.lit as usize
+                rbw_write(&bw, main_ht.code[s], main_ht.len[s] as u32)
+            } else if t.ty == 1 {
+                var adj: u32 = 0
+                if t.mdist > 8190 { adj += 1 }
+                if t.mdist > 262142 { adj += 1 }
+                var sl: u32 = 0; var ex: u32 = 0; var nb: u32 = 0
+                var ds: u32 = 0; var de: u32 = 0; var dn: u32 = 0
+                r3_enc_norm_len((t.mlen as u32) - 3 - adj, &sl, &ex, &nb)
+                let sym = R3_SYM_MATCH_BASE + (sl as usize)
+                rbw_write(&bw, main_ht.code[sym], main_ht.len[sym] as u32)
+                if nb > 0 { rbw_write(&bw, ex, nb) }
+                r3_enc_dist(t.mdist, &dist_start[0], &ds, &de, &dn)
+                rbw_write(&bw, dist_ht.code[ds as usize], dist_ht.len[ds as usize] as u32)
+                if ds >= 10 {
+                    if dn > 4 { rbw_write(&bw, de >> 4, dn - 4) }
+                    let al = (de & 15) as usize
+                    rbw_write(&bw, align_ht.code[al], align_ht.len[al] as u32)
+                } else if dn > 0 {
+                    rbw_write(&bw, de, dn)
+                }
+            } else if t.ty == 2 {
+                let sym = R3_SYM_REP_BASE + (t.rep_idx as usize)
+                rbw_write(&bw, main_ht.code[sym], main_ht.len[sym] as u32)
+                var sl: u32 = 0; var ex: u32 = 0; var nb: u32 = 0
+                r3_enc_norm_len((t.mlen as u32) - 2, &sl, &ex, &nb)
+                rbw_write(&bw, len_ht.code[sl as usize], len_ht.len[sl as usize] as u32)
+                if nb > 0 { rbw_write(&bw, ex, nb) }
+            } else {
+                var s: i32 = 7
+                while s >= 0 {
+                    let st_d = r3_len2_start(s as usize)
+                    if t.mdist >= st_d {
+                        let sym = R3_SYM_LEN2_BASE + (s as usize)
+                        rbw_write(&bw, main_ht.code[sym], main_ht.len[sym] as u32)
+                        let nb = r3_len2_bits(s as usize)
+                        if nb > 0 { rbw_write(&bw, t.mdist - st_d, nb) }
+                        break
+                    }
+                    s -= 1
+                }
+            }
+            i += 1
+        }
+        rbw_write(&bw, main_ht.code[R3_SYM_EOB], main_ht.len[R3_SYM_EOB] as u32)
+        if pos < len { rbw_write(&bw, 1, 1) } else { rbw_write(&bw, 0, 1); rbw_write(&bw, 0, 1) }
+    }
+    cbuf_free(&tok_buf); rmf_free(&mf)
+    rbw_flush(&bw)
+    if bw.oom { rbw_free(&bw); return CODEC_ERR_OOM }
+    let st = cbuf_append(out, bw.buf.data, bw.buf.len)
+    rbw_free(&bw)
+    return st
+}
+
+fn r3_slot_to_len(br: *RarBitReader, slot: u32) -> u32 {
+    if slot < 8 { return slot }
+    let nb = (slot >> 2) - 1
+    return ((4 | (slot & 3)) << nb) + rbr_read_bits(br, nb)
+}
+
+fn r3_read_tables(br: *RarBitReader, main_dec: *RarHuffDecoder, dist_dec: *RarHuffDecoder,
+                  align_dec: *RarHuffDecoder, len_dec: *RarHuffDecoder, last_levels: *u8) -> bool {
+    if br.bit_pos > 0 { rbr_move_pos(br, 8 - br.bit_pos) }
+    if rbr_read_bits(br, 1) != 0 { return false }
+    if rbr_read_bits(br, 1) == 0 { cmem_zero(last_levels, R3_TABLES_SUM) }
+    var ll: [20]u8 = [0; 20]
+    var i: usize = 0
+    while i < R3_BC {
+        let val = rbr_read_bits(br, 4) as u8
+        if val == 15 {
+            let ex = rbr_read_bits(br, 4) as usize
+            if ex == 0 { ll[i] = 15; i += 1 }
+            else {
+                var end = i + ex + 2; if end > R3_BC { end = R3_BC }
+                while i < end { ll[i] = 0; i += 1 }
+            }
+        } else { ll[i] = val; i += 1 }
+    }
+    var lev_dec = RarHuffDecoder{}
+    if !rhd_build(&lev_dec, &ll[0], R3_BC) { return false }
+    var lens: [404]u8 = [0; 404]
+    var idx: usize = 0
+    let bad = 0x7FFFFFFFFFFFFFFF as usize
+    while idx < R3_TABLES_SUM {
+        if rbr_is_finished(br) { return false }
+        let sym = rhd_decode(&lev_dec, br)
+        if sym == bad { return false }
+        if sym < 16 {
+            lens[idx] = ((sym + (last_levels[idx] as usize)) & 15) as u8
+            idx += 1
+        } else if sym < 18 {
+            if idx == 0 { return false }
+            var num: usize = 0
+            if sym == 16 { num = (rbr_read_bits(br, 3) as usize) + 3 }
+            else { num = (rbr_read_bits(br, 7) as usize) + 11 }
+            let v = lens[idx - 1]
+            var end = idx + num; if end > R3_TABLES_SUM { end = R3_TABLES_SUM }
+            while idx < end { lens[idx] = v; idx += 1 }
+        } else {
+            var num: usize = 0
+            if sym == 18 { num = (rbr_read_bits(br, 3) as usize) + 3 }
+            else { num = (rbr_read_bits(br, 7) as usize) + 11 }
+            var end = idx + num; if end > R3_TABLES_SUM { end = R3_TABLES_SUM }
+            while idx < end { lens[idx] = 0; idx += 1 }
+        }
+    }
+    cmem_copy(last_levels, &lens[0], R3_TABLES_SUM)
+    var off: usize = 0
+    if !rhd_build(main_dec, &lens[0], R3_MAIN_TABLE_SIZE) { return false }
+    off += R3_MAIN_TABLE_SIZE
+    let _d = rhd_build(dist_dec, cptr_add(&lens[0], off), R3_DIST_TABLE_SIZE); off += R3_DIST_TABLE_SIZE
+    let _a = rhd_build(align_dec, cptr_add(&lens[0], off), R3_ALIGN_TABLE_SIZE); off += R3_ALIGN_TABLE_SIZE
+    let _l = rhd_build(len_dec, cptr_add(&lens[0], off), R3_LEN_TABLE_SIZE)
+    return true
+}
+
+fn rar3_decode(src: *u8, len: usize, unpack_size: usize, out: *CodecBuf) -> i32 {
+    if len == 0 || unpack_size == 0 { return CODEC_ERR_INVALID_ARG }
+    var dist_start: [60]u32 = [0; 60]
+    r3_init_dist_start(&dist_start[0])
+    var br = RarBitReader{}; rbr_init(&br, src, len)
+    var win = RarLzWindow{}
+    if !rlz_init(&win, R3_WINDOW, unpack_size) { return CODEC_ERR_OOM }
+    var rep_dists: [4]u32 = [0; 4]
+    var last_levels: [404]u8 = [0; 404]
+    var main_dec = RarHuffDecoder{}; var dist_dec = RarHuffDecoder{}
+    var align_dec = RarHuffDecoder{}; var len_dec = RarHuffDecoder{}
+    if !r3_read_tables(&br, &main_dec, &dist_dec, &align_dec, &len_dec, &last_levels[0]) {
+        rlz_free(&win); return CODEC_ERR_FORMAT
+    }
+    let bad = 0x7FFFFFFFFFFFFFFF as usize
+    var pos: usize = 0
+    while pos < unpack_size && !rbr_is_finished(&br) {
+        let sym = rhd_decode(&main_dec, &br)
+        if sym == bad { rlz_free(&win); return CODEC_ERR_FORMAT }
+        if sym < 256 {
+            if !rlz_put_byte(&win, sym as u8) { rlz_free(&win); return CODEC_ERR_OOM }
+            pos += 1; continue
+        }
+        if sym == R3_SYM_EOB {
+            if rbr_read_bits(&br, 1) != 0 {
+                if !r3_read_tables(&br, &main_dec, &dist_dec, &align_dec, &len_dec, &last_levels[0]) { break }
+            } else {
+                let _e = rbr_read_bits(&br, 1)
+                break
+            }
+            continue
+        }
+        var mlen: u32 = 0; var dist: u32 = 0
+        if sym >= R3_SYM_MATCH_BASE && sym < R3_MAIN_TABLE_SIZE {
+            var l = r3_slot_to_len(&br, (sym - R3_SYM_MATCH_BASE) as u32) + 3
+            let dsym = rhd_decode(&dist_dec, &br)
+            if dsym >= R3_DIST_TABLE_SIZE { rlz_free(&win); return CODEC_ERR_FORMAT }
+            let dn = r3_dist_bits(dsym)
+            var d: u32 = 0
+            if dsym >= 10 {
+                var upper: u32 = 0
+                if dn > 4 { upper = rbr_read_bits(&br, dn - 4) }
+                let low_s = rhd_decode(&align_dec, &br)
+                if low_s >= R3_ALIGN_TABLE_SIZE { rlz_free(&win); return CODEC_ERR_FORMAT }
+                d = dist_start[dsym] + (upper << 4) + (low_s as u32)
+            } else {
+                d = dist_start[dsym] + rbr_read_bits(&br, dn)
+            }
+            if d > 8190 { l += 1 }
+            if d > 262142 { l += 1 }
+            dist = d; mlen = l
+            rep_dists[3] = rep_dists[2]; rep_dists[2] = rep_dists[1]; rep_dists[1] = rep_dists[0]; rep_dists[0] = d
+        } else if sym >= R3_SYM_REP_BASE && sym < R3_SYM_REP_BASE + R3_NUM_REPS {
+            let ri = sym - R3_SYM_REP_BASE
+            dist = rep_dists[ri]
+            var k = ri
+            while k >= 1 { rep_dists[k] = rep_dists[k - 1]; k -= 1 }
+            rep_dists[0] = dist
+            let lsym = rhd_decode(&len_dec, &br)
+            if lsym >= R3_LEN_TABLE_SIZE { rlz_free(&win); return CODEC_ERR_FORMAT }
+            mlen = r3_slot_to_len(&br, lsym as u32) + 2
+        } else if sym >= R3_SYM_LEN2_BASE && sym < R3_SYM_LEN2_BASE + R3_NUM_LEN2_SYMS {
+            let s = sym - R3_SYM_LEN2_BASE
+            dist = r3_len2_start(s) + rbr_read_bits(&br, r3_len2_bits(s))
+            mlen = 2
+            rep_dists[3] = rep_dists[2]; rep_dists[2] = rep_dists[1]; rep_dists[1] = rep_dists[0]; rep_dists[0] = dist
+        } else {
+            rlz_free(&win); return CODEC_ERR_FORMAT
+        }
+        if !rlz_copy_block(&win, dist as usize, mlen as usize) { rlz_free(&win); return CODEC_ERR_FORMAT }
+        pos += mlen as usize
+    }
+    var n = win.output.len
+    if n > unpack_size { n = unpack_size }
+    let st = cbuf_append(out, win.output.data, n)
+    rlz_free(&win)
+    return st
+}
