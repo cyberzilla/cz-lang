@@ -100,11 +100,15 @@ const VK_LBUTTON: i32 = 0x01
 const GWL_EXSTYLE: i32 = -20
 const SM_CXSCREEN: i32 = 0
 const SM_CYSCREEN: i32 = 1
+const MEM_COMMIT: u32 = 0x00001000
+const MEM_RESERVE: u32 = 0x00002000
 
 extern "kernel32.dll" fn GetModuleHandleA(name: ptr) -> ptr
 extern "kernel32.dll" fn GetCommandLineA() -> ptr
 extern "kernel32.dll" fn GetTickCount64() -> u64
 extern "kernel32.dll" fn Sleep(ms: u32) -> void
+extern "kernel32.dll" fn VirtualAlloc(addr: ptr, size: usize, alloc_type: u32, protect: u32) -> ptr
+extern "kernel32.dll" fn VirtualFree(addr: ptr, size: usize, free_type: u32) -> bool
 extern "user32.dll" fn RegisterClassA(wc: ptr) -> u16
 extern "user32.dll" fn CreateWindowExA(
     ex_style: u32, cls: ptr, title: ptr, style: u32,
@@ -689,6 +693,13 @@ fn main() -> i32 {
             last_pdn = cur_pdn
             let dx_p = atomic_load_i32(&g_prop_evt_x) as f64
             let dy_p = atomic_load_i32(&g_prop_evt_y) as f64
+            if eng.poop_enabled && eng.smear_px == null && !eng_hit_bowl(&eng, dx_p, dy_p, cat_scale) && eng_hit_poop(&eng, dx_p, dy_p, cat_scale) >= 0 {
+                let sm_bytes = (scr_w as usize) * (scr_h as usize) * 4
+                let sm_mem = VirtualAlloc(null, sm_bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE)
+                if sm_mem != null {
+                    eng_attach_smear_buf(&eng, sm_mem as *u32, scr_w, scr_h)
+                }
+            }
             let _started = eng_begin_drag_prop(&eng, dx_p, dy_p, cat_scale)
         }
         let cur_pup = atomic_load_i32(&g_prop_lbtn_up_seq)
@@ -927,6 +938,7 @@ fn main() -> i32 {
 
     if h_hook != null { let _uh = UnhookWindowsHookEx(h_hook) }
     if tray_added { let _td = Shell_NotifyIconA(NIM_DELETE, &tray_buf[0] as ptr) }
+    if eng.smear_px != null { let _vf = VirtualFree(eng.smear_px as ptr, 0, MEM_RELEASE) }
     let _s = SelectObject(hdc_mem, old_bm); let _o = DeleteObject(hbm)
     let _d = DeleteDC(hdc_mem); let _r = ReleaseDC(null, hdc_screen); let _w = DestroyWindow(hwnd)
     return 0

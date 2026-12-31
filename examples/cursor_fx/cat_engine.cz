@@ -107,6 +107,8 @@ struct CatEngine {
     eat_angle: f64, eat_angle_set: bool,
     poops: [12]PoopPile, poop_cursor: usize,
     smears: [128]PoopSmear, smear_cursor: usize,
+    smear_px: *u32, smear_w: i32, smear_h: i32,
+    sm_has: bool, sm_bx0: i32, sm_by0: i32, sm_bx1: i32, sm_by1: i32,
     prop_dirty: bool, px0: i32, py0: i32, px1: i32, py1: i32,
     pd_cnt: usize, pd_x0: [8]i32, pd_y0: [8]i32, pd_x1: [8]i32, pd_y1: [8]i32,
     live_split_mode: bool,
@@ -198,6 +200,8 @@ fn eng_init(x: f64, y: f64, now_ms: f64) -> CatEngine {
         eat_angle: -1.57, eat_angle_set: false,
         poops: [poop_empty(); 12], poop_cursor: 0,
         smears: [smear_empty(); 128], smear_cursor: 0,
+        smear_px: null, smear_w: 0, smear_h: 0,
+        sm_has: false, sm_bx0: 0, sm_by0: 0, sm_bx1: -1, sm_by1: -1,
         prop_dirty: false, px0: 0, py0: 0, px1: -1, py1: -1,
         pd_cnt: 0, pd_x0: [0; 8], pd_y0: [0; 8], pd_x1: [-1; 8], pd_y1: [-1; 8],
         live_split_mode: false,
@@ -255,7 +259,117 @@ fn eng_pos_in_poop(e: *CatEngine, x: f64, y: f64, sc: f64, radius: f64) -> bool 
     return false
 }
 
+fn eng_attach_smear_buf(e: *CatEngine, px: *u32, w: i32, h: i32) -> void {
+    e.smear_px = px
+    e.smear_w = w
+    e.smear_h = h
+    e.sm_has = false
+    e.sm_bx0 = 0; e.sm_by0 = 0; e.sm_bx1 = -1; e.sm_by1 = -1
+}
+
+fn eng_smear_has_near_pt(e: *CatEngine, x: f64, y: f64, radius: f64, step: i32) -> bool {
+    if !e.sm_has || e.smear_px == null { return false }
+    let r = max_f64(1.0, radius)
+    let r2 = r * r
+    let x0 = max_i64(max_i64(0, e.sm_bx0 as i64), (x - r) as i64) as i32
+    let y0 = max_i64(max_i64(0, e.sm_by0 as i64), (y - r) as i64) as i32
+    let x1 = min_i64(min_i64((e.smear_w - 1) as i64, e.sm_bx1 as i64), (x + r) as i64) as i32
+    let y1 = min_i64(min_i64((e.smear_h - 1) as i64, e.sm_by1 as i64), (y + r) as i64) as i32
+    if x0 > x1 || y0 > y1 { return false }
+    let cxi = clamp_i64(x as i64, 0, (e.smear_w - 1) as i64) as i32
+    let cyi = clamp_i64(y as i64, 0, (e.smear_h - 1) as i64) as i32
+    if ((e.smear_px[(cyi * e.smear_w + cxi) as usize] >> 24) & 0xFF) >= 18 { return true }
+    let st = max_i64(1, step as i64) as i32
+    var sy = y0
+    while sy <= y1 {
+        let dy = (sy as f64) + 0.5 - y
+        let dy2 = dy * dy
+        let row = sy * e.smear_w
+        var sx = x0
+        while sx <= x1 {
+            let dx = (sx as f64) + 0.5 - x
+            if dx * dx + dy2 <= r2 {
+                if ((e.smear_px[(row + sx) as usize] >> 24) & 0xFF) >= 18 { return true }
+            }
+            sx += st
+        }
+        sy += st
+    }
+    return false
+}
+
+fn eng_blit_smear_in_rect(e: *CatEngine, c: *Canvas, rx0: i32, ry0: i32, rx1: i32, ry1: i32) -> void {
+    if e.smear_px == null || !e.sm_has { return }
+    let max_w = min_i64(c.w as i64, e.smear_w as i64) - 1
+    let max_h = min_i64(c.h as i64, e.smear_h as i64) - 1
+    let x0 = max_i64(0, max_i64(rx0 as i64, e.sm_bx0 as i64)) as i32
+    let y0 = max_i64(0, max_i64(ry0 as i64, e.sm_by0 as i64)) as i32
+    let x1 = min_i64(max_w, min_i64(rx1 as i64, e.sm_bx1 as i64)) as i32
+    let y1 = min_i64(max_h, min_i64(ry1 as i64, e.sm_by1 as i64)) as i32
+    if x0 > x1 || y0 > y1 { return }
+    var y = y0
+    while y <= y1 {
+        let s_row = y * e.smear_w
+        let d_row = y * c.w
+        var x = x0
+        while x <= x1 {
+            let src = e.smear_px[(s_row + x) as usize]
+            if src != 0 {
+                c.pixels[(d_row + x) as usize] = src
+            }
+            x += 1
+        }
+        y += 1
+    }
+}
+
+fn eng_erase_smear_circle(e: *CatEngine, cx: f64, cy: f64, rad: f64) -> void {
+    if e.smear_px == null || !e.sm_has { return }
+    let x0 = max_i64(0, (cx - rad - 1.0) as i64) as i32
+    let y0 = max_i64(0, (cy - rad - 1.0) as i64) as i32
+    let x1 = min_i64((e.smear_w - 1) as i64, (cx + rad + 1.0) as i64) as i32
+    let y1 = min_i64((e.smear_h - 1) as i64, (cy + rad + 1.0) as i64) as i32
+    if x0 > x1 || y0 > y1 { return }
+    let r_in = rad * 0.72
+    let inv_band = 1.0 / max_f64(0.001, rad - r_in)
+    let r2 = rad * rad
+    var y = y0
+    while y <= y1 {
+        let dy = (y as f64) + 0.5 - cy
+        let dy2 = dy * dy
+        let row = y * e.smear_w
+        var x = x0
+        while x <= x1 {
+            let dx = (x as f64) + 0.5 - cx
+            let d2 = dx * dx + dy2
+            if d2 <= r2 {
+                let idx = (row + x) as usize
+                let px = e.smear_px[idx]
+                if px != 0 {
+                    let d = fx_sqrt(d2)
+                    if d <= r_in {
+                        e.smear_px[idx] = 0
+                    } else {
+                        let t = clamp_f64((d - r_in) * inv_band, 0.0, 1.0)
+                        let a = ((((px >> 24) & 0xFF) as f64) * t) as u32
+                        let r = ((((px >> 16) & 0xFF) as f64) * t) as u32
+                        let g = ((((px >> 8) & 0xFF) as f64) * t) as u32
+                        let b = (((px & 0xFF) as f64) * t) as u32
+                        e.smear_px[idx] = (a << 24) | (r << 16) | (g << 8) | b
+                    }
+                }
+            }
+            x += 1
+        }
+        y += 1
+    }
+    eng_mark_prop_dirty(e, x0, y0, x1, y1)
+}
+
 fn eng_pos_near_smear(e: *CatEngine, x: f64, y: f64, radius: f64) -> bool {
+    if e.smear_px != null {
+        return eng_smear_has_near_pt(e, x, y, radius, 4)
+    }
     let r2 = radius * radius
     let pad = radius as i32
     let xi = x as i32; let yi = y as i32
@@ -355,6 +469,19 @@ fn eng_detect_hazard_ahead(e: *CatEngine, ux: f64, uy: f64, sc: f64) -> i32 {
         i += 1
     }
     let sr = SMEAR_JUMP_R * sc
+    if e.smear_px != null {
+        if e.sm_has {
+            var step_b: i32 = 0
+            while step_b <= 4 {
+                let frac_b = (step_b as f64) * 0.25
+                if eng_smear_has_near_pt(e, e.cx + ux * look_len * frac_b, e.cy + uy * look_len * frac_b, sr, 4) {
+                    return 1
+                }
+                step_b += 1
+            }
+        }
+        return 0
+    }
     let sr2 = sr * sr
     let pad = (sr + look_len) as i32
     let cxi = e.cx as i32; let cyi = e.cy as i32
@@ -536,6 +663,24 @@ fn eng_clean_poops(e: *CatEngine, sc: f64) -> void {
         }
         i += 1
     }
+    if e.smear_px != null && e.sm_has {
+        var y = max_i64(0, e.sm_by0 as i64) as i32
+        let y_end = min_i64((e.smear_h - 1) as i64, e.sm_by1 as i64) as i32
+        let x_beg = max_i64(0, e.sm_bx0 as i64) as i32
+        let x_end = min_i64((e.smear_w - 1) as i64, e.sm_bx1 as i64) as i32
+        while y <= y_end {
+            let row = y * e.smear_w
+            var x = x_beg
+            while x <= x_end {
+                e.smear_px[(row + x) as usize] = 0
+                x += 1
+            }
+            y += 1
+        }
+        eng_mark_prop_dirty(e, x_beg, max_i64(0, e.sm_by0 as i64) as i32, x_end, y_end)
+        e.sm_has = false
+        e.sm_bx0 = 0; e.sm_by0 = 0; e.sm_bx1 = -1; e.sm_by1 = -1
+    }
     var j: usize = 0
     while j < MAX_SMEARS {
         if e.smears[j].active {
@@ -548,18 +693,45 @@ fn eng_clean_poops(e: *CatEngine, sc: f64) -> void {
 }
 
 fn eng_add_smear(e: *CatEngine, x0: f64, y0: f64, x1: f64, y1: f64, sc: f64) -> void {
-    let idx = e.smear_cursor % MAX_SMEARS
     let w = 4.6 + eng_rand(e) * 4.0
     let pad = (w * 2.2 + 4.0) * max_f64(0.7, sc)
-    let bx0 = (min_f64(x0, x1) - pad) as i32
-    let by0 = (min_f64(y0, y1) - pad) as i32
-    let bx1 = (max_f64(x0, x1) + pad) as i32
-    let by1 = (max_f64(y0, y1) + pad) as i32
-    e.smears[idx] = PoopSmear {
+    var bx0 = (min_f64(x0, x1) - pad) as i32
+    var by0 = (min_f64(y0, y1) - pad) as i32
+    var bx1 = (max_f64(x0, x1) + pad) as i32
+    var by1 = (max_f64(y0, y1) + pad) as i32
+    let seg = PoopSmear {
         active: true, x0: x0, y0: y0, x1: x1, y1: y1,
         w: w, seed: eng_rand(e) * 100.0,
         bx0: bx0, by0: by0, bx1: bx1, by1: by1
     }
+    if e.smear_px != null {
+        // Persistent unlimited smear bitmap: stamp once, never evicts, never erased by cat movement!
+        var sc_cvs = Canvas {
+            pixels: e.smear_px, w: e.smear_w, h: e.smear_h,
+            dirty: false, dx0: 0, dy0: 0, dx1: -1, dy1: -1,
+            clip_on: false, cx0: 0, cy0: 0, cx1: -1, cy1: -1
+        }
+        draw_poop_smear(&sc_cvs, &seg, sc)
+        if sc_cvs.dirty {
+            bx0 = sc_cvs.dx0; by0 = sc_cvs.dy0; bx1 = sc_cvs.dx1; by1 = sc_cvs.dy1
+            if !e.sm_has {
+                e.sm_has = true
+                e.sm_bx0 = bx0; e.sm_by0 = by0; e.sm_bx1 = bx1; e.sm_by1 = by1
+            } else {
+                if bx0 < e.sm_bx0 { e.sm_bx0 = bx0 }
+                if by0 < e.sm_by0 { e.sm_by0 = by0 }
+                if bx1 > e.sm_bx1 { e.sm_bx1 = bx1 }
+                if by1 > e.sm_by1 { e.sm_by1 = by1 }
+            }
+            eng_mark_prop_dirty(e, bx0, by0, bx1, by1)
+        }
+        return
+    }
+    let idx = e.smear_cursor % MAX_SMEARS
+    if e.smears[idx].active {
+        eng_mark_prop_dirty(e, e.smears[idx].bx0, e.smears[idx].by0, e.smears[idx].bx1, e.smears[idx].by1)
+    }
+    e.smears[idx] = seg
     eng_mark_prop_dirty(e, bx0, by0, bx1, by1)
     e.smear_cursor = (e.smear_cursor + 1) % MAX_SMEARS
 }
@@ -594,6 +766,9 @@ fn eng_hit_poop(e: *CatEngine, px: f64, py: f64, sc: f64) -> i32 {
 
 fn eng_hit_smear(e: *CatEngine, px: f64, py: f64, sc: f64) -> bool {
     let r = 18.0 * sc
+    if e.smear_px != null {
+        return eng_smear_has_near_pt(e, px, py, r, 3)
+    }
     let r2 = r * r
     let pad = r as i32
     let pxi = px as i32; let pyi = py as i32
@@ -715,34 +890,42 @@ fn eng_delete_poop_at(e: *CatEngine, px: f64, py: f64, sc: f64) -> bool {
         eng_spawn_fx(e, FX_SPARK, rx, ry - 6.0 * sc,  18.0 * sc, -26.0 * sc, 420.0, 4.6 * sc)
         eng_mark_prop_dirty(e, (rx - 30.0 * sc) as i32, (ry - 34.0 * sc) as i32, (rx + 30.0 * sc) as i32, (ry + 24.0 * sc) as i32)
         // Also wipe smears right under the deleted poop pile
-        let r2 = (28.0 * sc) * (28.0 * sc)
-        var j: usize = 0
-        while j < MAX_SMEARS {
-            if e.smears[j].active {
-                let mx = (e.smears[j].x0 + e.smears[j].x1) * 0.5
-                let my = (e.smears[j].y0 + e.smears[j].y1) * 0.5
-                if ((mx - rx) * (mx - rx) + (my - ry) * (my - ry)) <= r2 {
-                    eng_mark_prop_dirty(e, e.smears[j].bx0, e.smears[j].by0, e.smears[j].bx1, e.smears[j].by1)
-                    e.smears[j].active = false
+        if e.smear_px != null {
+            eng_erase_smear_circle(e, rx, ry, 28.0 * sc)
+        } else {
+            let r2 = (28.0 * sc) * (28.0 * sc)
+            var j: usize = 0
+            while j < MAX_SMEARS {
+                if e.smears[j].active {
+                    let mx = (e.smears[j].x0 + e.smears[j].x1) * 0.5
+                    let my = (e.smears[j].y0 + e.smears[j].y1) * 0.5
+                    if ((mx - rx) * (mx - rx) + (my - ry) * (my - ry)) <= r2 {
+                        eng_mark_prop_dirty(e, e.smears[j].bx0, e.smears[j].by0, e.smears[j].bx1, e.smears[j].by1)
+                        e.smears[j].active = false
+                    }
                 }
+                j += 1
             }
-            j += 1
         }
         removed = true
     } else if eng_hit_smear(e, px, py, sc) {
         // Right-clicking directly on a smear cleans that patch too!
-        let r2 = (30.0 * sc) * (30.0 * sc)
-        var j: usize = 0
-        while j < MAX_SMEARS {
-            if e.smears[j].active {
-                let mx = (e.smears[j].x0 + e.smears[j].x1) * 0.5
-                let my = (e.smears[j].y0 + e.smears[j].y1) * 0.5
-                if ((mx - px) * (mx - px) + (my - py) * (my - py)) <= r2 {
-                    eng_mark_prop_dirty(e, e.smears[j].bx0, e.smears[j].by0, e.smears[j].bx1, e.smears[j].by1)
-                    e.smears[j].active = false
+        if e.smear_px != null {
+            eng_erase_smear_circle(e, px, py, 30.0 * sc)
+        } else {
+            let r2 = (30.0 * sc) * (30.0 * sc)
+            var j: usize = 0
+            while j < MAX_SMEARS {
+                if e.smears[j].active {
+                    let mx = (e.smears[j].x0 + e.smears[j].x1) * 0.5
+                    let my = (e.smears[j].y0 + e.smears[j].y1) * 0.5
+                    if ((mx - px) * (mx - px) + (my - py) * (my - py)) <= r2 {
+                        eng_mark_prop_dirty(e, e.smears[j].bx0, e.smears[j].by0, e.smears[j].bx1, e.smears[j].by1)
+                        e.smears[j].active = false
+                    }
                 }
+                j += 1
             }
-            j += 1
         }
         eng_spawn_fx(e, FX_SPARK, px, py - 4.0 * sc, 0.0, -22.0 * sc, 360.0, 4.0 * sc)
         removed = true
@@ -2303,15 +2486,19 @@ fn eng_render_scene_in_rect(
     let ox0 = c.cx0; let oy0 = c.cy0; let ox1 = c.cx1; let oy1 = c.cy1
     canvas_set_clip(c, rx0, ry0, rx1, ry1)
 
-    // 1. Floor smears intersecting rect
-    var sm_i: usize = 0
-    while sm_i < MAX_SMEARS {
-        if e.smears[sm_i].active {
-            if e.smears[sm_i].bx1 >= c.cx0 && e.smears[sm_i].bx0 <= c.cx1 && e.smears[sm_i].by1 >= c.cy0 && e.smears[sm_i].by0 <= c.cy1 {
-                draw_poop_smear(c, &e.smears[sm_i], sc)
+    // 1. Floor smears intersecting rect (O(1) bitmap blit when persistent layer attached!)
+    if e.smear_px != null {
+        eng_blit_smear_in_rect(e, c, c.cx0, c.cy0, c.cx1, c.cy1)
+    } else {
+        var sm_i: usize = 0
+        while sm_i < MAX_SMEARS {
+            if e.smears[sm_i].active {
+                if e.smears[sm_i].bx1 >= c.cx0 && e.smears[sm_i].bx0 <= c.cx1 && e.smears[sm_i].by1 >= c.cy0 && e.smears[sm_i].by0 <= c.cy1 {
+                    draw_poop_smear(c, &e.smears[sm_i], sc)
+                }
             }
+            sm_i += 1
         }
-        sm_i += 1
     }
 
     // 2. Poop piles intersecting rect
@@ -2437,14 +2624,18 @@ fn eng_render_layer_in_rect(
     let was_clip = c.clip_on
     let ox0 = c.cx0; let oy0 = c.cy0; let ox1 = c.cx1; let oy1 = c.cy1
     canvas_set_clip(c, rx0, ry0, rx1, ry1)
-    var sm_i: usize = 0
-    while sm_i < MAX_SMEARS {
-        if e.smears[sm_i].active {
-            if e.smears[sm_i].bx1 >= c.cx0 && e.smears[sm_i].bx0 <= c.cx1 && e.smears[sm_i].by1 >= c.cy0 && e.smears[sm_i].by0 <= c.cy1 {
-                draw_poop_smear(c, &e.smears[sm_i], sc)
+    if e.smear_px != null {
+        eng_blit_smear_in_rect(e, c, c.cx0, c.cy0, c.cx1, c.cy1)
+    } else {
+        var sm_i: usize = 0
+        while sm_i < MAX_SMEARS {
+            if e.smears[sm_i].active {
+                if e.smears[sm_i].bx1 >= c.cx0 && e.smears[sm_i].bx0 <= c.cx1 && e.smears[sm_i].by1 >= c.cy0 && e.smears[sm_i].by0 <= c.cy1 {
+                    draw_poop_smear(c, &e.smears[sm_i], sc)
+                }
             }
+            sm_i += 1
         }
-        sm_i += 1
     }
     var p_i: usize = 0
     while p_i < MAX_POOPS {
