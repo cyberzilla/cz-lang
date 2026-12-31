@@ -99,6 +99,7 @@ static void sync_top(Parser *p) {
             k == TOK_KW_EXTERN || k == TOK_KW_CONST ||
             k == TOK_KW_STRUCT || k == TOK_KW_PACKED || k == TOK_KW_ENUM ||
             k == TOK_KW_USE || k == TOK_KW_ON || k == TOK_KW_STATE ||
+            (k == TOK_IDENT && str_eq_cstr(ps_cur(p)->lexeme, "state") && ps_peek(p, 1)->kind == TOK_IDENT) ||
             k == TOK_HASH_IF || k == TOK_HASH_ELIF || k == TOK_HASH_ELSE || k == TOK_HASH_ENDIF) {
             return;
         }
@@ -1366,7 +1367,8 @@ static Decl *parse_top_decl(Parser *p) {
             return d;
         }
 
-        case TOK_KW_STATE: {
+        case TOK_KW_STATE:
+        parse_state_decl: {
             ps_advance(p);
             const Token *name = ps_expect(p, TOK_IDENT, 10, "diharapkan nama variabel 'state'");
             TypeRef *type_ann = NULL;
@@ -1405,6 +1407,10 @@ static Decl *parse_top_decl(Parser *p) {
         }
 
         default:
+            if (t->kind == TOK_IDENT && str_eq_cstr(t->lexeme, "state") &&
+                ps_peek(p, 1)->kind == TOK_IDENT) {
+                goto parse_state_decl;
+            }
             ps_err_at(p, 10, t->span, "deklarasi tingkat atas tidak dikenal");
             ps_advance(p);
             return NULL;

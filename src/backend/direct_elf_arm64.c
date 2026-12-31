@@ -1780,6 +1780,7 @@ static bool a64_elf64_emit_finish(
     DirectBin ro; memset(&ro, 0, sizeof(ro));
     uint64_t *str_vas = (uint64_t *)calloc(mod->string_count ? mod->string_count : 1u, sizeof(uint64_t));
     for (uint32_t i = 0; i < mod->string_count; i++) {
+        if (mod->strings[i].data.len >= 8u) db_pad_to(&ro, 8u);
         str_vas[i] = ro_va + ro.len;
         if (mod->strings[i].data.len > 0) db_bytes(&ro, mod->strings[i].data.data, mod->strings[i].data.len);
         db_u8(&ro, 0);

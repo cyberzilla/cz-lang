@@ -192,6 +192,7 @@ static void emit_string_pool(StrBuf *out, const IrModule *mod) {
     strbuf_push_cstr(out, ".section .rodata\n");
     for (uint32_t i = 0; i < mod->string_count; i++) {
         const IrString *s = &mod->strings[i];
+        if (s->data.len >= 8u) strbuf_push_cstr(out, ".p2align 3\n");
         strbuf_push_fmt(out, "cz_str_%u:", s->id);
         size_t total = s->data.len + 1u;
         for (size_t b = 0; b < total; b++) {

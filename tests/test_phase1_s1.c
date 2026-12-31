@@ -154,13 +154,25 @@ static void test_lexer_all_keywords(void) {
     CHECK(!diag_has_errors(&dl));
 
     size_t kw_count = 0;
+    bool saw_contextual_state = false;
     for (size_t i = 0; i < toks.count; i++) {
-        if (toks.items[i].kind != TOK_EOF) {
-            CHECK(token_is_keyword(toks.items[i].kind));
-            kw_count++;
+        if (toks.items[i].kind == TOK_EOF) continue;
+        if (toks.items[i].kind == TOK_IDENT && str_eq_cstr(toks.items[i].lexeme, "state")) {
+            saw_contextual_state = true;
+            continue;
         }
+        CHECK(token_is_keyword(toks.items[i].kind));
+        kw_count++;
     }
-    CHECK(kw_count == 30u);
+    CHECK(kw_count == 29u);
+    CHECK(saw_contextual_state);
+
+    token_vec_destroy(&toks);
+
+    lexer_init(&lex, str_from_cstr("kw.czi"), str_from_cstr("state"), LEX_MODE_CZI, &dl);
+    CHECK(lexer_tokenize_all(&lex, &toks));
+    CHECK(!diag_has_errors(&dl));
+    CHECK(toks.count >= 1u && toks.items[0].kind == TOK_KW_STATE);
 
     token_vec_destroy(&toks);
     diag_destroy(&dl);

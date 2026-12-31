@@ -201,6 +201,7 @@ bool direct_emit_pe_arm64(
     /* String literals & bool constants in .rdata */
     str_vas = (uint64_t *)calloc(mod->string_count ? mod->string_count : 1u, sizeof(uint64_t));
     for (uint32_t i = 0; i < mod->string_count; i++) {
+        if (mod->strings[i].data.len >= 8u) db_pad_to(&rdata, 8u);
         str_vas[i] = image_base + rdata_rva + rdata.len;
         if (mod->strings[i].data.len > 0) db_bytes(&rdata, mod->strings[i].data.data, mod->strings[i].data.len);
         db_u8(&rdata, 0u);

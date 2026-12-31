@@ -156,10 +156,13 @@ static void report_lex_error(
     }
 }
 
-static TokenKind lookup_keyword(StrView text) {
+static TokenKind lookup_keyword(StrView text, LexerMode mode) {
     size_t count = sizeof(CZ_KEYWORDS) / sizeof(CZ_KEYWORDS[0]);
     for (size_t i = 0; i < count; i++) {
         if (str_eq_cstr(text, CZ_KEYWORDS[i].text)) {
+            if (mode == LEX_MODE_CZ && CZ_KEYWORDS[i].kind == TOK_KW_STATE) {
+                return TOK_IDENT;
+            }
             return CZ_KEYWORDS[i].kind;
         }
     }
@@ -528,7 +531,7 @@ Token lexer_next(Lexer *lex) {
             advance(lex);
         }
         StrView ident = str_view(lex->src.data + start, lex->pos - start);
-        TokenKind kw = lookup_keyword(ident);
+        TokenKind kw = lookup_keyword(ident, lex->mode);
         return finish_tok(lex, make_tok(lex, kw, line, col, start, lex->pos));
     }
 

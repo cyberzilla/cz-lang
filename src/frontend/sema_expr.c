@@ -745,7 +745,14 @@ Type *sema_check_expr(SemaCtx *ctx, Expr *e, Type *expected) {
         }
         case EXPR_CAST: {
             Type *dst = sema_resolve_typeref(ctx, e->as.cast.target);
-            Type *src = sema_check_expr(ctx, e->as.cast.expr, NULL);
+            Type *src_hint = NULL;
+            if (e->as.cast.expr && e->as.cast.expr->kind == EXPR_INT && type_is_int(dst)) {
+                uint64_t mag = 0;
+                if (sema_parse_u64_literal(e->as.cast.expr->as.int_lit.raw, &mag) && mag > (uint64_t)INT64_MAX) {
+                    src_hint = ctx->res->ty_u64;
+                }
+            }
+            Type *src = sema_check_expr(ctx, e->as.cast.expr, src_hint);
             if (!cast_allowed(src, dst)) {
                 StrBuf b1, b2;
                 strbuf_init(&b1); strbuf_init(&b2);

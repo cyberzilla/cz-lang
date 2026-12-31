@@ -289,11 +289,12 @@ static bool bb_copy_and_cse(IrFunc *fn, const bool *addr_taken) {
 static bool licm_hoist(IrFunc *fn, const uint32_t *def_count, const bool *addr_taken) {
     if (!fn || fn->instr_count < 4u || fn->slot_count == 0u || fn->label_count == 0u) return false;
     uint32_t *lbl_pos = (uint32_t *)malloc((size_t)fn->label_count * sizeof(uint32_t));
+    uint32_t *lbl_end = (uint32_t *)calloc((size_t)fn->label_count, sizeof(uint32_t));
     bool *lbl_ok = (bool *)calloc((size_t)fn->label_count, sizeof(bool));
     bool *def_in_loop = (bool *)calloc((size_t)fn->slot_count, sizeof(bool));
     bool *hoist = (bool *)calloc((size_t)fn->instr_count, sizeof(bool));
-    if (!lbl_pos || !lbl_ok || !def_in_loop || !hoist) {
-        free(lbl_pos); free(lbl_ok); free(def_in_loop); free(hoist);
+    if (!lbl_pos || !lbl_end || !lbl_ok || !def_in_loop || !hoist) {
+        free(lbl_pos); free(lbl_end); free(lbl_ok); free(def_in_loop); free(hoist);
         return false;
     }
     for (uint32_t i = 0; i < fn->instr_count; i++) {
@@ -302,13 +303,20 @@ static bool licm_hoist(IrFunc *fn, const uint32_t *def_count, const bool *addr_t
             lbl_ok[fn->instrs[i].label_id] = true;
         }
     }
-    bool changed_any = false;
-    for (uint32_t lend = 0; lend < fn->instr_count; lend++) {
-        const IrInstr *br = &fn->instrs[lend];
+    /* Track the furthest back-edge per header label so `continue` jumps do not truncate loop bounds. */
+    for (uint32_t i = 0; i < fn->instr_count; i++) {
+        const IrInstr *br = &fn->instrs[i];
         if (br->op != IR_JMP && br->op != IR_JMP_IF && br->op != IR_JMP_UNLESS) continue;
         if (br->label_id >= fn->label_count || !lbl_ok[br->label_id]) continue;
-        uint32_t lstart = lbl_pos[br->label_id];
-        if (lstart >= lend) continue;
+        if (i > lbl_pos[br->label_id] && i > lbl_end[br->label_id]) {
+            lbl_end[br->label_id] = i;
+        }
+    }
+    bool changed_any = false;
+    for (uint32_t lid = 0; lid < fn->label_count; lid++) {
+        if (!lbl_ok[lid] || lbl_end[lid] <= lbl_pos[lid]) continue;
+        uint32_t lstart = lbl_pos[lid];
+        uint32_t lend = lbl_end[lid];
 
         /* Ensure no external jump enters (lstart, lend] and no IR_ASM exists inside loop. */
         bool valid_loop = true;
@@ -367,7 +375,7 @@ static bool licm_hoist(IrFunc *fn, const uint32_t *def_count, const bool *addr_t
         changed_any = true;
         break; /* restart label map cleanly on outer loop iteration */
     }
-    free(lbl_pos); free(lbl_ok); free(def_in_loop); free(hoist);
+    free(lbl_pos); free(lbl_end); free(lbl_ok); free(def_in_loop); free(hoist);
     return changed_any;
 }
 

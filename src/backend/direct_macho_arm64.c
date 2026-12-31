@@ -96,6 +96,7 @@ bool direct_emit_macho_arm64(const IrModule *mod, uint32_t opt_level, DirectBin 
     size_t cstr_file_off = code_file_off + align_up(code.len, 16u);
     uint64_t cstr_va = text_va + cstr_file_off;
     for (uint32_t i = 0; i < mod->string_count; i++) {
+        if (mod->strings[i].data.len >= 8u) db_pad_to(&cstr, 8u);
         str_vas[i] = cstr_va + cstr.len;
         if (mod->strings[i].data.len > 0) db_bytes(&cstr, mod->strings[i].data.data, mod->strings[i].data.len);
         db_u8(&cstr, 0u);

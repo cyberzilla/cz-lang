@@ -1339,6 +1339,7 @@ bool direct_emit_pe64_pdb(const IrModule *mod, uint32_t opt_level, uint32_t subs
     DirectBin rdata; memset(&rdata, 0, sizeof(rdata));
     size_t *str_rvas = (size_t *)calloc(mod->string_count ? mod->string_count : 1u, sizeof(size_t));
     for (uint32_t i = 0; i < mod->string_count; i++) {
+        if (mod->strings[i].data.len >= 8u) db_pad_to(&rdata, 8u);
         str_rvas[i] = rdata_rva + rdata.len;
         if (mod->strings[i].data.len > 0) db_bytes(&rdata, mod->strings[i].data.data, mod->strings[i].data.len);
         db_u8(&rdata, 0);

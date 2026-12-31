@@ -20,7 +20,9 @@ typedef struct IrGenCtx {
     StrView source_text;
     DiagList *diags;
     IrFunc *cur_fn;
+    const Stmt *cur_fn_body;
     int32_t *sym_to_slot;
+    int32_t *sym_ro_str_id;
     int32_t *sym_to_global;
     uint32_t *sym_to_fn;
     uint32_t *sym_to_ext;
@@ -437,6 +439,8 @@ static int32_t lower_const_sym(IrGenCtx *ctx, const Symbol *sym) {
     return dst;
 }
 
+static bool try_encode_const_prim_array(const Expr *e, Arena *arena, StrView *out_blob);
+
 static int32_t lower_addr_of_lvalue(IrGenCtx *ctx, const Expr *target) {
     if (target->kind == EXPR_IDENT && target->sym_id >= 0) {
         if (ctx->sema->symbols[target->sym_id].kind == SYM_STATE) {
@@ -475,7 +479,35 @@ static int32_t lower_addr_of_lvalue(IrGenCtx *ctx, const Expr *target) {
         const Type *obj_t = target->as.index.object->resolved_type;
         int32_t base = -1;
         if (obj_t->kind == TY_ARRAY) {
-            base = lower_addr_of_lvalue(ctx, target->as.index.object);
+            if (target->as.index.object->kind == EXPR_IDENT &&
+                target->as.index.object->sym_id >= 0 &&
+                ctx->sym_ro_str_id[target->as.index.object->sym_id] >= 0) {
+                int32_t s_slot = new_slot(ctx->cur_fn, ctx->sema->ty_str, false, 0);
+                IrInstr *cs = emit(ctx->cur_fn, IR_CONST_STR);
+                cs->dst = s_slot; cs->type = ctx->sema->ty_str;
+                cs->str_id = (uint32_t)ctx->sym_ro_str_id[target->as.index.object->sym_id];
+                base = new_slot(ctx->cur_fn, ctx->sema->ty_ptr, false, 0);
+                IrInstr *gp = emit(ctx->cur_fn, IR_STR_PTR);
+                gp->dst = base; gp->a = s_slot; gp->type = ctx->sema->ty_ptr;
+            } else if (target->as.index.object->kind == EXPR_ARRAY_LIT) {
+                StrView ro_blob = str_view("", 0);
+                if (try_encode_const_prim_array(target->as.index.object, ctx->mod->arena, &ro_blob)) {
+                    int32_t s_slot = new_slot(ctx->cur_fn, ctx->sema->ty_str, false, 0);
+                    IrInstr *cs = emit(ctx->cur_fn, IR_CONST_STR);
+                    cs->dst = s_slot; cs->type = ctx->sema->ty_str;
+                    cs->str_id = intern_string(ctx, ro_blob);
+                    base = new_slot(ctx->cur_fn, ctx->sema->ty_ptr, false, 0);
+                    IrInstr *gp = emit(ctx->cur_fn, IR_STR_PTR);
+                    gp->dst = base; gp->a = s_slot; gp->type = ctx->sema->ty_ptr;
+                } else {
+                    int32_t tmp = lower_expr(ctx, target->as.index.object);
+                    base = new_slot(ctx->cur_fn, ctx->sema->ty_ptr, false, 0);
+                    IrInstr *ad = emit(ctx->cur_fn, IR_ADDR_OF);
+                    ad->dst = base; ad->a = tmp; ad->type = ctx->sema->ty_ptr;
+                }
+            } else {
+                base = lower_addr_of_lvalue(ctx, target->as.index.object);
+            }
         } else if (obj_t->kind == TY_TYPED_PTR) {
             base = lower_expr(ctx, target->as.index.object);
         } else {
@@ -516,6 +548,267 @@ static int32_t lower_addr_of_lvalue(IrGenCtx *ctx, const Expr *target) {
                "internal error: lvalue tidak dapat diambil alamatnya di IR");
     ctx->failed = true;
     return -1;
+}
+
+static bool is_const_prim_elem_type(const Type *t) {
+    if (!t) return false;
+    switch (t->kind) {
+        case TY_I8:
+        case TY_U8:
+        case TY_I16:
+        case TY_U16:
+        case TY_I32:
+        case TY_U32:
+        case TY_I64:
+        case TY_U64:
+        case TY_ISIZE:
+        case TY_USIZE:
+        case TY_BOOL:
+        case TY_F32:
+        case TY_F64:
+            return t->size == 1u || t->size == 2u || t->size == 4u || t->size == 8u;
+        default:
+            return false;
+    }
+}
+
+static bool encode_const_elem(const Expr *elem, const Type *et, uint64_t *out_bits) {
+    if (!elem || !et) return false;
+    if (et->kind == TY_BOOL) {
+        if (elem->kind != EXPR_BOOL) return false;
+        *out_bits = elem->as.bool_lit.value ? 1u : 0u;
+        return true;
+    }
+    if (type_is_float(et)) {
+        if (elem->kind == EXPR_FLOAT) {
+            *out_bits = parse_float_bits(elem->as.float_lit.raw, false, et);
+            return true;
+        }
+        if (elem->kind == EXPR_UNARY && elem->as.unary.op == TOK_MINUS &&
+            elem->as.unary.operand && elem->as.unary.operand->kind == EXPR_FLOAT) {
+            *out_bits = parse_float_bits(elem->as.unary.operand->as.float_lit.raw, true, et);
+            return true;
+        }
+        return false;
+    }
+    if (elem->kind == EXPR_CHAR) {
+        *out_bits = (uint64_t)elem->as.char_lit.codepoint;
+        return true;
+    }
+    if (elem->kind == EXPR_INT) {
+        return parse_u64_dec_hex_bin(elem->as.int_lit.raw, out_bits);
+    }
+    if (elem->kind == EXPR_UNARY && elem->as.unary.op == TOK_MINUS &&
+        elem->as.unary.operand && elem->as.unary.operand->kind == EXPR_INT) {
+        uint64_t mag = 0;
+        if (!parse_u64_dec_hex_bin(elem->as.unary.operand->as.int_lit.raw, &mag)) return false;
+        *out_bits = (uint64_t)0 - mag;
+        return true;
+    }
+    return false;
+}
+
+static bool try_encode_const_prim_array(const Expr *e, Arena *arena, StrView *out_blob) {
+    if (!e || e->kind != EXPR_ARRAY_LIT || e->as.array_lit.is_repeat) return false;
+    if (e->as.array_lit.elem_count < 8u) return false;
+    const Type *at = e->resolved_type;
+    if (!at || at->kind != TY_ARRAY || !is_const_prim_elem_type(at->elem)) return false;
+    size_t n = e->as.array_lit.elem_count;
+    size_t esz = (size_t)at->elem->size;
+    size_t total = (size_t)at->size;
+    if ((size_t)at->array_len != n || total == 0u || total != n * esz) return false;
+    for (size_t i = 0; i < n; i++) {
+        uint64_t dummy = 0;
+        if (!encode_const_elem(e->as.array_lit.elems[i], at->elem, &dummy)) return false;
+    }
+    uint8_t *buf = (uint8_t *)arena_alloc(arena, total, 1u);
+    if (!buf) return false;
+    for (size_t i = 0; i < n; i++) {
+        uint64_t bits = 0;
+        (void)encode_const_elem(e->as.array_lit.elems[i], at->elem, &bits);
+        size_t off = i * esz;
+        for (size_t k = 0; k < esz; k++) {
+            buf[off + k] = (uint8_t)((bits >> (k * 8u)) & 0xFFu);
+        }
+    }
+    *out_blob = str_view((const char *)buf, total);
+    return true;
+}
+
+static bool stmt_only_indexed_read(const Stmt *s, int32_t sym_id);
+
+static bool expr_only_indexed_read(const Expr *e, int32_t sym_id, bool allow_index_read) {
+    if (!e) return true;
+    switch (e->kind) {
+        case EXPR_IDENT:
+            return e->sym_id != sym_id;
+        case EXPR_INDEX: {
+            if (!expr_only_indexed_read(e->as.index.index, sym_id, true)) return false;
+            if (e->as.index.object && e->as.index.object->kind == EXPR_IDENT &&
+                e->as.index.object->sym_id == sym_id) {
+                return allow_index_read;
+            }
+            return expr_only_indexed_read(e->as.index.object, sym_id, allow_index_read);
+        }
+        case EXPR_FIELD:
+            if (str_eq_cstr(e->as.field.field, "len") &&
+                e->as.field.object && e->as.field.object->kind == EXPR_IDENT &&
+                e->as.field.object->sym_id == sym_id) {
+                return true;
+            }
+            return expr_only_indexed_read(e->as.field.object, sym_id, false);
+        case EXPR_UNARY:
+            if (e->as.unary.op == TOK_AMP) {
+                return expr_only_indexed_read(e->as.unary.operand, sym_id, false);
+            }
+            return expr_only_indexed_read(e->as.unary.operand, sym_id, allow_index_read);
+        case EXPR_AWAIT:
+        case EXPR_TRY:
+            return expr_only_indexed_read(e->as.unary.operand, sym_id, true);
+        case EXPR_BINARY:
+            return expr_only_indexed_read(e->as.binary.lhs, sym_id, true) &&
+                   expr_only_indexed_read(e->as.binary.rhs, sym_id, true);
+        case EXPR_CAST:
+            return expr_only_indexed_read(e->as.cast.expr, sym_id, true);
+        case EXPR_CALL:
+            if (!expr_only_indexed_read(e->as.call.callee, sym_id, false)) return false;
+            for (size_t i = 0; i < e->as.call.arg_count; i++) {
+                if (!expr_only_indexed_read(e->as.call.args[i].value, sym_id, true)) return false;
+            }
+            return true;
+        case EXPR_INTERP:
+            for (size_t i = 0; i < e->as.interp.part_count; i++) {
+                if (e->as.interp.parts[i].is_expr &&
+                    !expr_only_indexed_read(e->as.interp.parts[i].expr, sym_id, true)) {
+                    return false;
+                }
+            }
+            return true;
+        case EXPR_OR_ELSE:
+            return expr_only_indexed_read(e->as.or_else.expr, sym_id, true) &&
+                   stmt_only_indexed_read(e->as.or_else.fallback, sym_id);
+        case EXPR_STRUCT_LIT:
+            for (size_t i = 0; i < e->as.struct_lit.item_count; i++) {
+                if (!expr_only_indexed_read(e->as.struct_lit.items[i].value, sym_id, true)) return false;
+            }
+            return true;
+        case EXPR_ARRAY_LIT:
+            for (size_t i = 0; i < e->as.array_lit.elem_count; i++) {
+                if (!expr_only_indexed_read(e->as.array_lit.elems[i], sym_id, true)) return false;
+            }
+            return true;
+        case EXPR_INT:
+        case EXPR_FLOAT:
+        case EXPR_STRING:
+        case EXPR_CHAR:
+        case EXPR_BOOL:
+        case EXPR_NULL:
+        case EXPR_SIZEOF:
+            return true;
+    }
+    return false;
+}
+
+static bool stmt_only_indexed_read(const Stmt *s, int32_t sym_id) {
+    if (!s) return true;
+    switch (s->kind) {
+        case STMT_BLOCK:
+            for (size_t i = 0; i < s->as.block.count; i++) {
+                if (!stmt_only_indexed_read(s->as.block.stmts[i], sym_id)) return false;
+            }
+            return true;
+        case STMT_LET:
+            if (s->as.let_decl.sym_id == sym_id) return true;
+            return expr_only_indexed_read(s->as.let_decl.init, sym_id, true);
+        case STMT_CONST:
+            return expr_only_indexed_read(s->as.const_decl.init, sym_id, true);
+        case STMT_RETURN:
+            return expr_only_indexed_read(s->as.ret.value, sym_id, true);
+        case STMT_DEFER:
+            return stmt_only_indexed_read(s->as.defer_stmt.body, sym_id);
+        case STMT_IF:
+            return expr_only_indexed_read(s->as.if_stmt.cond, sym_id, true) &&
+                   stmt_only_indexed_read(s->as.if_stmt.then_blk, sym_id) &&
+                   stmt_only_indexed_read(s->as.if_stmt.else_blk, sym_id);
+        case STMT_MATCH:
+            if (!expr_only_indexed_read(s->as.match_stmt.scrutinee, sym_id, true)) return false;
+            for (size_t i = 0; i < s->as.match_stmt.arm_count; i++) {
+                if (!stmt_only_indexed_read(s->as.match_stmt.arms[i].body, sym_id) ||
+                    !expr_only_indexed_read(s->as.match_stmt.arms[i].expr, sym_id, true)) {
+                    return false;
+                }
+            }
+            return true;
+        case STMT_WHILE:
+            return expr_only_indexed_read(s->as.while_stmt.cond, sym_id, true) &&
+                   stmt_only_indexed_read(s->as.while_stmt.body, sym_id);
+        case STMT_FOR:
+            if (!expr_only_indexed_read(s->as.for_stmt.start, sym_id, s->as.for_stmt.is_range)) return false;
+            if (s->as.for_stmt.is_range && !expr_only_indexed_read(s->as.for_stmt.end, sym_id, true)) return false;
+            return stmt_only_indexed_read(s->as.for_stmt.body, sym_id);
+        case STMT_ASSIGN:
+            return expr_only_indexed_read(s->as.assign.target, sym_id, false) &&
+                   expr_only_indexed_read(s->as.assign.value, sym_id, true);
+        case STMT_EXPR:
+            return expr_only_indexed_read(s->as.expr_stmt.expr, sym_id, true);
+        case STMT_ASM:
+        case STMT_BREAK:
+        case STMT_CONTINUE:
+            return true;
+    }
+    return false;
+}
+
+static void emit_ro_array_copy(IrGenCtx *ctx, int32_t dst_slot, const Type *at, uint32_t str_id) {
+    IrFunc *fn = ctx->cur_fn;
+    int32_t s_slot = new_slot(fn, ctx->sema->ty_str, false, 0);
+    IrInstr *cs = emit(fn, IR_CONST_STR);
+    cs->dst = s_slot; cs->type = ctx->sema->ty_str; cs->str_id = str_id;
+    int32_t src_base = new_slot(fn, ctx->sema->ty_ptr, false, 0);
+    IrInstr *gp = emit(fn, IR_STR_PTR);
+    gp->dst = src_base; gp->a = s_slot; gp->type = ctx->sema->ty_ptr;
+    int32_t dst_base = new_slot(fn, ctx->sema->ty_ptr, false, 0);
+    IrInstr *ad = emit(fn, IR_ADDR_OF);
+    ad->dst = dst_base; ad->a = dst_slot; ad->type = ctx->sema->ty_ptr;
+
+    uint32_t lbl_cond = new_label(fn);
+    uint32_t lbl_end  = new_label(fn);
+    int32_t idx = new_slot(fn, ctx->sema->ty_usize, false, 0);
+    int32_t lim = new_slot(fn, ctx->sema->ty_usize, false, 0);
+    int32_t one = new_slot(fn, ctx->sema->ty_usize, false, 0);
+    IrInstr *ci = emit(fn, IR_CONST_INT);
+    ci->dst = idx; ci->type = ctx->sema->ty_usize; ci->imm_u64 = 0u;
+    IrInstr *cl = emit(fn, IR_CONST_INT);
+    cl->dst = lim; cl->type = ctx->sema->ty_usize; cl->imm_u64 = (uint64_t)at->array_len;
+    IrInstr *co = emit(fn, IR_CONST_INT);
+    co->dst = one; co->type = ctx->sema->ty_usize; co->imm_u64 = 1u;
+
+    IrInstr *lc = emit(fn, IR_LABEL); lc->label_id = lbl_cond;
+    int32_t cond = new_slot(fn, ctx->sema->ty_bool, false, 0);
+    IrInstr *cmp = emit(fn, IR_CMP_LT);
+    cmp->dst = cond; cmp->a = idx; cmp->b = lim;
+    cmp->type = ctx->sema->ty_bool; cmp->src_type = ctx->sema->ty_usize;
+    IrInstr *br = emit(fn, IR_JMP_UNLESS); br->a = cond; br->label_id = lbl_end;
+
+    int32_t sp = new_slot(fn, ctx->sema->ty_ptr, false, 0);
+    IrInstr *sip = emit(fn, IR_INDEX_PTR);
+    sip->dst = sp; sip->a = src_base; sip->b = idx;
+    sip->imm_u64 = (uint64_t)at->elem->size; sip->type = ctx->sema->ty_ptr; sip->src_type = ctx->sema->ty_usize;
+    int32_t dp = new_slot(fn, ctx->sema->ty_ptr, false, 0);
+    IrInstr *dip = emit(fn, IR_INDEX_PTR);
+    dip->dst = dp; dip->a = dst_base; dip->b = idx;
+    dip->imm_u64 = (uint64_t)at->elem->size; dip->type = ctx->sema->ty_ptr; dip->src_type = ctx->sema->ty_usize;
+    int32_t val = new_slot(fn, at->elem, false, 0);
+    IrInstr *ld = emit(fn, IR_LOAD);
+    ld->dst = val; ld->a = sp; ld->type = at->elem; ld->src_type = at->elem;
+    IrInstr *st = emit(fn, IR_STORE);
+    st->a = dp; st->b = val; st->src_type = at->elem;
+
+    IrInstr *inc = emit(fn, IR_ADD);
+    inc->dst = idx; inc->a = idx; inc->b = one;
+    inc->type = ctx->sema->ty_usize; inc->src_type = ctx->sema->ty_usize;
+    IrInstr *jb = emit(fn, IR_JMP); jb->label_id = lbl_cond;
+    IrInstr *le = emit(fn, IR_LABEL); le->label_id = lbl_end;
 }
 
 static int32_t lower_expr(IrGenCtx *ctx, const Expr *e) {
@@ -887,6 +1180,13 @@ static int32_t lower_expr(IrGenCtx *ctx, const Expr *e) {
         }
         case EXPR_ARRAY_LIT: {
             Type *at = e->resolved_type;
+            StrView ro_blob = str_view("", 0);
+            if (try_encode_const_prim_array(e, ctx->mod->arena, &ro_blob)) {
+                int32_t dst = new_slot(fn, at, false, 0);
+                uint32_t sid = intern_string(ctx, ro_blob);
+                emit_ro_array_copy(ctx, dst, at, sid);
+                return dst;
+            }
             int32_t dst = new_slot(fn, at, false, 0);
             IrInstr *z = emit(fn, IR_ZERO_MEM);
             z->dst = dst; z->type = at; z->imm_u64 = (uint64_t)at->size;
@@ -1280,6 +1580,18 @@ static void lower_stmt(IrGenCtx *ctx, const Stmt *s) {
             break;
         case STMT_LET: {
             const Symbol *sym = &ctx->sema->symbols[s->as.let_decl.sym_id];
+            StrView ro_blob = str_view("", 0);
+            if (try_encode_const_prim_array(s->as.let_decl.init, ctx->mod->arena, &ro_blob)) {
+                uint32_t sid = intern_string(ctx, ro_blob);
+                if (ctx->cur_fn_body && stmt_only_indexed_read(ctx->cur_fn_body, sym->id)) {
+                    ctx->sym_ro_str_id[sym->id] = (int32_t)sid;
+                    break;
+                }
+                int32_t var_slot = new_slot(fn, sym->type, false, 0);
+                ctx->sym_to_slot[sym->id] = var_slot;
+                emit_ro_array_copy(ctx, var_slot, sym->type, sid);
+                break;
+            }
             int32_t var_slot = new_slot(fn, sym->type, false, 0);
             ctx->sym_to_slot[sym->id] = var_slot;
             int32_t init_slot = lower_expr(ctx, s->as.let_decl.init);
@@ -1456,11 +1768,13 @@ bool ir_generate_with_ui_ex(
     ctx.diags = diags;
     ctx.safe_mode = safe_mode;
     ctx.sym_to_slot = (int32_t *)calloc(sema->symbol_count ? sema->symbol_count : 1u, sizeof(int32_t));
+    ctx.sym_ro_str_id = (int32_t *)calloc(sema->symbol_count ? sema->symbol_count : 1u, sizeof(int32_t));
     ctx.sym_to_global = (int32_t *)calloc(sema->symbol_count ? sema->symbol_count : 1u, sizeof(int32_t));
     ctx.sym_to_fn = (uint32_t *)calloc(sema->symbol_count ? sema->symbol_count : 1u, sizeof(uint32_t));
     ctx.sym_to_ext = (uint32_t *)calloc(sema->symbol_count ? sema->symbol_count : 1u, sizeof(uint32_t));
     for (size_t i = 0; i < sema->symbol_count; i++) {
         ctx.sym_to_slot[i] = -1;
+        ctx.sym_ro_str_id[i] = -1;
         ctx.sym_to_global[i] = -1;
     }
 
@@ -1553,6 +1867,7 @@ bool ir_generate_with_ui_ex(
         ctx.loop_count = 0;
 
         if (d->kind == DECL_FN) {
+            ctx.cur_fn_body = d->as.fn_decl.body;
             for (size_t p = 0; p < d->as.fn_decl.param_count; p++) {
                 const Param *param = &d->as.fn_decl.params[p];
                 const Symbol *psym = &sema->symbols[param->sym_id];
@@ -1561,6 +1876,7 @@ bool ir_generate_with_ui_ex(
             }
             lower_block(&ctx, d->as.fn_decl.body);
         } else {
+            ctx.cur_fn_body = d->as.event_decl.body;
             lower_block(&ctx, d->as.event_decl.body);
         }
 
@@ -1573,6 +1889,7 @@ bool ir_generate_with_ui_ex(
     }
 
     free(ctx.sym_to_slot);
+    free(ctx.sym_ro_str_id);
     free(ctx.sym_to_global);
     free(ctx.sym_to_fn);
     free(ctx.sym_to_ext);

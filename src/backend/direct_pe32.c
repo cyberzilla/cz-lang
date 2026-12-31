@@ -726,6 +726,7 @@ bool direct_emit_pe32(const IrModule *mod, uint32_t opt_level, uint32_t subsyste
     DirectBin rdata; memset(&rdata, 0, sizeof(rdata));
     uint32_t *str_vas = (uint32_t *)calloc(mod->string_count ? mod->string_count : 1u, sizeof(uint32_t));
     for (uint32_t i = 0; i < mod->string_count; i++) {
+        if (mod->strings[i].data.len >= 8u) db_pad_to(&rdata, 8u);
         str_vas[i] = img_base + rdata_rva + (uint32_t)rdata.len;
         if (mod->strings[i].data.len > 0) db_bytes(&rdata, mod->strings[i].data.data, mod->strings[i].data.len);
         db_u8(&rdata, 0);

@@ -1,0 +1,47 @@
+fn normalize_path(src: str, out: *u8, cap: usize) -> usize {
+    let n = src.len
+    let sp = src.ptr as *u8
+    var rp: usize = 0
+    var wp: usize = 0
+    var seg_start: usize = 0
+    while rp <= n {
+        var ch: u8 = 0
+        if rp < n { ch = sp[rp] }
+        if rp == n || ch == ('/' as u8) {
+            let seg_len = wp - seg_start
+            if seg_len == 1 && out[seg_start] == ('.' as u8) {
+                wp = seg_start
+                rp += 1
+                continue
+            }
+            if rp < n && wp < cap {
+                out[wp] = '/' as u8
+                wp += 1
+            }
+            seg_start = wp
+            rp += 1
+            continue
+        }
+        if wp < cap {
+            out[wp] = ch
+            wp += 1
+        }
+        rp += 1
+    }
+    return wp
+}
+
+fn main() -> i32 {
+    var buf: [64]u8 = [0; 64]
+    let len1 = normalize_path("a/b/c.txt", &buf[0], 64)
+    if len1 != 9 { return 1 }
+    if buf[0] != ('a' as u8) || buf[1] != ('/' as u8) || buf[2] != ('b' as u8) || buf[3] != ('/' as u8) || buf[4] != ('c' as u8) {
+        return 2
+    }
+    let len2 = normalize_path("a/./b/c.txt", &buf[0], 64)
+    if len2 != 9 { return 3 }
+    if buf[2] != ('b' as u8) || buf[3] != ('/' as u8) || buf[4] != ('c' as u8) {
+        return 4
+    }
+    return 0
+}

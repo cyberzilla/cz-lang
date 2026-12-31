@@ -1256,6 +1256,7 @@ bool direct_emit_wasm32(const IrModule *mod, DirectBin *out, DiagList *diags) {
     uint32_t *str_offs = (uint32_t *)calloc(mod->string_count ? mod->string_count : 1u, sizeof(uint32_t));
     uint32_t *glob_offs = (uint32_t *)calloc(mod->global_count ? mod->global_count : 1u, sizeof(uint32_t));
     for (uint32_t i = 0; i < mod->string_count; i++) {
+        if (mod->strings[i].data.len >= 8u) db_pad_to(&data_buf, 8u);
         str_offs[i] = data_base + (uint32_t)data_buf.len;
         if (mod->strings[i].data.len > 0) db_bytes(&data_buf, mod->strings[i].data.data, mod->strings[i].data.len);
         db_u8(&data_buf, 0);
