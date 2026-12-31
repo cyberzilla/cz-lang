@@ -62,6 +62,11 @@ const TPM_BOTTOMALIGN: u32 = 0x0020
 const TPM_NONOTIFY: u32 = 0x0080
 const TPM_RETURNCMD: u32 = 0x0100
 
+const MB_OK: u32 = 0x00000000
+const MB_ICONINFORMATION: u32 = 0x00000040
+const MB_SETFOREGROUND: u32 = 0x00010000
+const MB_TOPMOST: u32 = 0x00040000
+
 const ID_TRAY_COAT_BASE: i32 = 1001
 const ID_TRAY_FREE_TOGGLE: i32 = 1008
 const ID_TRAY_POOP_TOGGLE: i32 = 1009
@@ -74,6 +79,7 @@ const ID_TRAY_SPAWN_BOWL: i32 = 1015
 const ID_TRAY_DROP_POOP: i32 = 1016
 const ID_TRAY_CLEAN_POOPS: i32 = 1017
 const ID_TRAY_SIDE_ROLL: i32 = 1018
+const ID_TRAY_ABOUT: i32 = 1098
 const ID_TRAY_EXIT: i32 = 1099
 
 const VK_F: i32 = 0x46
@@ -121,6 +127,7 @@ extern "user32.dll" fn CreatePopupMenu() -> ptr
 extern "user32.dll" fn AppendMenuA(hmenu: ptr, flags: u32, id_new: usize, new_item: ptr) -> bool
 extern "user32.dll" fn TrackPopupMenu(hmenu: ptr, flags: u32, x: i32, y: i32, reserved: i32, hwnd: ptr, rect: ptr) -> i32
 extern "user32.dll" fn DestroyMenu(hmenu: ptr) -> bool
+extern "user32.dll" fn MessageBoxA(hwnd: ptr, text: ptr, caption: ptr, utype: u32) -> i32
 extern "user32.dll" fn GetCursorPos(pt: ptr) -> bool
 extern "user32.dll" fn GetSystemMetrics(idx: i32) -> i32
 extern "user32.dll" fn GetAsyncKeyState(vk: i32) -> i16
@@ -222,6 +229,7 @@ fn cat_show_tray_menu(hwnd: ptr) -> void {
     let _ap = AppendMenuA(menu, fp_drop, ID_TRAY_DROP_POOP as usize, "Drop Poop Now".ptr as ptr)
     let _ac = AppendMenuA(menu, MF_STRING, ID_TRAY_CLEAN_POOPS as usize, "Clean Poops & Smears".ptr as ptr)
     let _s2 = AppendMenuA(menu, MF_SEPARATOR, 0, null)
+    let _aab = AppendMenuA(menu, MF_STRING, ID_TRAY_ABOUT as usize, "About".ptr as ptr)
     let _aq = AppendMenuA(menu, MF_STRING, ID_TRAY_EXIT as usize, "Exit".ptr as ptr)
 
     var pt = PointI32 { x: 0, y: 0 }
@@ -259,6 +267,15 @@ fn cat_show_tray_menu(hwnd: ptr) -> void {
         atomic_store_i32(&g_tray_spawn_req, 13)
     } else if cmd == ID_TRAY_SIDE_ROLL {
         atomic_store_i32(&g_tray_spawn_req, 14)
+    } else if cmd == ID_TRAY_ABOUT {
+        atomic_store_i32(&g_menu_open, 1)
+        let _mb = MessageBoxA(
+            null,
+            "Cz Cat Companion\n\nBuilt with love in Cz-lang by Cyberzilla.\n\nPure native Windows desktop pet - zero CRT, zero WebView2, zero external assets.\n\nHotkeys:\n  Ctrl+Shift+C  Cycle cat coats\n  Ctrl+Shift+F  Toggle Free Action\n  Ctrl+Shift+A  Next action\n  Ctrl+Shift+Q  Exit".ptr as ptr,
+            "About Cz Cat Companion".ptr as ptr,
+            MB_OK | MB_ICONINFORMATION | MB_SETFOREGROUND | MB_TOPMOST
+        )
+        atomic_store_i32(&g_menu_open, 0)
     } else if cmd == ID_TRAY_EXIT {
         g_running = 0
         PostQuitMessage(0)
