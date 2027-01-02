@@ -55,6 +55,8 @@ const CZML_NF_BOLD: u16    = 0x0002
 const CZML_NF_STICKY: u16  = 0x0004
 const CZML_NF_CLIP: u16    = 0x0008
 const CZML_NF_CENTER: u16  = 0x0010
+const CZML_NF_LEAD_SP: u16 = 0x0020
+const CZML_NF_TRAIL_SP: u16 = 0x0040
 
 // Asset kinds
 const CZML_ASSET_REF: u8  = 0
@@ -498,9 +500,10 @@ fn czml_decode(src: *u8, len: usize, arena_buf: *u8, arena_cap: usize, out_page:
             if !ok || cnt > CZML_MAX_STRINGS || sp + cnt * 8 + blen > psize {
                 cbuf_free(&decomp); return CZML_ERR_BOUNDS
             }
-            let spans = arena_alloc(&out_page.arena, cnt * sizeof(CzmlStrSpan), 8) as *CzmlStrSpan
+            var spans: *CzmlStrSpan = null as *CzmlStrSpan
+            if cnt > 0 { spans = arena_alloc(&out_page.arena, cnt * sizeof(CzmlStrSpan), 8) as *CzmlStrSpan }
             let spool = arena_alloc(&out_page.arena, blen + 1, 1) as *u8
-            if (spans as usize) == 0 || (spool as usize) == 0 { cbuf_free(&decomp); return CZML_ERR_OOM }
+            if (cnt > 0 && (spans as usize) == 0) || (spool as usize) == 0 { cbuf_free(&decomp); return CZML_ERR_OOM }
             var k: usize = 0
             while k < cnt {
                 let soff = czml_rd_u32(pbuf, psize, &sp, &ok)
@@ -522,10 +525,11 @@ fn czml_decode(src: *u8, len: usize, arena_buf: *u8, arena_cap: usize, out_page:
             if !ok || cnt > CZML_MAX_ASSETS || sp + cnt * 20 + blen > psize {
                 cbuf_free(&decomp); return CZML_ERR_BOUNDS
             }
-            let arr = arena_alloc(&out_page.arena, cnt * sizeof(CzmlAssetRef), 8) as *CzmlAssetRef
+            var arr: *CzmlAssetRef = null as *CzmlAssetRef
+            if cnt > 0 { arr = arena_alloc(&out_page.arena, cnt * sizeof(CzmlAssetRef), 8) as *CzmlAssetRef }
             var ablob: *u8 = null as *u8
             if blen > 0 { ablob = arena_alloc(&out_page.arena, blen, 1) as *u8 }
-            if (arr as usize) == 0 || (blen > 0 && (ablob as usize) == 0) { cbuf_free(&decomp); return CZML_ERR_OOM }
+            if (cnt > 0 && (arr as usize) == 0) || (blen > 0 && (ablob as usize) == 0) { cbuf_free(&decomp); return CZML_ERR_OOM }
             var k: usize = 0
             while k < cnt {
                 let ah = czml_rd_u64(pbuf, psize, &sp, &ok)
@@ -551,8 +555,11 @@ fn czml_decode(src: *u8, len: usize, arena_buf: *u8, arena_cap: usize, out_page:
             if !ok || cnt > CZML_MAX_ACTIONS || sp + cnt * 16 > psize {
                 cbuf_free(&decomp); return CZML_ERR_BOUNDS
             }
-            let arr = arena_alloc(&out_page.arena, cnt * sizeof(CzmlAction), 8) as *CzmlAction
-            if (arr as usize) == 0 { cbuf_free(&decomp); return CZML_ERR_OOM }
+            var arr: *CzmlAction = null as *CzmlAction
+            if cnt > 0 {
+                arr = arena_alloc(&out_page.arena, cnt * sizeof(CzmlAction), 8) as *CzmlAction
+                if (arr as usize) == 0 { cbuf_free(&decomp); return CZML_ERR_OOM }
+            }
             var k: usize = 0
             while k < cnt {
                 let aop = pbuf[sp]; sp += 1
@@ -571,8 +578,11 @@ fn czml_decode(src: *u8, len: usize, arena_buf: *u8, arena_cap: usize, out_page:
             if !ok || cnt > CZML_MAX_NODES || sp + cnt * 52 > psize {
                 cbuf_free(&decomp); return CZML_ERR_BOUNDS
             }
-            let arr = arena_alloc(&out_page.arena, cnt * sizeof(CzmlNode), 8) as *CzmlNode
-            if (arr as usize) == 0 { cbuf_free(&decomp); return CZML_ERR_OOM }
+            var arr: *CzmlNode = null as *CzmlNode
+            if cnt > 0 {
+                arr = arena_alloc(&out_page.arena, cnt * sizeof(CzmlNode), 8) as *CzmlNode
+                if (arr as usize) == 0 { cbuf_free(&decomp); return CZML_ERR_OOM }
+            }
             var k: usize = 0
             while k < cnt {
                 let nid = czml_rd_u32(pbuf, psize, &sp, &ok)
@@ -707,6 +717,7 @@ fn czml_hit_test(p: *CzmlPage, screen_x: i32, screen_y: i32) -> i32 {
         return best
     }
 
+    if p.bucket_count == 0 || (p.bucket_heads as usize) == 0 { return -1 }
     var b0 = (doc_y - CZML_BUCKET_H) / CZML_BUCKET_H
     var b1 = doc_y / CZML_BUCKET_H
     if b0 < 0 { b0 = 0 }
@@ -876,8 +887,8 @@ fn czml_paint_node(p: *CzmlPage, nd: *CzmlNode, sy: i32, dst: *ImgSurface, cache
         if czml_decode_and_cache_asset(p, nd.asset_id, cache, tick, dst.fmt, &isurf) {
             if isurf.w == (nd.w as usize) && isurf.h == (nd.h as usize) {
                 img_blit_alpha(dst, nd.x, sy, &isurf, 0, 0, nd.w, nd.h, 255)
-            } else if nd.w > 0 && nd.h > 0 {
-                // Fast cached downscale/resize blit
+            } else if nd.w > 0 && nd.h > 0 && nd.w <= 2048 && nd.h <= 2048 {
+                // Fast cached downscale/resize blit (bounded to prevent OOM on malformed dims)
                 let tw = nd.w as usize
                 let th = nd.h as usize
                 let tb = tw * th * 4

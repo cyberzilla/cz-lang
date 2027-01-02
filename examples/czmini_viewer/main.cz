@@ -31,14 +31,38 @@ const WM_DESTROY: u32 = 0x0002
 const WM_PAINT: u32 = 0x000F
 const WM_SIZE: u32 = 0x0005
 const WM_MOUSEWHEEL: u32 = 0x020A
+const WM_MOUSEMOVE: u32 = 0x0200
 const WM_LBUTTONDOWN: u32 = 0x0201
+const WM_SETCURSOR: u32 = 0x0020
 const WM_KEYDOWN: u32 = 0x0100
 const WM_CHAR: u32 = 0x0102
 const WM_ERASEBKGND: u32 = 0x0014
 const VK_ESCAPE: usize = 0x1B
 const VK_BACK: usize = 0x08
 const VK_RETURN: usize = 0x0D
+const VK_PRIOR: usize = 0x21   // PageUp
+const VK_NEXT: usize = 0x22    // PageDown
+const VK_END: usize = 0x23
+const VK_HOME: usize = 0x24
+const VK_LEFT: usize = 0x25
+const VK_UP: usize = 0x26
+const VK_DOWN: usize = 0x28
+const VK_F5: usize = 0x74
+const VK_CONTROL: i32 = 0x11
+const VK_MENU: i32 = 0x12      // Alt
+const VK_L: usize = 0x4C
+const VK_R: usize = 0x52
+const VK_A: usize = 0x41
+const VK_V: usize = 0x56
+const CF_UNICODETEXT: u32 = 13
+const STILL_ACTIVE: u32 = 259
 const CHROME_H: i32 = 42
+const BACK_X0: i32 = 6
+const BACK_W: i32 = 30
+const RELOAD_X0: i32 = 40
+const RELOAD_W: i32 = 30
+const ADDR_X0: i32 = 76
+const GO_W: i32 = 46
 const SRCCOPY: u32 = 0x00CC0020
 const TRANSPARENT_BK: i32 = 1
 const FW_NORMAL: i32 = 400
@@ -99,12 +123,18 @@ struct WinMsg {
 struct WinRect { left: i32, top: i32, right: i32, bottom: i32 }
 
 extern "kernel32.dll" fn GetModuleHandleA(name: ptr) -> ptr
+extern "kernel32.dll" fn GetCurrentProcessId() -> u32
+extern "kernel32.dll" fn GetModuleFileNameA(hmod: ptr, buf: ptr, size: u32) -> u32
 extern "kernel32.dll" fn GetCommandLineA() -> ptr
 extern "kernel32.dll" fn CreateProcessA(app: ptr, cmd: ptr, pa: ptr, ta: ptr, inherit: bool, flags: u32, env: ptr, cwd: ptr, si: ptr, pi: ptr) -> bool
+extern "kernel32.dll" fn GetExitCodeProcess(proc: ptr, code: *u32) -> bool
 extern "kernel32.dll" fn TerminateProcess(proc: ptr, code: u32) -> bool
 extern "kernel32.dll" fn CloseHandle(h: ptr) -> bool
+extern "kernel32.dll" fn GlobalLock(h: ptr) -> ptr
+extern "kernel32.dll" fn GlobalUnlock(h: ptr) -> bool
 extern "kernel32.dll" fn Sleep(ms: u32) -> void
 extern "kernel32.dll" fn MultiByteToWideChar(cp: u32, flags: u32, src: ptr, slen: i32, dst: ptr, dcap: i32) -> i32
+extern "kernel32.dll" fn WideCharToMultiByte(cp: u32, flags: u32, src: ptr, slen: i32, dst: ptr, dcap: i32, defc: ptr, used: ptr) -> i32
 extern "user32.dll" fn RegisterClassA(wc: ptr) -> u16
 extern "user32.dll" fn AdjustWindowRect(rect: ptr, style: u32, menu: bool) -> bool
 extern "user32.dll" fn CreateWindowExW(ex: u32, cls: ptr, title: ptr, style: u32, x: i32, y: i32, w: i32, h: i32, p: ptr, m: ptr, hi: ptr, pr: ptr) -> ptr
@@ -125,6 +155,11 @@ extern "user32.dll" fn BeginPaint(hwnd: ptr, ps: ptr) -> ptr
 extern "user32.dll" fn EndPaint(hwnd: ptr, ps: ptr) -> bool
 extern "user32.dll" fn DrawTextW(hdc: ptr, s: ptr, len: i32, rc: ptr, fmt: u32) -> i32
 extern "user32.dll" fn LoadCursorA(hi: ptr, name: ptr) -> ptr
+extern "user32.dll" fn SetCursor(hcur: ptr) -> ptr
+extern "user32.dll" fn GetKeyState(vk: i32) -> i16
+extern "user32.dll" fn OpenClipboard(hwnd: ptr) -> bool
+extern "user32.dll" fn GetClipboardData(fmt: u32) -> ptr
+extern "user32.dll" fn CloseClipboard() -> bool
 extern "gdi32.dll" fn CreateCompatibleDC(hdc: ptr) -> ptr
 extern "gdi32.dll" fn DeleteDC(hdc: ptr) -> bool
 extern "gdi32.dll" fn SaveDC(hdc: ptr) -> i32
@@ -137,7 +172,10 @@ extern "gdi32.dll" fn BitBlt(dst: ptr, x: i32, y: i32, w: i32, h: i32, src: ptr,
 extern "gdi32.dll" fn SetBkMode(hdc: ptr, mode: i32) -> i32
 extern "gdi32.dll" fn SetTextColor(hdc: ptr, color: u32) -> u32
 extern "gdi32.dll" fn TextOutW(hdc: ptr, x: i32, y: i32, s: ptr, len: i32) -> bool
+extern "gdi32.dll" fn GetTextExtentPoint32W(hdc: ptr, s: ptr, len: i32, sz: ptr) -> bool
 extern "gdi32.dll" fn CreateFontW(h: i32, w: i32, esc: i32, ori: i32, wt: i32, it: u32, ul: u32, so: u32, cs: u32, op: u32, cp: u32, q: u32, pf: u32, face: ptr) -> ptr
+
+struct WinSize { cx: i32, cy: i32 }
 
 state g_hwnd: ptr = null
 state g_memdc: ptr = null
@@ -148,9 +186,17 @@ state g_font_bold: ptr = null
 state g_font_sm: ptr = null
 state g_fonts_ptr: ptr = null
 state g_arena_buf: ptr = null
+state g_arena_alt: ptr = null
 state g_page_ptr: ptr = null
+state g_stage_page_ptr: ptr = null
 state g_cache_ptr: ptr = null
 state g_entries_ptr: ptr = null
+state g_status_ptr: ptr = null
+state g_status_len: usize = 0
+state g_cur_kind: i32 = 0 // 0=arrow, 1=hand, 2=ibeam
+state g_cur_arrow: ptr = null
+state g_cur_hand: ptr = null
+state g_cur_ibeam: ptr = null
 state g_wire_bytes: u32 = 0
 state g_decode_ms: i64 = 0
 state g_last_paint_ms: i64 = 0
@@ -168,73 +214,198 @@ state g_win_h: i32 = 760
 state g_addr_focus: bool = false
 state g_addr_ptr: ptr = null
 state g_addr_len: usize = 0
+state g_page_input_id: i32 = -1
+state g_page_input_ptr: ptr = null
+state g_page_input_len: usize = 0
+state g_page_input_tmpl_ptr: ptr = null
+state g_page_input_tmpl_len: usize = 0
+state g_final_url_ptr: ptr = null
+state g_final_url_len: usize = 0
+state g_page_title_ptr: ptr = null
+state g_page_title_len: usize = 0
 state g_hist_ptr: ptr = null
 state g_hist_lens_ptr: ptr = null
 state g_hist_count: usize = 0
 state g_nav_err: bool = false
-state g_arena_cap: usize = 4194304 // 4 MB per tab (handles Wikipedia/YouTube + inline assets)
+state g_arena_cap: usize = 8388608 // 8 MB per tab (handles large pages + up to 28 inline SVG/PNG/JPEG assets)
 state g_proxy_proc: ptr = null
+
+fn set_status_str(msg: str) -> void {
+    if g_status_ptr == null { return }
+    let dp = g_status_ptr as *u8
+    var n = msg.len
+    if n > 255 { n = 255 }
+    if n > 0 { mem_copy(dp, msg.ptr as *u8, n) }
+    dp[n] = 0
+    g_status_len = n
+}
+
+fn set_status_bytes(src: *u8, len: usize) -> void {
+    if g_status_ptr == null { return }
+    let dp = g_status_ptr as *u8
+    var n = len
+    if n > 255 { n = 255 }
+    var o: usize = 0
+    var i: usize = 0
+    while i < n && o < 255 {
+        let ch = src[i]
+        if ch == 13 || ch == 10 { break }
+        if ch == 37 && i + 2 < n {
+            // Decode %XX inside X-CZML-Error header
+            var hi: u8 = 0; var lo: u8 = 0; var ok = true
+            let c1 = src[i + 1]; let c2 = src[i + 2]
+            if c1 >= 48 && c1 <= 57 { hi = c1 - 48 } else if c1 >= 65 && c1 <= 70 { hi = c1 - 55 } else if c1 >= 97 && c1 <= 102 { hi = c1 - 87 } else { ok = false }
+            if c2 >= 48 && c2 <= 57 { lo = c2 - 48 } else if c2 >= 65 && c2 <= 70 { lo = c2 - 55 } else if c2 >= 97 && c2 <= 102 { lo = c2 - 87 } else { ok = false }
+            if ok { dp[o] = (hi << 4) | lo; o += 1; i += 3; continue }
+        }
+        dp[o] = ch
+        o += 1
+        i += 1
+    }
+    dp[o] = 0
+    g_status_len = o
+}
 
 fn proxy_is_alive() -> bool {
     if !net_init() { return false }
     let s = net_tcp_open()
     if s < 0 { return false }
-    let _to = net_set_timeout_ms(s, 300)
+    let _to = net_set_timeout_ms(s, 350)
     let ok = net_tcp_connect(s, 127, 0, 0, 1, 8787)
     let _cl = net_tcp_close(s)
     return ok
 }
 
 fn stop_proxy_if_owned() -> void {
-    // Kill any leftover child node/brave if we launched cmd.exe
-    if g_proxy_proc != null {
-        let _tp = TerminateProcess(g_proxy_proc, 0)
-        let _ch = CloseHandle(g_proxy_proc)
-        g_proxy_proc = null
+    if g_proxy_proc == null { return }
+    // Ask proxy to shut down cleanly so it terminates Chromium and removes its temp profile dir
+    let s = net_tcp_open()
+    if s >= 0 {
+        let _to = net_set_timeout_ms(s, 300)
+        if net_tcp_connect(s, 127, 0, 0, 1, 8787) {
+            let req = "GET /shutdown HTTP/1.1\r\nHost: 127.0.0.1:8787\r\nConnection: close\r\n\r\n"
+            let _sn = net_tcp_send(s, req.ptr as ptr, req.len)
+            var drain: [64]u8 = [0; 64]
+            let _rv = net_tcp_recv(s, &drain[0] as ptr, 64)
+        }
+        let _cl = net_tcp_close(s)
     }
+    var w: i32 = 0
+    while w < 10 {
+        var ec: u32 = 0
+        if GetExitCodeProcess(g_proxy_proc, &ec) && ec != STILL_ACTIVE {
+            let _ch = CloseHandle(g_proxy_proc)
+            g_proxy_proc = null
+            return
+        }
+        Sleep(50)
+        w += 1
+    }
+    let _tp = TerminateProcess(g_proxy_proc, 0)
+    let _ch = CloseHandle(g_proxy_proc)
+    g_proxy_proc = null
+}
+
+fn resolve_proxy_script(out_buf: *u8, cap: usize) -> usize {
+    if fs_exists("examples/czmini_viewer/proxy/czml_proxy.mjs") {
+        var sb = strbuf_init(out_buf, cap)
+        let _a = strbuf_push_str(&sb, "examples\\czmini_viewer\\proxy\\czml_proxy.mjs")
+        out_buf[sb.len] = 0
+        return sb.len
+    }
+    if fs_exists("../examples/czmini_viewer/proxy/czml_proxy.mjs") {
+        var sb = strbuf_init(out_buf, cap)
+        let _a = strbuf_push_str(&sb, "..\\examples\\czmini_viewer\\proxy\\czml_proxy.mjs")
+        out_buf[sb.len] = 0
+        return sb.len
+    }
+    // Check relative to executable path (e.g. build\czmini_viewer.exe launched from any folder)
+    var exe_buf: [512]u8 = [0; 512]
+    let elen = GetModuleFileNameA(null, &exe_buf[0] as ptr, 511)
+    if elen > 0 {
+        var slash: usize = 0
+        var i: usize = 0
+        while i < (elen as usize) {
+            if exe_buf[i] == 92 || exe_buf[i] == 47 { slash = i }
+            i += 1
+        }
+        if slash > 0 {
+            var cand: [512]u8 = [0; 512]
+            var sb = strbuf_init(&cand[0], 512)
+            var k: usize = 0
+            while k <= slash && sb.len + 1 < 512 { let _b = strbuf_push_byte(&sb, exe_buf[k]); k += 1 }
+            let _t = strbuf_push_str(&sb, "..\\examples\\czmini_viewer\\proxy\\czml_proxy.mjs")
+            cand[sb.len] = 0
+            let cs = str { ptr: &cand[0] as ptr, len: sb.len }
+            if fs_exists(cs) {
+                mem_copy(out_buf, &cand[0], sb.len)
+                out_buf[sb.len] = 0
+                return sb.len
+            }
+        }
+    }
+    return 0
 }
 
 fn ensure_proxy_running() -> bool {
     if proxy_is_alive() { return true }
-    if g_proxy_proc != null { return false }
-    // Prefer direct node.exe spawn (no cmd wrapper so TerminateProcess kills node directly), fallback to cmd /c
-    var cmd = "C:\\Program Files\\nodejs\\node.exe examples\\czmini_viewer\\proxy\\czml_proxy.mjs --port=8787"
-    if !fs_exists("examples/czmini_viewer/proxy/czml_proxy.mjs") {
-        if fs_exists("../examples/czmini_viewer/proxy/czml_proxy.mjs") {
-            cmd = "C:\\Program Files\\nodejs\\node.exe ..\\examples\\czmini_viewer\\proxy\\czml_proxy.mjs --port=8787"
+    // Reap dead proxy handle so we can auto-respawn cleanly
+    if g_proxy_proc != null {
+        var ec: u32 = 0
+        if GetExitCodeProcess(g_proxy_proc, &ec) && ec != STILL_ACTIVE {
+            let _ch = CloseHandle(g_proxy_proc)
+            g_proxy_proc = null
         } else {
-            return false
+            // Process exists but port closed/hung — terminate and respawn
+            stop_proxy_if_owned()
         }
     }
-    if !fs_exists("C:\\Program Files\\nodejs\\node.exe") {
-        if fs_exists("examples/czmini_viewer/proxy/czml_proxy.mjs") {
-            cmd = "node.exe examples\\czmini_viewer\\proxy\\czml_proxy.mjs --port=8787"
-        } else {
-            cmd = "node.exe ..\\examples\\czmini_viewer\\proxy\\czml_proxy.mjs --port=8787"
-        }
+    var script_buf: [512]u8 = [0; 512]
+    let slen = resolve_proxy_script(&script_buf[0], 512)
+    if slen == 0 {
+        set_status_str("Proxy script czml_proxy.mjs not found")
+        return false
     }
-    var cmd_buf: [256]u8 = [0; 256]
-    var sb = strbuf_init(&cmd_buf[0], 256)
-    let _s = strbuf_push_str(&sb, cmd)
+    var node_bin = "node.exe"
+    if fs_exists("C:\\Program Files\\nodejs\\node.exe") {
+        node_bin = "\"C:\\Program Files\\nodejs\\node.exe\""
+    }
+    var cmd_buf: [768]u8 = [0; 768]
+    var sb = strbuf_init(&cmd_buf[0], 768)
+    let _s1 = strbuf_push_str(&sb, node_bin)
+    let _s2 = strbuf_push_str(&sb, " \"")
+    var k: usize = 0
+    while k < slen && sb.len + 20 < 768 { let _b = strbuf_push_byte(&sb, script_buf[k]); k += 1 }
+    let _s3 = strbuf_push_str(&sb, "\" --port=8787 --parent-pid=")
+    let _sp = strbuf_push_u64(&sb, GetCurrentProcessId() as u64)
     cmd_buf[sb.len] = 0
     var si: [104]u8 = [0; 104]
     *((&si[0]) as *u32) = 104
     var pi: [24]u8 = [0; 24]
     let CREATE_NO_WINDOW: u32 = 0x08000000
     if !CreateProcessA(null, &cmd_buf[0] as ptr, null, null, false, CREATE_NO_WINDOW, null, null, &si[0] as ptr, &pi[0] as ptr) {
+        set_status_str("Failed to start node.exe proxy")
         return false
     }
     g_proxy_proc = *((&pi[0]) as *ptr)
     let h_thread = *(((&pi[0]) as usize + 8) as *ptr)
     if h_thread != null { let _ct = CloseHandle(h_thread) }
 
-    // Wait up to ~10s for node + headless browser CDP startup
+    // Wait up to ~12s for node + headless browser CDP startup
     var tries: i32 = 0
-    while tries < 65 {
+    while tries < 80 {
         if proxy_is_alive() { return true }
+        var ec: u32 = 0
+        if GetExitCodeProcess(g_proxy_proc, &ec) && ec != STILL_ACTIVE {
+            let _ch = CloseHandle(g_proxy_proc)
+            g_proxy_proc = null
+            set_status_str("Proxy exited during startup")
+            return false
+        }
         Sleep(150)
         tries += 1
     }
+    set_status_str("Proxy startup timed out")
     return proxy_is_alive()
 }
 
@@ -262,9 +433,22 @@ fn cstr_find_opt(hay: ptr, key: str, out_buf: *u8, out_cap: usize) -> usize {
     return 0
 }
 
+fn is_unreserved_uri(ch: u8) -> bool {
+    if (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) || (ch >= 48 && ch <= 57) { return true }
+    if ch == 45 || ch == 46 || ch == 95 || ch == 126 { return true }
+    return false
+}
+
+fn push_pct_encoded(sb: *StrBuf, ch: u8) -> void {
+    let hex = "0123456789ABCDEF"
+    let hp = hex.ptr as *u8
+    let _p = strbuf_push_byte(sb, 37)
+    let _h = strbuf_push_byte(sb, hp[((ch >> 4) & 15) as usize])
+    let _l = strbuf_push_byte(sb, hp[(ch & 15) as usize])
+}
+
 fn normalize_url_buf(src: *u8, len: usize, out: *u8, cap: usize) -> usize {
     if len == 0 || cap < 16 { return 0 }
-    // Trim leading/trailing spaces
     var s0: usize = 0
     var s1: usize = len
     while s0 < s1 && src[s0] == 32 { s0 += 1 }
@@ -272,15 +456,36 @@ fn normalize_url_buf(src: *u8, len: usize, out: *u8, cap: usize) -> usize {
     let tlen = s1 - s0
     if tlen == 0 { return 0 }
     var has_scheme = false
+    var has_space = false
+    var has_dot = false
     var i: usize = 0
-    while i + 2 < tlen {
-        if src[s0 + i] == 58 && src[s0 + i + 1] == 47 && src[s0 + i + 2] == 47 { has_scheme = true; break }
-        if src[s0 + i] == 47 || src[s0 + i] == 46 { break }
+    while i < tlen {
+        let ch = src[s0 + i]
+        if ch == 32 { has_space = true }
+        if ch == 46 { has_dot = true }
+        if !has_scheme && i + 2 < tlen && ch == 58 && src[s0 + i + 1] == 47 && src[s0 + i + 2] == 47 {
+            has_scheme = true
+        }
         i += 1
     }
     var sb = strbuf_init(out, cap)
+    let is_local = (tlen >= 4 && src[s0] == 49 && src[s0 + 1] == 50 && src[s0 + 2] == 55 && src[s0 + 3] == 46) ||
+        (tlen >= 9 && src[s0] == 108 && src[s0 + 1] == 111 && src[s0 + 2] == 99 && src[s0 + 3] == 97 && src[s0 + 4] == 108 && src[s0 + 5] == 104 && src[s0 + 6] == 111 && src[s0 + 7] == 115 && src[s0 + 8] == 116)
+    if !has_scheme && (has_space || (!has_dot && !is_local)) {
+        // Treat plain keywords/queries as Wikipedia search (reliable, no anti-bot gate)
+        let _q = strbuf_push_str(&sb, "https://en.wikipedia.org/w/index.php?search=")
+        var k: usize = 0
+        while k < tlen && sb.len + 4 < cap {
+            let ch = src[s0 + k]
+            if is_unreserved_uri(ch) { let _b = strbuf_push_byte(&sb, ch) }
+            else if ch == 32 { let _b = strbuf_push_byte(&sb, 43) }
+            else { push_pct_encoded(&sb, ch) }
+            k += 1
+        }
+        out[sb.len] = 0
+        return sb.len
+    }
     if !has_scheme {
-        let is_local = (tlen >= 4 && src[s0] == 49 && src[s0 + 1] == 50 && src[s0 + 2] == 55 && src[s0 + 3] == 46)
         if is_local { let _p = strbuf_push_str(&sb, "http://") }
         else { let _p = strbuf_push_str(&sb, "https://") }
     }
@@ -317,13 +522,15 @@ fn rebuild_dib(new_w: i32, new_h: i32) -> bool {
     return true
 }
 
-fn fetch_url_via_proxy(target_url: *u8, target_len: usize, out_czml: *CodecBuf, out_bg: *u32) -> bool {
+fn fetch_url_via_proxy_once(target_url: *u8, target_len: usize, out_czml: *CodecBuf, out_bg: *u32, out_empty: *bool) -> bool {
+    *out_empty = false
     if !ensure_proxy_running() { return false }
     let sock = net_tcp_open()
     if sock < 0 { return false }
     let _to = net_set_timeout_ms(sock, 25000)
     if !net_tcp_connect(sock, 127, 0, 0, 1, 8787) {
         let _cl = net_tcp_close(sock)
+        *out_empty = true
         return false
     }
 
@@ -336,24 +543,20 @@ fn fetch_url_via_proxy(target_url: *u8, target_len: usize, out_czml: *CodecBuf, 
     if req_h < 320 { req_h = 320 }
     let _sh = strbuf_push_u64(&sb, req_h as u64)
     let _su = strbuf_push_str(&sb, "&url=")
-    // Minimal percent-encoding for :, /, ?, &, =, #
+    // Full RFC 3986 percent-encoding for the query param value
     var i: usize = 0
-    while i < target_len {
+    while i < target_len && sb.len + 80 < 2048 {
         let ch = target_url[i]
-        if ch == 58 { let _x = strbuf_push_str(&sb, "%3A") }
-        else if ch == 47 { let _x = strbuf_push_str(&sb, "%2F") }
-        else if ch == 63 { let _x = strbuf_push_str(&sb, "%3F") }
-        else if ch == 38 { let _x = strbuf_push_str(&sb, "%26") }
-        else if ch == 61 { let _x = strbuf_push_str(&sb, "%3D") }
-        else if ch == 35 { let _x = strbuf_push_str(&sb, "%23") }
-        else if ch == 32 { let _x = strbuf_push_str(&sb, "%20") }
-        else { let _x = strbuf_push_byte(&sb, ch) }
+        if is_unreserved_uri(ch) { let _x = strbuf_push_byte(&sb, ch) }
+        else { push_pct_encoded(&sb, ch) }
         i += 1
     }
     let _s2 = strbuf_push_str(&sb, " HTTP/1.1\r\nHost: 127.0.0.1:8787\r\nConnection: close\r\n\r\n")
     let sent = net_tcp_send(sock, &req_buf[0] as ptr, sb.len)
     if sent <= 0 {
         let _cl = net_tcp_close(sock)
+        *out_empty = true
+        set_status_str("Failed to send request to proxy")
         return false
     }
 
@@ -366,7 +569,12 @@ fn fetch_url_via_proxy(target_url: *u8, target_len: usize, out_czml: *CodecBuf, 
         if resp.len > 4 * 1024 * 1024 { break }
     }
     let _cl = net_tcp_close(sock)
-    if resp.len < 16 { cbuf_free(&resp); return false }
+    if resp.len < 16 {
+        cbuf_free(&resp)
+        *out_empty = true
+        set_status_str("Empty response from proxy")
+        return false
+    }
 
     // Locate \r\n\r\n header/body separator
     var body_off: usize = 0
@@ -378,13 +586,36 @@ fn fetch_url_via_proxy(target_url: *u8, target_len: usize, out_czml: *CodecBuf, 
         }
         k += 1
     }
-    if body_off == 0 || body_off >= resp.len { cbuf_free(&resp); return false }
-    // Verify HTTP 200 status
+    if body_off < 12 || body_off >= resp.len {
+        cbuf_free(&resp)
+        set_status_str("Malformed HTTP response from proxy")
+        return false
+    }
+    // Verify HTTP 200 status; otherwise surface exact X-CZML-Error / body reason
     if resp.data[9] != 50 || resp.data[10] != 48 || resp.data[11] != 48 {
+        let ekey = "X-CZML-Error: "
+        let ekp = ekey.ptr as *u8
+        var found_err = false
+        var ek: usize = 0
+        while ek + ekey.len < body_off {
+            var m: usize = 0
+            while m < ekey.len && resp.data[ek + m] == ekp[m] { m += 1 }
+            if m == ekey.len {
+                set_status_bytes(cptr_add(resp.data, ek + ekey.len), body_off - (ek + ekey.len))
+                found_err = true
+                break
+            }
+            ek += 1
+        }
+        if !found_err {
+            set_status_bytes(cptr_add(resp.data, body_off), resp.len - body_off)
+        }
         cbuf_free(&resp)
         return false
     }
-    // Parse optional X-CZML-Bg hex header for accurate live page background color
+    // Parse optional X-CZML-Bg, X-CZML-Final-Url, and X-CZML-Title headers
+    g_final_url_len = 0
+    g_page_title_len = 0
     let key = "X-CZML-Bg: "
     let kp = key.ptr as *u8
     var hk: usize = 0
@@ -408,16 +639,62 @@ fn fetch_url_via_proxy(target_url: *u8, target_len: usize, out_czml: *CodecBuf, 
         }
         hk += 1
     }
+    let fkey = "X-CZML-Final-Url: "
+    let fkp = fkey.ptr as *u8
+    hk = 0
+    while hk + fkey.len < body_off && g_final_url_ptr != null {
+        var m: usize = 0
+        while m < fkey.len && resp.data[hk + m] == fkp[m] { m += 1 }
+        if m == fkey.len {
+            g_final_url_len = decode_pct_into(cptr_add(resp.data, hk + fkey.len), body_off - (hk + fkey.len), g_final_url_ptr as *u8, 511)
+            break
+        }
+        hk += 1
+    }
+    let tkey = "X-CZML-Title: "
+    let tkp = tkey.ptr as *u8
+    hk = 0
+    while hk + tkey.len < body_off && g_page_title_ptr != null {
+        var m: usize = 0
+        while m < tkey.len && resp.data[hk + m] == tkp[m] { m += 1 }
+        if m == tkey.len {
+            g_page_title_len = decode_pct_into(cptr_add(resp.data, hk + tkey.len), body_off - (hk + tkey.len), g_page_title_ptr as *u8, 120)
+            break
+        }
+        hk += 1
+    }
     cbuf_clear(out_czml)
     let st = cbuf_append(out_czml, cptr_add(resp.data, body_off), resp.len - body_off)
     cbuf_free(&resp)
     return st == CODEC_OK
 }
 
+fn fetch_url_via_proxy(target_url: *u8, target_len: usize, out_czml: *CodecBuf, out_bg: *u32) -> bool {
+    var empty_drop = false
+    if fetch_url_via_proxy_once(target_url, target_len, out_czml, out_bg, &empty_drop) { return true }
+    if empty_drop {
+        Sleep(250)
+        return fetch_url_via_proxy_once(target_url, target_len, out_czml, out_bg, &empty_drop)
+    }
+    return false
+}
+
 fn push_history(url_ptr: *u8, url_len: usize) -> void {
-    if g_hist_ptr == null || g_hist_lens_ptr == null || g_hist_count >= 16 { return }
-    let dst = cptr_add(g_hist_ptr as *u8, g_hist_count * 512)
+    if g_hist_ptr == null || g_hist_lens_ptr == null { return }
     let lens = g_hist_lens_ptr as *usize
+    if g_hist_count >= 16 {
+        // Shift oldest entry out instead of dropping new history after 16 pages
+        var hi: usize = 0
+        while hi < 15 {
+            let dp = cptr_add(g_hist_ptr as *u8, hi * 512)
+            let sp = cptr_add(g_hist_ptr as *u8, (hi + 1) * 512)
+            mem_copy(dp, sp, 512)
+            lens[hi] = lens[hi + 1]
+            hi += 1
+        }
+        g_hist_count = 15
+    }
+    let dst = cptr_add(g_hist_ptr as *u8, g_hist_count * 512)
     var n = url_len; if n > 511 { n = 511 }
     var i: usize = 0
     while i < n { dst[i] = url_ptr[i]; i += 1 }
@@ -436,10 +713,141 @@ fn set_addr_text(src: *u8, len: usize) -> void {
     g_addr_len = n
 }
 
+fn decode_pct_into(src: *u8, len: usize, dst: *u8, cap: usize) -> usize {
+    var o: usize = 0
+    var i: usize = 0
+    while i < len && o < cap {
+        let ch = src[i]
+        if ch == 13 || ch == 10 { break }
+        if ch == 37 && i + 2 < len {
+            var hi: u8 = 0; var lo: u8 = 0; var ok = true
+            let c1 = src[i + 1]; let c2 = src[i + 2]
+            if c1 >= 48 && c1 <= 57 { hi = c1 - 48 } else if c1 >= 65 && c1 <= 70 { hi = c1 - 55 } else if c1 >= 97 && c1 <= 102 { hi = c1 - 87 } else { ok = false }
+            if c2 >= 48 && c2 <= 57 { lo = c2 - 48 } else if c2 >= 65 && c2 <= 70 { lo = c2 - 55 } else if c2 >= 97 && c2 <= 102 { lo = c2 - 87 } else { ok = false }
+            if ok { dst[o] = (hi << 4) | lo; o += 1; i += 3; continue }
+        }
+        dst[o] = ch
+        o += 1
+        i += 1
+    }
+    dst[o] = 0
+    return o
+}
+
+fn update_window_title() -> void {
+    if g_hwnd == null { return }
+    var buf: [256]u8 = [0; 256]
+    var sb = strbuf_init(&buf[0], 255)
+    if g_page_title_len > 0 && g_page_title_ptr != null {
+        let tp = g_page_title_ptr as *u8
+        var i: usize = 0
+        while i < g_page_title_len && sb.len < 120 { let _b = strbuf_push_byte(&sb, tp[i]); i += 1 }
+        let _s = strbuf_push_str(&sb, " - czMini")
+    } else {
+        let _s = strbuf_push_str(&sb, "czMini - Zero-Edge CZML v1 Viewer")
+    }
+    buf[sb.len] = 0
+    var wbuf: [256]u16 = [0; 256]
+    let _tw = MultiByteToWideChar(CP_UTF8, 0, &buf[0] as ptr, sb.len as i32, &wbuf[0] as ptr, 255)
+    let _sw = SetWindowTextW(g_hwnd, &wbuf[0] as ptr)
+}
+
+fn str_has_czq(p: *u8, len: usize) -> bool {
+    let tok = "__CZQ__"
+    let tp = tok.ptr as *u8
+    if len < 7 { return false }
+    var i: usize = 0
+    while i + 7 <= len {
+        var j: usize = 0
+        while j < 7 && p[i + j] == tp[j] { j += 1 }
+        if j == 7 { return true }
+        i += 1
+    }
+    return false
+}
+
+fn build_search_submit_url(tmpl: *u8, tlen: usize, q: *u8, qlen: usize, out: *u8, cap: usize) -> usize {
+    let tok = "__CZQ__"
+    let tp = tok.ptr as *u8
+    var sb = strbuf_init(out, cap)
+    var i: usize = 0
+    var replaced = false
+    while i < tlen && sb.len + 16 < cap {
+        var hit = false
+        if !replaced && i + 7 <= tlen {
+            var j: usize = 0
+            while j < 7 && tmpl[i + j] == tp[j] { j += 1 }
+            if j == 7 { hit = true }
+        }
+        if hit {
+            var k: usize = 0
+            while k < qlen && sb.len + 6 < cap {
+                let ch = q[k]
+                if is_unreserved_uri(ch) { let _b = strbuf_push_byte(&sb, ch) }
+                else if ch == 32 { let _b = strbuf_push_byte(&sb, 43) }
+                else { push_pct_encoded(&sb, ch) }
+                k += 1
+            }
+            replaced = true
+            i += 7
+        } else {
+            let _b = strbuf_push_byte(&sb, tmpl[i])
+            i += 1
+        }
+    }
+    out[sb.len] = 0
+    return sb.len
+}
+
+fn paste_clipboard_into(dst: *u8, out_len: *usize) -> bool {
+    if dst == null { return false }
+    if !OpenClipboard(g_hwnd) { return false }
+    let h = GetClipboardData(CF_UNICODETEXT)
+    if h == null { let _cc = CloseClipboard(); return false }
+    let wptr = GlobalLock(h)
+    if wptr == null { let _cc = CloseClipboard(); return false }
+    let wp = wptr as *u16
+    var wlen: i32 = 0
+    while wlen < 500 && wp[wlen as usize] != 0 { wlen += 1 }
+    var utf8: [512]u8 = [0; 512]
+    var n: i32 = 0
+    if wlen > 0 {
+        n = WideCharToMultiByte(CP_UTF8, 0, wptr, wlen, &utf8[0] as ptr, 510, null, null)
+    }
+    let _gu = GlobalUnlock(h)
+    let _cc = CloseClipboard()
+    if n <= 0 { return false }
+    var o: usize = 0
+    var i: usize = 0
+    while i < (n as usize) && o < 510 {
+        let ch = utf8[i]
+        if ch >= 32 && ch < 127 { dst[o] = ch; o += 1 }
+        i += 1
+    }
+    dst[o] = 0
+    *out_len = o
+    return o > 0
+}
+
+fn paste_clipboard_to_addr() -> bool {
+    return paste_clipboard_into(g_addr_ptr as *u8, &g_addr_len)
+}
+
+fn commit_staged_page(wire_bytes: usize, dec_ms: i64) -> void {
+    let tmp_arena = g_arena_buf
+    g_arena_buf = g_arena_alt
+    g_arena_alt = tmp_arena
+    let tmp_page = g_page_ptr
+    g_page_ptr = g_stage_page_ptr
+    g_stage_page_ptr = tmp_page
+    g_wire_bytes = wire_bytes as u32
+    g_decode_ms = dec_ms
+}
+
 fn navigate_local_html(path_ptr: *u8, path_len: usize) -> bool {
     let ps = str { ptr: path_ptr as ptr, len: path_len }
     let sz = fs_file_size(ps)
-    if sz <= 0 || sz > 2 * 1024 * 1024 { g_nav_err = true; return false }
+    if sz <= 0 || sz > 2 * 1024 * 1024 { g_nav_err = true; set_status_str("Local HTML missing or >2MB"); return false }
     var html = CodecBuf{}; cbuf_init(&html)
     if cbuf_resize(&html, sz as usize) != CODEC_OK { cbuf_free(&html); return false }
     let r = fs_read_into(ps, html.data as ptr, html.len as u32)
@@ -448,18 +856,22 @@ fn navigate_local_html(path_ptr: *u8, path_len: usize) -> bool {
         Ok(got) => { rok = (got as i64) == sz }
         Err(_e) => { rok = false }
     }
-    if !rok { cbuf_free(&html); g_nav_err = true; return false }
+    if !rok { cbuf_free(&html); g_nav_err = true; set_status_str("Failed to read local HTML"); return false }
     var wire = CodecBuf{}; cbuf_init(&wire)
-    let ts = html_lite_to_czml(html.data, html.len, VIEW_W as u16, VIEW_H as u16, 0, &wire)
+    var vh_eff = g_win_h - CHROME_H - 28
+    if vh_eff < 320 { vh_eff = 320 }
+    let ts = html_lite_to_czml(html.data, html.len, g_win_w as u16, vh_eff as u16, 0, &wire)
     cbuf_free(&html)
-    if ts != CZML_OK { cbuf_free(&wire); g_nav_err = true; return false }
+    if ts != CZML_OK { cbuf_free(&wire); g_nav_err = true; set_status_str("HTML transcode error"); return false }
     let t0 = time_now_ms()
-    let ds = czml_decode(wire.data, wire.len, g_arena_buf as *u8, g_arena_cap, page_p())
-    g_decode_ms = time_now_ms() - t0
-    g_wire_bytes = wire.len as u32
+    let ds = czml_decode(wire.data, wire.len, g_arena_alt as *u8, g_arena_cap, g_stage_page_ptr as *CzmlPage)
+    let dec_ms = time_now_ms() - t0
+    let wlen = wire.len
     cbuf_free(&wire)
-    if ds != CZML_OK { g_nav_err = true; return false }
+    if ds != CZML_OK { g_nav_err = true; set_status_str("CZML decode failed"); return false }
+    commit_staged_page(wlen, dec_ms)
     g_nav_err = false
+    g_status_len = 0
     g_live_mode = true
     g_page_bg = 0xFF0F172A
     page_p().scroll_y = 0
@@ -470,37 +882,58 @@ fn navigate_local_html(path_ptr: *u8, path_len: usize) -> bool {
 fn navigate_live(url_ptr: *u8, url_len: usize, record_hist: bool) -> bool {
     var norm_buf: [512]u8 = [0; 512]
     let norm_len = normalize_url_buf(url_ptr, url_len, &norm_buf[0], 512)
-    if norm_len == 0 { g_nav_err = true; return false }
+    if norm_len == 0 { g_nav_err = true; set_status_str("Enter a valid URL or search term"); return false }
     var wire = CodecBuf{}; cbuf_init(&wire)
     var parsed_bg: u32 = 0xFF0F172A
     if !fetch_url_via_proxy(&norm_buf[0], norm_len, &wire, &parsed_bg) {
         cbuf_free(&wire)
         g_nav_err = true
+        if g_status_len == 0 { set_status_str("Navigation failed (check proxy / URL)") }
         return false
     }
     let t0 = time_now_ms()
-    let ds = czml_decode(wire.data, wire.len, g_arena_buf as *u8, g_arena_cap, page_p())
-    g_decode_ms = time_now_ms() - t0
-    g_wire_bytes = wire.len as u32
+    let ds = czml_decode(wire.data, wire.len, g_arena_alt as *u8, g_arena_cap, g_stage_page_ptr as *CzmlPage)
+    let dec_ms = time_now_ms() - t0
+    let wlen = wire.len
     cbuf_free(&wire)
-    if ds != CZML_OK { g_nav_err = true; return false }
+    if ds != CZML_OK { g_nav_err = true; set_status_str("Invalid/oversized CZML payload"); return false }
+    commit_staged_page(wlen, dec_ms)
     g_nav_err = false
+    g_status_len = 0
     g_media_msg = false
+    g_page_input_id = -1
+    g_page_input_len = 0
     if record_hist && g_live_mode && g_last_url_len > 0 && g_last_url_ptr != null {
         push_history(g_last_url_ptr as *u8, g_last_url_len)
     }
     g_live_mode = true
     g_page_bg = parsed_bg
     page_p().scroll_y = 0
+    var eff_ptr = &norm_buf[0]
+    var eff_len = norm_len
+    if g_final_url_len > 0 && g_final_url_ptr != null {
+        eff_ptr = g_final_url_ptr as *u8
+        eff_len = g_final_url_len
+    }
     if g_last_url_ptr != null {
         let dp = g_last_url_ptr as *u8
         var i: usize = 0
-        while i < norm_len && i + 1 < 512 { dp[i] = norm_buf[i]; i += 1 }
+        while i < eff_len && i + 1 < 512 { dp[i] = eff_ptr[i]; i += 1 }
         dp[i] = 0
         g_last_url_len = i
     }
-    set_addr_text(&norm_buf[0], norm_len)
+    set_addr_text(eff_ptr, eff_len)
+    update_window_title()
     return true
+}
+
+fn clamp_scroll(p: *CzmlPage) -> void {
+    if p.scroll_y < 0 { p.scroll_y = 0 }
+    var view_h = g_win_h - CHROME_H - 28
+    if view_h < 100 { view_h = 100 }
+    let max_sc = (p.header.content_h as i32) - view_h
+    if max_sc <= 0 { p.scroll_y = 0 }
+    else if p.scroll_y > max_sc { p.scroll_y = max_sc }
 }
 
 fn page_p() -> *CzmlPage { return g_page_ptr as *CzmlPage }
@@ -564,14 +997,28 @@ fn draw_text_utf8_rect(hdc: ptr, x: i32, y: i32, w: i32, h: i32, s_ptr: ptr, s_l
     let _ok = DrawTextW(hdc, &wbuf[0] as ptr, wlen, &rc as ptr, flags)
 }
 
-fn draw_text_utf8_fs(hdc: ptr, x: i32, y: i32, s_ptr: ptr, s_len: usize, color_argb: u32, bold: bool, fs: u16) -> void {
-    if s_len == 0 || s_ptr == null { return }
+fn measure_text_utf8_fs(hdc: ptr, s_ptr: ptr, s_len: usize, bold: bool, fs: u16) -> i32 {
+    if s_len == 0 || s_ptr == null { return 0 }
     var wbuf: [256]u16 = [0; 256]
     let wlen = MultiByteToWideChar(CP_UTF8, 0, s_ptr, s_len as i32, &wbuf[0] as ptr, 255)
-    if wlen <= 0 { return }
+    if wlen <= 0 { return 0 }
+    let _old = SelectObject(hdc, pick_font_fs(fs, bold))
+    var sz = WinSize{}
+    if GetTextExtentPoint32W(hdc, &wbuf[0] as ptr, wlen, &sz as ptr) { return sz.cx }
+    return 0
+}
+
+fn draw_text_utf8_fs(hdc: ptr, x: i32, y: i32, s_ptr: ptr, s_len: usize, color_argb: u32, bold: bool, fs: u16) -> i32 {
+    if s_len == 0 || s_ptr == null { return 0 }
+    var wbuf: [256]u16 = [0; 256]
+    let wlen = MultiByteToWideChar(CP_UTF8, 0, s_ptr, s_len as i32, &wbuf[0] as ptr, 255)
+    if wlen <= 0 { return 0 }
     let _old = SelectObject(hdc, pick_font_fs(fs, bold))
     let _tk = SetTextColor(hdc, argb_to_cref(color_argb))
     let _ok = TextOutW(hdc, x, y, &wbuf[0] as ptr, wlen)
+    var sz = WinSize{}
+    if GetTextExtentPoint32W(hdc, &wbuf[0] as ptr, wlen, &sz as ptr) { return sz.cx }
+    return 0
 }
 
 fn draw_text_utf8(hdc: ptr, x: i32, y: i32, s_ptr: ptr, s_len: usize, color_argb: u32, bold: bool, small: bool) -> void {
@@ -727,6 +1174,10 @@ fn render_frame(hdc_dst: ptr) -> void {
     let vy0 = p.scroll_y - y_off
     let vy1 = p.scroll_y + vh
     var i: usize = 0
+    var prev_dy: i32 = -99999
+    var prev_end_x: i32 = -99999
+    var prev_dom_end_x: i32 = -99999
+    var prev_trail_sp = false
     while i < p.node_count {
         let nd = &p.nodes[i]
         if nd.op == CZML_OP_TEXT && (nd.flags & CZML_NF_VISIBLE) != 0 && (nd.flags & CZML_NF_STICKY) == 0 {
@@ -740,8 +1191,45 @@ fn render_frame(hdc_dst: ptr) -> void {
                     let dy = nd.y - p.scroll_y + y_off
                     if (nd.flags & CZML_NF_CENTER) != 0 {
                         draw_text_utf8_rect(g_memdc, nd.x, dy, nd.w, nd.h, tp, tl, tc, (nd.flags & CZML_NF_BOLD) != 0, nd.font_size <= 12, nd.font_size, dt_center)
+                        prev_dy = -99999
+                        prev_trail_sp = false
                     } else {
-                        draw_text_utf8_fs(g_memdc, nd.x, dy, tp, tl, tc, (nd.flags & CZML_NF_BOLD) != 0, nd.font_size)
+                        var dx = nd.x
+                        var dy_diff = dy - prev_dy
+                        if dy_diff < 0 { dy_diff = 0 - dy_diff }
+                        if dy_diff <= 4 && nd.x >= prev_dom_end_x - 6 && nd.x <= prev_dom_end_x + 24 {
+                            var dom_gap = nd.x - prev_dom_end_x
+                            if dom_gap < 0 { dom_gap = 0 }
+                            let want_sp = prev_trail_sp || ((nd.flags & CZML_NF_LEAD_SP) != 0)
+                            if want_sp && dom_gap < 4 { dom_gap = 4 }
+                            if dom_gap > 6 { dom_gap = 5 }
+                            // Never put extra gap directly before punctuation
+                            let first_ch = (tp as *u8)[0]
+                            if first_ch == 44 || first_ch == 46 || first_ch == 58 || first_ch == 59 || first_ch == 41 || first_ch == 33 || first_ch == 63 {
+                                dom_gap = 0
+                            }
+                            if dx < prev_end_x + dom_gap { dx = prev_end_x + dom_gap }
+                            if (nd.x - prev_dom_end_x) <= 8 && dx > prev_end_x + dom_gap + 2 { dx = prev_end_x + dom_gap }
+                        }
+                        // Prevent pill/badge overflow (e.g. "Matching chapter") and right-edge viewport slicing
+                        var eff_fs = nd.font_size
+                        let m_adv = measure_text_utf8_fs(g_memdc, tp, tl, (nd.flags & CZML_NF_BOLD) != 0, eff_fs)
+                        var max_avail = vw - 8 - dx
+                        if g_live_mode && nd.w >= 40 && nd.w <= 150 && m_adv > nd.w + 4 && eff_fs >= 12 {
+                            eff_fs = 11
+                        }
+                        var adv: i32 = 0
+                        let m2 = measure_text_utf8_fs(g_memdc, tp, tl, (nd.flags & CZML_NF_BOLD) != 0, eff_fs)
+                        if g_live_mode && max_avail > 16 && m2 > max_avail {
+                            draw_text_utf8_rect(g_memdc, dx, dy, max_avail, nd.h + 2, tp, tl, tc, (nd.flags & CZML_NF_BOLD) != 0, eff_fs <= 12, eff_fs, dt_ellip)
+                            adv = max_avail
+                        } else {
+                            adv = draw_text_utf8_fs(g_memdc, dx, dy, tp, tl, tc, (nd.flags & CZML_NF_BOLD) != 0, eff_fs)
+                        }
+                        prev_dy = dy
+                        prev_end_x = dx + adv
+                        prev_dom_end_x = nd.x + nd.w
+                        prev_trail_sp = (nd.flags & CZML_NF_TRAIL_SP) != 0
                     }
                 }
             }
@@ -759,44 +1247,98 @@ fn render_frame(hdc_dst: ptr) -> void {
                 if (nd.flags & CZML_NF_CENTER) != 0 {
                     draw_text_utf8_rect(g_memdc, nd.x, dy, nd.w, nd.h, tp, tl, nd.color, (nd.flags & CZML_NF_BOLD) != 0, nd.font_size <= 12, nd.font_size, dt_center)
                 } else {
-                    draw_text_utf8_fs(g_memdc, nd.x, dy, tp, tl, nd.color, (nd.flags & CZML_NF_BOLD) != 0, nd.font_size)
+                    let _adv = draw_text_utf8_fs(g_memdc, nd.x, dy, tp, tl, nd.color, (nd.flags & CZML_NF_BOLD) != 0, nd.font_size)
                 }
             }
         }
         i += 1
     }
+    // Render active inline page <input>/<textarea> focus ring + live typed text + caret
+    if g_live_mode && g_page_input_id >= 0 && g_page_input_ptr != null {
+        let fidx = czml_find_node(p, g_page_input_id as u32)
+        if fidx >= 0 {
+            let fn_nd = &p.nodes[fidx as usize]
+            var fy = fn_nd.y - p.scroll_y + y_off
+            if (fn_nd.flags & CZML_NF_STICKY) != 0 { fy = fn_nd.y + y_off }
+            img_stroke_rounded_rect(&surf, fn_nd.x, fy, fn_nd.w, fn_nd.h, fn_nd.radius as i32, 2, 56, 189, 248, 255)
+            var ibuf: [260]u8 = [0; 260]
+            var ilen = g_page_input_len
+            if ilen > 250 { ilen = 250 }
+            if ilen > 0 { mem_copy(&ibuf[0], g_page_input_ptr as *u8, ilen) }
+            ibuf[ilen] = 124 // '|' caret
+            var txt_col: u32 = 0xFF0F172A
+            if czml_argb_r(bg) < 90 { txt_col = 0xFFF8FAFC }
+            draw_text_utf8_rect(g_memdc, fn_nd.x + 8, fy, fn_nd.w - 16, fn_nd.h, &ibuf[0] as ptr, ilen + 1, txt_col, false, false, 14, dt_ellip)
+        }
+    }
     let _rs_dc = RestoreDC(g_memdc, sv_page)
+
+    // Right-edge scrollbar thumb when document exceeds viewport
+    var view_h = vh - CHROME_H - 28
+    if view_h < 60 { view_h = 60 }
+    let doc_h = p.header.content_h as i32
+    if doc_h > view_h {
+        img_fill_rect(&surf, vw - 5, CHROME_H, 5, view_h, 30, 41, 59, 90)
+        var thumb_h = (view_h * view_h) / doc_h
+        if thumb_h < 28 { thumb_h = 28 }
+        if thumb_h > view_h { thumb_h = view_h }
+        let max_sc = doc_h - view_h
+        var thumb_y = CHROME_H
+        if max_sc > 0 { thumb_y = CHROME_H + ((p.scroll_y * (view_h - thumb_h)) / max_sc) }
+        img_fill_rounded_rect(&surf, vw - 4, thumb_y, 3, thumb_h, 2, 100, 116, 139, 220)
+    }
 
     // Bottom performance HUD bar (fully opaque so scrolled text never bleeds through)
     img_fill_rect(&surf, 0, vh - 28, vw, 28, 17, 24, 39, 255)
-    var hud = "CZML: {g_wire_bytes}B | dec {g_decode_ms}ms | A:{p.asset_count} | {drawn}/{p.node_count} | {g_last_paint_ms}ms | H:{c.hits}/M:{c.misses}"
-    if g_nav_err {
-        hud = "Proxy error (need node + czml_proxy.mjs / valid URL)"
+    if g_nav_err && g_status_len > 0 && g_status_ptr != null {
+        draw_text_utf8_rect(g_memdc, 10, vh - 28, vw - 20, 28, g_status_ptr, g_status_len, 0xFFFCA5A5, false, true, 12, dt_ellip)
+    } else if g_nav_err {
+        let efallback = "Navigation error (check URL / proxy)"
+        draw_text_utf8_rect(g_memdc, 10, vh - 28, vw - 20, 28, efallback.ptr as ptr, efallback.len, 0xFFFCA5A5, false, true, 12, dt_ellip)
+    } else {
+        var hud = "CZML: {g_wire_bytes}B | dec {g_decode_ms}ms | A:{p.asset_count} | {drawn}/{p.node_count} | {g_last_paint_ms}ms | H:{c.hits}/M:{c.misses}"
+        draw_text_utf8_rect(g_memdc, 10, vh - 28, vw - 20, 28, hud.ptr as ptr, hud.len, 0xFF38BDF8, false, true, 12, dt_ellip)
     }
-    draw_text_utf8_rect(g_memdc, 10, vh - 28, vw - 20, 28, hud.ptr as ptr, hud.len, 0xFF38BDF8, false, true, 12, dt_ellip)
     if g_media_msg {
         let mtxt = "MEDIA_SLOT triggered (ready for MediaFoundation / libmpv)"
         draw_text_utf8(g_memdc, 22, 74, mtxt.ptr as ptr, mtxt.len, 0xFFF59E0B, true, true)
     }
 
-    // Top browser chrome bar (Back | Address Bar | Go) — responsive & opaque
+    // Top browser chrome bar (Back | Reload | Address Bar | Go) — responsive & opaque
     img_fill_rect(&surf, 0, 0, vw, CHROME_H, 15, 23, 42, 255)
-    img_fill_rounded_rect(&surf, 6, 6, 32, 30, 6, 39, 39, 42, 255)
+    var back_c: u8 = 39
+    if g_hist_count == 0 { back_c = 28 }
+    img_fill_rounded_rect(&surf, BACK_X0, 6, BACK_W, 30, 6, back_c, back_c, 42, 255)
+    img_fill_rounded_rect(&surf, RELOAD_X0, 6, RELOAD_W, 30, 6, 39, 39, 42, 255)
     var addr_bg_r: u8 = 30; var addr_bg_g: u8 = 41; var addr_bg_b: u8 = 59
     if g_addr_focus { addr_bg_r = 39; addr_bg_g = 55; addr_bg_b = 77 }
-    var addr_w = vw - 102
+    var addr_w = vw - ADDR_X0 - GO_W - 12
     if addr_w < 80 { addr_w = 80 }
-    img_fill_rounded_rect(&surf, 44, 6, addr_w, 30, 6, addr_bg_r, addr_bg_g, addr_bg_b, 255)
-    img_fill_rounded_rect(&surf, vw - 52, 6, 46, 30, 6, 6, 182, 212, 255)
+    img_fill_rounded_rect(&surf, ADDR_X0, 6, addr_w, 30, 6, addr_bg_r, addr_bg_g, addr_bg_b, 255)
+    if g_addr_focus {
+        img_stroke_rounded_rect(&surf, ADDR_X0, 6, addr_w, 30, 6, 1, 56, 189, 248, 255)
+    }
+    img_fill_rounded_rect(&surf, vw - GO_W - 6, 6, GO_W, 30, 6, 6, 182, 212, 255)
     let b_lbl = "<"
-    draw_text_utf8_rect(g_memdc, 6, 6, 32, 30, b_lbl.ptr as ptr, b_lbl.len, 0xFFF8FAFC, true, false, 15, dt_center)
+    var b_col: u32 = 0xFFF8FAFC
+    if g_hist_count == 0 { b_col = 0xFF64748B }
+    draw_text_utf8_rect(g_memdc, BACK_X0, 6, BACK_W, 30, b_lbl.ptr as ptr, b_lbl.len, b_col, true, false, 15, dt_center)
+    let r_lbl = "R"
+    draw_text_utf8_rect(g_memdc, RELOAD_X0, 6, RELOAD_W, 30, r_lbl.ptr as ptr, r_lbl.len, 0xFFF8FAFC, true, true, 12, dt_center)
     let g_lbl = "Go"
-    draw_text_utf8_rect(g_memdc, vw - 52, 6, 46, 30, g_lbl.ptr as ptr, g_lbl.len, 0xFFFFFFFF, true, true, 12, dt_center)
+    draw_text_utf8_rect(g_memdc, vw - GO_W - 6, 6, GO_W, 30, g_lbl.ptr as ptr, g_lbl.len, 0xFFFFFFFF, true, true, 12, dt_center)
     if g_addr_len > 0 && g_addr_ptr != null {
-        draw_text_utf8_rect(g_memdc, 52, 6, addr_w - 16, 30, g_addr_ptr, g_addr_len, 0xFFE2E8F0, false, true, 12, dt_ellip)
+        if g_addr_focus && g_addr_len < 510 {
+            var disp: [514]u8 = [0; 514]
+            mem_copy(&disp[0], g_addr_ptr as *u8, g_addr_len)
+            disp[g_addr_len] = 124 // '|' caret
+            draw_text_utf8_rect(g_memdc, ADDR_X0 + 8, 6, addr_w - 16, 30, &disp[0] as ptr, g_addr_len + 1, 0xFFF8FAFC, false, true, 12, dt_ellip)
+        } else {
+            draw_text_utf8_rect(g_memdc, ADDR_X0 + 8, 6, addr_w - 16, 30, g_addr_ptr, g_addr_len, 0xFFE2E8F0, false, true, 12, dt_ellip)
+        }
     } else {
-        let ph = "Type URL (e.g. https://example.com) + Enter..."
-        draw_text_utf8_rect(g_memdc, 52, 6, addr_w - 16, 30, ph.ptr as ptr, ph.len, 0xFF94A3B8, false, true, 12, dt_ellip)
+        let ph = "Type URL or search (Ctrl+L, Ctrl+V)..."
+        draw_text_utf8_rect(g_memdc, ADDR_X0 + 8, 6, addr_w - 16, 30, ph.ptr as ptr, ph.len, 0xFF94A3B8, false, true, 12, dt_ellip)
     }
 
     if hdc_dst != null {
@@ -812,8 +1354,31 @@ fn wnd_proc(hwnd: ptr, msg: u32, wp: usize, lp: isize) -> isize {
         let nh = ((lp >> 16) & 0xFFFF) as i32
         if nw > 0 && nh > 0 && (nw != g_win_w || nh != g_win_h) {
             let _rb = rebuild_dib(nw, nh)
+            clamp_scroll(page_p())
             let _ir = InvalidateRect(hwnd, null, false)
         }
+        return 0
+    }
+    if msg == WM_SETCURSOR {
+        if (lp & 0xFFFF) == 1 { // HTCLIENT
+            if g_cur_kind == 1 && g_cur_hand != null { let _sc = SetCursor(g_cur_hand); return 1 }
+            if g_cur_kind == 2 && g_cur_ibeam != null { let _sc = SetCursor(g_cur_ibeam); return 1 }
+            if g_cur_arrow != null { let _sc = SetCursor(g_cur_arrow); return 1 }
+        }
+        return DefWindowProcW(hwnd, msg, wp, lp)
+    }
+    if msg == WM_MOUSEMOVE {
+        let mx = (lp as i16) as i32
+        let my = ((lp >> 16) as i16) as i32
+        if my < CHROME_H {
+            if mx >= ADDR_X0 && mx < g_win_w - GO_W - 10 { g_cur_kind = 2 }
+            else if (mx >= BACK_X0 && mx < BACK_X0 + BACK_W) || (mx >= RELOAD_X0 && mx < RELOAD_X0 + RELOAD_W) || (mx >= g_win_w - GO_W - 6 && mx < g_win_w - 6) { g_cur_kind = 1 }
+            else { g_cur_kind = 0 }
+        } else if my < g_win_h - 28 {
+            var hit_y = my
+            if g_live_mode { hit_y = my - CHROME_H }
+            if czml_hit_test(page_p(), mx, hit_y) > 0 { g_cur_kind = 1 } else { g_cur_kind = 0 }
+        } else { g_cur_kind = 0 }
         return 0
     }
     if msg == WM_PAINT {
@@ -826,21 +1391,20 @@ fn wnd_proc(hwnd: ptr, msg: u32, wp: usize, lp: isize) -> isize {
     if msg == WM_MOUSEWHEEL {
         let delta = ((wp >> 16) as i16) as i32
         let p = page_p()
-        p.scroll_y -= (delta / 120) * 56
-        if p.scroll_y < 0 { p.scroll_y = 0 }
-        let max_sc = (p.header.content_h as i32) - (g_win_h - 60)
-        if max_sc > 0 && p.scroll_y > max_sc { p.scroll_y = max_sc }
+        p.scroll_y -= (delta / 120) * 64
+        clamp_scroll(p)
         p.dirty_flags = p.dirty_flags | CZML_DIRTY_COMPOSITE
         let _ir = InvalidateRect(hwnd, null, false)
         return 0
     }
     if msg == WM_LBUTTONDOWN {
-        let mx = (lp & 0xFFFF) as i32
-        let my = ((lp >> 16) & 0xFFFF) as i32
+        let mx = (lp as i16) as i32
+        let my = ((lp >> 16) as i16) as i32
         let p = page_p()
         // Handle top browser chrome bar first
         if my < CHROME_H {
-            if mx >= 6 && mx < 38 {
+            g_page_input_id = -1
+            if mx >= BACK_X0 && mx < BACK_X0 + BACK_W {
                 g_addr_focus = false
                 if g_hist_count > 0 && g_hist_ptr != null && g_hist_lens_ptr != null {
                     g_hist_count -= 1
@@ -849,10 +1413,16 @@ fn wnd_proc(hwnd: ptr, msg: u32, wp: usize, lp: isize) -> isize {
                     let _ok = navigate_live(hp, hl, false)
                     let _ir = InvalidateRect(hwnd, null, false)
                 }
-            } else if mx >= 44 && mx < g_win_w - 56 {
+            } else if mx >= RELOAD_X0 && mx < RELOAD_X0 + RELOAD_W {
+                g_addr_focus = false
+                if g_live_mode && g_last_url_len > 0 && g_last_url_ptr != null {
+                    let _ok = navigate_live(g_last_url_ptr as *u8, g_last_url_len, false)
+                    let _ir = InvalidateRect(hwnd, null, false)
+                }
+            } else if mx >= ADDR_X0 && mx < g_win_w - GO_W - 10 {
                 g_addr_focus = true
                 let _ir = InvalidateRect(hwnd, null, false)
-            } else if mx >= g_win_w - 52 && mx < g_win_w - 6 {
+            } else if mx >= g_win_w - GO_W - 6 && mx < g_win_w - 6 {
                 g_addr_focus = false
                 if g_addr_len > 0 && g_addr_ptr != null {
                     let _ok = navigate_live(g_addr_ptr as *u8, g_addr_len, true)
@@ -861,7 +1431,9 @@ fn wnd_proc(hwnd: ptr, msg: u32, wp: usize, lp: isize) -> isize {
             }
             return 0
         }
+        if my >= g_win_h - 28 { return 0 }
         g_addr_focus = false
+        g_page_input_id = -1
         var hit_y = my
         if g_live_mode { hit_y = my - CHROME_H }
         let hit = czml_hit_test(p, mx, hit_y)
@@ -874,8 +1446,19 @@ fn wnd_proc(hwnd: ptr, msg: u32, wp: usize, lp: isize) -> isize {
                 if p.last_nav_str_id >= 0 {
                     var up: ptr = null; var ul: usize = 0
                     if czml_get_str(p, p.last_nav_str_id as u32, &up, &ul) {
-                        let _ok = navigate_live(up as *u8, ul, true)
-                        let _ir = InvalidateRect(hwnd, null, false)
+                        if p.nodes[idx as usize].op == CZML_OP_INPUT && str_has_czq(up as *u8, ul) {
+                            g_page_input_id = hit
+                            g_page_input_len = 0
+                            if g_page_input_tmpl_ptr != null && ul < 511 {
+                                mem_copy(g_page_input_tmpl_ptr as *u8, up as *u8, ul)
+                                (g_page_input_tmpl_ptr as *u8)[ul] = 0
+                                g_page_input_tmpl_len = ul
+                            }
+                            let _ir = InvalidateRect(hwnd, null, false)
+                        } else {
+                            let _ok = navigate_live(up as *u8, ul, true)
+                            let _ir = InvalidateRect(hwnd, null, false)
+                        }
                     }
                 } else if p.last_media_slot_id >= 0 {
                     g_media_msg = !g_media_msg
@@ -920,6 +1503,29 @@ fn wnd_proc(hwnd: ptr, msg: u32, wp: usize, lp: isize) -> isize {
         }
         return 0
     }
+    if msg == WM_CHAR && g_page_input_id >= 0 && g_page_input_ptr != null {
+        let ch = wp as u32
+        let ip = g_page_input_ptr as *u8
+        if ch == 8 {
+            if g_page_input_len > 0 { g_page_input_len -= 1; ip[g_page_input_len] = 0; let _ir = InvalidateRect(hwnd, null, false) }
+        } else if ch == 13 {
+            if g_page_input_len > 0 && g_page_input_tmpl_len > 0 && g_page_input_tmpl_ptr != null {
+                var sub_url: [512]u8 = [0; 512]
+                let sl = build_search_submit_url(g_page_input_tmpl_ptr as *u8, g_page_input_tmpl_len, ip, g_page_input_len, &sub_url[0], 512)
+                g_page_input_id = -1
+                if sl > 0 { let _ok = navigate_live(&sub_url[0], sl, true) }
+            } else {
+                g_page_input_id = -1
+            }
+            let _ir = InvalidateRect(hwnd, null, false)
+        } else if ch >= 32 && ch < 127 && g_page_input_len < 250 {
+            ip[g_page_input_len] = ch as u8
+            g_page_input_len += 1
+            ip[g_page_input_len] = 0
+            let _ir = InvalidateRect(hwnd, null, false)
+        }
+        return 0
+    }
     if msg == WM_CHAR && g_addr_focus && g_addr_ptr != null {
         let ch = wp as u32
         let ap = g_addr_ptr as *u8
@@ -937,9 +1543,74 @@ fn wnd_proc(hwnd: ptr, msg: u32, wp: usize, lp: isize) -> isize {
         }
         return 0
     }
-    if msg == WM_KEYDOWN && wp == VK_ESCAPE {
-        if g_addr_focus { g_addr_focus = false; let _ir = InvalidateRect(hwnd, null, false); return 0 }
-        let _dw = DestroyWindow(hwnd)
+    if msg == WM_KEYDOWN {
+        let ctrl = (GetKeyState(VK_CONTROL) as i32) < 0
+        let alt = (GetKeyState(VK_MENU) as i32) < 0
+        let p = page_p()
+        if wp == VK_ESCAPE {
+            if g_page_input_id >= 0 { g_page_input_id = -1; let _ir = InvalidateRect(hwnd, null, false); return 0 }
+            if g_addr_focus { g_addr_focus = false; let _ir = InvalidateRect(hwnd, null, false); return 0 }
+            let _dw = DestroyWindow(hwnd)
+            return 0
+        }
+        if wp == VK_F5 || (ctrl && wp == VK_R) {
+            if g_live_mode && g_last_url_len > 0 && g_last_url_ptr != null {
+                let _ok = navigate_live(g_last_url_ptr as *u8, g_last_url_len, false)
+                let _ir = InvalidateRect(hwnd, null, false)
+            }
+            return 0
+        }
+        if ctrl && wp == VK_L {
+            g_page_input_id = -1
+            g_addr_focus = true
+            let _ir = InvalidateRect(hwnd, null, false)
+            return 0
+        }
+        if ctrl && wp == VK_V && g_page_input_id >= 0 {
+            if paste_clipboard_into(g_page_input_ptr as *u8, &g_page_input_len) { let _ir = InvalidateRect(hwnd, null, false) }
+            return 0
+        }
+        if ctrl && wp == VK_V && g_addr_focus {
+            if paste_clipboard_to_addr() { let _ir = InvalidateRect(hwnd, null, false) }
+            return 0
+        }
+        if ctrl && wp == VK_A && g_page_input_id >= 0 && g_page_input_ptr != null {
+            g_page_input_len = 0
+            (g_page_input_ptr as *u8)[0] = 0
+            let _ir = InvalidateRect(hwnd, null, false)
+            return 0
+        }
+        if ctrl && wp == VK_A && g_addr_focus && g_addr_ptr != null {
+            g_addr_len = 0
+            (g_addr_ptr as *u8)[0] = 0
+            let _ir = InvalidateRect(hwnd, null, false)
+            return 0
+        }
+        if alt && wp == VK_LEFT {
+            if g_hist_count > 0 && g_hist_ptr != null && g_hist_lens_ptr != null {
+                g_hist_count -= 1
+                let hp = cptr_add(g_hist_ptr as *u8, g_hist_count * 512)
+                let hl = (g_hist_lens_ptr as *usize)[g_hist_count]
+                let _ok = navigate_live(hp, hl, false)
+                let _ir = InvalidateRect(hwnd, null, false)
+            }
+            return 0
+        }
+        if !g_addr_focus && g_page_input_id < 0 {
+            var moved = false
+            if wp == VK_DOWN { p.scroll_y += 64; moved = true }
+            else if wp == VK_UP { p.scroll_y -= 64; moved = true }
+            else if wp == VK_NEXT { p.scroll_y += g_win_h - 100; moved = true }
+            else if wp == VK_PRIOR { p.scroll_y -= g_win_h - 100; moved = true }
+            else if wp == VK_HOME { p.scroll_y = 0; moved = true }
+            else if wp == VK_END { p.scroll_y = p.header.content_h as i32; moved = true }
+            if moved {
+                clamp_scroll(p)
+                p.dirty_flags = p.dirty_flags | CZML_DIRTY_COMPOSITE
+                let _ir = InvalidateRect(hwnd, null, false)
+                return 0
+            }
+        }
         return 0
     }
     if msg == WM_DESTROY {
@@ -983,18 +1654,29 @@ fn main() -> i32 {
 
     let arena_cap = g_arena_cap
     g_arena_buf = sys_alloc(arena_cap)
+    g_arena_alt = sys_alloc(arena_cap)
     g_page_ptr = sys_alloc(sizeof(CzmlPage))
+    g_stage_page_ptr = sys_alloc(sizeof(CzmlPage))
     g_cache_ptr = sys_alloc(sizeof(ImgCache))
-    g_entries_ptr = sys_alloc(sizeof(ImgCacheEntry) * 16)
+    g_entries_ptr = sys_alloc(sizeof(ImgCacheEntry) * 48)
     g_last_url_ptr = sys_alloc(512)
     g_addr_ptr = sys_alloc(512)
+    g_page_input_ptr = sys_alloc(512)
+    g_page_input_tmpl_ptr = sys_alloc(512)
+    g_final_url_ptr = sys_alloc(512)
+    g_page_title_ptr = sys_alloc(256)
+    g_status_ptr = sys_alloc(256)
     g_hist_ptr = sys_alloc(16 * 512)
     g_hist_lens_ptr = sys_alloc(16 * sizeof(usize))
-    img_cache_init(cache_p(), g_entries_ptr as *ImgCacheEntry, 16, 16 * 1024 * 1024)
+    g_cur_arrow = LoadCursorA(null, 32512 as ptr)
+    g_cur_hand = LoadCursorA(null, 32649 as ptr)
+    g_cur_ibeam = LoadCursorA(null, 32513 as ptr)
+    img_cache_init(cache_p(), g_entries_ptr as *ImgCacheEntry, 48, 32 * 1024 * 1024)
 
     if !rebuild_dib(VIEW_W, VIEW_H) { return 3 }
 
-    var face: [9]u16 = [83, 101, 103, 111, 101, 32, 85, 73, 0] // "Segoe UI"
+    var face: [9]u16 = [83, 101, 103, 111, 101, 32, 85, 73, 0] // "Segoe UI" (chrome/HUD)
+    var page_face: [6]u16 = [65, 114, 105, 97, 108, 0] // "Arial" (matches Chrome default inline metrics)
     g_font_reg = CreateFontW(-14, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, &face[0] as ptr)
     g_font_bold = CreateFontW(-15, 0, 0, 0, FW_BOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, &face[0] as ptr)
     g_font_sm = CreateFontW(-12, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, &face[0] as ptr)
@@ -1004,8 +1686,8 @@ fn main() -> i32 {
         let ft = g_fonts_ptr as *ptr
         var fi: usize = 0
         while fi < 8 {
-            ft[fi] = CreateFontW(0 - sizes[fi], 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, &face[0] as ptr)
-            ft[fi + 8] = CreateFontW(0 - sizes[fi], 0, 0, 0, FW_BOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, &face[0] as ptr)
+            ft[fi] = CreateFontW(0 - sizes[fi], 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, &page_face[0] as ptr)
+            ft[fi + 8] = CreateFontW(0 - sizes[fi], 0, 0, 0, FW_BOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, &page_face[0] as ptr)
             fi += 1
         }
     }
@@ -1022,7 +1704,12 @@ fn main() -> i32 {
     } else if cli_url_len > 0 {
         if !navigate_live(&cli_url[0], cli_url_len, false) {
             stop_proxy_if_owned()
-            sys.println("LIVE_PROXY_ERR: failed to fetch/decode CZML from http://127.0.0.1:8787")
+            if g_status_len > 0 && g_status_ptr != null {
+                let em = str { ptr: g_status_ptr, len: g_status_len }
+                sys.println("LIVE_PROXY_ERR: {em}")
+            } else {
+                sys.println("LIVE_PROXY_ERR: failed to fetch/decode CZML from http://127.0.0.1:8787")
+            }
             return 5
         }
     } else {
@@ -1043,21 +1730,39 @@ fn main() -> i32 {
         if bmp_len > 0 {
             let _db = dump_dib_bmp(&bmp_out[0], bmp_len)
         }
-        let _a = wnd_proc(null, WM_LBUTTONDOWN, 0, (((CHROME_H + 120) << 16) | 100) as isize) // click MEDIA_SLOT
-        render_frame(null)
-        let _b = wnd_proc(null, WM_LBUTTONDOWN, 0, (((CHROME_H + 356) << 16) | 180) as isize) // click Toggle Description
-        render_frame(null)
+        // Only click mock demo coordinates when showing the built-in offline demo
+        if cli_html_len == 0 && cli_url_len == 0 {
+            let _a = wnd_proc(null, WM_LBUTTONDOWN, 0, (((CHROME_H + 120) << 16) | 100) as isize) // click MEDIA_SLOT
+            render_frame(null)
+            let _b = wnd_proc(null, WM_LBUTTONDOWN, 0, (((CHROME_H + 356) << 16) | 180) as isize) // click Toggle Description
+            render_frame(null)
+        }
         sys.println("SMOKE_OK wire={g_wire_bytes}B dec={g_decode_ms}ms nodes={page_p().node_count} assets={page_p().asset_count} cache_hits={cache_p().hits}")
         stop_proxy_if_owned()
         img_cache_clear(cache_p())
         let _d1 = DeleteObject(g_font_reg); let _d2 = DeleteObject(g_font_bold); let _d3 = DeleteObject(g_font_sm)
-    if g_fonts_ptr != null {
-        let ft = g_fonts_ptr as *ptr
-        var fi: usize = 0
-        while fi < 16 { if ft[fi] != null { let _df = DeleteObject(ft[fi]) }; fi += 1 }
-        let _ffp = sys_free_sized(g_fonts_ptr, 16 * sizeof(ptr))
-    }
+        if g_fonts_ptr != null {
+            let ft = g_fonts_ptr as *ptr
+            var fi: usize = 0
+            while fi < 16 { if ft[fi] != null { let _df = DeleteObject(ft[fi]) }; fi += 1 }
+            let _ffp = sys_free_sized(g_fonts_ptr, 16 * sizeof(ptr))
+        }
         let _d4 = DeleteObject(g_dib); let _d5 = DeleteDC(g_memdc)
+        let _fa1 = sys_free_sized(g_arena_buf, arena_cap)
+        let _fa2 = sys_free_sized(g_arena_alt, arena_cap)
+        let _fp1 = sys_free_sized(g_page_ptr, sizeof(CzmlPage))
+        let _fp2 = sys_free_sized(g_stage_page_ptr, sizeof(CzmlPage))
+        let _fc1 = sys_free_sized(g_cache_ptr, sizeof(ImgCache))
+        let _fe1 = sys_free_sized(g_entries_ptr, sizeof(ImgCacheEntry) * 48)
+        let _fu1 = sys_free_sized(g_last_url_ptr, 512)
+        let _fu2 = sys_free_sized(g_addr_ptr, 512)
+        let _fi1 = sys_free_sized(g_page_input_ptr, 512)
+        let _fi2 = sys_free_sized(g_page_input_tmpl_ptr, 512)
+        let _ffu = sys_free_sized(g_final_url_ptr, 512)
+        let _fpt = sys_free_sized(g_page_title_ptr, 256)
+        let _fs1 = sys_free_sized(g_status_ptr, 256)
+        let _fh1 = sys_free_sized(g_hist_ptr, 16 * 512)
+        let _fh2 = sys_free_sized(g_hist_lens_ptr, 16 * sizeof(usize))
         return 0
     }
 
@@ -1077,6 +1782,7 @@ fn main() -> i32 {
     g_hwnd = CreateWindowExW(0, &cls_w[0] as ptr, &title_w[0] as ptr, WS_OVERLAPPEDWINDOW | WS_VISIBLE,
         CW_USEDEFAULT, CW_USEDEFAULT, rect.right - rect.left, rect.bottom - rect.top, null, null, hinst, null)
     if g_hwnd == null { return 4 }
+    update_window_title()
     var rc_cli = WinRect{}
     if GetClientRect(g_hwnd, &rc_cli as ptr) {
         let cw = rc_cli.right - rc_cli.left
@@ -1102,7 +1808,21 @@ fn main() -> i32 {
         let _ffp = sys_free_sized(g_fonts_ptr, 16 * sizeof(ptr))
     }
     let _d4 = DeleteObject(g_dib); let _d5 = DeleteDC(g_memdc)
-    let _fa = sys_free_sized(g_arena_buf, arena_cap)
+    let _fa1 = sys_free_sized(g_arena_buf, arena_cap)
+    let _fa2 = sys_free_sized(g_arena_alt, arena_cap)
+    let _fp1 = sys_free_sized(g_page_ptr, sizeof(CzmlPage))
+    let _fp2 = sys_free_sized(g_stage_page_ptr, sizeof(CzmlPage))
+    let _fc1 = sys_free_sized(g_cache_ptr, sizeof(ImgCache))
+    let _fe1 = sys_free_sized(g_entries_ptr, sizeof(ImgCacheEntry) * 48)
+    let _fu1 = sys_free_sized(g_last_url_ptr, 512)
+    let _fu2 = sys_free_sized(g_addr_ptr, 512)
+    let _fi1 = sys_free_sized(g_page_input_ptr, 512)
+    let _fi2 = sys_free_sized(g_page_input_tmpl_ptr, 512)
+    let _ffu = sys_free_sized(g_final_url_ptr, 512)
+    let _fpt = sys_free_sized(g_page_title_ptr, 256)
+    let _fs1 = sys_free_sized(g_status_ptr, 256)
+    let _fh1 = sys_free_sized(g_hist_ptr, 16 * 512)
+    let _fh2 = sys_free_sized(g_hist_lens_ptr, 16 * sizeof(usize))
     return 0
 }
 #else
