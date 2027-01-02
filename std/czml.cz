@@ -341,6 +341,7 @@ fn czml_enc_add_node(
     let _si = czml_put_u32(&e.nodes, str_id)
     let _ai = czml_put_u32(&e.nodes, asset_id)
     let _ac = czml_put_u32(&e.nodes, action_id)
+    // Total wire size per CzmlNode = 52 bytes (+0..+51)
     if op == CZML_OP_MEDIA_SLOT { e.flags = e.flags | CZML_FLAG_MEDIA }
     if (flags & CZML_NF_STICKY) == 0 && y + h > 0 {
         let bot = (y + h) as u32
@@ -567,7 +568,7 @@ fn czml_decode(src: *u8, len: usize, arena_buf: *u8, arena_cap: usize, out_page:
             out_page.action_count = cnt
         } else if tag == CZML_SEC_NODES {
             let cnt = czml_rd_u32(pbuf, psize, &sp, &ok) as usize
-            if !ok || cnt > CZML_MAX_NODES || sp + cnt * 48 > psize {
+            if !ok || cnt > CZML_MAX_NODES || sp + cnt * 52 > psize {
                 cbuf_free(&decomp); return CZML_ERR_BOUNDS
             }
             let arr = arena_alloc(&out_page.arena, cnt * sizeof(CzmlNode), 8) as *CzmlNode

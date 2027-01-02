@@ -12,6 +12,9 @@
 use std.sys
 use std.time
 use std.mem
+use std.net
+use std.http
+use std.strbuf
 use std.codec_common
 use std.image
 use std.img_cache
@@ -134,6 +137,126 @@ state g_dark: bool = true
 state g_smoke: bool = false
 state g_media_msg: bool = false
 state g_subbed: bool = false
+state g_page_bg: u32 = 0xFF09090B
+state g_live_mode: bool = false
+state g_last_url_ptr: ptr = null
+state g_last_url_len: usize = 0
+
+fn cstr_find_opt(hay: ptr, key: str, out_buf: *u8, out_cap: usize) -> usize {
+    if hay == null || out_cap == 0 { return 0 }
+    let hp = hay as *u8
+    let kp = key.ptr as *u8
+    var i: usize = 0
+    while hp[i] != 0 {
+        var j: usize = 0
+        while j < key.len && hp[i + j] == kp[j] { j += 1 }
+        if j == key.len {
+            var k = i + key.len
+            var o: usize = 0
+            while hp[k] != 0 && hp[k] != 32 && hp[k] != 34 && o + 1 < out_cap {
+                out_buf[o] = hp[k]
+                k += 1
+                o += 1
+            }
+            out_buf[o] = 0
+            return o
+        }
+        i += 1
+    }
+    return 0
+}
+
+fn fetch_url_via_proxy(target_url: *u8, target_len: usize, out_czml: *CodecBuf) -> bool {
+    if !net_init() { return false }
+    let sock = net_tcp_open()
+    if sock < 0 { return false }
+    let _to = net_set_timeout_ms(sock, 15000)
+    if !net_tcp_connect(sock, 127, 0, 0, 1, 8787) {
+        let _cl = net_tcp_close(sock)
+        return false
+    }
+
+    var req_buf: [2048]u8 = [0; 2048]
+    var sb = strbuf_init(&req_buf[0], 2048)
+    let _s1 = strbuf_push_str(&sb, "GET /czml?w=460&h=760&url=")
+    // Minimal percent-encoding for :, /, ?, &, =, #
+    var i: usize = 0
+    while i < target_len {
+        let ch = target_url[i]
+        if ch == 58 { let _x = strbuf_push_str(&sb, "%3A") }
+        else if ch == 47 { let _x = strbuf_push_str(&sb, "%2F") }
+        else if ch == 63 { let _x = strbuf_push_str(&sb, "%3F") }
+        else if ch == 38 { let _x = strbuf_push_str(&sb, "%26") }
+        else if ch == 61 { let _x = strbuf_push_str(&sb, "%3D") }
+        else if ch == 35 { let _x = strbuf_push_str(&sb, "%23") }
+        else if ch == 32 { let _x = strbuf_push_str(&sb, "%20") }
+        else { let _x = strbuf_push_byte(&sb, ch) }
+        i += 1
+    }
+    let _s2 = strbuf_push_str(&sb, " HTTP/1.1\r\nHost: 127.0.0.1:8787\r\nConnection: close\r\n\r\n")
+    let sent = net_tcp_send(sock, &req_buf[0] as ptr, sb.len)
+    if sent <= 0 {
+        let _cl = net_tcp_close(sock)
+        return false
+    }
+
+    var resp = CodecBuf{}; cbuf_init(&resp)
+    var chunk: [16384]u8 = [0; 16384]
+    while true {
+        let n = net_tcp_recv(sock, &chunk[0] as ptr, 16384)
+        if n <= 0 { break }
+        if cbuf_append(&resp, &chunk[0], n as usize) != CODEC_OK { break }
+        if resp.len > 4 * 1024 * 1024 { break }
+    }
+    let _cl = net_tcp_close(sock)
+    if resp.len < 16 { cbuf_free(&resp); return false }
+
+    // Locate \r\n\r\n header/body separator
+    var body_off: usize = 0
+    var k: usize = 0
+    while k + 3 < resp.len {
+        if resp.data[k] == 13 && resp.data[k + 1] == 10 && resp.data[k + 2] == 13 && resp.data[k + 3] == 10 {
+            body_off = k + 4
+            break
+        }
+        k += 1
+    }
+    if body_off == 0 || body_off >= resp.len { cbuf_free(&resp); return false }
+    // Verify HTTP 200 status
+    if resp.data[9] != 50 || resp.data[10] != 48 || resp.data[11] != 48 {
+        cbuf_free(&resp)
+        return false
+    }
+    cbuf_clear(out_czml)
+    let st = cbuf_append(out_czml, cptr_add(resp.data, body_off), resp.len - body_off)
+    cbuf_free(&resp)
+    return st == CODEC_OK
+}
+
+fn navigate_live(url_ptr: *u8, url_len: usize) -> bool {
+    var wire = CodecBuf{}; cbuf_init(&wire)
+    if !fetch_url_via_proxy(url_ptr, url_len, &wire) {
+        cbuf_free(&wire)
+        return false
+    }
+    let t0 = time_now_ms()
+    let ds = czml_decode(wire.data, wire.len, g_arena_buf as *u8, 512 * 1024, page_p())
+    g_decode_ms = time_now_ms() - t0
+    g_wire_bytes = wire.len as u32
+    cbuf_free(&wire)
+    if ds != CZML_OK { return false }
+    g_live_mode = true
+    g_page_bg = 0xFFFFFFFF
+    page_p().scroll_y = 0
+    if g_last_url_ptr != null {
+        let dp = g_last_url_ptr as *u8
+        var i: usize = 0
+        while i < url_len && i + 1 < 512 { dp[i] = url_ptr[i]; i += 1 }
+        dp[i] = 0
+        g_last_url_len = i
+    }
+    return true
+}
 
 fn page_p() -> *CzmlPage { return g_page_ptr as *CzmlPage }
 fn cache_p() -> *ImgCache { return g_cache_ptr as *ImgCache }
@@ -265,8 +388,8 @@ fn render_frame(hdc_dst: ptr) -> void {
     let p = page_p()
     let c = cache_p()
     let t0 = time_now_ms()
-    var bg: u32 = 0xFF09090B
-    if !g_dark { bg = 0xFFF1F5F9 }
+    var bg: u32 = g_page_bg
+    if !g_live_mode && !g_dark { bg = 0xFFF1F5F9 }
 
     var surf = img_surface_init(g_bits as *u8, VIEW_W as usize, VIEW_H as usize, (VIEW_W * 4) as usize, IMG_FMT_BGRA8)
     let drawn = czml_paint_page(p, &surf, c, g_tick, bg)
@@ -346,6 +469,25 @@ fn wnd_proc(hwnd: ptr, msg: u32, wp: usize, lp: isize) -> isize {
         let my = ((lp >> 16) & 0xFFFF) as i32
         let p = page_p()
         let hit = czml_hit_test(p, mx, my)
+        if g_live_mode && hit > 0 {
+            let idx = czml_find_node(p, hit as u32)
+            if idx >= 0 && p.nodes[idx as usize].action_id > 0 {
+                p.last_nav_str_id = -1
+                let _ex = czml_exec_action(p, p.nodes[idx as usize].action_id)
+                if p.last_nav_str_id >= 0 {
+                    var up: ptr = null; var ul: usize = 0
+                    if czml_get_str(p, p.last_nav_str_id as u32, &up, &ul) {
+                        if navigate_live(up as *u8, ul) {
+                            let _ir = InvalidateRect(hwnd, null, false)
+                        }
+                    }
+                } else if p.last_media_slot_id >= 0 {
+                    g_media_msg = !g_media_msg
+                    let _ir = InvalidateRect(hwnd, null, false)
+                }
+            }
+            return 0
+        }
         if hit == 3 {
             g_dark = !g_dark
             p.dirty_flags = p.dirty_flags | CZML_DIRTY_PAINT
@@ -393,16 +535,26 @@ fn main() -> i32 {
     g_page_ptr = sys_alloc(sizeof(CzmlPage))
     g_cache_ptr = sys_alloc(sizeof(ImgCache))
     g_entries_ptr = sys_alloc(sizeof(ImgCacheEntry) * 16)
+    g_last_url_ptr = sys_alloc(512)
     img_cache_init(cache_p(), g_entries_ptr as *ImgCacheEntry, 16, 8 * 1024 * 1024)
 
-    var wire = CodecBuf{}; cbuf_init(&wire)
-    build_demo_czml(&wire)
-    g_wire_bytes = wire.len as u32
-    let t0 = time_now_ms()
-    let ds = czml_decode(wire.data, wire.len, g_arena_buf as *u8, arena_cap, page_p())
-    g_decode_ms = time_now_ms() - t0
-    cbuf_free(&wire)
-    if ds != CZML_OK { return 2 }
+    var cli_url: [512]u8 = [0; 512]
+    let cli_url_len = cstr_find_opt(GetCommandLineA(), "--url=", &cli_url[0], 512)
+    if cli_url_len > 0 {
+        if !navigate_live(&cli_url[0], cli_url_len) {
+            sys.println("LIVE_PROXY_ERR: failed to fetch/decode CZML from http://127.0.0.1:8787")
+            return 5
+        }
+    } else {
+        var wire = CodecBuf{}; cbuf_init(&wire)
+        build_demo_czml(&wire)
+        g_wire_bytes = wire.len as u32
+        let t0 = time_now_ms()
+        let ds = czml_decode(wire.data, wire.len, g_arena_buf as *u8, arena_cap, page_p())
+        g_decode_ms = time_now_ms() - t0
+        cbuf_free(&wire)
+        if ds != CZML_OK { return 2 }
+    }
 
     // Create top-down 32-bit DIB section (zero GDI+ dependency!)
     g_memdc = CreateCompatibleDC(null)
