@@ -1,0 +1,152 @@
+// std/android_native.cz — Pure-Cz ZERO-JAVA / ZERO-DEX Android NativeActivity + EGL + OpenGL ES 2.0 bindings
+// Use with AndroidManifest.xml: <application android:hasCode="false"> and
+//   <activity android:name="android.app.NativeActivity">
+//     <meta-data android:name="android.app.lib_name" android:value="czapp"/>
+//   </activity>
+// Best for games, 2D/3D canvases, shaders, and custom-rendered UIs (e.g., cursor_fx port).
+
+#if target.os == "android"
+// NDK ANativeActivityCallbacks LP64 layout (android/native_activity.h)
+struct ANativeActivityCallbacks {
+    onStart: ptr,
+    onResume: ptr,
+    onSaveInstanceState: ptr,
+    onPause: ptr,
+    onStop: ptr,
+    onDestroy: ptr,
+    onWindowFocusChanged: ptr,
+    onNativeWindowCreated: ptr,
+    onNativeWindowResized: ptr,
+    onNativeWindowRedrawNeeded: ptr,
+    onNativeWindowDestroyed: ptr,
+    onInputQueueCreated: ptr,
+    onInputQueueDestroyed: ptr,
+    onContentRectChanged: ptr,
+    onConfigurationChanged: ptr,
+    onLowMemory: ptr
+}
+
+struct ANativeActivity {
+    callbacks: *ANativeActivityCallbacks,
+    vm: ptr,
+    env: ptr,
+    clazz: ptr,
+    internalDataPath: *u8,
+    externalDataPath: *u8,
+    sdkVersion: i32,
+    pad0: i32,
+    instance: ptr,
+    assetManager: ptr,
+    obbPath: *u8
+}
+
+// EGL constants
+const EGL_NONE: i32            = 0x3038
+const EGL_SURFACE_TYPE: i32    = 0x3033
+const EGL_WINDOW_BIT: i32      = 0x0004
+const EGL_RENDERABLE_TYPE: i32 = 0x3040
+const EGL_OPENGL_ES2_BIT: i32  = 0x0004
+const EGL_RED_SIZE: i32        = 0x3024
+const EGL_GREEN_SIZE: i32      = 0x3023
+const EGL_BLUE_SIZE: i32       = 0x3022
+const EGL_ALPHA_SIZE: i32      = 0x3021
+const EGL_CONTEXT_CLIENT_VERSION: i32 = 0x3098
+
+// GLES2 constants
+const GL_COLOR_BUFFER_BIT: u32 = 0x00004000
+
+extern "libandroid.so" fn ANativeWindow_getWidth(win: ptr) -> i32
+extern "libandroid.so" fn ANativeWindow_getHeight(win: ptr) -> i32
+extern "libandroid.so" fn ANativeWindow_setBuffersGeometry(win: ptr, w: i32, h: i32, fmt: i32) -> i32
+extern "libandroid.so" fn ANativeWindow_lock(win: ptr, out_buf: ptr, dirty: ptr) -> i32
+extern "libandroid.so" fn ANativeWindow_unlockAndPost(win: ptr) -> i32
+
+extern "libEGL.so" fn eglGetDisplay(display_id: ptr) -> ptr
+extern "libEGL.so" fn eglInitialize(dpy: ptr, maj: *i32, min: *i32) -> i32
+extern "libEGL.so" fn eglChooseConfig(dpy: ptr, attribs: *i32, cfgs: *ptr, cfg_sz: i32, num_cfg: *i32) -> i32
+extern "libEGL.so" fn eglCreateWindowSurface(dpy: ptr, cfg: ptr, win: ptr, attribs: *i32) -> ptr
+extern "libEGL.so" fn eglCreateContext(dpy: ptr, cfg: ptr, share: ptr, attribs: *i32) -> ptr
+extern "libEGL.so" fn eglMakeCurrent(dpy: ptr, draw: ptr, read: ptr, ctx: ptr) -> i32
+extern "libEGL.so" fn eglSwapBuffers(dpy: ptr, surf: ptr) -> i32
+extern "libEGL.so" fn eglDestroySurface(dpy: ptr, surf: ptr) -> i32
+extern "libEGL.so" fn eglDestroyContext(dpy: ptr, ctx: ptr) -> i32
+extern "libEGL.so" fn eglTerminate(dpy: ptr) -> i32
+
+extern "libGLESv2.so" fn glViewport(x: i32, y: i32, w: i32, h: i32) -> void
+extern "libGLESv2.so" fn glClearColor(r: f32, g: f32, b: f32, a: f32) -> void
+extern "libGLESv2.so" fn glClear(mask: u32) -> void
+
+struct CzEglState {
+    display: ptr,
+    surface: ptr,
+    context: ptr,
+    width: i32,
+    height: i32,
+    ready: bool
+}
+
+fn cz_egl_init(st: *CzEglState, native_win: ptr) -> bool {
+    *st = CzEglState{}
+    let dpy = eglGetDisplay(null)
+    if dpy == null { return false }
+    var maj: i32 = 0; var min: i32 = 0
+    if eglInitialize(dpy, &maj, &min) == 0 { return false }
+
+    var cfg_attr: [13]i32 = [
+        EGL_RENDERABLE_TYPE, EGL_OPENGL_ES2_BIT,
+        EGL_SURFACE_TYPE,    EGL_WINDOW_BIT,
+        EGL_RED_SIZE,        8,
+        EGL_GREEN_SIZE,      8,
+        EGL_BLUE_SIZE,       8,
+        EGL_ALPHA_SIZE,      8,
+        EGL_NONE
+    ]
+    var cfg: ptr = null
+    var ncfg: i32 = 0
+    if eglChooseConfig(dpy, &cfg_attr[0], &cfg, 1, &ncfg) == 0 || ncfg <= 0 {
+        let _t = eglTerminate(dpy)
+        return false
+    }
+    let surf = eglCreateWindowSurface(dpy, cfg, native_win, null as *i32)
+    if surf == null { let _t = eglTerminate(dpy); return false }
+
+    var ctx_attr: [3]i32 = [EGL_CONTEXT_CLIENT_VERSION, 2, EGL_NONE]
+    let ctx = eglCreateContext(dpy, cfg, null, &ctx_attr[0])
+    if ctx == null {
+        let _ds = eglDestroySurface(dpy, surf)
+        let _t = eglTerminate(dpy)
+        return false
+    }
+    if eglMakeCurrent(dpy, surf, surf, ctx) == 0 {
+        let _dc = eglDestroyContext(dpy, ctx)
+        let _ds = eglDestroySurface(dpy, surf)
+        let _t = eglTerminate(dpy)
+        return false
+    }
+    st.display = dpy
+    st.surface = surf
+    st.context = ctx
+    st.width = ANativeWindow_getWidth(native_win)
+    st.height = ANativeWindow_getHeight(native_win)
+    st.ready = true
+    glViewport(0, 0, st.width, st.height)
+    return true
+}
+
+fn cz_egl_clear_swap(st: *CzEglState, r: f32, g: f32, b: f32, a: f32) -> void {
+    if !st.ready { return }
+    glClearColor(r, g, b, a)
+    glClear(GL_COLOR_BUFFER_BIT)
+    let _sw = eglSwapBuffers(st.display, st.surface)
+}
+
+fn cz_egl_destroy(st: *CzEglState) -> void {
+    if st.display != null {
+        let _mc = eglMakeCurrent(st.display, null, null, null)
+        if st.surface != null { let _ds = eglDestroySurface(st.display, st.surface) }
+        if st.context != null { let _dc = eglDestroyContext(st.display, st.context) }
+        let _t = eglTerminate(st.display)
+    }
+    *st = CzEglState{}
+}
+#endif

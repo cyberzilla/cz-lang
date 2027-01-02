@@ -1,0 +1,245 @@
+// std/jni.cz — Pure-Cz Android / JVM JNI (LP64) wrapper
+// Zero NDK, zero C glue, zero heap allocations. Wraps JNINativeInterface slots directly.
+
+const JNI_VERSION_1_6: i32 = 0x00010006
+
+// Verified LP64 JNINativeInterface table slot indices (jni.h)
+const JNI_FIND_CLASS: usize             = 6
+const JNI_EXCEPTION_CLEAR: usize        = 17
+const JNI_PUSH_LOCAL_FRAME: usize       = 19
+const JNI_POP_LOCAL_FRAME: usize        = 20
+const JNI_NEW_GLOBAL_REF: usize         = 21
+const JNI_DELETE_GLOBAL_REF: usize      = 22
+const JNI_DELETE_LOCAL_REF: usize       = 23
+const JNI_NEW_OBJECT_A: usize           = 30
+const JNI_GET_OBJECT_CLASS: usize       = 31
+const JNI_GET_METHOD_ID: usize          = 33
+const JNI_CALL_OBJECT_METHOD_A: usize   = 36
+const JNI_CALL_BOOLEAN_METHOD_A: usize  = 39
+const JNI_CALL_INT_METHOD_A: usize      = 51
+const JNI_CALL_LONG_METHOD_A: usize     = 54
+const JNI_CALL_VOID_METHOD_A: usize     = 63
+const JNI_GET_STATIC_METHOD_ID: usize   = 113
+const JNI_CALL_STATIC_OBJ_A: usize      = 116
+const JNI_CALL_STATIC_INT_A: usize      = 131
+const JNI_CALL_STATIC_VOID_A: usize     = 143
+const JNI_NEW_STRING_UTF: usize         = 167
+const JNI_GET_STRING_UTF_CHARS: usize   = 169
+const JNI_RELEASE_STRING_UTF: usize     = 170
+const JNI_NEW_BYTE_ARRAY: usize         = 176
+const JNI_NEW_INT_ARRAY: usize          = 179
+const JNI_NEW_FLOAT_ARRAY: usize        = 181
+const JNI_GET_BYTE_ARRAY_REGION: usize  = 200
+const JNI_SET_BYTE_ARRAY_REGION: usize  = 208
+const JNI_SET_INT_ARRAY_REGION: usize   = 211
+const JNI_SET_FLOAT_ARRAY_REGION: usize = 213
+const JNI_EXCEPTION_CHECK: usize        = 228
+
+fn jni_vfn(env: ptr, slot: usize) -> ptr {
+    let tbl = *(env as *ptr)
+    return *(((tbl as usize) + slot * sizeof(ptr)) as *ptr)
+}
+
+// jvalue (8-byte union on LP64) builders for Call*MethodA / NewObjectA
+fn jval_obj(p: ptr) -> u64 { return p as usize as u64 }
+fn jval_i32(v: i32) -> u64 { return (v as u32) as u64 }
+fn jval_i64(v: i64) -> u64 { return v as u64 }
+fn jval_bool(v: bool) -> u64 { if v { return 1 } return 0 }
+fn jval_f32(v: f32) -> u64 {
+    var x = v
+    return (*((&x) as *u32)) as u64
+}
+
+fn jni_exc_check(env: ptr) -> bool {
+    return (call_ptr(jni_vfn(env, JNI_EXCEPTION_CHECK), env) as i32) != 0
+}
+
+fn jni_exc_clear(env: ptr) -> void {
+    let _r = call_ptr(jni_vfn(env, JNI_EXCEPTION_CLEAR), env)
+}
+
+fn jni_push_frame(env: ptr, cap: i32) -> i32 {
+    return call_ptr(jni_vfn(env, JNI_PUSH_LOCAL_FRAME), env, cap as usize as ptr) as i32
+}
+
+fn jni_pop_frame(env: ptr, result: ptr) -> ptr {
+    return call_ptr(jni_vfn(env, JNI_POP_LOCAL_FRAME), env, result) as ptr
+}
+
+fn jni_global_ref(env: ptr, obj: ptr) -> ptr {
+    if obj == null { return null }
+    return call_ptr(jni_vfn(env, JNI_NEW_GLOBAL_REF), env, obj) as ptr
+}
+
+fn jni_del_global(env: ptr, obj: ptr) -> void {
+    if obj != null { let _r = call_ptr(jni_vfn(env, JNI_DELETE_GLOBAL_REF), env, obj) }
+}
+
+fn jni_del_local(env: ptr, obj: ptr) -> void {
+    if obj != null { let _r = call_ptr(jni_vfn(env, JNI_DELETE_LOCAL_REF), env, obj) }
+}
+
+fn jni_find_class(env: ptr, name_z: *u8) -> ptr {
+    return call_ptr(jni_vfn(env, JNI_FIND_CLASS), env, name_z as ptr) as ptr
+}
+
+fn jni_obj_class(env: ptr, obj: ptr) -> ptr {
+    if obj == null { return null }
+    return call_ptr(jni_vfn(env, JNI_GET_OBJECT_CLASS), env, obj) as ptr
+}
+
+fn jni_method(env: ptr, cls: ptr, name_z: *u8, sig_z: *u8) -> ptr {
+    if cls == null { return null }
+    return call_ptr(jni_vfn(env, JNI_GET_METHOD_ID), env, cls, name_z as ptr, sig_z as ptr) as ptr
+}
+
+fn jni_static_method(env: ptr, cls: ptr, name_z: *u8, sig_z: *u8) -> ptr {
+    if cls == null { return null }
+    return call_ptr(jni_vfn(env, JNI_GET_STATIC_METHOD_ID), env, cls, name_z as ptr, sig_z as ptr) as ptr
+}
+
+fn jni_new_obj(env: ptr, cls: ptr, ctor_mid: ptr, args: *u64) -> ptr {
+    if cls == null || ctor_mid == null { return null }
+    return call_ptr(jni_vfn(env, JNI_NEW_OBJECT_A), env, cls, ctor_mid, args as ptr) as ptr
+}
+
+fn jni_call_obj(env: ptr, obj: ptr, mid: ptr, args: *u64) -> ptr {
+    if obj == null || mid == null { return null }
+    return call_ptr(jni_vfn(env, JNI_CALL_OBJECT_METHOD_A), env, obj, mid, args as ptr) as ptr
+}
+
+fn jni_call_void(env: ptr, obj: ptr, mid: ptr, args: *u64) -> void {
+    if obj == null || mid == null { return }
+    let _r = call_ptr(jni_vfn(env, JNI_CALL_VOID_METHOD_A), env, obj, mid, args as ptr)
+}
+
+fn jni_call_int(env: ptr, obj: ptr, mid: ptr, args: *u64) -> i32 {
+    if obj == null || mid == null { return 0 }
+    return call_ptr(jni_vfn(env, JNI_CALL_INT_METHOD_A), env, obj, mid, args as ptr) as i32
+}
+
+fn jni_call_long(env: ptr, obj: ptr, mid: ptr, args: *u64) -> i64 {
+    if obj == null || mid == null { return 0 }
+    return call_ptr(jni_vfn(env, JNI_CALL_LONG_METHOD_A), env, obj, mid, args as ptr) as i64
+}
+
+fn jni_call_bool(env: ptr, obj: ptr, mid: ptr, args: *u64) -> bool {
+    if obj == null || mid == null { return false }
+    return (call_ptr(jni_vfn(env, JNI_CALL_BOOLEAN_METHOD_A), env, obj, mid, args as ptr) as i32) != 0
+}
+
+fn jni_call_static_obj(env: ptr, cls: ptr, mid: ptr, args: *u64) -> ptr {
+    if cls == null || mid == null { return null }
+    return call_ptr(jni_vfn(env, JNI_CALL_STATIC_OBJ_A), env, cls, mid, args as ptr) as ptr
+}
+
+fn jni_call_static_int(env: ptr, cls: ptr, mid: ptr, args: *u64) -> i32 {
+    if cls == null || mid == null { return 0 }
+    return call_ptr(jni_vfn(env, JNI_CALL_STATIC_INT_A), env, cls, mid, args as ptr) as i32
+}
+
+fn jni_call_static_void(env: ptr, cls: ptr, mid: ptr, args: *u64) -> void {
+    if cls == null || mid == null { return }
+    let _r = call_ptr(jni_vfn(env, JNI_CALL_STATIC_VOID_A), env, cls, mid, args as ptr)
+}
+
+fn jni_new_str_z(env: ptr, z: *u8) -> ptr {
+    if (z as usize) == 0 { return null }
+    return call_ptr(jni_vfn(env, JNI_NEW_STRING_UTF), env, z as ptr) as ptr
+}
+
+fn jni_new_str(env: ptr, s: str) -> ptr {
+    return jni_new_str_z(env, s.ptr as *u8)
+}
+
+fn jni_get_str(env: ptr, js: ptr) -> *u8 {
+    if js == null { return null as *u8 }
+    return call_ptr(jni_vfn(env, JNI_GET_STRING_UTF_CHARS), env, js, null) as *u8
+}
+
+fn jni_rel_str(env: ptr, js: ptr, cs: *u8) -> void {
+    if js != null && (cs as usize) != 0 {
+        let _r = call_ptr(jni_vfn(env, JNI_RELEASE_STRING_UTF), env, js, cs as ptr)
+    }
+}
+
+fn jni_copy_str(env: ptr, js: ptr, dst: *u8, cap: usize) -> usize {
+    if cap == 0 { return 0 }
+    dst[0] = 0
+    if js == null { return 0 }
+    let cs = jni_get_str(env, js)
+    if (cs as usize) == 0 { return 0 }
+    var i: usize = 0
+    while cs[i] != 0 && i + 1 < cap {
+        dst[i] = cs[i]
+        i += 1
+    }
+    dst[i] = 0
+    jni_rel_str(env, js, cs)
+    return i
+}
+
+fn jni_new_int_array(env: ptr, data: *i32, len: i32) -> ptr {
+    if len < 0 { return null }
+    let arr = call_ptr(jni_vfn(env, JNI_NEW_INT_ARRAY), env, len as usize as ptr) as ptr
+    if arr != null && len > 0 && (data as usize) != 0 {
+        let _r = call_ptr(jni_vfn(env, JNI_SET_INT_ARRAY_REGION), env, arr, null, len as usize as ptr, data as ptr)
+    }
+    return arr
+}
+
+fn jni_new_float_array(env: ptr, data: *f32, len: i32) -> ptr {
+    if len < 0 { return null }
+    let arr = call_ptr(jni_vfn(env, JNI_NEW_FLOAT_ARRAY), env, len as usize as ptr) as ptr
+    if arr != null && len > 0 && (data as usize) != 0 {
+        let _r = call_ptr(jni_vfn(env, JNI_SET_FLOAT_ARRAY_REGION), env, arr, null, len as usize as ptr, data as ptr)
+    }
+    return arr
+}
+
+// Convenience helper: instantiate a Java class with 1 Context argument (very common for Android Views)
+fn jni_new_view(env: ptr, cls_name: str, ctx: ptr) -> ptr {
+    let cls = jni_find_class(env, cls_name.ptr as *u8)
+    if cls == null { jni_exc_clear(env); return null }
+    let mid = jni_method(env, cls, "<init>".ptr as *u8, "(Landroid/content/Context;)V".ptr as *u8)
+    var args: [1]u64 = [jval_obj(ctx)]
+    let obj = jni_new_obj(env, cls, mid, &args[0])
+    jni_del_local(env, cls)
+    if jni_exc_check(env) { jni_exc_clear(env); return null }
+    return obj
+}
+
+fn jni_void_0(env: ptr, obj: ptr, name_z: *u8, sig_z: *u8) -> void {
+    let cls = jni_obj_class(env, obj)
+    let mid = jni_method(env, cls, name_z, sig_z)
+    jni_call_void(env, obj, mid, null as *u64)
+    jni_del_local(env, cls)
+    if jni_exc_check(env) { jni_exc_clear(env) }
+}
+
+fn jni_void_1(env: ptr, obj: ptr, name_z: *u8, sig_z: *u8, a0: u64) -> void {
+    let cls = jni_obj_class(env, obj)
+    let mid = jni_method(env, cls, name_z, sig_z)
+    var args: [1]u64 = [a0]
+    jni_call_void(env, obj, mid, &args[0])
+    jni_del_local(env, cls)
+    if jni_exc_check(env) { jni_exc_clear(env) }
+}
+
+fn jni_void_2(env: ptr, obj: ptr, name_z: *u8, sig_z: *u8, a0: u64, a1: u64) -> void {
+    let cls = jni_obj_class(env, obj)
+    let mid = jni_method(env, cls, name_z, sig_z)
+    var args: [2]u64 = [a0, a1]
+    jni_call_void(env, obj, mid, &args[0])
+    jni_del_local(env, cls)
+    if jni_exc_check(env) { jni_exc_clear(env) }
+}
+
+fn jni_void_4(env: ptr, obj: ptr, name_z: *u8, sig_z: *u8, a0: u64, a1: u64, a2: u64, a3: u64) -> void {
+    let cls = jni_obj_class(env, obj)
+    let mid = jni_method(env, cls, name_z, sig_z)
+    var args: [4]u64 = [a0, a1, a2, a3]
+    jni_call_void(env, obj, mid, &args[0])
+    jni_del_local(env, cls)
+    if jni_exc_check(env) { jni_exc_clear(env) }
+}

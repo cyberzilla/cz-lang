@@ -1,6 +1,7 @@
 param(
     [string]$OutApk = "build/czdm.apk",
     [ValidateSet("arm64-v8a", "x86_64", "both")][string]$Abi = "arm64-v8a",
+    [switch]$CompressLibs,
     [int]$MinSdk = 24,
     [int]$TargetSdk = 36,
     [string]$CzExe = "",
@@ -62,19 +63,11 @@ $env:PATH = "$JdkBin;$env:PATH"
 
 $exports = @(
     "JNI_OnLoad",
-    "Java_com_czlang_adm_NativeEngine_init",
-    "Java_com_czlang_adm_NativeEngine_shutdown",
-    "Java_com_czlang_adm_NativeEngine_addTask",
-    "Java_com_czlang_adm_NativeEngine_pauseTask",
-    "Java_com_czlang_adm_NativeEngine_resumeTask",
-    "Java_com_czlang_adm_NativeEngine_removeTask",
-    "Java_com_czlang_adm_NativeEngine_pauseAll",
-    "Java_com_czlang_adm_NativeEngine_resumeAll",
-    "Java_com_czlang_adm_NativeEngine_setSettings",
-    "Java_com_czlang_adm_NativeEngine_setNetworkState",
-    "Java_com_czlang_adm_NativeEngine_tick",
-    "Java_com_czlang_adm_NativeEngine_getSnapshotJson",
-    "Java_com_czlang_adm_NativeEngine_getEngineInfo"
+    "Java_com_czlang_host_CzActivity_czOnCreate",
+    "Java_com_czlang_host_CzActivity_czOnIntent",
+    "Java_com_czlang_host_CzActivity_czOnEvent",
+    "Java_com_czlang_host_CzActivity_czOnTick",
+    "Java_com_czlang_host_CzActivity_czOnDestroy"
 ) -join ","
 
 $work = Join-Path ([System.IO.Path]::GetTempPath()) ("czdm_apk_" + [System.Guid]::NewGuid().ToString("N"))
@@ -96,6 +89,7 @@ try {
         $soPaths[$a] = $soFile
     }
 
+    $extractVal = if ($CompressLibs) { "true" } else { "false" }
     $manifestXml = @"
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
@@ -112,13 +106,14 @@ try {
     <application
         android:label="CzDM"
         android:usesCleartextTraffic="true"
-        android:extractNativeLibs="false"
+        android:extractNativeLibs="$extractVal"
         android:theme="@android:style/Theme.Material.NoActionBar">
         <activity
-            android:name=".MainActivity"
+            android:name="com.czlang.host.CzActivity"
             android:exported="true"
             android:launchMode="singleTop"
             android:configChanges="orientation|screenSize|keyboardHidden">
+            <meta-data android:name="cz.lib" android:value="czadm" />
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
@@ -145,7 +140,7 @@ try {
             </intent-filter>
         </activity>
         <service
-            android:name=".DownloadService"
+            android:name="com.czlang.host.CzService"
             android:exported="false"
             android:foregroundServiceType="dataSync" />
     </application>
@@ -157,13 +152,15 @@ try {
     $clsDir = Join-Path $work "classes"
     $dexDir = Join-Path $work "dex"
     New-Item -ItemType Directory -Force -Path $clsDir, $dexDir | Out-Null
-    $javaFiles = (Get-ChildItem (Join-Path $sampleDir "java") -Recurse -Filter "*.java").FullName
-    Write-Host "[czdm-apk] Compiling $($javaFiles.Count) Java sources + DEX"
+    $hostJavaDir = Join-Path $repoRoot "runtime\android"
+    if (-not (Test-Path $hostJavaDir)) { throw "Shared CzHost runtime not found: $hostJavaDir" }
+    $javaFiles = (Get-ChildItem $hostJavaDir -Recurse -Filter "*.java").FullName
+    Write-Host "[czdm-apk] Compiling $($javaFiles.Count) shared CzHost runtime shims + DEX (0 local Java!)"
     & $javac --release 11 -cp $androidJar -d $clsDir @javaFiles
     if ($LASTEXITCODE -ne 0) { throw "javac failed" }
     $classFiles = (Get-ChildItem $clsDir -Recurse -Filter "*.class").FullName
     $quotedClasses = ($classFiles | ForEach-Object { '"' + $_ + '"' }) -join ' '
-    & cmd /c "`"$d8`" --lib `"$androidJar`" --output `"$dexDir`" $quotedClasses"
+    & cmd /c "`"$d8`" --min-api $MinSdk --lib `"$androidJar`" --output `"$dexDir`" $quotedClasses"
     if ($LASTEXITCODE -ne 0) { throw "d8 failed" }
 
     $baseApk = Join-Path $work "base.apk"
@@ -175,9 +172,10 @@ try {
     try {
         [void][System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile(
             $zip, (Join-Path $dexDir "classes.dex"), "classes.dex", [System.IO.Compression.CompressionLevel]::Optimal)
+        $soComp = if ($CompressLibs) { [System.IO.Compression.CompressionLevel]::SmallestSize } else { [System.IO.Compression.CompressionLevel]::NoCompression }
         foreach ($a in $abis) {
             [void][System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile(
-                $zip, $soPaths[$a], "lib/$a/libczadm.so", [System.IO.Compression.CompressionLevel]::NoCompression)
+                $zip, $soPaths[$a], "lib/$a/libczadm.so", $soComp)
         }
     } finally {
         $zip.Dispose()

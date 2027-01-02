@@ -6,11 +6,13 @@ use std.tls13
 
 const MAX_TASKS: usize = 32
 const MAX_SEGS: usize = 16
-const MAX_URL: usize = 512
+const MAX_URL: usize = 2048
 const MAX_NAME: usize = 160
 const MAX_PATH: usize = 512
 const MAX_ETAG: usize = 96
 const MAX_ERR: usize = 96
+const HDR_BUF_CAP: usize = 16384
+const REQ_BUF_CAP: usize = 4096
 
 const DL_PENDING: i32 = 0
 const DL_PROBING: i32 = 1
@@ -34,7 +36,7 @@ const SORT_SIZE: i32 = 2
 const SORT_PROGRESS: i32 = 3
 
 const CZDM_MAGIC: u32 = 0x4D445A43 // "CZDM"
-const CZDM_VERSION: u32 = 1
+const CZDM_VERSION: u32 = 2
 const MIN_SPLIT_SIZE: i64 = 65536
 const CHUNK_SIZE: usize = 32768
 const MAX_RETRIES: i32 = 5
@@ -71,7 +73,7 @@ struct DlTask {
     speed_bps: i64,
     eta_sec: i64,
     part_fd: isize,
-    url: [512]u8,
+    url: [2048]u8,
     name: [160]u8,
     save_path: [512]u8,
     part_path: [528]u8,
@@ -121,7 +123,7 @@ struct ParsedUrl {
     port: i32,
     host: [256]u8,
     port_str: [8]u8,
-    path: [512]u8
+    path: [2048]u8
 }
 
 struct DlStream {
@@ -416,17 +418,17 @@ fn url_parse(url: *u8, out: *ParsedUrl) -> bool {
     out.port_str[0] = 0
     cstr_append_i64(&out.port_str[0], 8, out.port as i64)
     if url[p] == 0 {
-        let _r = cstr_copy_str(&out.path[0], 512, "/")
+        let _r = cstr_copy_str(&out.path[0], MAX_URL, "/")
     } else if url[p] == 63 {
         out.path[0] = 47; out.path[1] = 0
         var pi: usize = 1
-        while url[p] != 0 && url[p] != 35 && pi + 1 < 512 {
+        while url[p] != 0 && url[p] != 35 && pi + 1 < MAX_URL {
             out.path[pi] = url[p]; pi += 1; p += 1
         }
         out.path[pi] = 0
     } else {
         var pi: usize = 0
-        while url[p] != 0 && url[p] != 35 && pi + 1 < 512 {
+        while url[p] != 0 && url[p] != 35 && pi + 1 < MAX_URL {
             out.path[pi] = url[p]; pi += 1; p += 1
         }
         out.path[pi] = 0
@@ -869,13 +871,15 @@ fn http_build_req(out: *u8, cap: usize, method: str, u: *ParsedUrl, ua: *u8, ran
 
 // ---------- Probe URL (HEAD with GET Range:0-0 fallback + redirect follow) ----------
 fn czdm_probe_url(eng: *CzdmEngine, t: *DlTask, out_url: *u8, out_len: *i64, out_ranges: *i32, out_etag: *u8, out_cd: *u8) -> i32 {
-    var cur_url: [512]u8 = [0; 512]
-    let _cu = cstr_copy(&cur_url[0], 512, &t.url[0])
+    var cur_url: [2048]u8 = [0; 2048]
+    let _cu = cstr_copy(&cur_url[0], MAX_URL, &t.url[0])
+    let rbuf = plat_alloc(HDR_BUF_CAP) as *u8
+    if (rbuf as usize) == 0 { return -4 }
     var hops: i32 = 0
     while hops < 6 {
-        if atomic_load_i32(&t.cancel_flag) != 0 { return -99 }
+        if atomic_load_i32(&t.cancel_flag) != 0 { plat_free(rbuf as ptr); return -99 }
         var u = ParsedUrl{}
-        if !url_parse(&cur_url[0], &u) { return -1 }
+        if !url_parse(&cur_url[0], &u) { plat_free(rbuf as ptr); return -1 }
 
         // Pure-Cz HTTP/1.1 & HTTPS (TLS 1.3) HEAD probe (falls back to GET Range: 0-0 if 405/403/501)
         var try_idx: i32 = 0
@@ -884,40 +888,40 @@ fn czdm_probe_url(eng: *CzdmEngine, t: *DlTask, out_url: *u8, out_len: *i64, out
         while try_idx < 2 {
             var st = DlStream { sock: -1, tls: null as *Tls13Conn }
             let orc = dl_stream_open(eng, &u, 15000, &st)
-            if orc != 0 { return orc }
-            var req: [1024]u8 = [0; 1024]
+            if orc != 0 { plat_free(rbuf as ptr); return orc }
+            var req: [4096]u8 = [0; 4096]
             var rlen: usize = 0
             if try_idx == 0 {
-                rlen = http_build_req(&req[0], 1024, "HEAD", &u, &eng.user_agent[0], -1, -1)
+                rlen = http_build_req(&req[0], REQ_BUF_CAP, "HEAD", &u, &eng.user_agent[0], -1, -1)
             } else {
-                rlen = http_build_req(&req[0], 1024, "GET", &u, &eng.user_agent[0], 0, 0)
+                rlen = http_build_req(&req[0], REQ_BUF_CAP, "GET", &u, &eng.user_agent[0], 0, 0)
             }
-            if dl_stream_send(&st, &req[0] as ptr, rlen) < 0 { dl_stream_close(&st); return -3 }
-            var rbuf: [4096]u8 = [0; 4096]
+            if dl_stream_send(&st, &req[0] as ptr, rlen) < 0 { dl_stream_close(&st); plat_free(rbuf as ptr); return -3 }
             var got_tot: usize = 0
             var he: isize = -1
-            while got_tot < 4095 && he < 0 {
-                let n = dl_stream_recv(&st, ((&rbuf[0] as usize) + got_tot) as ptr, 4095 - got_tot)
+            while got_tot + 1 < HDR_BUF_CAP && he < 0 {
+                let n = dl_stream_recv(&st, ((rbuf as usize) + got_tot) as ptr, (HDR_BUF_CAP - 1) - got_tot)
                 if n <= 0 { break }
                 got_tot += n as usize
                 rbuf[got_tot] = 0
-                he = http_hdr_end(&rbuf[0], got_tot)
+                he = http_hdr_end(rbuf, got_tot)
             }
             dl_stream_close(&st)
-            if he < 0 { return -4 }
+            if he < 0 { plat_free(rbuf as ptr); return -4 }
             let hlen = he as usize
-            let code = http_parse_status(&rbuf[0], hlen)
+            let code = http_parse_status(rbuf, hlen)
             final_status = code
             if code == 301 || code == 302 || code == 303 || code == 307 || code == 308 {
-                var loc: [512]u8 = [0; 512]
-                if http_get_hdr(&rbuf[0], hlen, "location:", &loc[0], 512) {
-                    var next_u: [512]u8 = [0; 512]
-                    if resolve_redirect_url(&cur_url[0], &loc[0], &next_u[0], 512) {
-                        let _cc = cstr_copy(&cur_url[0], 512, &next_u[0])
+                var loc: [2048]u8 = [0; 2048]
+                if http_get_hdr(rbuf, hlen, "location:", &loc[0], MAX_URL) {
+                    var next_u: [2048]u8 = [0; 2048]
+                    if resolve_redirect_url(&cur_url[0], &loc[0], &next_u[0], MAX_URL) {
+                        let _cc = cstr_copy(&cur_url[0], MAX_URL, &next_u[0])
                         redirected = true
                         break
                     }
                 }
+                plat_free(rbuf as ptr)
                 return code
             }
             if try_idx == 0 && (code == 405 || code == 403 || code == 501) {
@@ -929,29 +933,32 @@ fn czdm_probe_url(eng: *CzdmEngine, t: *DlTask, out_url: *u8, out_len: *i64, out
             *out_ranges = 0
             if code == 206 {
                 *out_ranges = 1
-                if http_get_hdr(&rbuf[0], hlen, "content-range:", &hval[0], 256) {
+                if http_get_hdr(rbuf, hlen, "content-range:", &hval[0], 256) {
                     let tot = parse_content_range_total(&hval[0])
                     if tot > 0 { *out_len = tot }
                 }
             }
-            if *out_len < 0 && http_get_hdr(&rbuf[0], hlen, "content-length:", &hval[0], 256) {
+            if *out_len < 0 && http_get_hdr(rbuf, hlen, "content-length:", &hval[0], 256) {
                 if try_idx == 0 || code == 200 { *out_len = parse_i64_dec(&hval[0]) }
             }
-            if http_get_hdr(&rbuf[0], hlen, "accept-ranges:", &hval[0], 256) {
+            if http_get_hdr(rbuf, hlen, "accept-ranges:", &hval[0], 256) {
                 if cstr_contains_ci(&hval[0], "bytes") { *out_ranges = 1 }
             }
-            if http_get_hdr(&rbuf[0], hlen, "etag:", &hval[0], 256) {
+            if http_get_hdr(rbuf, hlen, "etag:", &hval[0], 256) {
                 let _ce = cstr_copy(out_etag, MAX_ETAG, &hval[0])
             }
-            if http_get_hdr(&rbuf[0], hlen, "content-disposition:", &hval[0], 256) {
+            if http_get_hdr(rbuf, hlen, "content-disposition:", &hval[0], 256) {
                 let _ok = parse_content_disp_filename(&hval[0], out_cd, MAX_NAME)
             }
-            let _ou2 = cstr_copy(out_url, 512, &cur_url[0])
+            let _ou2 = cstr_copy(out_url, MAX_URL, &cur_url[0])
+            plat_free(rbuf as ptr)
             return code
         }
         if redirected { hops += 1; continue }
+        plat_free(rbuf as ptr)
         return final_status
     }
+    plat_free(rbuf as ptr)
     return -5
 }
 
@@ -967,57 +974,61 @@ fn czdm_seg_download_once(eng: *CzdmEngine, t: *DlTask, si: usize, buf: *u8) -> 
     if !url_parse(&t.url[0], &u) { return -1 }
 
     // Pure-Cz HTTP/1.1 & HTTPS (TLS 1.3) segment stream with Range: bytes=cur_pos-end
-    var cur_url: [512]u8 = [0; 512]
-    let _cu = cstr_copy(&cur_url[0], 512, &t.url[0])
+    var cur_url: [2048]u8 = [0; 2048]
+    let _cu = cstr_copy(&cur_url[0], MAX_URL, &t.url[0])
     var st = DlStream { sock: -1, tls: null as *Tls13Conn }
-    var hdr_buf: [4096]u8 = [0; 4096]
+    let hdr_buf = plat_alloc(HDR_BUF_CAP) as *u8
+    if (hdr_buf as usize) == 0 { return -4 }
     var got_tot: usize = 0
     var he: isize = -1
     var hops: i32 = 0
     while hops < 5 {
-        if !url_parse(&cur_url[0], &u) { return -1 }
+        if !url_parse(&cur_url[0], &u) { plat_free(hdr_buf as ptr); return -1 }
         let orc = dl_stream_open(eng, &u, 15000, &st)
-        if orc != 0 { return orc }
-        var req: [1024]u8 = [0; 1024]
+        if orc != 0 { plat_free(hdr_buf as ptr); return orc }
+        var req: [4096]u8 = [0; 4096]
         var req_s: i64 = -1
         var req_e: i64 = -1
         if t.accept_ranges != 0 && seg.end >= 0 { req_s = cur_pos; req_e = seg.end }
-        let rlen = http_build_req(&req[0], 1024, "GET", &u, &eng.user_agent[0], req_s, req_e)
-        if dl_stream_send(&st, &req[0] as ptr, rlen) < 0 { dl_stream_close(&st); return -3 }
+        let rlen = http_build_req(&req[0], REQ_BUF_CAP, "GET", &u, &eng.user_agent[0], req_s, req_e)
+        if dl_stream_send(&st, &req[0] as ptr, rlen) < 0 { dl_stream_close(&st); plat_free(hdr_buf as ptr); return -3 }
         got_tot = 0; he = -1
-        while got_tot < 4095 && he < 0 {
-            let n = dl_stream_recv(&st, ((&hdr_buf[0] as usize) + got_tot) as ptr, 4095 - got_tot)
+        while got_tot + 1 < HDR_BUF_CAP && he < 0 {
+            let n = dl_stream_recv(&st, ((hdr_buf as usize) + got_tot) as ptr, (HDR_BUF_CAP - 1) - got_tot)
             if n <= 0 { break }
             got_tot += n as usize
             hdr_buf[got_tot] = 0
-            he = http_hdr_end(&hdr_buf[0], got_tot)
+            he = http_hdr_end(hdr_buf, got_tot)
         }
-        if he < 0 { dl_stream_close(&st); return -4 }
-        let code = http_parse_status(&hdr_buf[0], he as usize)
+        if he < 0 { dl_stream_close(&st); plat_free(hdr_buf as ptr); return -4 }
+        let code = http_parse_status(hdr_buf, he as usize)
         if code == 301 || code == 302 || code == 303 || code == 307 || code == 308 {
-            var loc: [512]u8 = [0; 512]
+            var loc: [2048]u8 = [0; 2048]
             dl_stream_close(&st)
-            if http_get_hdr(&hdr_buf[0], he as usize, "location:", &loc[0], 512) {
-                var nu: [512]u8 = [0; 512]
-                if resolve_redirect_url(&cur_url[0], &loc[0], &nu[0], 512) {
-                    let _cc = cstr_copy(&cur_url[0], 512, &nu[0])
+            if http_get_hdr(hdr_buf, he as usize, "location:", &loc[0], MAX_URL) {
+                var nu: [2048]u8 = [0; 2048]
+                if resolve_redirect_url(&cur_url[0], &loc[0], &nu[0], MAX_URL) {
+                    let _cc = cstr_copy(&cur_url[0], MAX_URL, &nu[0])
                     hops += 1; continue
                 }
             }
+            plat_free(hdr_buf as ptr)
             return -5
         }
         if t.accept_ranges != 0 && seg.end >= 0 && cur_pos > 0 && code == 200 {
             // Server stopped honoring Range — fail segment cleanly so caller falls back
             dl_stream_close(&st)
+            plat_free(hdr_buf as ptr)
             return -7
         }
         if code != 200 && code != 206 {
             dl_stream_close(&st)
+            plat_free(hdr_buf as ptr)
             return -8
         }
         break
     }
-    if st.sock < 0 { return -5 }
+    if st.sock < 0 { plat_free(hdr_buf as ptr); return -5 }
 
     // Write any body bytes already read alongside HTTP headers
     var pos = cur_pos
@@ -1030,13 +1041,14 @@ fn czdm_seg_download_once(eng: *CzdmEngine, t: *DlTask, si: usize, buf: *u8) -> 
             else if (extra as i64) > rem { extra = rem as usize }
         }
         if extra > 0 {
-            let wr0 = plat_file_pwrite(t.part_fd, pos, ((&hdr_buf[0] as usize) + boff) as ptr, extra, &t.io_lock)
-            if wr0 != (extra as isize) { dl_stream_close(&st); return -4 }
+            let wr0 = plat_file_pwrite(t.part_fd, pos, ((hdr_buf as usize) + boff) as ptr, extra, &t.io_lock)
+            if wr0 != (extra as isize) { dl_stream_close(&st); plat_free(hdr_buf as ptr); return -4 }
             pos += extra as i64
             seg.done = pos - seg.start
             czdm_throttle(eng, t, extra as i64)
         }
     }
+    plat_free(hdr_buf as ptr)
 
     // Stream remaining bytes of this segment
     while atomic_load_i32(&t.cancel_flag) == 0 {
@@ -1165,7 +1177,7 @@ fn czdm_task_worker_body(arg_p: ptr) -> void {
     eng.save_dirty = 1
 
     // Probe only if we don't already have active segments (resume skips re-splitting if ETag unchanged!)
-    var p_url: [512]u8 = [0; 512]
+    var p_url: [2048]u8 = [0; 2048]
     var p_len: i64 = -1
     var p_ranges: i32 = 0
     var p_etag: [96]u8 = [0; 96]

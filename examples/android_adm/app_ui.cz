@@ -1,0 +1,1054 @@
+// examples/android_adm/app_ui.cz — 100% Pure-Cz Android UI for CzDM (ZERO local Java!)
+// Replaces MainActivity.java (782L), SegmentBarView.java (90L), DownloadService.java (68L), NativeEngine.java (21L).
+// Runs directly against CzdmEngine structs in memory — zero JSON serialization/parsing overhead on Android!
+use dl_plat
+use dl_engine
+use std.jni
+use std.android_ui
+
+#if target.os == "android"
+
+// Click / Control IDs
+const ID_BTN_SORT: i32      = 10
+const ID_BTN_CFG: i32       = 11
+const ID_BTN_ADD: i32       = 12
+const ID_TAB_QUEUE: i32     = 20
+const ID_TAB_DONE: i32      = 21
+const ID_TAB_BROWSER: i32   = 22
+const ID_CHIP_BASE: i32     = 100   // 100..107
+const ID_PAUSE_BASE: i32    = 1000  // + task_id
+const ID_RESUME_BASE: i32   = 2000  // + task_id
+const ID_PATH_BASE: i32     = 3000  // + task_id
+const ID_DEL_BASE: i32      = 4000  // + task_id
+const ID_WEB_BACK: i32      = 500
+const ID_WEB_FWD: i32       = 501
+const ID_WEB_GO: i32        = 502
+const ID_WEB_UA: i32        = 503
+const ID_WEB_VIEW: i32      = 504
+const ID_PAUSE_ALL: i32     = 600
+const ID_RESUME_ALL: i32    = 601
+const ID_SEEK_ADD_TH: i32   = 700
+const ID_SEEK_CFG_MC: i32   = 701
+const ID_SEEK_CFG_DT: i32   = 702
+
+const DLG_SORT: i32         = 1
+const DLG_ADD: i32          = 2
+const DLG_SETTINGS: i32     = 3
+const DLG_DELETE: i32       = 4
+const DLG_PATH: i32         = 5
+
+// Persistent UI state & GlobalRef widget handles
+struct AppUiState {
+    au: AuCtx,
+    eng: *CzdmEngine,
+    dark: bool,
+    active_tab: i32,
+    filter_cat: i32,
+    sort_mode: i32,
+    desktop_ua: bool,
+    svc_running: bool,
+    del_task_id: i32,
+    last_hash: u64,
+    last_tab_drawn: i32,
+    last_cat_drawn: i32,
+    // Palette ARGB
+    c_bg: u32,
+    c_card: u32,
+    c_text: u32,
+    c_sub: u32,
+    c_accent: u32,
+    c_border: u32,
+    c_btn: u32,
+    // Persistent GlobalRef views
+    speed_badge: ptr,
+    tab_queue: ptr,
+    tab_done: ptr,
+    tab_browser: ptr,
+    chip_scroll: ptr,
+    chip_row: ptr,
+    list_scroll: ptr,
+    list_box: ptr,
+    browser_pane: ptr,
+    addr_bar: ptr,
+    web_view: ptr,
+    ua_btn: ptr,
+    // Active dialog GlobalRefs (freed when next dialog opens or destroyed)
+    d_url: ptr,
+    d_name: ptr,
+    d_th_lbl: ptr,
+    d_th_seek: ptr,
+    d_sched_sp: ptr,
+    d_mc_lbl: ptr,
+    d_mc_seek: ptr,
+    d_dt_lbl: ptr,
+    d_dt_seek: ptr,
+    d_spd_sp: ptr,
+    d_wifi_cb: ptr,
+    d_auto_cb: ptr,
+    d_dark_cb: ptr,
+    cur_url: [2048]u8
+}
+
+state g_ui_ptr: ptr = null
+
+fn ui_p() -> *AppUiState { return g_ui_ptr as *AppUiState }
+
+// ---------- Tiny zero-CRT formatting helpers ----------
+fn ui_append_u64(dst: *u8, cap: usize, v: u64) -> void {
+    var tmp: [24]u8 = [0; 24]
+    var n = v
+    var p: usize = 24
+    if n == 0 { p -= 1; tmp[p] = 48 }
+    while n > 0 { p -= 1; tmp[p] = (48 + (n % 10)) as u8; n = n / 10 }
+    var d = cstr_len(dst)
+    while p < 24 && d + 1 < cap { dst[d] = tmp[p]; d += 1; p += 1 }
+    dst[d] = 0
+}
+
+fn ui_append_i32(dst: *u8, cap: usize, v: i32) -> void {
+    if v < 0 { cstr_append_ch(dst, cap, 45); ui_append_u64(dst, cap, (0 - (v as i64)) as u64) }
+    else { ui_append_u64(dst, cap, v as u64) }
+}
+
+fn ui_fmt_bytes(dst: *u8, cap: usize, b: i64) -> void {
+    dst[0] = 0
+    if b < 0 { let _r = cstr_append_str(dst, cap, "?"); return }
+    if b < 1024 { ui_append_u64(dst, cap, b as u64); let _r = cstr_append_str(dst, cap, " B"); return }
+    if b < 1048576 {
+        let tenths = (b * 10) / 1024
+        ui_append_u64(dst, cap, (tenths / 10) as u64); cstr_append_ch(dst, cap, 46)
+        ui_append_u64(dst, cap, (tenths % 10) as u64); let _r = cstr_append_str(dst, cap, " KB"); return
+    }
+    let hun = (b * 100) / 1048576
+    if b < 1073741824 {
+        ui_append_u64(dst, cap, (hun / 100) as u64); cstr_append_ch(dst, cap, 46)
+        let rem = hun % 100
+        if rem < 10 { cstr_append_ch(dst, cap, 48) }
+        ui_append_u64(dst, cap, rem as u64); let _r = cstr_append_str(dst, cap, " MB"); return
+    }
+    let g_hun = (b * 100) / 1073741824
+    ui_append_u64(dst, cap, (g_hun / 100) as u64); cstr_append_ch(dst, cap, 46)
+    let rem = g_hun % 100
+    if rem < 10 { cstr_append_ch(dst, cap, 48) }
+    ui_append_u64(dst, cap, rem as u64); let _r = cstr_append_str(dst, cap, " GB")
+}
+
+fn ui_fmt_eta(dst: *u8, cap: usize, s: i64) -> void {
+    dst[0] = 0
+    if s < 0 { let _r = cstr_append_str(dst, cap, "--"); return }
+    if s < 60 { ui_append_u64(dst, cap, s as u64); let _r = cstr_append_str(dst, cap, "s"); return }
+    if s < 3600 {
+        ui_append_u64(dst, cap, (s / 60) as u64); let _r1 = cstr_append_str(dst, cap, "m ")
+        ui_append_u64(dst, cap, (s % 60) as u64); let _r2 = cstr_append_str(dst, cap, "s"); return
+    }
+    ui_append_u64(dst, cap, (s / 3600) as u64); let _r1 = cstr_append_str(dst, cap, "h ")
+    ui_append_u64(dst, cap, ((s % 3600) / 60) as u64); let _r2 = cstr_append_str(dst, cap, "m")
+}
+
+fn ui_cat_name(cat: i32) -> str {
+    if cat == 1 { return "Video" }
+    if cat == 2 { return "Music" }
+    if cat == 3 { return "Docs" }
+    if cat == 4 { return "Archive" }
+    if cat == 5 { return "APK" }
+    if cat == 6 { return "Image" }
+    return "Other"
+}
+
+fn ui_state_name(st: i32) -> str {
+    if st == 0 { return "Pending" }
+    if st == 1 { return "Probing" }
+    if st == 2 { return "Downloading" }
+    if st == 3 { return "Paused" }
+    if st == 4 { return "Completed" }
+    if st == 5 { return "Failed" }
+    if st == 6 { return "Scheduled" }
+    return "?"
+}
+
+fn ui_chip_val(idx: i32) -> i32 {
+    if idx == 0 { return -1 }
+    if idx == 7 { return 0 }
+    return idx
+}
+
+fn ui_chip_lbl(idx: i32) -> str {
+    if idx == 0 { return "All" }
+    if idx == 1 { return "Video" }
+    if idx == 2 { return "Music" }
+    if idx == 3 { return "Docs" }
+    if idx == 4 { return "Archive" }
+    if idx == 5 { return "APK" }
+    if idx == 6 { return "Image" }
+    return "Other"
+}
+
+fn ui_speed_preset(idx: i32) -> i32 {
+    if idx == 1 { return 256 }
+    if idx == 2 { return 512 }
+    if idx == 3 { return 1024 }
+    if idx == 4 { return 2048 }
+    if idx == 5 { return 5120 }
+    return 0
+}
+
+fn ui_sched_ms(idx: i32) -> i64 {
+    if idx == 1 { return 60000 }
+    if idx == 2 { return 300000 }
+    if idx == 3 { return 900000 }
+    if idx == 4 { return 1800000 }
+    if idx == 5 { return 3600000 }
+    return 0
+}
+
+fn ui_replace_gref(slot: *ptr, local_obj: ptr) -> void {
+    let env = ui_p().au.env
+    if *slot != null { jni_del_global(env, *slot); *slot = null }
+    if local_obj != null {
+        *slot = jni_global_ref(env, local_obj)
+    }
+}
+
+fn ui_apply_palette() -> void {
+    if ui_p().dark {
+        ui_p().c_bg = 0xFF09090B; ui_p().c_card = 0xFF18181B; ui_p().c_text = 0xFFF4F4F5
+        ui_p().c_sub = 0xFFA1A1AA; ui_p().c_accent = 0xFF06B6D4; ui_p().c_border = 0xFF27272A; ui_p().c_btn = 0xFF27272A
+    } else {
+        ui_p().c_bg = 0xFFF1F5F9; ui_p().c_card = 0xFFFFFFFF; ui_p().c_text = 0xFF0F172A
+        ui_p().c_sub = 0xFF475569; ui_p().c_accent = 0xFF0284C7; ui_p().c_border = 0xFFCBD5E1; ui_p().c_btn = 0xFFE2E8F0
+    }
+}
+
+fn ui_icon_btn(txt_z: *u8, id: i32) -> ptr {
+    let b = au_button(&ui_p().au, txt_z, id)
+    au_set_text_size(&ui_p().au, b, 12.0)
+    au_set_text_color(&ui_p().au, b, ui_p().c_text)
+    jni_void_1(ui_p().au.env, b, "setMinWidth".ptr as *u8, "(I)V".ptr as *u8, jval_i32(0))
+    jni_void_1(ui_p().au.env, b, "setMinimumWidth".ptr as *u8, "(I)V".ptr as *u8, jval_i32(0))
+    jni_void_1(ui_p().au.env, b, "setMinHeight".ptr as *u8, "(I)V".ptr as *u8, jval_i32(0))
+    jni_void_1(ui_p().au.env, b, "setMinimumHeight".ptr as *u8, "(I)V".ptr as *u8, jval_i32(0))
+    au_set_pad_dp(&ui_p().au, b, 12, 0, 12, 0)
+    au_set_round_bg(&ui_p().au, b, ui_p().c_btn, 0, 8)
+    return b
+}
+
+fn ui_accent_btn(txt_z: *u8, id: i32, sp: f32) -> ptr {
+    let b = au_button(&ui_p().au, txt_z, id)
+    au_set_text_size(&ui_p().au, b, sp)
+    au_set_bold(&ui_p().au, b)
+    au_set_text_color(&ui_p().au, b, 0xFFFFFFFF)
+    jni_void_1(ui_p().au.env, b, "setMinWidth".ptr as *u8, "(I)V".ptr as *u8, jval_i32(0))
+    jni_void_1(ui_p().au.env, b, "setMinimumWidth".ptr as *u8, "(I)V".ptr as *u8, jval_i32(0))
+    jni_void_1(ui_p().au.env, b, "setMinHeight".ptr as *u8, "(I)V".ptr as *u8, jval_i32(0))
+    jni_void_1(ui_p().au.env, b, "setMinimumHeight".ptr as *u8, "(I)V".ptr as *u8, jval_i32(0))
+    au_set_pad_dp(&ui_p().au, b, 10, 0, 10, 0)
+    au_set_round_bg(&ui_p().au, b, ui_p().c_accent, 0, 8)
+    return b
+}
+
+fn ui_make_tab(label: str, id: i32) -> ptr {
+    let tv = au_text(&ui_p().au, label.ptr as *u8)
+    au_set_gravity(&ui_p().au, tv, AU_GRAV_CENTER)
+    au_set_text_size(&ui_p().au, tv, 13.0)
+    au_set_bold(&ui_p().au, tv)
+    au_on_click(&ui_p().au, tv, id)
+    return tv
+}
+
+fn ui_update_tabs() -> void {
+    var i: i32 = 0
+    while i < 3 {
+        var tv = ui_p().tab_queue
+        if i == 1 { tv = ui_p().tab_done } else if i == 2 { tv = ui_p().tab_browser }
+        if tv != null {
+            if i == ui_p().active_tab {
+                au_set_text_color(&ui_p().au, tv, ui_p().c_accent)
+                au_set_round_bg(&ui_p().au, tv, ui_p().c_btn, ui_p().c_accent, 10)
+            } else {
+                au_set_text_color(&ui_p().au, tv, ui_p().c_sub)
+                au_clear_bg(&ui_p().au, tv)
+            }
+        }
+        i += 1
+    }
+    let show_list = ui_p().active_tab != 2
+    if ui_p().chip_scroll != null { au_set_visible(&ui_p().au, ui_p().chip_scroll, show_list) }
+    if ui_p().list_scroll != null { au_set_visible(&ui_p().au, ui_p().list_scroll, show_list) }
+    if ui_p().browser_pane != null { au_set_visible(&ui_p().au, ui_p().browser_pane, !show_list) }
+}
+
+fn ui_rebuild_chips() -> void {
+    if ui_p().chip_row == null { return }
+    if jni_push_frame(ui_p().au.env, 64) != 0 { return }
+    au_clear(&ui_p().au, ui_p().chip_row)
+    var i: i32 = 0
+    while i < 8 {
+        let cv = ui_chip_val(i)
+        let lbl = ui_chip_lbl(i)
+        let sel = cv == ui_p().filter_cat
+        let tv = au_text(&ui_p().au, lbl.ptr as *u8)
+        au_set_text_size(&ui_p().au, tv, 12.0)
+        if sel {
+            au_set_text_color(&ui_p().au, tv, 0xFFFFFFFF)
+            au_set_round_bg(&ui_p().au, tv, ui_p().c_accent, 0, 14)
+        } else {
+            au_set_text_color(&ui_p().au, tv, ui_p().c_sub)
+            au_set_round_bg(&ui_p().au, tv, ui_p().c_card, ui_p().c_border, 14)
+        }
+        au_set_pad_dp(&ui_p().au, tv, 12, 6, 12, 6)
+        au_on_click(&ui_p().au, tv, ID_CHIP_BASE + i)
+        au_add_ll(&ui_p().au, ui_p().chip_row, tv, AU_WRAP, AU_WRAP, 0.0, 0, 0, 6, 0)
+        i += 1
+    }
+    let _p = jni_pop_frame(ui_p().au.env, null)
+}
+
+fn ui_build_root() -> void {
+    ui_apply_palette()
+    if jni_push_frame(ui_p().au.env, 128) != 0 { return }
+    let root = au_linear(&ui_p().au, AU_VERTICAL)
+    au_set_bg_color(&ui_p().au, root, ui_p().c_bg)
+
+    // Header bar
+    let hdr = au_linear(&ui_p().au, AU_HORIZONTAL)
+    au_set_gravity(&ui_p().au, hdr, AU_GRAV_CENTER_VERT)
+    au_set_pad_dp(&ui_p().au, hdr, 14, 12, 12, 10)
+    au_set_bg_color(&ui_p().au, hdr, ui_p().c_card)
+
+    let title = au_text(&ui_p().au, "CzDM".ptr as *u8)
+    au_set_text_color(&ui_p().au, title, ui_p().c_text)
+    au_set_text_size(&ui_p().au, title, 20.0)
+    au_set_bold(&ui_p().au, title)
+    au_add(&ui_p().au, hdr, title)
+
+    let sb = au_text(&ui_p().au, "↓ 0 B/s".ptr as *u8)
+    au_set_text_color(&ui_p().au, sb, ui_p().c_accent)
+    au_set_text_size(&ui_p().au, sb, 12.0)
+    au_set_pad_dp(&ui_p().au, sb, 10, 4, 10, 4)
+    au_set_round_bg(&ui_p().au, sb, ui_p().c_btn, 0, 12)
+    au_add_ll(&ui_p().au, hdr, sb, AU_WRAP, AU_WRAP, 0.0, 10, 0, 0, 0)
+    ui_replace_gref(&ui_p().speed_badge, sb)
+
+    let spacer = au_view(&ui_p().au)
+    au_add_ll(&ui_p().au, hdr, spacer, 0, 1, 1.0, 0, 0, 0, 0)
+
+    let b_sort = ui_icon_btn("Sort".ptr as *u8, ID_BTN_SORT)
+    let b_cfg  = ui_icon_btn("Cfg".ptr as *u8, ID_BTN_CFG)
+    let b_add  = ui_accent_btn("+".ptr as *u8, ID_BTN_ADD, 16.0)
+    let h_dp = au_dp(&ui_p().au, 36)
+    au_add_ll(&ui_p().au, hdr, b_sort, AU_WRAP, h_dp, 0.0, 6, 0, 0, 0)
+    au_add_ll(&ui_p().au, hdr, b_cfg, AU_WRAP, h_dp, 0.0, 6, 0, 0, 0)
+    au_add_ll(&ui_p().au, hdr, b_add, au_dp(&ui_p().au, 40), h_dp, 0.0, 6, 0, 0, 0)
+    au_add(&ui_p().au, root, hdr)
+
+    // Tabs row: Queue | Done | Browser
+    let tabs = au_linear(&ui_p().au, AU_HORIZONTAL)
+    au_set_bg_color(&ui_p().au, tabs, ui_p().c_card)
+    au_set_pad_dp(&ui_p().au, tabs, 8, 0, 8, 6)
+    let t0 = ui_make_tab("Queue", ID_TAB_QUEUE)
+    let t1 = ui_make_tab("Done", ID_TAB_DONE)
+    let t2 = ui_make_tab("Browser", ID_TAB_BROWSER)
+    let th_dp = au_dp(&ui_p().au, 38)
+    au_add_ll(&ui_p().au, tabs, t0, 0, th_dp, 1.0, 0, 0, 0, 0)
+    au_add_ll(&ui_p().au, tabs, t1, 0, th_dp, 1.0, 0, 0, 0, 0)
+    au_add_ll(&ui_p().au, tabs, t2, 0, th_dp, 1.0, 0, 0, 0, 0)
+    ui_replace_gref(&ui_p().tab_queue, t0)
+    ui_replace_gref(&ui_p().tab_done, t1)
+    ui_replace_gref(&ui_p().tab_browser, t2)
+    au_add(&ui_p().au, root, tabs)
+
+    // Category chips
+    let cs = au_hscroll(&ui_p().au)
+    au_set_hbar_off(&ui_p().au, cs)
+    let cr = au_linear(&ui_p().au, AU_HORIZONTAL)
+    au_set_pad_dp(&ui_p().au, cr, 10, 8, 10, 6)
+    au_add(&ui_p().au, cs, cr)
+    au_add(&ui_p().au, root, cs)
+    ui_replace_gref(&ui_p().chip_scroll, cs)
+    ui_replace_gref(&ui_p().chip_row, cr)
+
+    // Download list scroll
+    let ls = au_scroll(&ui_p().au)
+    let lb = au_linear(&ui_p().au, AU_VERTICAL)
+    au_set_pad_dp(&ui_p().au, lb, 10, 4, 10, 24)
+    au_add(&ui_p().au, ls, lb)
+    au_add_ll(&ui_p().au, root, ls, AU_MATCH, 0, 1.0, 0, 0, 0, 0)
+    ui_replace_gref(&ui_p().list_scroll, ls)
+    ui_replace_gref(&ui_p().list_box, lb)
+
+    // Built-in Browser Pane (WebView)
+    let bp = au_linear(&ui_p().au, AU_VERTICAL)
+    let nav = au_linear(&ui_p().au, AU_HORIZONTAL)
+    au_set_gravity(&ui_p().au, nav, AU_GRAV_CENTER_VERT)
+    au_set_pad_dp(&ui_p().au, nav, 6, 6, 6, 6)
+    au_set_bg_color(&ui_p().au, nav, ui_p().c_card)
+
+    let b_bk = ui_icon_btn("<".ptr as *u8, ID_WEB_BACK)
+    let b_fw = ui_icon_btn(">".ptr as *u8, ID_WEB_FWD)
+    let ab = au_edit(&ui_p().au, "https://...".ptr as *u8)
+    au_set_single_line(&ui_p().au, ab, true)
+    au_set_text_size(&ui_p().au, ab, 13.0)
+    au_set_text_color(&ui_p().au, ab, ui_p().c_text)
+    au_set_hint_color(&ui_p().au, ab, ui_p().c_sub)
+    au_set_round_bg(&ui_p().au, ab, ui_p().c_btn, 0, 8)
+    au_set_pad_dp(&ui_p().au, ab, 10, 6, 10, 6)
+    au_set_text(&ui_p().au, ab, "https://github.com/cyberzilla/cz-lang")
+    let b_go = ui_accent_btn("Go".ptr as *u8, ID_WEB_GO, 13.0)
+    var ua_lbl = "Mob"
+    if ui_p().desktop_ua { ua_lbl = "Desk" }
+    let b_ua = ui_icon_btn(ua_lbl.ptr as *u8, ID_WEB_UA)
+
+    au_add_ll(&ui_p().au, nav, b_bk, au_dp(&ui_p().au, 36), h_dp, 0.0, 0, 0, 0, 0)
+    au_add_ll(&ui_p().au, nav, b_fw, au_dp(&ui_p().au, 36), h_dp, 0.0, 4, 0, 0, 0)
+    au_add_ll(&ui_p().au, nav, ab, 0, h_dp, 1.0, 4, 0, 4, 0)
+    au_add_ll(&ui_p().au, nav, b_go, au_dp(&ui_p().au, 44), h_dp, 0.0, 0, 0, 0, 0)
+    au_add_ll(&ui_p().au, nav, b_ua, AU_WRAP, h_dp, 0.0, 4, 0, 0, 0)
+    au_add(&ui_p().au, bp, nav)
+
+    var init_ua = "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 Chrome/126.0 Mobile Safari/537.36 CzDM/2.0"
+    if ui_p().desktop_ua { init_ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/126.0 Safari/537.36 CzDM/2.0" }
+    let wv = au_webview(&ui_p().au, ID_WEB_VIEW, init_ua.ptr as *u8)
+    au_add_ll(&ui_p().au, bp, wv, AU_MATCH, 0, 1.0, 0, 0, 0, 0)
+    au_add_ll(&ui_p().au, root, bp, AU_MATCH, 0, 1.0, 0, 0, 0, 0)
+    ui_replace_gref(&ui_p().addr_bar, ab)
+    ui_replace_gref(&ui_p().web_view, wv)
+    ui_replace_gref(&ui_p().ua_btn, b_ua)
+    ui_replace_gref(&ui_p().browser_pane, bp)
+
+    au_set_content_view(&ui_p().au, root)
+    let _p = jni_pop_frame(ui_p().au.env, null)
+
+    ui_rebuild_chips()
+    ui_update_tabs()
+    ui_p().last_hash = 0
+}
+
+// Compute fast state fingerprint so cards only rebuild when visible data actually changes
+fn ui_compute_hash(eng: *CzdmEngine) -> u64 {
+    var h: u64 = 14695981039346656037
+    h = (h ^ (ui_p().active_tab as u64)) * 1099511628211
+    h = (h ^ ((ui_p().filter_cat + 10) as u64)) * 1099511628211
+    h = (h ^ (ui_p().sort_mode as u64)) * 1099511628211
+    h = (h ^ (eng.last_speed_bps as u64)) * 1099511628211
+    var i: usize = 0
+    while i < MAX_TASKS {
+        if eng.tasks[i].used != 0 {
+            h = (h ^ (eng.tasks[i].id as u64)) * 1099511628211
+            h = (h ^ (eng.tasks[i].state as u64)) * 1099511628211
+            h = (h ^ (eng.tasks[i].downloaded as u64)) * 1099511628211
+            h = (h ^ (eng.tasks[i].speed_bps as u64)) * 1099511628211
+            h = (h ^ (eng.tasks[i].total_size as u64)) * 1099511628211
+        }
+        i += 1
+    }
+    return h
+}
+
+fn ui_find_task_idx(eng: *CzdmEngine, task_id: i32) -> isize {
+    var i: usize = 0
+    while i < MAX_TASKS {
+        if eng.tasks[i].used != 0 && eng.tasks[i].id == task_id { return i as isize }
+        i += 1
+    }
+    return -1
+}
+
+// Pure-Cz multi-thread segment progress bar drawn onto generic CzCanvasView!
+fn ui_build_seg_bar(t: *DlTask) -> ptr {
+    let cv = au_canvas(&ui_p().au)
+    var rects: [90]f32 = [0.0; 90]   // max 1 track + 16 segment rects = 17 rects * 5 floats = 85 <= 90
+    var colors: [18]i32 = [0; 18]
+    let rad = au_dp(&ui_p().au, 4) as f32
+    var n: i32 = 0
+
+    var track_col: u32 = 0xFFE2E8F0
+    if ui_p().dark { track_col = 0xFF27272A }
+    rects[0] = 0.0; rects[1] = 0.0; rects[2] = 1.0; rects[3] = 1.0; rects[4] = rad
+    colors[0] = track_col as i32
+    n = 1
+
+    if t.state == DL_COMPLETED {
+        rects[0] = 0.0; rects[1] = 0.0; rects[2] = 1.0; rects[3] = 1.0; rects[4] = rad
+        colors[0] = 0xFF10B981 as i32 // emerald
+        au_canvas_set_rects(&ui_p().au, cv, &rects[0], &colors[0], 1)
+        return cv
+    }
+
+    var fill_a: u32 = 0xFF06B6D4
+    var fill_b: u32 = 0xFF3B82F6
+    if t.state == DL_PAUSED { fill_a = 0xFFF59E0B; fill_b = 0xFFF59E0B }
+    else if t.state == DL_FAILED { fill_a = 0xFFEF4444; fill_b = 0xFFEF4444 }
+
+    if t.active_segs > 0 && t.total_size > 0 {
+        let sc = t.active_segs
+        var gap: f32 = 0.0
+        if sc > 1 { gap = 0.008 }
+        let usable: f32 = 1.0 - gap * ((sc - 1) as f32)
+        var cur_x: f32 = 0.0
+        var si: i32 = 0
+        while si < sc && si < 16 && n < 18 {
+            let s = &t.segs[si as usize]
+            var sl: i64 = 0
+            if s.end >= s.start { sl = (s.end - s.start) + 1 }
+            var sw: f32 = usable / (sc as f32)
+            if sl > 0 { sw = usable * ((sl as f32) / (t.total_size as f32)) }
+            if sl > 0 && s.done > 0 {
+                var frac = (s.done as f32) / (sl as f32)
+                if frac > 1.0 { frac = 1.0 }
+                let fw = sw * frac
+                let o = (n as usize) * 5
+                rects[o] = cur_x; rects[o + 1] = 0.0; rects[o + 2] = fw; rects[o + 3] = 1.0; rects[o + 4] = 0.0
+                var col = fill_a
+                if (si & 1) != 0 { col = fill_b }
+                colors[n as usize] = col as i32
+                n += 1
+            }
+            cur_x = cur_x + sw + gap
+            si += 1
+        }
+    } else if t.total_size > 0 && t.downloaded > 0 {
+        var frac = (t.downloaded as f32) / (t.total_size as f32)
+        if frac > 1.0 { frac = 1.0 }
+        let o = 5
+        rects[o] = 0.0; rects[o + 1] = 0.0; rects[o + 2] = frac; rects[o + 3] = 1.0; rects[o + 4] = rad
+        colors[1] = fill_a as i32
+        n = 2
+    }
+    au_canvas_set_rects(&ui_p().au, cv, &rects[0], &colors[0], n)
+    return cv
+}
+
+fn ui_sort_before(a: *DlTask, b: *DlTask, mode: i32) -> bool {
+    if mode == SORT_SIZE { return a.total_size > b.total_size }
+    if mode == SORT_PROGRESS {
+        var pa: f32 = 0.0; var pb: f32 = 0.0
+        if a.total_size > 0 { pa = (a.downloaded as f32) / (a.total_size as f32) }
+        if b.total_size > 0 { pb = (b.downloaded as f32) / (b.total_size as f32) }
+        return pa > pb
+    }
+    if mode == SORT_NAME {
+        var i: usize = 0
+        while a.name[i] != 0 && b.name[i] != 0 {
+            var ca = a.name[i]; var cb = b.name[i]
+            if ca >= 65 && ca <= 90 { ca = (ca + 32) as u8 }
+            if cb >= 65 && cb <= 90 { cb = (cb + 32) as u8 }
+            if ca != cb { return ca < cb }
+            i += 1
+        }
+        return a.name[i] == 0 && b.name[i] != 0
+    }
+    return a.created_ms > b.created_ms
+}
+
+fn ui_sync_fg_service(active: i32, speed: i64) -> void {
+    if active > 0 {
+        var txt: [96]u8 = [0; 96]
+        var sb: [32]u8 = [0; 32]
+        ui_append_i32(&txt[0], 96, active)
+        let _r1 = cstr_append_str(&txt[0], 96, " active  •  ")
+        ui_fmt_bytes(&sb[0], 32, speed)
+        let _r2 = cstr_append(&txt[0], 96, &sb[0])
+        let _r3 = cstr_append_str(&txt[0], 96, "/s")
+        au_fg_start(&ui_p().au, "czdm_downloads".ptr as *u8, "CzDM Download Manager".ptr as *u8, &txt[0], 1001)
+        ui_p().svc_running = true
+    } else if ui_p().svc_running {
+        au_fg_stop(&ui_p().au)
+        ui_p().svc_running = false
+    }
+}
+
+fn ui_refresh(force: bool) -> void {
+    let eng = ui_p().eng
+    if (eng as usize) == 0 { return }
+
+    var active: i32 = 0
+    var agg_spd: i64 = 0
+    var idxs: [32]i32 = [0; 32]
+    var n_show: i32 = 0
+
+    spin_lock(&eng.lock)
+    var i: usize = 0
+    while i < MAX_TASKS {
+        if eng.tasks[i].used != 0 {
+            let st = eng.tasks[i].state
+            if st == DL_DOWNLOADING || st == DL_PROBING { active += 1; agg_spd += eng.tasks[i].speed_bps }
+            let is_done = st == DL_COMPLETED
+            let tab_ok = (ui_p().active_tab == 0 && !is_done) || (ui_p().active_tab == 1 && is_done)
+            let cat_ok = ui_p().filter_cat == -1 || eng.tasks[i].category == ui_p().filter_cat
+            if tab_ok && cat_ok {
+                idxs[n_show as usize] = i as i32
+                n_show += 1
+            }
+        }
+        i += 1
+    }
+    eng.last_speed_bps = agg_spd
+    let h = ui_compute_hash(eng)
+    spin_unlock(&eng.lock)
+
+    // Simple insertion sort of displayed task indices
+    var a: i32 = 1
+    while a < n_show {
+        let key = idxs[a as usize]
+        var b = a - 1
+        while b >= 0 && ui_sort_before(&eng.tasks[key as usize], &eng.tasks[idxs[b as usize] as usize], ui_p().sort_mode) {
+            idxs[(b + 1) as usize] = idxs[b as usize]
+            b -= 1
+        }
+        idxs[(b + 1) as usize] = key
+        a += 1
+    }
+
+    if jni_push_frame(ui_p().au.env, 32) == 0 {
+        var spd_txt: [48]u8 = [0; 48]
+        var sb: [32]u8 = [0; 32]
+        let _s0 = cstr_copy_str(&spd_txt[0], 48, "↓ ")
+        ui_fmt_bytes(&sb[0], 32, agg_spd)
+        let _s1 = cstr_append(&spd_txt[0], 48, &sb[0])
+        let _s2 = cstr_append_str(&spd_txt[0], 48, "/s")
+        au_set_text_z(&ui_p().au, ui_p().speed_badge, &spd_txt[0])
+        ui_sync_fg_service(active, agg_spd)
+        let _p0 = jni_pop_frame(ui_p().au.env, null)
+    }
+
+    if ui_p().active_tab == 2 { return }
+    if !force && h == ui_p().last_hash { return }
+    ui_p().last_hash = h
+
+    if jni_push_frame(ui_p().au.env, 384) != 0 { return }
+    au_clear(&ui_p().au, ui_p().list_box)
+
+    if n_show == 0 {
+        var msg = "Queue is empty.\nTap + to add a download or open Browser tab."
+        if ui_p().active_tab == 1 { msg = "No completed downloads yet." }
+        let empty = au_text(&ui_p().au, msg.ptr as *u8)
+        au_set_text_color(&ui_p().au, empty, ui_p().c_sub)
+        au_set_text_size(&ui_p().au, empty, 14.0)
+        au_set_gravity(&ui_p().au, empty, AU_GRAV_CENTER)
+        au_set_pad_dp(&ui_p().au, empty, 24, 48, 24, 24)
+        au_add(&ui_p().au, ui_p().list_box, empty)
+    } else {
+        var k: i32 = 0
+        while k < n_show {
+            if jni_push_frame(ui_p().au.env, 96) != 0 { break }
+            let t = &eng.tasks[idxs[k as usize] as usize]
+            let card = au_linear(&ui_p().au, AU_VERTICAL)
+            au_set_round_bg(&ui_p().au, card, ui_p().c_card, ui_p().c_border, 12)
+            au_set_pad_dp(&ui_p().au, card, 12, 10, 12, 10)
+
+            // Top row: filename + category/thread badge
+            let top = au_linear(&ui_p().au, AU_HORIZONTAL)
+            au_set_gravity(&ui_p().au, top, AU_GRAV_CENTER_VERT)
+            let tv_nm = au_text(&ui_p().au, &t.name[0])
+            au_set_text_color(&ui_p().au, tv_nm, ui_p().c_text)
+            au_set_text_size(&ui_p().au, tv_nm, 14.0)
+            au_set_bold(&ui_p().au, tv_nm)
+            au_set_single_line(&ui_p().au, tv_nm, true)
+            au_set_ellipsize_mid(&ui_p().au, tv_nm)
+            au_add_ll(&ui_p().au, top, tv_nm, 0, AU_WRAP, 1.0, 0, 0, 0, 0)
+
+            var bd: [48]u8 = [0; 48]
+            let _b0 = cstr_copy_str(&bd[0], 48, ui_cat_name(t.category))
+            let _b1 = cstr_append_str(&bd[0], 48, " • ")
+            ui_append_i32(&bd[0], 48, t.threads)
+            let _b2 = cstr_append_str(&bd[0], 48, "T")
+            if t.accept_ranges == 0 { let _b3 = cstr_append_str(&bd[0], 48, " (1x)") }
+            let badge = au_text(&ui_p().au, &bd[0])
+            au_set_text_color(&ui_p().au, badge, ui_p().c_accent)
+            au_set_text_size(&ui_p().au, badge, 10.0)
+            au_set_pad_dp(&ui_p().au, badge, 6, 2, 6, 2)
+            au_set_round_bg(&ui_p().au, badge, ui_p().c_btn, 0, 6)
+            au_add(&ui_p().au, top, badge)
+            au_add(&ui_p().au, card, top)
+
+            // Multi-thread segment progress bar (CzCanvasView)
+            let bar = ui_build_seg_bar(t)
+            au_add_ll(&ui_p().au, card, bar, AU_MATCH, au_dp(&ui_p().au, 8), 0.0, 0, 8, 0, 6)
+
+            // Metrics row
+            var meta: [256]u8 = [0; 256]
+            var tmp: [32]u8 = [0; 32]
+            ui_fmt_bytes(&tmp[0], 32, t.downloaded)
+            let _m0 = cstr_copy(&meta[0], 256, &tmp[0])
+            let _m1 = cstr_append_str(&meta[0], 256, " / ")
+            ui_fmt_bytes(&tmp[0], 32, t.total_size)
+            let _m2 = cstr_append(&meta[0], 256, &tmp[0])
+            if t.total_size > 0 {
+                var pct10 = (t.downloaded * 1000) / t.total_size
+                if pct10 > 1000 { pct10 = 1000 }
+                let _mp0 = cstr_append_str(&meta[0], 256, " (")
+                ui_append_u64(&meta[0], 256, (pct10 / 10) as u64)
+                cstr_append_ch(&meta[0], 256, 46)
+                ui_append_u64(&meta[0], 256, (pct10 % 10) as u64)
+                let _mp1 = cstr_append_str(&meta[0], 256, "%)")
+            }
+            let _m3 = cstr_append_str(&meta[0], 256, "  •  ")
+            let _m4 = cstr_append_str(&meta[0], 256, ui_state_name(t.state))
+            if t.state == DL_DOWNLOADING {
+                let _m5 = cstr_append_str(&meta[0], 256, "  •  ")
+                ui_fmt_bytes(&tmp[0], 32, t.speed_bps)
+                let _m6 = cstr_append(&meta[0], 256, &tmp[0])
+                let _m7 = cstr_append_str(&meta[0], 256, "/s  •  ETA ")
+                ui_fmt_eta(&tmp[0], 32, t.eta_sec)
+                let _m8 = cstr_append(&meta[0], 256, &tmp[0])
+            } else if t.state == DL_FAILED && t.err_msg[0] != 0 {
+                let _m9 = cstr_append_str(&meta[0], 256, "  •  ")
+                let _ma = cstr_append(&meta[0], 256, &t.err_msg[0])
+            }
+            let tv_meta = au_text(&ui_p().au, &meta[0])
+            if t.state == DL_FAILED { au_set_text_color(&ui_p().au, tv_meta, 0xFFEF4444) }
+            else { au_set_text_color(&ui_p().au, tv_meta, ui_p().c_sub) }
+            au_set_text_size(&ui_p().au, tv_meta, 11.0)
+            au_add(&ui_p().au, card, tv_meta)
+
+            // Action buttons
+            let acts = au_linear(&ui_p().au, AU_HORIZONTAL)
+            au_set_pad_dp(&ui_p().au, acts, 0, 8, 0, 0)
+            let bh = au_dp(&ui_p().au, 32)
+            if t.state == DL_DOWNLOADING || t.state == DL_PROBING || t.state == DL_PENDING || t.state == DL_SCHEDULED {
+                au_add_ll(&ui_p().au, acts, ui_icon_btn("Pause".ptr as *u8, ID_PAUSE_BASE + t.id), AU_WRAP, bh, 0.0, 0, 0, 6, 0)
+            } else if t.state == DL_PAUSED || t.state == DL_FAILED {
+                var rlbl = "Resume"
+                if t.state == DL_FAILED { rlbl = "Retry" }
+                au_add_ll(&ui_p().au, acts, ui_icon_btn(rlbl.ptr as *u8, ID_RESUME_BASE + t.id), AU_WRAP, bh, 0.0, 0, 0, 6, 0)
+            } else if t.state == DL_COMPLETED {
+                au_add_ll(&ui_p().au, acts, ui_icon_btn("Path".ptr as *u8, ID_PATH_BASE + t.id), AU_WRAP, bh, 0.0, 0, 0, 6, 0)
+            }
+            au_add_ll(&ui_p().au, acts, ui_icon_btn("Delete".ptr as *u8, ID_DEL_BASE + t.id), AU_WRAP, bh, 0.0, 0, 0, 6, 0)
+            au_add(&ui_p().au, card, acts)
+
+            au_add_ll(&ui_p().au, ui_p().list_box, card, AU_MATCH, AU_WRAP, 0.0, 0, 0, 0, 8)
+            let _pk = jni_pop_frame(ui_p().au.env, null)
+            k += 1
+        }
+    }
+    let _p = jni_pop_frame(ui_p().au.env, null)
+}
+
+// ---------- Dialogs ----------
+fn ui_show_add_dialog(prefill_z: *u8) -> void {
+    let eng = ui_p().eng
+    if jni_push_frame(ui_p().au.env, 64) != 0 { return }
+    let box = au_linear(&ui_p().au, AU_VERTICAL)
+    au_set_pad_dp(&ui_p().au, box, 18, 12, 18, 6)
+
+    let et_u = au_edit(&ui_p().au, "https://example.com/file.zip".ptr as *u8)
+    au_set_input_type(&ui_p().au, et_u, AU_INPUT_TEXT_URI)
+    if (prefill_z as usize) != 0 && prefill_z[0] != 0 { au_set_text_z(&ui_p().au, et_u, prefill_z) }
+    au_add(&ui_p().au, box, et_u)
+
+    let et_n = au_edit(&ui_p().au, "Filename (optional, auto-detected)".ptr as *u8)
+    au_add(&ui_p().au, box, et_n)
+
+    var def_th: i32 = 8
+    if (eng as usize) != 0 { def_th = eng.default_threads }
+    var th_txt: [32]u8 = [0; 32]
+    let _t0 = cstr_copy_str(&th_txt[0], 32, "Threads: ")
+    ui_append_i32(&th_txt[0], 32, def_th)
+    let tv_th = au_text(&ui_p().au, &th_txt[0])
+    au_set_pad_dp(&ui_p().au, tv_th, 0, 10, 0, 2)
+    au_add(&ui_p().au, box, tv_th)
+
+    let sb = au_seek(&ui_p().au, 15, def_th - 1, ID_SEEK_ADD_TH)
+    au_add(&ui_p().au, box, sb)
+
+    let tv_sc = au_text(&ui_p().au, "Schedule:".ptr as *u8)
+    au_set_pad_dp(&ui_p().au, tv_sc, 0, 10, 0, 2)
+    au_add(&ui_p().au, box, tv_sc)
+
+    let sp = au_spinner(&ui_p().au, "Start Now\nIn 1 min\nIn 5 min\nIn 15 min\nIn 30 min\nIn 1 hour".ptr as *u8, 0)
+    au_add(&ui_p().au, box, sp)
+
+    ui_replace_gref(&ui_p().d_url, et_u)
+    ui_replace_gref(&ui_p().d_name, et_n)
+    ui_replace_gref(&ui_p().d_th_lbl, tv_th)
+    ui_replace_gref(&ui_p().d_th_seek, sb)
+    ui_replace_gref(&ui_p().d_sched_sp, sp)
+
+    au_alert(&ui_p().au, DLG_ADD, "Add Download".ptr as *u8, "".ptr as *u8, box, "Start".ptr as *u8, "".ptr as *u8, "Cancel".ptr as *u8)
+    let _p = jni_pop_frame(ui_p().au.env, null)
+}
+
+fn ui_show_settings_dialog() -> void {
+    let eng = ui_p().eng
+    if (eng as usize) == 0 { return }
+    if jni_push_frame(ui_p().au.env, 96) != 0 { return }
+
+    let sv = au_scroll(&ui_p().au)
+    let box = au_linear(&ui_p().au, AU_VERTICAL)
+    au_set_pad_dp(&ui_p().au, box, 18, 12, 18, 6)
+
+    var mc_txt: [48]u8 = [0; 48]
+    let _a0 = cstr_copy_str(&mc_txt[0], 48, "Max simultaneous downloads: ")
+    ui_append_i32(&mc_txt[0], 48, eng.max_concurrent)
+    let tv_mc = au_text(&ui_p().au, &mc_txt[0])
+    au_add(&ui_p().au, box, tv_mc)
+    let sb_mc = au_seek(&ui_p().au, 4, eng.max_concurrent - 1, ID_SEEK_CFG_MC)
+    au_add(&ui_p().au, box, sb_mc)
+
+    var dt_txt: [48]u8 = [0; 48]
+    let _b0 = cstr_copy_str(&dt_txt[0], 48, "Default threads per file: ")
+    ui_append_i32(&dt_txt[0], 48, eng.default_threads)
+    let tv_dt = au_text(&ui_p().au, &dt_txt[0])
+    au_set_pad_dp(&ui_p().au, tv_dt, 0, 8, 0, 0)
+    au_add(&ui_p().au, box, tv_dt)
+    let sb_dt = au_seek(&ui_p().au, 15, eng.default_threads - 1, ID_SEEK_CFG_DT)
+    au_add(&ui_p().au, box, sb_dt)
+
+    let tv_sl = au_text(&ui_p().au, "Speed limit:".ptr as *u8)
+    au_set_pad_dp(&ui_p().au, tv_sl, 0, 8, 0, 0)
+    au_add(&ui_p().au, box, tv_sl)
+    var sel_idx: i32 = 0
+    var pi: i32 = 0
+    while pi < 6 {
+        if ui_speed_preset(pi) == eng.speed_limit_kbps { sel_idx = pi }
+        pi += 1
+    }
+    let sp_sl = au_spinner(&ui_p().au, "Unlimited\n256 KB/s\n512 KB/s\n1 MB/s\n2 MB/s\n5 MB/s".ptr as *u8, sel_idx)
+    au_add(&ui_p().au, box, sp_sl)
+
+    let cb_wifi = au_check(&ui_p().au, "Wi-Fi only".ptr as *u8, eng.wifi_only != 0, 0)
+    let cb_auto = au_check(&ui_p().au, "Auto-resume on error / reconnect".ptr as *u8, eng.auto_resume != 0, 0)
+    let cb_dark = au_check(&ui_p().au, "Dark theme".ptr as *u8, ui_p().dark, 0)
+    au_add(&ui_p().au, box, cb_wifi)
+    au_add(&ui_p().au, box, cb_auto)
+    au_add(&ui_p().au, box, cb_dark)
+
+    let row = au_linear(&ui_p().au, AU_HORIZONTAL)
+    au_set_pad_dp(&ui_p().au, row, 0, 8, 0, 4)
+    let bh = au_dp(&ui_p().au, 36)
+    au_add_ll(&ui_p().au, row, ui_icon_btn("Pause All".ptr as *u8, ID_PAUSE_ALL), 0, bh, 1.0, 0, 0, 6, 0)
+    au_add_ll(&ui_p().au, row, ui_icon_btn("Resume All".ptr as *u8, ID_RESUME_ALL), 0, bh, 1.0, 0, 0, 0, 0)
+    au_add(&ui_p().au, box, row)
+
+    let about = au_text(&ui_p().au, "\nCzDM v2.0 | 100% Cz-lang UI & Engine (zero local Java, zero-NDK, zero-Gradle)\nRFC 8446 TLS 1.3 (ChaCha20-Poly1305, AES-128/256-GCM) + X.509 System CA\nBuilt with love by Cyberzilla".ptr as *u8)
+    au_set_text_size(&ui_p().au, about, 11.0)
+    au_set_text_color(&ui_p().au, about, 0xFF94A3B8)
+    au_add(&ui_p().au, box, about)
+
+    au_add(&ui_p().au, sv, box)
+
+    ui_replace_gref(&ui_p().d_mc_lbl, tv_mc)
+    ui_replace_gref(&ui_p().d_mc_seek, sb_mc)
+    ui_replace_gref(&ui_p().d_dt_lbl, tv_dt)
+    ui_replace_gref(&ui_p().d_dt_seek, sb_dt)
+    ui_replace_gref(&ui_p().d_spd_sp, sp_sl)
+    ui_replace_gref(&ui_p().d_wifi_cb, cb_wifi)
+    ui_replace_gref(&ui_p().d_auto_cb, cb_auto)
+    ui_replace_gref(&ui_p().d_dark_cb, cb_dark)
+
+    au_alert(&ui_p().au, DLG_SETTINGS, "Settings & Queue".ptr as *u8, "".ptr as *u8, sv, "Save".ptr as *u8, "".ptr as *u8, "Close".ptr as *u8)
+    let _p = jni_pop_frame(ui_p().au.env, null)
+}
+
+fn ui_load_web_url(raw_z: *u8) -> void {
+    var buf: [2080]u8 = [0; 2080]
+    let n = cstr_len(raw_z)
+    if n == 0 { return }
+    let has_http = n >= 7 && raw_z[0] == 104 && raw_z[1] == 116 && raw_z[2] == 116 && raw_z[3] == 112 && raw_z[4] == 58
+    let has_https = n >= 8 && raw_z[0] == 104 && raw_z[1] == 116 && raw_z[2] == 116 && raw_z[3] == 112 && raw_z[4] == 115 && raw_z[5] == 58
+    if !has_http && !has_https {
+        let _p0 = cstr_copy_str(&buf[0], 2080, "https://")
+        let _p1 = cstr_append(&buf[0], 2080, raw_z)
+    } else {
+        let _p2 = cstr_copy(&buf[0], 2080, raw_z)
+    }
+    au_web_load(&ui_p().au, ui_p().web_view, &buf[0])
+}
+
+// ---------- Host Lifecycle & Event Handlers ----------
+fn app_on_create(env: ptr, act: ptr, jdir: ptr, jintent_url: ptr) -> void {
+    if g_ui_ptr != null { plat_free(g_ui_ptr) }
+    g_ui_ptr = plat_alloc(sizeof(AppUiState))
+    if g_ui_ptr == null { return }
+    if !au_init(&ui_p().au, env, act) { return }
+    ui_p().active_tab = 0
+    ui_p().filter_cat = -1
+    ui_p().sort_mode = 0
+    ui_p().dark = au_pref_get_bool(&ui_p().au, "dark", true)
+
+    var base: [384]u8 = [0; 384]
+    let _dn = jni_copy_str(env, jdir, &base[0], 384)
+    let _sa = cstr_append_str(&base[0], 384, "/CzDM")
+    plat_mkdir(&base[0])
+    ui_p().eng = czdm_init(&base[0])
+    if (ui_p().eng as usize) != 0 {
+        let nf = au_net_flags(&ui_p().au)
+        czdm_set_network(ui_p().eng, nf & 1, (nf >> 1) & 1)
+    }
+
+    ui_build_root()
+    ui_refresh(true)
+
+    var iu: [2048]u8 = [0; 2048]
+    let il = jni_copy_str(env, jintent_url, &iu[0], 2048)
+    if il > 0 { ui_show_add_dialog(&iu[0]) }
+    au_timer_start(&ui_p().au, 450)
+}
+
+fn app_on_intent(env: ptr, jurl: ptr) -> void {
+    ui_p().au.env = env
+    var u: [2048]u8 = [0; 2048]
+    if jni_copy_str(env, jurl, &u[0], 2048) > 0 {
+        ui_show_add_dialog(&u[0])
+    }
+}
+
+fn app_on_tick(env: ptr, now_ms: i64, online: i32, wifi: i32) -> void {
+    ui_p().au.env = env
+    if (ui_p().eng as usize) == 0 { return }
+    czdm_set_network(ui_p().eng, online, wifi)
+    czdm_tick(ui_p().eng, now_ms)
+    ui_refresh(false)
+}
+
+fn app_on_event(env: ptr, kind: i32, id: i32, arg1: i32, jtext: ptr) -> void {
+    ui_p().au.env = env
+    let eng = ui_p().eng
+    if (eng as usize) == 0 { return }
+
+    if kind == AU_EVT_CLICK {
+        if id == ID_BTN_SORT {
+            au_single_choice(&ui_p().au, DLG_SORT, "Sort downloads by".ptr as *u8, "Date\nName\nSize\nProgress".ptr as *u8, ui_p().sort_mode)
+        } else if id == ID_BTN_CFG {
+            ui_show_settings_dialog()
+        } else if id == ID_BTN_ADD {
+            var clip: [2048]u8 = [0; 2048]
+            let cl = au_clipboard(&ui_p().au, &clip[0], 2048)
+            let is_url = cl >= 8 && clip[0] == 104 && clip[1] == 116 && clip[2] == 116 && clip[3] == 112
+            if is_url { ui_show_add_dialog(&clip[0]) } else { ui_show_add_dialog("".ptr as *u8) }
+        } else if id >= ID_TAB_QUEUE && id <= ID_TAB_BROWSER {
+            ui_p().active_tab = id - ID_TAB_QUEUE
+            ui_update_tabs()
+            if ui_p().active_tab == 2 && !au_web_has_url(&ui_p().au, ui_p().web_view) {
+                var u: [512]u8 = [0; 512]
+                let _un = au_get_text(&ui_p().au, ui_p().addr_bar, &u[0], 512)
+                ui_load_web_url(&u[0])
+            }
+            ui_refresh(true)
+        } else if id >= ID_CHIP_BASE && id < ID_CHIP_BASE + 8 {
+            ui_p().filter_cat = ui_chip_val(id - ID_CHIP_BASE)
+            ui_rebuild_chips()
+            ui_refresh(true)
+        } else if id == ID_WEB_BACK {
+            au_web_back(&ui_p().au, ui_p().web_view)
+        } else if id == ID_WEB_FWD {
+            au_web_fwd(&ui_p().au, ui_p().web_view)
+        } else if id == ID_WEB_GO {
+            var u: [512]u8 = [0; 512]
+            let _un = au_get_text(&ui_p().au, ui_p().addr_bar, &u[0], 512)
+            ui_load_web_url(&u[0])
+        } else if id == ID_WEB_UA {
+            ui_p().desktop_ua = !ui_p().desktop_ua
+            var lbl = "Mob"; var ua = "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 Chrome/126.0 Mobile Safari/537.36 CzDM/2.0"
+            if ui_p().desktop_ua { lbl = "Desk"; ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/126.0 Safari/537.36 CzDM/2.0" }
+            au_set_text(&ui_p().au, ui_p().ua_btn, lbl)
+            au_web_set_ua(&ui_p().au, ui_p().web_view, ua.ptr as *u8)
+            au_web_reload(&ui_p().au, ui_p().web_view)
+        } else if id == ID_PAUSE_ALL {
+            czdm_pause_all(eng); ui_refresh(true)
+        } else if id == ID_RESUME_ALL {
+            czdm_resume_all(eng); ui_refresh(true)
+        } else if id >= ID_PAUSE_BASE && id < ID_RESUME_BASE {
+            let _r = czdm_pause_task(eng, id - ID_PAUSE_BASE); ui_refresh(true)
+        } else if id >= ID_RESUME_BASE && id < ID_PATH_BASE {
+            let _r = czdm_resume_task(eng, id - ID_RESUME_BASE); ui_refresh(true)
+        } else if id >= ID_PATH_BASE && id < ID_DEL_BASE {
+            let idx = ui_find_task_idx(eng, id - ID_PATH_BASE)
+            if idx >= 0 {
+                let t = &eng.tasks[idx as usize]
+                var msg: [2624]u8 = [0; 2624]
+                let _p0 = cstr_copy_str(&msg[0], 2624, "Saved to:\n")
+                let _p1 = cstr_append(&msg[0], 2624, &t.save_path[0])
+                let _p2 = cstr_append_str(&msg[0], 2624, "\n\nURL:\n")
+                let _p3 = cstr_append(&msg[0], 2624, &t.url[0])
+                au_alert(&ui_p().au, DLG_PATH, &t.name[0], &msg[0], null, "OK".ptr as *u8, "".ptr as *u8, "".ptr as *u8)
+            }
+        } else if id >= ID_DEL_BASE && id < ID_DEL_BASE + 10000 {
+            let tid = id - ID_DEL_BASE
+            let idx = ui_find_task_idx(eng, tid)
+            if idx >= 0 {
+                ui_p().del_task_id = tid
+                var title: [192]u8 = [0; 192]
+                let _d0 = cstr_copy_str(&title[0], 192, "Remove ")
+                let _d1 = cstr_append(&title[0], 192, &eng.tasks[idx as usize].name[0])
+                cstr_append_ch(&title[0], 192, 63)
+                au_alert(&ui_p().au, DLG_DELETE, &title[0], "".ptr as *u8, null, "Remove + File".ptr as *u8, "List Only".ptr as *u8, "Cancel".ptr as *u8)
+            }
+        }
+    } else if kind == AU_EVT_SEEK {
+        var lbl: [48]u8 = [0; 48]
+        if id == ID_SEEK_ADD_TH && ui_p().d_th_lbl != null {
+            let _r = cstr_copy_str(&lbl[0], 48, "Threads: "); ui_append_i32(&lbl[0], 48, arg1 + 1)
+            au_set_text_z(&ui_p().au, ui_p().d_th_lbl, &lbl[0])
+        } else if id == ID_SEEK_CFG_MC && ui_p().d_mc_lbl != null {
+            let _r = cstr_copy_str(&lbl[0], 48, "Max simultaneous downloads: "); ui_append_i32(&lbl[0], 48, arg1 + 1)
+            au_set_text_z(&ui_p().au, ui_p().d_mc_lbl, &lbl[0])
+        } else if id == ID_SEEK_CFG_DT && ui_p().d_dt_lbl != null {
+            let _r = cstr_copy_str(&lbl[0], 48, "Default threads per file: "); ui_append_i32(&lbl[0], 48, arg1 + 1)
+            au_set_text_z(&ui_p().au, ui_p().d_dt_lbl, &lbl[0])
+        }
+    } else if kind == AU_EVT_SINGLE_ITEM && id == DLG_SORT {
+        ui_p().sort_mode = arg1
+        ui_refresh(true)
+    } else if kind == AU_EVT_DIALOG_POS {
+        if id == DLG_ADD {
+            var u: [2048]u8 = [0; 2048]; var nm: [160]u8 = [0; 160]
+            let _ul = au_get_text(&ui_p().au, ui_p().d_url, &u[0], 2048)
+            let nl = au_get_text(&ui_p().au, ui_p().d_name, &nm[0], 160)
+            let threads = au_seek_get(&ui_p().au, ui_p().d_th_seek) + 1
+            let sched_off = ui_sched_ms(au_spinner_get(&ui_p().au, ui_p().d_sched_sp))
+            var sched_at: i64 = 0
+            if sched_off > 0 { sched_at = plat_epoch_ms() + sched_off }
+            var nm_ptr: *u8 = null as *u8
+            if nl > 0 { nm_ptr = &nm[0] }
+            let tid = czdm_add_task(eng, &u[0], nm_ptr, threads, sched_at)
+            if tid <= 0 {
+                au_toast(&ui_p().au, "Invalid URL (use http:// or https://)")
+            } else {
+                ui_p().active_tab = 0
+                ui_update_tabs()
+                ui_refresh(true)
+                au_toast(&ui_p().au, "Download added!")
+            }
+        } else if id == DLG_SETTINGS {
+            let mc = au_seek_get(&ui_p().au, ui_p().d_mc_seek) + 1
+            let dt = au_seek_get(&ui_p().au, ui_p().d_dt_seek) + 1
+            let sl = ui_speed_preset(au_spinner_get(&ui_p().au, ui_p().d_spd_sp))
+            var wo: i32 = 0; if au_is_checked(&ui_p().au, ui_p().d_wifi_cb) { wo = 1 }
+            var ar: i32 = 0; if au_is_checked(&ui_p().au, ui_p().d_auto_cb) { ar = 1 }
+            let nd = au_is_checked(&ui_p().au, ui_p().d_dark_cb)
+            czdm_set_settings(eng, mc, dt, sl, wo, ar)
+            if nd != ui_p().dark {
+                ui_p().dark = nd
+                au_pref_set_bool(&ui_p().au, "dark", nd)
+                ui_build_root()
+            }
+            ui_refresh(true)
+        } else if id == DLG_DELETE {
+            let _r = czdm_remove_task(eng, ui_p().del_task_id, 1); ui_refresh(true)
+        }
+    } else if kind == AU_EVT_DIALOG_NEU && id == DLG_DELETE {
+        let _r = czdm_remove_task(eng, ui_p().del_task_id, 0); ui_refresh(true)
+    } else if kind == AU_EVT_WEB_FINISHED && id == ID_WEB_VIEW && ui_p().addr_bar != null {
+        var u: [2048]u8 = [0; 2048]
+        if jni_copy_str(env, jtext, &u[0], 2048) > 0 { au_set_text_z(&ui_p().au, ui_p().addr_bar, &u[0]) }
+    } else if kind == AU_EVT_WEB_DOWNLOAD && id == ID_WEB_VIEW {
+        var u: [2048]u8 = [0; 2048]
+        if jni_copy_str(env, jtext, &u[0], 2048) > 0 {
+            au_toast(&ui_p().au, "Intercepted download!")
+            ui_show_add_dialog(&u[0])
+        }
+    }
+}
+
+fn app_on_destroy(env: ptr) -> void {
+    ui_p().au.env = env
+    if !ui_p().svc_running && (ui_p().eng as usize) != 0 {
+        czdm_shutdown(ui_p().eng)
+        ui_p().eng = null as *CzdmEngine
+    }
+    au_destroy(&ui_p().au, env)
+}
+
+#endif

@@ -1,0 +1,447 @@
+// std/android_ui.cz — Pure-Cz Android Native UI SDK over std.jni + generic CzHost (com.czlang.host.*)
+// Lets Cz-lang apps build full native Android UIs, dialogs, WebView, Foreground Service, Toast,
+// SharedPreferences, Clipboard, and CzCanvasView vector bars with ZERO local Java files per app!
+use std.jni
+
+// Event kinds emitted by com.czlang.host.CzActivity.czOnEvent(kind, id, arg1, text)
+const AU_EVT_CLICK: i32        = 1
+const AU_EVT_SEEK: i32         = 2
+const AU_EVT_CHECK: i32        = 3
+const AU_EVT_DIALOG_POS: i32   = 4
+const AU_EVT_DIALOG_NEU: i32   = 5
+const AU_EVT_DIALOG_NEG: i32   = 6
+const AU_EVT_SINGLE_ITEM: i32  = 7
+const AU_EVT_WEB_FINISHED: i32 = 8
+const AU_EVT_WEB_DOWNLOAD: i32 = 9
+
+// Android layout/view constants
+const AU_MATCH: i32      = -1
+const AU_WRAP: i32       = -2
+const AU_HORIZONTAL: i32 = 0
+const AU_VERTICAL: i32   = 1
+const AU_VISIBLE: i32    = 0
+const AU_GONE: i32       = 8
+const AU_GRAV_CENTER: i32        = 17
+const AU_GRAV_CENTER_VERT: i32   = 16
+const AU_INPUT_TEXT_URI: i32     = 17  // TYPE_CLASS_TEXT | TYPE_TEXT_VARIATION_URI
+
+struct AuCtx {
+    env: ptr,
+    act: ptr,       // GlobalRef to CzActivity
+    act_cls: ptr,   // GlobalRef to com/czlang/host/CzActivity
+    m_dp: ptr,
+    m_round_bg: ptr,
+    m_attach_click: ptr,
+    m_attach_seek: ptr,
+    m_attach_check: ptr,
+    m_spinner_items: ptr,
+    m_web_setup: ptr,
+    m_web_ua: ptr,
+    m_toast: ptr,
+    m_alert: ptr,
+    m_single_choice: ptr,
+    m_timer_start: ptr,
+    m_timer_stop: ptr,
+    m_fg_start: ptr,
+    m_fg_stop: ptr,
+    m_net_flags: ptr,
+    m_clipboard: ptr,
+    m_pref_get_b: ptr,
+    m_pref_set_b: ptr,
+    m_set_content: ptr
+}
+
+fn au_init(ctx: *AuCtx, env: ptr, act_local: ptr) -> bool {
+    *ctx = AuCtx{}
+    ctx.env = env
+    ctx.act = jni_global_ref(env, act_local)
+    let cls = jni_obj_class(env, act_local)
+    ctx.act_cls = jni_global_ref(env, cls)
+    jni_del_local(env, cls)
+    if ctx.act == null || ctx.act_cls == null { return false }
+
+    let c = ctx.act_cls
+    ctx.m_dp            = jni_method(env, c, "dp".ptr as *u8, "(I)I".ptr as *u8)
+    ctx.m_round_bg      = jni_method(env, c, "makeRoundBg".ptr as *u8, "(III)Landroid/graphics/drawable/GradientDrawable;".ptr as *u8)
+    ctx.m_attach_click  = jni_method(env, c, "attachClick".ptr as *u8, "(Landroid/view/View;I)V".ptr as *u8)
+    ctx.m_attach_seek   = jni_method(env, c, "attachSeek".ptr as *u8, "(Landroid/widget/SeekBar;I)V".ptr as *u8)
+    ctx.m_attach_check  = jni_method(env, c, "attachCheck".ptr as *u8, "(Landroid/widget/CheckBox;I)V".ptr as *u8)
+    ctx.m_spinner_items = jni_method(env, c, "setSpinnerItems".ptr as *u8, "(Landroid/widget/Spinner;Ljava/lang/String;I)V".ptr as *u8)
+    ctx.m_web_setup     = jni_method(env, c, "setupWebView".ptr as *u8, "(Landroid/webkit/WebView;ILjava/lang/String;)V".ptr as *u8)
+    ctx.m_web_ua        = jni_method(env, c, "setWebUa".ptr as *u8, "(Landroid/webkit/WebView;Ljava/lang/String;)V".ptr as *u8)
+    ctx.m_toast         = jni_method(env, c, "showToast".ptr as *u8, "(Ljava/lang/String;)V".ptr as *u8)
+    ctx.m_alert         = jni_method(env, c, "showAlert".ptr as *u8, "(ILjava/lang/String;Ljava/lang/String;Landroid/view/View;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V".ptr as *u8)
+    ctx.m_single_choice = jni_method(env, c, "showSingleChoice".ptr as *u8, "(ILjava/lang/String;Ljava/lang/String;I)V".ptr as *u8)
+    ctx.m_timer_start   = jni_method(env, c, "startTimer".ptr as *u8, "(I)V".ptr as *u8)
+    ctx.m_timer_stop    = jni_method(env, c, "stopTimer".ptr as *u8, "()V".ptr as *u8)
+    ctx.m_fg_start      = jni_method(env, c, "startFgService".ptr as *u8, "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;I)V".ptr as *u8)
+    ctx.m_fg_stop       = jni_method(env, c, "stopFgService".ptr as *u8, "()V".ptr as *u8)
+    ctx.m_net_flags     = jni_method(env, c, "getNetworkFlags".ptr as *u8, "()I".ptr as *u8)
+    ctx.m_clipboard     = jni_method(env, c, "readClipboard".ptr as *u8, "()Ljava/lang/String;".ptr as *u8)
+    ctx.m_pref_get_b    = jni_method(env, c, "prefGetBool".ptr as *u8, "(Ljava/lang/String;Z)Z".ptr as *u8)
+    ctx.m_pref_set_b    = jni_method(env, c, "prefSetBool".ptr as *u8, "(Ljava/lang/String;Z)V".ptr as *u8)
+    ctx.m_set_content   = jni_method(env, c, "setContentView".ptr as *u8, "(Landroid/view/View;)V".ptr as *u8)
+    if jni_exc_check(env) { jni_exc_clear(env); return false }
+    return true
+}
+
+fn au_destroy(ctx: *AuCtx, env: ptr) -> void {
+    if ctx.act != null { jni_del_global(env, ctx.act); ctx.act = null }
+    if ctx.act_cls != null { jni_del_global(env, ctx.act_cls); ctx.act_cls = null }
+}
+
+fn au_dp(ctx: *AuCtx, v: i32) -> i32 {
+    var args: [1]u64 = [jval_i32(v)]
+    return jni_call_int(ctx.env, ctx.act, ctx.m_dp, &args[0])
+}
+
+fn au_set_content_view(ctx: *AuCtx, v: ptr) -> void {
+    var args: [1]u64 = [jval_obj(v)]
+    jni_call_void(ctx.env, ctx.act, ctx.m_set_content, &args[0])
+    if jni_exc_check(ctx.env) { jni_exc_clear(ctx.env) }
+}
+
+// ---------- Widget Constructors ----------
+fn au_linear(ctx: *AuCtx, orient: i32) -> ptr {
+    let v = jni_new_view(ctx.env, "android/widget/LinearLayout", ctx.act)
+    if v != null { jni_void_1(ctx.env, v, "setOrientation".ptr as *u8, "(I)V".ptr as *u8, jval_i32(orient)) }
+    return v
+}
+fn au_scroll(ctx: *AuCtx) -> ptr { return jni_new_view(ctx.env, "android/widget/ScrollView", ctx.act) }
+fn au_hscroll(ctx: *AuCtx) -> ptr { return jni_new_view(ctx.env, "android/widget/HorizontalScrollView", ctx.act) }
+fn au_view(ctx: *AuCtx) -> ptr { return jni_new_view(ctx.env, "android/view/View", ctx.act) }
+fn au_text(ctx: *AuCtx, s_z: *u8) -> ptr {
+    let v = jni_new_view(ctx.env, "android/widget/TextView", ctx.act)
+    if v != null && (s_z as usize) != 0 { au_set_text_z(ctx, v, s_z) }
+    return v
+}
+fn au_button(ctx: *AuCtx, s_z: *u8, click_id: i32) -> ptr {
+    let v = jni_new_view(ctx.env, "android/widget/Button", ctx.act)
+    if v != null {
+        if (s_z as usize) != 0 { au_set_text_z(ctx, v, s_z) }
+        jni_void_1(ctx.env, v, "setAllCaps".ptr as *u8, "(Z)V".ptr as *u8, jval_bool(false))
+        if click_id > 0 { au_on_click(ctx, v, click_id) }
+    }
+    return v
+}
+fn au_edit(ctx: *AuCtx, hint_z: *u8) -> ptr {
+    let v = jni_new_view(ctx.env, "android/widget/EditText", ctx.act)
+    if v != null && (hint_z as usize) != 0 {
+        let js = jni_new_str_z(ctx.env, hint_z)
+        jni_void_1(ctx.env, v, "setHint".ptr as *u8, "(Ljava/lang/CharSequence;)V".ptr as *u8, jval_obj(js))
+        jni_del_local(ctx.env, js)
+    }
+    return v
+}
+fn au_seek(ctx: *AuCtx, max_val: i32, prog: i32, id: i32) -> ptr {
+    let v = jni_new_view(ctx.env, "android/widget/SeekBar", ctx.act)
+    if v != null {
+        jni_void_1(ctx.env, v, "setMax".ptr as *u8, "(I)V".ptr as *u8, jval_i32(max_val))
+        jni_void_1(ctx.env, v, "setProgress".ptr as *u8, "(I)V".ptr as *u8, jval_i32(prog))
+        if id > 0 {
+            var args: [2]u64 = [jval_obj(v), jval_i32(id)]
+            jni_call_void(ctx.env, ctx.act, ctx.m_attach_seek, &args[0])
+        }
+    }
+    return v
+}
+fn au_check(ctx: *AuCtx, label_z: *u8, checked: bool, id: i32) -> ptr {
+    let v = jni_new_view(ctx.env, "android/widget/CheckBox", ctx.act)
+    if v != null {
+        if (label_z as usize) != 0 { au_set_text_z(ctx, v, label_z) }
+        jni_void_1(ctx.env, v, "setChecked".ptr as *u8, "(Z)V".ptr as *u8, jval_bool(checked))
+        if id > 0 {
+            var args: [2]u64 = [jval_obj(v), jval_i32(id)]
+            jni_call_void(ctx.env, ctx.act, ctx.m_attach_check, &args[0])
+        }
+    }
+    return v
+}
+fn au_spinner(ctx: *AuCtx, joined_nl_z: *u8, selected: i32) -> ptr {
+    let v = jni_new_view(ctx.env, "android/widget/Spinner", ctx.act)
+    if v != null && (joined_nl_z as usize) != 0 {
+        let js = jni_new_str_z(ctx.env, joined_nl_z)
+        var args: [3]u64 = [jval_obj(v), jval_obj(js), jval_i32(selected)]
+        jni_call_void(ctx.env, ctx.act, ctx.m_spinner_items, &args[0])
+        jni_del_local(ctx.env, js)
+    }
+    return v
+}
+fn au_webview(ctx: *AuCtx, id: i32, ua_z: *u8) -> ptr {
+    let v = jni_new_view(ctx.env, "android/webkit/WebView", ctx.act)
+    if v != null {
+        let js = jni_new_str_z(ctx.env, ua_z)
+        var args: [3]u64 = [jval_obj(v), jval_i32(id), jval_obj(js)]
+        jni_call_void(ctx.env, ctx.act, ctx.m_web_setup, &args[0])
+        jni_del_local(ctx.env, js)
+    }
+    return v
+}
+fn au_canvas(ctx: *AuCtx) -> ptr {
+    return jni_new_view(ctx.env, "com/czlang/host/CzCanvasView", ctx.act)
+}
+
+// Push up to N rounded rects (each 5 floats: x_frac, y_frac, w_frac, h_frac, rad_px; plus 1 ARGB color int)
+fn au_canvas_set_rects(ctx: *AuCtx, cv: ptr, rects5f: *f32, colors: *i32, count: i32) -> void {
+    if cv == null || count < 0 { return }
+    let rarr = jni_new_float_array(ctx.env, rects5f, count * 5)
+    let carr = jni_new_int_array(ctx.env, colors, count)
+    jni_void_2(ctx.env, cv, "setRects".ptr as *u8, "([F[I)V".ptr as *u8, jval_obj(rarr), jval_obj(carr))
+    jni_del_local(ctx.env, rarr)
+    jni_del_local(ctx.env, carr)
+}
+
+// ---------- LayoutParams & Hierarchy ----------
+fn au_ll_params(ctx: *AuCtx, w: i32, h: i32, weight: f32, ml: i32, mt: i32, mr: i32, mb: i32) -> ptr {
+    let cls = jni_find_class(ctx.env, "android/widget/LinearLayout$LayoutParams".ptr as *u8)
+    let ctor = jni_method(ctx.env, cls, "<init>".ptr as *u8, "(IIF)V".ptr as *u8)
+    var args: [3]u64 = [jval_i32(w), jval_i32(h), jval_f32(weight)]
+    let lp = jni_new_obj(ctx.env, cls, ctor, &args[0])
+    if lp != null && (ml != 0 || mt != 0 || mr != 0 || mb != 0) {
+        let mm = jni_method(ctx.env, cls, "setMargins".ptr as *u8, "(IIII)V".ptr as *u8)
+        var ma: [4]u64 = [jval_i32(ml), jval_i32(mt), jval_i32(mr), jval_i32(mb)]
+        jni_call_void(ctx.env, lp, mm, &ma[0])
+    }
+    jni_del_local(ctx.env, cls)
+    return lp
+}
+
+fn au_add(ctx: *AuCtx, parent: ptr, child: ptr) -> void {
+    jni_void_1(ctx.env, parent, "addView".ptr as *u8, "(Landroid/view/View;)V".ptr as *u8, jval_obj(child))
+}
+
+fn au_add_ll(ctx: *AuCtx, parent: ptr, child: ptr, w: i32, h: i32, weight: f32, ml_dp: i32, mt_dp: i32, mr_dp: i32, mb_dp: i32) -> void {
+    var ml: i32 = 0; var mt: i32 = 0; var mr: i32 = 0; var mb: i32 = 0
+    if ml_dp != 0 { ml = au_dp(ctx, ml_dp) }
+    if mt_dp != 0 { mt = au_dp(ctx, mt_dp) }
+    if mr_dp != 0 { mr = au_dp(ctx, mr_dp) }
+    if mb_dp != 0 { mb = au_dp(ctx, mb_dp) }
+    let lp = au_ll_params(ctx, w, h, weight, ml, mt, mr, mb)
+    jni_void_2(ctx.env, parent, "addView".ptr as *u8, "(Landroid/view/View;Landroid/view/ViewGroup$LayoutParams;)V".ptr as *u8, jval_obj(child), jval_obj(lp))
+    jni_del_local(ctx.env, lp)
+}
+
+fn au_clear(ctx: *AuCtx, parent: ptr) -> void {
+    jni_void_0(ctx.env, parent, "removeAllViews".ptr as *u8, "()V".ptr as *u8)
+}
+
+// ---------- Styling & Properties ----------
+fn au_set_text_z(ctx: *AuCtx, tv: ptr, z: *u8) -> void {
+    let js = jni_new_str_z(ctx.env, z)
+    jni_void_1(ctx.env, tv, "setText".ptr as *u8, "(Ljava/lang/CharSequence;)V".ptr as *u8, jval_obj(js))
+    jni_del_local(ctx.env, js)
+}
+fn au_set_text(ctx: *AuCtx, tv: ptr, s: str) -> void { au_set_text_z(ctx, tv, s.ptr as *u8) }
+
+fn au_get_text(ctx: *AuCtx, tv: ptr, out: *u8, cap: usize) -> usize {
+    if cap == 0 { return 0 }
+    out[0] = 0
+    let cls = jni_obj_class(ctx.env, tv)
+    let m_get = jni_method(ctx.env, cls, "getText".ptr as *u8, "()Ljava/lang/CharSequence;".ptr as *u8)
+    let cs = jni_call_obj(ctx.env, tv, m_get, null as *u64)
+    jni_del_local(ctx.env, cls)
+    if cs == null { return 0 }
+    let ccls = jni_obj_class(ctx.env, cs)
+    let m_ts = jni_method(ctx.env, ccls, "toString".ptr as *u8, "()Ljava/lang/String;".ptr as *u8)
+    let js = jni_call_obj(ctx.env, cs, m_ts, null as *u64)
+    jni_del_local(ctx.env, ccls)
+    jni_del_local(ctx.env, cs)
+    let n = jni_copy_str(ctx.env, js, out, cap)
+    jni_del_local(ctx.env, js)
+    return n
+}
+
+fn au_set_text_color(ctx: *AuCtx, tv: ptr, argb: u32) -> void {
+    jni_void_1(ctx.env, tv, "setTextColor".ptr as *u8, "(I)V".ptr as *u8, jval_i32(argb as i32))
+}
+fn au_set_text_size(ctx: *AuCtx, tv: ptr, sp: f32) -> void {
+    jni_void_1(ctx.env, tv, "setTextSize".ptr as *u8, "(F)V".ptr as *u8, jval_f32(sp))
+}
+fn au_set_bold(ctx: *AuCtx, tv: ptr) -> void {
+    jni_void_2(ctx.env, tv, "setTypeface".ptr as *u8, "(Landroid/graphics/Typeface;I)V".ptr as *u8, jval_obj(null), jval_i32(1))
+}
+fn au_set_hint_color(ctx: *AuCtx, tv: ptr, argb: u32) -> void {
+    jni_void_1(ctx.env, tv, "setHintTextColor".ptr as *u8, "(I)V".ptr as *u8, jval_i32(argb as i32))
+}
+fn au_set_single_line(ctx: *AuCtx, tv: ptr, yes: bool) -> void {
+    jni_void_1(ctx.env, tv, "setSingleLine".ptr as *u8, "(Z)V".ptr as *u8, jval_bool(yes))
+}
+fn au_set_input_type(ctx: *AuCtx, et: ptr, kind: i32) -> void {
+    jni_void_1(ctx.env, et, "setInputType".ptr as *u8, "(I)V".ptr as *u8, jval_i32(kind))
+}
+fn au_set_bg_color(ctx: *AuCtx, v: ptr, argb: u32) -> void {
+    jni_void_1(ctx.env, v, "setBackgroundColor".ptr as *u8, "(I)V".ptr as *u8, jval_i32(argb as i32))
+}
+fn au_set_round_bg(ctx: *AuCtx, v: ptr, fill: u32, stroke: u32, rad_dp: i32) -> void {
+    var args: [3]u64 = [jval_i32(fill as i32), jval_i32(stroke as i32), jval_i32(rad_dp)]
+    let gd = jni_call_obj(ctx.env, ctx.act, ctx.m_round_bg, &args[0])
+    jni_void_1(ctx.env, v, "setBackground".ptr as *u8, "(Landroid/graphics/drawable/Drawable;)V".ptr as *u8, jval_obj(gd))
+    jni_del_local(ctx.env, gd)
+}
+fn au_clear_bg(ctx: *AuCtx, v: ptr) -> void {
+    jni_void_1(ctx.env, v, "setBackground".ptr as *u8, "(Landroid/graphics/drawable/Drawable;)V".ptr as *u8, jval_obj(null))
+}
+fn au_set_pad_dp(ctx: *AuCtx, v: ptr, l: i32, t: i32, r: i32, b: i32) -> void {
+    jni_void_4(ctx.env, v, "setPadding".ptr as *u8, "(IIII)V".ptr as *u8,
+        jval_i32(au_dp(ctx, l)), jval_i32(au_dp(ctx, t)), jval_i32(au_dp(ctx, r)), jval_i32(au_dp(ctx, b)))
+}
+fn au_set_visible(ctx: *AuCtx, v: ptr, vis: bool) -> void {
+    var code = AU_GONE
+    if vis { code = AU_VISIBLE }
+    jni_void_1(ctx.env, v, "setVisibility".ptr as *u8, "(I)V".ptr as *u8, jval_i32(code))
+}
+fn au_set_gravity(ctx: *AuCtx, v: ptr, grav: i32) -> void {
+    jni_void_1(ctx.env, v, "setGravity".ptr as *u8, "(I)V".ptr as *u8, jval_i32(grav))
+}
+fn au_set_hbar_off(ctx: *AuCtx, hsv: ptr) -> void {
+    jni_void_1(ctx.env, hsv, "setHorizontalScrollBarEnabled".ptr as *u8, "(Z)V".ptr as *u8, jval_bool(false))
+}
+fn au_on_click(ctx: *AuCtx, v: ptr, id: i32) -> void {
+    var args: [2]u64 = [jval_obj(v), jval_i32(id)]
+    jni_call_void(ctx.env, ctx.act, ctx.m_attach_click, &args[0])
+}
+fn au_set_ellipsize_mid(ctx: *AuCtx, tv: ptr) -> void {
+    let cls = jni_find_class(ctx.env, "android/text/TextUtils$TruncateAt".ptr as *u8)
+    // Enum valueOf("MIDDLE")
+    let mid = jni_static_method(ctx.env, cls, "valueOf".ptr as *u8, "(Ljava/lang/String;)Landroid/text/TextUtils$TruncateAt;".ptr as *u8)
+    let js = jni_new_str(ctx.env, "MIDDLE")
+    var args: [1]u64 = [jval_obj(js)]
+    let ev = jni_call_static_obj(ctx.env, cls, mid, &args[0])
+    jni_void_1(ctx.env, tv, "setEllipsize".ptr as *u8, "(Landroid/text/TextUtils$TruncateAt;)V".ptr as *u8, jval_obj(ev))
+    jni_del_local(ctx.env, ev); jni_del_local(ctx.env, js); jni_del_local(ctx.env, cls)
+}
+
+// ---------- Control getters ----------
+fn au_is_checked(ctx: *AuCtx, cb: ptr) -> bool {
+    let cls = jni_obj_class(ctx.env, cb)
+    let mid = jni_method(ctx.env, cls, "isChecked".ptr as *u8, "()Z".ptr as *u8)
+    let r = jni_call_bool(ctx.env, cb, mid, null as *u64)
+    jni_del_local(ctx.env, cls)
+    return r
+}
+fn au_seek_get(ctx: *AuCtx, sb: ptr) -> i32 {
+    let cls = jni_obj_class(ctx.env, sb)
+    let mid = jni_method(ctx.env, cls, "getProgress".ptr as *u8, "()I".ptr as *u8)
+    let r = jni_call_int(ctx.env, sb, mid, null as *u64)
+    jni_del_local(ctx.env, cls)
+    return r
+}
+fn au_spinner_get(ctx: *AuCtx, sp: ptr) -> i32 {
+    let cls = jni_obj_class(ctx.env, sp)
+    let mid = jni_method(ctx.env, cls, "getSelectedItemPosition".ptr as *u8, "()I".ptr as *u8)
+    let r = jni_call_int(ctx.env, sp, mid, null as *u64)
+    jni_del_local(ctx.env, cls)
+    return r
+}
+
+// ---------- WebView ----------
+fn au_web_load(ctx: *AuCtx, wv: ptr, url_z: *u8) -> void {
+    let js = jni_new_str_z(ctx.env, url_z)
+    jni_void_1(ctx.env, wv, "loadUrl".ptr as *u8, "(Ljava/lang/String;)V".ptr as *u8, jval_obj(js))
+    jni_del_local(ctx.env, js)
+}
+fn au_web_reload(ctx: *AuCtx, wv: ptr) -> void { jni_void_0(ctx.env, wv, "reload".ptr as *u8, "()V".ptr as *u8) }
+fn au_web_back(ctx: *AuCtx, wv: ptr) -> void {
+    let cls = jni_obj_class(ctx.env, wv)
+    let mc = jni_method(ctx.env, cls, "canGoBack".ptr as *u8, "()Z".ptr as *u8)
+    if jni_call_bool(ctx.env, wv, mc, null as *u64) {
+        jni_void_0(ctx.env, wv, "goBack".ptr as *u8, "()V".ptr as *u8)
+    }
+    jni_del_local(ctx.env, cls)
+}
+fn au_web_fwd(ctx: *AuCtx, wv: ptr) -> void {
+    let cls = jni_obj_class(ctx.env, wv)
+    let mc = jni_method(ctx.env, cls, "canGoForward".ptr as *u8, "()Z".ptr as *u8)
+    if jni_call_bool(ctx.env, wv, mc, null as *u64) {
+        jni_void_0(ctx.env, wv, "goForward".ptr as *u8, "()V".ptr as *u8)
+    }
+    jni_del_local(ctx.env, cls)
+}
+fn au_web_set_ua(ctx: *AuCtx, wv: ptr, ua_z: *u8) -> void {
+    let js = jni_new_str_z(ctx.env, ua_z)
+    var args: [2]u64 = [jval_obj(wv), jval_obj(js)]
+    jni_call_void(ctx.env, ctx.act, ctx.m_web_ua, &args[0])
+    jni_del_local(ctx.env, js)
+}
+fn au_web_has_url(ctx: *AuCtx, wv: ptr) -> bool {
+    let cls = jni_obj_class(ctx.env, wv)
+    let mu = jni_method(ctx.env, cls, "getUrl".ptr as *u8, "()Ljava/lang/String;".ptr as *u8)
+    let js = jni_call_obj(ctx.env, wv, mu, null as *u64)
+    jni_del_local(ctx.env, cls)
+    let yes = js != null
+    if js != null { jni_del_local(ctx.env, js) }
+    return yes
+}
+
+// ---------- OS Dialogs, Toast, Timer, Service, Prefs, Network, Clipboard ----------
+fn au_toast_z(ctx: *AuCtx, msg_z: *u8) -> void {
+    let js = jni_new_str_z(ctx.env, msg_z)
+    var args: [1]u64 = [jval_obj(js)]
+    jni_call_void(ctx.env, ctx.act, ctx.m_toast, &args[0])
+    jni_del_local(ctx.env, js)
+}
+fn au_toast(ctx: *AuCtx, msg: str) -> void { au_toast_z(ctx, msg.ptr as *u8) }
+
+fn au_alert(ctx: *AuCtx, dlg_id: i32, title_z: *u8, msg_z: *u8, body: ptr, pos_z: *u8, neu_z: *u8, neg_z: *u8) -> void {
+    let jt = jni_new_str_z(ctx.env, title_z)
+    let jm = jni_new_str_z(ctx.env, msg_z)
+    let jp = jni_new_str_z(ctx.env, pos_z)
+    let jn = jni_new_str_z(ctx.env, neu_z)
+    let jx = jni_new_str_z(ctx.env, neg_z)
+    var args: [7]u64 = [jval_i32(dlg_id), jval_obj(jt), jval_obj(jm), jval_obj(body), jval_obj(jp), jval_obj(jn), jval_obj(jx)]
+    jni_call_void(ctx.env, ctx.act, ctx.m_alert, &args[0])
+    jni_del_local(ctx.env, jt); jni_del_local(ctx.env, jm)
+    jni_del_local(ctx.env, jp); jni_del_local(ctx.env, jn); jni_del_local(ctx.env, jx)
+}
+
+fn au_single_choice(ctx: *AuCtx, dlg_id: i32, title_z: *u8, items_nl_z: *u8, checked: i32) -> void {
+    let jt = jni_new_str_z(ctx.env, title_z)
+    let ji = jni_new_str_z(ctx.env, items_nl_z)
+    var args: [4]u64 = [jval_i32(dlg_id), jval_obj(jt), jval_obj(ji), jval_i32(checked)]
+    jni_call_void(ctx.env, ctx.act, ctx.m_single_choice, &args[0])
+    jni_del_local(ctx.env, jt); jni_del_local(ctx.env, ji)
+}
+
+fn au_timer_start(ctx: *AuCtx, interval_ms: i32) -> void {
+    var args: [1]u64 = [jval_i32(interval_ms)]
+    jni_call_void(ctx.env, ctx.act, ctx.m_timer_start, &args[0])
+}
+fn au_timer_stop(ctx: *AuCtx) -> void {
+    jni_call_void(ctx.env, ctx.act, ctx.m_timer_stop, null as *u64)
+}
+
+fn au_fg_start(ctx: *AuCtx, ch_z: *u8, title_z: *u8, text_z: *u8, notif_id: i32) -> void {
+    let jc = jni_new_str_z(ctx.env, ch_z)
+    let jt = jni_new_str_z(ctx.env, title_z)
+    let jx = jni_new_str_z(ctx.env, text_z)
+    var args: [4]u64 = [jval_obj(jc), jval_obj(jt), jval_obj(jx), jval_i32(notif_id)]
+    jni_call_void(ctx.env, ctx.act, ctx.m_fg_start, &args[0])
+    jni_del_local(ctx.env, jc); jni_del_local(ctx.env, jt); jni_del_local(ctx.env, jx)
+}
+fn au_fg_stop(ctx: *AuCtx) -> void {
+    jni_call_void(ctx.env, ctx.act, ctx.m_fg_stop, null as *u64)
+}
+
+fn au_clipboard(ctx: *AuCtx, out: *u8, cap: usize) -> usize {
+    let js = jni_call_obj(ctx.env, ctx.act, ctx.m_clipboard, null as *u64)
+    let n = jni_copy_str(ctx.env, js, out, cap)
+    jni_del_local(ctx.env, js)
+    return n
+}
+
+fn au_pref_get_bool(ctx: *AuCtx, key: str, def_val: bool) -> bool {
+    let jk = jni_new_str(ctx.env, key)
+    var args: [2]u64 = [jval_obj(jk), jval_bool(def_val)]
+    let r = jni_call_bool(ctx.env, ctx.act, ctx.m_pref_get_b, &args[0])
+    jni_del_local(ctx.env, jk)
+    return r
+}
+fn au_pref_set_bool(ctx: *AuCtx, key: str, val: bool) -> void {
+    let jk = jni_new_str(ctx.env, key)
+    var args: [2]u64 = [jval_obj(jk), jval_bool(val)]
+    jni_call_void(ctx.env, ctx.act, ctx.m_pref_set_b, &args[0])
+    jni_del_local(ctx.env, jk)
+}
+fn au_net_flags(ctx: *AuCtx) -> i32 {
+    return jni_call_int(ctx.env, ctx.act, ctx.m_net_flags, null as *u64)
+}

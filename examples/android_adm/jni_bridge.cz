@@ -1,144 +1,44 @@
-// examples/android_adm/jni_bridge.cz — Pure-Cz Android JNI entrypoints for libczadm.so (ARM64 / x64)
-// ZERO NDK, ZERO Gradle, ZERO Java HTTPS/TLS bridge!
-// Both HTTP/1.1 and HTTPS (RFC 8446 TLS 1.3: X25519 + ChaCha20-Poly1305 / AES-128-GCM / AES-256-GCM + X.509 OS root CA verify) run 100% natively
-// inside Cz-lang pthreads over Bionic libc.so sockets.
+// examples/android_adm/jni_bridge.cz — Generic CzHost JNI entrypoints for libczadm.so (ARM64 / x64)
+// ZERO local Java files, ZERO NDK, ZERO Gradle, ZERO Java TLS bridge!
+// Both the UI (app_ui.cz via std.android_ui + std.jni) and the multi-thread HTTPS engine (dl_engine.cz via std.tls13)
+// run 100% in pure Cz-lang over the reusable runtime/android/com/czlang/host/* shim.
 use dl_plat
 use dl_engine
+use std.jni
+use app_ui
 
 #if target.os == "android"
-const JNI_NEW_STRING_UTF: usize = 167
-const JNI_GET_STRING_UTF: usize = 169
-const JNI_REL_STRING_UTF: usize = 170
-const JNI_VERSION_1_6: i32 = 0x00010006
-
-state g_snap_buf: ptr = null
-
-fn jni_fn(env: ptr, slot: usize) -> ptr {
-    let tbl = *(env as *ptr)
-    return *(((tbl as usize) + slot * sizeof(ptr)) as *ptr)
-}
-
-fn jni_new_str(env: ptr, z: *u8) -> ptr {
-    return call_ptr(jni_fn(env, JNI_NEW_STRING_UTF), env, z as ptr) as ptr
-}
-
-fn jni_get_str(env: ptr, js: ptr) -> *u8 {
-    if js == null { return null as *u8 }
-    return call_ptr(jni_fn(env, JNI_GET_STRING_UTF), env, js, null) as *u8
-}
-
-fn jni_rel_str(env: ptr, js: ptr, cs: *u8) -> void {
-    if js != null && (cs as usize) != 0 {
-        let _r = call_ptr(jni_fn(env, JNI_REL_STRING_UTF), env, js, cs as ptr)
-    }
-}
 
 fn JNI_OnLoad(vm: ptr, reserved: ptr) -> i32 {
     let _v = vm; let _r = reserved
-    if g_snap_buf == null { g_snap_buf = plat_alloc(65536) }
     return JNI_VERSION_1_6
 }
 
-fn Java_com_czlang_adm_NativeEngine_init(env: ptr, thiz: ptr, jdir: ptr) -> i32 {
+fn Java_com_czlang_host_CzActivity_czOnCreate(env: ptr, thiz: ptr, act: ptr, jdir: ptr, jintent_url: ptr) -> void {
     let _t = thiz
-    let cs = jni_get_str(env, jdir)
-    if (cs as usize) == 0 { return -1 }
-    if g_eng_singleton != null { czdm_shutdown(g_eng_singleton as *CzdmEngine) }
-    let eng = czdm_init(cs)
-    jni_rel_str(env, jdir, cs)
-    if (eng as usize) == 0 { return -2 }
-    return 0
+    app_on_create(env, act, jdir, jintent_url)
 }
 
-fn Java_com_czlang_adm_NativeEngine_shutdown(env: ptr, thiz: ptr) -> void {
-    let _e = env; let _t = thiz
-    if g_eng_singleton != null {
-        czdm_shutdown(g_eng_singleton as *CzdmEngine)
-    }
-}
-
-fn Java_com_czlang_adm_NativeEngine_addTask(env: ptr, thiz: ptr, jurl: ptr, jname: ptr, threads: i32, sched_ms: i64) -> i32 {
+fn Java_com_czlang_host_CzActivity_czOnIntent(env: ptr, thiz: ptr, jurl: ptr) -> void {
     let _t = thiz
-    if g_eng_singleton == null { return -10 }
-    let u = jni_get_str(env, jurl)
-    if (u as usize) == 0 { return -1 }
-    var nm: *u8 = null as *u8
-    if jname != null { nm = jni_get_str(env, jname) }
-    let id = czdm_add_task(g_eng_singleton as *CzdmEngine, u, nm, threads, sched_ms)
-    jni_rel_str(env, jurl, u)
-    if jname != null && (nm as usize) != 0 { jni_rel_str(env, jname, nm) }
-    return id
+    app_on_intent(env, jurl)
 }
 
-fn Java_com_czlang_adm_NativeEngine_pauseTask(env: ptr, thiz: ptr, task_id: i32) -> i32 {
-    let _e = env; let _t = thiz
-    if g_eng_singleton == null { return 0 }
-    if czdm_pause_task(g_eng_singleton as *CzdmEngine, task_id) { return 1 }
-    return 0
-}
-
-fn Java_com_czlang_adm_NativeEngine_resumeTask(env: ptr, thiz: ptr, task_id: i32) -> i32 {
-    let _e = env; let _t = thiz
-    if g_eng_singleton == null { return 0 }
-    if czdm_resume_task(g_eng_singleton as *CzdmEngine, task_id) { return 1 }
-    return 0
-}
-
-fn Java_com_czlang_adm_NativeEngine_removeTask(env: ptr, thiz: ptr, task_id: i32, del_file: i32) -> i32 {
-    let _e = env; let _t = thiz
-    if g_eng_singleton == null { return 0 }
-    if czdm_remove_task(g_eng_singleton as *CzdmEngine, task_id, del_file) { return 1 }
-    return 0
-}
-
-fn Java_com_czlang_adm_NativeEngine_pauseAll(env: ptr, thiz: ptr) -> void {
-    let _e = env; let _t = thiz
-    if g_eng_singleton != null { czdm_pause_all(g_eng_singleton as *CzdmEngine) }
-}
-
-fn Java_com_czlang_adm_NativeEngine_resumeAll(env: ptr, thiz: ptr) -> void {
-    let _e = env; let _t = thiz
-    if g_eng_singleton != null { czdm_resume_all(g_eng_singleton as *CzdmEngine) }
-}
-
-fn Java_com_czlang_adm_NativeEngine_setSettings(env: ptr, thiz: ptr, max_conc: i32, def_threads: i32, speed_kbps: i32, wifi_only: i32, auto_res: i32) -> void {
-    let _e = env; let _t = thiz
-    if g_eng_singleton != null {
-        czdm_set_settings(g_eng_singleton as *CzdmEngine, max_conc, def_threads, speed_kbps, wifi_only, auto_res)
-    }
-}
-
-fn Java_com_czlang_adm_NativeEngine_setNetworkState(env: ptr, thiz: ptr, online: i32, wifi: i32) -> void {
-    let _e = env; let _t = thiz
-    if g_eng_singleton != null {
-        czdm_set_network(g_eng_singleton as *CzdmEngine, online, wifi)
-    }
-}
-
-fn Java_com_czlang_adm_NativeEngine_tick(env: ptr, thiz: ptr, now_ms: i64) -> void {
-    let _e = env; let _t = thiz
-    if g_eng_singleton != null {
-        czdm_tick(g_eng_singleton as *CzdmEngine, now_ms)
-    }
-}
-
-fn Java_com_czlang_adm_NativeEngine_getSnapshotJson(env: ptr, thiz: ptr, filter_cat: i32, sort_mode: i32) -> ptr {
+fn Java_com_czlang_host_CzActivity_czOnEvent(env: ptr, thiz: ptr, kind: i32, id: i32, arg1: i32, jtext: ptr) -> void {
     let _t = thiz
-    if g_eng_singleton == null || g_snap_buf == null {
-        var eb: [48]u8 = [0; 48]
-        cstr_append_ch(&eb[0], 48, 123)
-        let _e1 = cstr_append_str(&eb[0], 48, "\"speed\":0,\"active\":0,\"tasks\":[]")
-        cstr_append_ch(&eb[0], 48, 125)
-        return jni_new_str(env, &eb[0])
-    }
-    let _n = czdm_snapshot_json(g_eng_singleton as *CzdmEngine, filter_cat, sort_mode, g_snap_buf as *u8, 65536)
-    return jni_new_str(env, g_snap_buf as *u8)
+    app_on_event(env, kind, id, arg1, jtext)
 }
 
-fn Java_com_czlang_adm_NativeEngine_getEngineInfo(env: ptr, thiz: ptr) -> ptr {
+fn Java_com_czlang_host_CzActivity_czOnTick(env: ptr, thiz: ptr, now_ms: i64, online: i32, wifi: i32) -> void {
     let _t = thiz
-    return jni_new_str(env, "CzDM v1.2 | 100% Native Cz-lang ARM64 (zero-NDK, zero-Gradle, zero Java TLS bridge) | RFC 8446 TLS 1.3 (ChaCha20-Poly1305, AES-128/256-GCM) + X.509 System CA (Ed25519/P-256/P-384/RSA) | Built with love by Cyberzilla".ptr as *u8)
+    app_on_tick(env, now_ms, online, wifi)
 }
+
+fn Java_com_czlang_host_CzActivity_czOnDestroy(env: ptr, thiz: ptr) -> void {
+    let _t = thiz
+    app_on_destroy(env)
+}
+
 #else
 fn main() -> i32 {
     return 0
