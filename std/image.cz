@@ -420,6 +420,150 @@ fn img_fill_rounded_rect(dst: *ImgSurface, rx: i32, ry: i32, rw: i32, rh: i32, r
     }
 }
 
+// Clipped anti-aliased rounded rectangle outline using integer SDF coverage (zero float).
+// Safe for both opaque and transparent interiors (e.g. CSS rounded border pills).
+fn img_stroke_rounded_rect(dst: *ImgSurface, rx: i32, ry: i32, rw: i32, rh: i32, radius: i32, stroke_w: i32, r: u8, g: u8, b: u8, a: u8) -> void {
+    if rw <= 0 || rh <= 0 || stroke_w <= 0 || a == 0 { return }
+    var sw = stroke_w
+    var rad = radius
+    if rad < 0 { rad = 0 }
+    var max_r = rw / 2
+    if rh / 2 < max_r { max_r = rh / 2 }
+    if rad > max_r { rad = max_r }
+    if sw * 2 >= rw || sw * 2 >= rh {
+        img_fill_rounded_rect(dst, rx, ry, rw, rh, rad, r, g, b, a)
+        return
+    }
+    if rad == 0 {
+        img_fill_rect(dst, rx, ry, rw, sw, r, g, b, a)
+        img_fill_rect(dst, rx, ry + rh - sw, rw, sw, r, g, b, a)
+        img_fill_rect(dst, rx, ry + sw, sw, rh - sw * 2, r, g, b, a)
+        img_fill_rect(dst, rx + rw - sw, ry + sw, sw, rh - sw * 2, r, g, b, a)
+        return
+    }
+
+    // Straight border spans (non-overlapping with corner quadrants or each other)
+    if rw > rad * 2 {
+        img_fill_rect(dst, rx + rad, ry, rw - rad * 2, sw, r, g, b, a)
+        img_fill_rect(dst, rx + rad, ry + rh - sw, rw - rad * 2, sw, r, g, b, a)
+    }
+    var side_pad = rad
+    if sw > side_pad { side_pad = sw }
+    if rh > side_pad * 2 {
+        img_fill_rect(dst, rx, ry + side_pad, sw, rh - side_pad * 2, r, g, b, a)
+        img_fill_rect(dst, rx + rw - sw, ry + side_pad, sw, rh - side_pad * 2, r, g, b, a)
+    }
+
+    let rad_s = (rad * 16) as i64
+    let ro_in_s = rad_s - 8
+    let ro_out_s = rad_s + 8
+    let ro_in2 = (ro_in_s * ro_in_s) as u64
+    let ro_out2 = (ro_out_s * ro_out_s) as u64
+
+    let in_rad = rad - sw
+    let has_in = in_rad > 0
+    var ri_s: i64 = 0
+    var ri_in2: u64 = 0
+    var ri_out2: u64 = 0
+    var ri_out_s: i64 = 0
+    if has_in {
+        ri_s = (in_rad * 16) as i64
+        let ri_in_s = ri_s - 8
+        ri_out_s = ri_s + 8
+        ri_in2 = (ri_in_s * ri_in_s) as u64
+        ri_out2 = (ri_out_s * ri_out_s) as u64
+    }
+
+    let bgr = img_is_bgr(dst.fmt)
+    let dpm = img_is_premul(dst.fmt)
+    var cy: i32 = 0
+    while cy < rad {
+        var cx: i32 = 0
+        while cx < rad {
+            let dx = ((rad - cx) * 16 - 8) as i64
+            let dy = ((rad - cy) * 16 - 8) as i64
+            let d2 = (dx * dx + dy * dy) as u64
+            var cov_out: u32 = 0
+            if d2 <= ro_in2 {
+                cov_out = 255
+            } else if d2 < ro_out2 {
+                let d = img_isqrt_u64(d2) as i64
+                var diff = ro_out_s - d
+                if diff < 0 { diff = 0 }
+                if diff > 16 { diff = 16 }
+                cov_out = ((diff * 255) / 16) as u32
+            }
+            var cov_in: u32 = 0
+            if has_in && cov_out > 0 {
+                if d2 <= ri_in2 {
+                    cov_in = 255
+                } else if d2 < ri_out2 {
+                    let d = img_isqrt_u64(d2) as i64
+                    var diff = ri_out_s - d
+                    if diff < 0 { diff = 0 }
+                    if diff > 16 { diff = 16 }
+                    cov_in = ((diff * 255) / 16) as u32
+                }
+            }
+            var cov: u32 = 0
+            if cov_out > cov_in { cov = cov_out - cov_in }
+            if cov > 0 {
+                let sa = img_mul255_div(a as u32, cov)
+                if sa > 0 {
+                    let inv = 255 - sa
+                    let sr = img_mul255_div(r as u32, sa)
+                    let sg = img_mul255_div(g as u32, sa)
+                    let sb = img_mul255_div(b as u32, sa)
+                    var q: i32 = 0
+                    while q < 4 {
+                        var px = rx + cx
+                        var py = ry + cy
+                        if q == 1 { px = rx + rw - 1 - cx }
+                        else if q == 2 { py = ry + rh - 1 - cy }
+                        else if q == 3 { px = rx + rw - 1 - cx; py = ry + rh - 1 - cy }
+                        if px >= 0 && py >= 0 && px < (dst.w as i32) && py < (dst.h as i32) {
+                            let drow = ((dst.pixels as usize) + (py as usize) * dst.stride) as *u32
+                            let dp = drow[px as usize]
+                            var dr = dp & 0xFF
+                            var dg = (dp >> 8) & 0xFF
+                            var db = (dp >> 16) & 0xFF
+                            let da = (dp >> 24) & 0xFF
+                            if bgr { let tmp = dr; dr = db; db = tmp }
+                            var or_: u32 = 0
+                            var og: u32 = 0
+                            var ob: u32 = 0
+                            var oa: u32 = sa + img_mul255_div(da, inv)
+                            if dpm {
+                                or_ = sr + img_mul255_div(dr, inv)
+                                og = sg + img_mul255_div(dg, inv)
+                                ob = sb + img_mul255_div(db, inv)
+                            } else {
+                                or_ = sr + img_mul255_div(img_mul255_div(dr, da), inv)
+                                og = sg + img_mul255_div(img_mul255_div(dg, da), inv)
+                                ob = sb + img_mul255_div(img_mul255_div(db, da), inv)
+                                if oa > 0 && oa < 255 {
+                                    or_ = (or_ * 255) / oa
+                                    og = (og * 255) / oa
+                                    ob = (ob * 255) / oa
+                                }
+                            }
+                            if or_ > 255 { or_ = 255 }
+                            if og > 255 { og = 255 }
+                            if ob > 255 { ob = 255 }
+                            if oa > 255 { oa = 255 }
+                            if bgr { drow[px as usize] = ob | (og << 8) | (or_ << 16) | (oa << 24) }
+                            else   { drow[px as usize] = or_ | (og << 8) | (ob << 16) | (oa << 24) }
+                        }
+                        q += 1
+                    }
+                }
+            }
+            cx += 1
+        }
+        cy += 1
+    }
+}
+
 fn img_clip_blit(dst: *ImgSurface, dx: *i32, dy: *i32, src: *ImgSurface, sx: *i32, sy: *i32, sw: *i32, sh: *i32) -> bool {
     var x0 = *dx
     var y0 = *dy

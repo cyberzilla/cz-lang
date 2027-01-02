@@ -1,17 +1,17 @@
-# Cz-lang Standard Library Reference (`std/*.cz` — **82** Embedded Modules)
+# Cz-lang Standard Library Reference (`std/*.cz` — **83** Embedded Modules)
 
-All **82** `std/*.cz` modules are embedded directly inside `build\cz.exe` via `src/driver/embedded_std.h` (comment-stripped by `scripts/gen_embedded_std.ps1`). Under `--opt=1`, `ir_shake_unused()` tree-shakes unreachable functions, globals, externs, and strings.
+All **83** `std/*.cz` modules are embedded directly inside `build\cz.exe` via `src/driver/embedded_std.h` (comment-stripped by `scripts/gen_embedded_std.ps1`). Under `--opt=1`, `ir_shake_unused()` tree-shakes unreachable functions, globals, externs, and strings.
 
-> **Note:** `docs/STDLIB.md` still reflects an older count of `73` modules. This list reflects the actual `82` files on disk in `std/*.cz`.
+> **Note:** `docs/STDLIB.md` still reflects an older count of `73` modules. This list reflects the actual `83` files on disk in `std/*.cz`.
 
 ---
 
-## Category Summary (`82` Total)
+## Category Summary (`83` Total)
 
 | Category | Count | Modules |
 | :--- | ---: | :--- |
 | 1. Core, Collections, Threads & Scheduler | 16 | `arena`, `encoding`, `fmt`, `fs`, `map`, `math`, `mem`, `result`, `sched`, `simd`, `strbuf`, `sync`, `sys`, `thread`, `time`, `vec` |
-| 2. UI, Dialog, COM/Desktop, WebView, Image & Data | 17 | `barcode`, `com`, `compress`, `csv`, `czml`, `desktop`, `dialog`, `image`, `img_cache`, `jpeg`, `json`, `matrix2d`, `regex`, `sqlite`, `toml`, `ui`, `webview` |
+| 2. UI, Dialog, COM/Desktop, WebView, Image & Data | 18 | `barcode`, `com`, `compress`, `csv`, `czml`, `desktop`, `dialog`, `html_lite`, `image`, `img_cache`, `jpeg`, `json`, `matrix2d`, `regex`, `sqlite`, `toml`, `ui`, `webview` |
 | 3. Android Native, JNI & Host UI | 3 | `android_native`, `android_ui`, `jni` |
 | 4. Networking, Web & ORM | 8 | `http`, `mqtt`, `net`, `orm`, `tls`, `tls13`, `web`, `ws` |
 | 5. Cryptography, PKI, PQC & Web3 | 12 | `aead`, `crypto`, `csprng`, `ed25519`, `pqc`, `rsa_p256`, `secp256k1`, `u256`, `wallet`, `web3`, `x25519`, `x509` |
@@ -39,9 +39,10 @@ All **82** `std/*.cz` modules are embedded directly inside `build\cz.exe` via `s
 - `std.sync` — atomic `SpinLock` and bounded `ChanI64` (`atomic_cas_i32`/`atomic_store_i32`).
 - `std.thread` — OS threads (`CreateThread` / `pthread_create` + `Once`, `Mutex`, `RwLock`) paired with `fn_addr()`.
 
-## 2. UI, Dialog, COM/Desktop, WebView, Image & Data (`17`)
+## 2. UI, Dialog, COM/Desktop, WebView, Image & Data (`18`)
 
 - `std.czml` — CZML v1 binary display-list protocol (`CzmlEncoder`/`CzmlPage`), zero-trust streaming arena decoder (`czml_decode`, XXH64 checksum + bounds + zlib), spatial Y-bucket hit-testing (`czml_hit_test`), 0-ms local Micro-Action VM (`czml_exec_action`), delta patcher (`czml_apply_patch`), duplex frame builders (`czml_msg_build_*`), and software compositor (`czml_paint_page` over `std.image`/`std.jpeg`/`std.img_cache`).
+- `std.html_lite` — offline pure-Cz HTML subset → CZML v1 transcoder (`html_lite_to_czml`): headings `h1..h3`, `p`/`div`/`li`/`a`/`button`/`input`/`video`/`hr`/`br`, entity decoding, and word-wrapped flow layout sharing the exact same renderer as the proxy.
 
 - `std.ui` — theme constants & layout helpers (`ui_default_window_size`, `ui_default_padding`, `ui_clamp_dim`).
 - `std.com` — pure-Cz COM vtable helpers (`Guid`, `HRESULT`, `iid_iunknown`, `iid_iclassfactory`, `com_vtbl_slot`, `com_query_interface`, `com_add_ref`, `com_release`) + Windows `ole32`/`advapi32`/`shell32` (`CoInitializeEx`, `CoCreateInstance`, `com_reg_inproc_hkcu`, `com_unreg_clsid_hkcu`, `com_notify_assoc_changed`).

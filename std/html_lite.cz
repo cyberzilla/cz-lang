@@ -1,0 +1,301 @@
+// std/html_lite.cz — [stable: pure-Cz] Offline HTML/Subset -> CZML v1 Transcoder (zero-CRT, zero-Edge)
+// Shares the EXACT same CZML v1 display-list format and renderer as the self-hosted proxy!
+// Supports: h1..h6, p, div, section, article, header, li, a[href], button, input, hr, br,
+// basic inline style skipping (<script>/<style>/<head> ignored), HTML entity decoding,
+// and word-wrapped flow layout emitting directly into CzmlEncoder.
+use std.sys
+use std.mem
+use std.codec_common
+use std.czml
+
+fn hl_is_ws(c: u8) -> bool {
+    return c == 32 || c == 9 || c == 10 || c == 13
+}
+
+fn hl_lower(c: u8) -> u8 {
+    if c >= 65 && c <= 90 { return c + 32 }
+    return c
+}
+
+fn hl_tag_eq(name: *u8, nlen: usize, lit: str) -> bool {
+    if nlen != lit.len { return false }
+    let lp = lit.ptr as *u8
+    var i: usize = 0
+    while i < nlen {
+        if hl_lower(name[i]) != lp[i] { return false }
+        i += 1
+    }
+    return true
+}
+
+fn hl_find_attr(tag_src: *u8, tlen: usize, attr: str, out: *CodecBuf) -> bool {
+    var i: usize = 0
+    while i < tlen {
+        while i < tlen && hl_is_ws(tag_src[i]) { i += 1 }
+        let k0 = i
+        while i < tlen && tag_src[i] != 61 && !hl_is_ws(tag_src[i]) && tag_src[i] != 62 { i += 1 }
+        let klen = i - k0
+        while i < tlen && hl_is_ws(tag_src[i]) { i += 1 }
+        if i < tlen && tag_src[i] == 61 {
+            i += 1
+            while i < tlen && hl_is_ws(tag_src[i]) { i += 1 }
+            var quote: u8 = 0
+            if i < tlen && (tag_src[i] == 34 || tag_src[i] == 39) { quote = tag_src[i]; i += 1 }
+            let v0 = i
+            if quote != 0 {
+                while i < tlen && tag_src[i] != quote { i += 1 }
+            } else {
+                while i < tlen && !hl_is_ws(tag_src[i]) && tag_src[i] != 62 { i += 1 }
+            }
+            let vlen = i - v0
+            if quote != 0 && i < tlen { i += 1 }
+            if hl_tag_eq(cptr_add(tag_src, k0), klen, attr) {
+                cbuf_clear(out)
+                let _ap = cbuf_append(out, cptr_add(tag_src, v0), vlen)
+                return vlen > 0
+            }
+        }
+    }
+    return false
+}
+
+fn hl_decode_entity(src: *u8, len: usize, pos: usize, out_ch: *u8) -> usize {
+    let rem = len - pos
+    if rem >= 4 && src[pos] == 38 && src[pos + 1] == 108 && src[pos + 2] == 116 && src[pos + 3] == 59 {
+        *out_ch = 60; return 4 // &lt;
+    }
+    if rem >= 4 && src[pos] == 38 && src[pos + 1] == 103 && src[pos + 2] == 116 && src[pos + 3] == 59 {
+        *out_ch = 62; return 4 // &gt;
+    }
+    if rem >= 5 && src[pos] == 38 && src[pos + 1] == 97 && src[pos + 2] == 109 && src[pos + 3] == 112 && src[pos + 4] == 59 {
+        *out_ch = 38; return 5 // &amp;
+    }
+    if rem >= 6 && src[pos] == 38 && src[pos + 1] == 113 && src[pos + 2] == 117 && src[pos + 3] == 111 && src[pos + 4] == 116 && src[pos + 5] == 59 {
+        *out_ch = 34; return 6 // &quot;
+    }
+    if rem >= 6 && src[pos] == 38 && src[pos + 1] == 110 && src[pos + 2] == 98 && src[pos + 3] == 115 && src[pos + 4] == 112 && src[pos + 5] == 59 {
+        *out_ch = 32; return 6 // &nbsp;
+    }
+    if rem >= 5 && src[pos] == 38 && src[pos + 1] == 35 && src[pos + 2] == 51 && src[pos + 3] == 57 && src[pos + 4] == 59 {
+        *out_ch = 39; return 5 // &#39;
+    }
+    *out_ch = src[pos]
+    return 1
+}
+
+fn hl_emit_wrapped_text(
+    enc: *CzmlEncoder,
+    next_id: *u32,
+    txt: *u8,
+    tlen: usize,
+    x: i32,
+    cur_y: *i32,
+    max_w: i32,
+    font_size: u16,
+    color: u32,
+    bold: bool,
+    href_sid: i32
+) -> void {
+    if tlen == 0 { return }
+    var avg_cw = ((font_size as i32) * 7) / 12
+    if avg_cw < 6 { avg_cw = 6 }
+    var max_chars = max_w / avg_cw
+    if max_chars < 12 { max_chars = 12 }
+    let line_h = (font_size as i32) + 8
+
+    var act_id: u32 = 0
+    if href_sid >= 0 {
+        act_id = czml_enc_add_action(enc, CZML_ACT_NAV_URL, 0, 0, href_sid as u32)
+    }
+    var flags = CZML_NF_VISIBLE
+    if bold { flags = flags | CZML_NF_BOLD }
+
+    var start: usize = 0
+    while start < tlen {
+        while start < tlen && hl_is_ws(txt[start]) { start += 1 }
+        if start >= tlen { break }
+        var end = start + (max_chars as usize)
+        if end >= tlen {
+            end = tlen
+        } else {
+            var sp = end
+            while sp > start && !hl_is_ws(txt[sp]) { sp -= 1 }
+            if sp > start { end = sp }
+        }
+        while end > start && hl_is_ws(txt[end - 1]) { end -= 1 }
+        let s = str { ptr: cptr_add(txt, start) as ptr, len: end - start }
+        let sid = czml_enc_add_str(enc, s)
+        let nid = *next_id; *next_id = nid + 1
+        let est_w = ((end - start) as i32) * avg_cw + 8
+        czml_enc_add_node(enc, nid, CZML_OP_TEXT, flags, x, *cur_y, est_w, line_h, color, 0, 0, 0, font_size, sid, 0xFFFFFFFF, act_id)
+        *cur_y = *cur_y + line_h
+        start = end
+    }
+}
+
+// Transcodes an HTML byte buffer directly into a compressed CZML v1 wire buffer.
+fn html_lite_to_czml(html: *u8, len: usize, vw: u16, vh: u16, top_offset: i32, out_czml: *CodecBuf) -> i32 {
+    var enc = CzmlEncoder{}
+    czml_enc_init(&enc, 1, vw, vh)
+    let pad_x: i32 = 16
+    let max_w = (vw as i32) - pad_x * 2
+    var cur_y: i32 = top_offset + 14
+    var next_id: u32 = 1
+
+    var skip_depth: i32 = 0
+    var cur_fs: u16 = 14
+    var cur_bold = false
+    var cur_color: u32 = 0xFFE2E8F0
+    var cur_href_sid: i32 = -1
+    var in_li = false
+    var in_btn = false
+    var btn_y: i32 = 0
+
+    var tbuf = CodecBuf{}; cbuf_init(&tbuf)
+    var abuf = CodecBuf{}; cbuf_init(&abuf)
+    var prev_ws = true
+
+    var pos: usize = 0
+    while pos < len {
+        if html[pos] == 60 { // '<'
+            // Flush pending text run before tag transition
+            if tbuf.len > 0 && skip_depth == 0 {
+                if in_btn {
+                    let bs = str { ptr: tbuf.data as ptr, len: tbuf.len }
+                    let bsid = czml_enc_add_str(&enc, bs)
+                    let bid = next_id; next_id += 1
+                    czml_enc_add_node(&enc, bid, CZML_OP_TEXT, CZML_NF_VISIBLE | CZML_NF_BOLD | CZML_NF_CENTER, pad_x, btn_y, 160, 34, 0xFFFFFFFF, 0, 0, 0, cur_fs, bsid, 0xFFFFFFFF, 0)
+                    cur_y = btn_y + 34
+                } else if in_li {
+                    var li_x = pad_x + 14
+                    let b_sid = czml_enc_add_str(&enc, "•")
+                    let bid = next_id; next_id += 1
+                    czml_enc_add_node(&enc, bid, CZML_OP_TEXT, CZML_NF_VISIBLE | CZML_NF_BOLD, pad_x, cur_y, 12, 20, 0xFF38BDF8, 0, 0, 0, cur_fs, b_sid, 0xFFFFFFFF, 0)
+                    hl_emit_wrapped_text(&enc, &next_id, tbuf.data, tbuf.len, li_x, &cur_y, max_w - 14, cur_fs, cur_color, cur_bold, cur_href_sid)
+                } else {
+                    hl_emit_wrapped_text(&enc, &next_id, tbuf.data, tbuf.len, pad_x, &cur_y, max_w, cur_fs, cur_color, cur_bold, cur_href_sid)
+                }
+                cbuf_clear(&tbuf)
+                prev_ws = true
+            }
+            // Skip HTML comments <!-- ... -->
+            if pos + 3 < len && html[pos + 1] == 33 && html[pos + 2] == 45 && html[pos + 3] == 45 {
+                pos += 4
+                while pos + 2 < len && !(html[pos] == 45 && html[pos + 1] == 45 && html[pos + 2] == 62) { pos += 1 }
+                pos += 3
+                continue
+            }
+            let gt_start = pos + 1
+            var gt = gt_start
+            while gt < len && html[gt] != 62 { gt += 1 }
+            if gt >= len { break }
+            var tpos = gt_start
+            let is_close = (tpos < gt && html[tpos] == 47)
+            if is_close { tpos += 1 }
+            while tpos < gt && hl_is_ws(html[tpos]) { tpos += 1 }
+            let n0 = tpos
+            while tpos < gt && !hl_is_ws(html[tpos]) && html[tpos] != 47 { tpos += 1 }
+            let nptr = cptr_add(html, n0)
+            let nlen = tpos - n0
+            let attrs_ptr = cptr_add(html, tpos)
+            let attrs_len = gt - tpos
+
+            if hl_tag_eq(nptr, nlen, "script") || hl_tag_eq(nptr, nlen, "style") || hl_tag_eq(nptr, nlen, "head") || hl_tag_eq(nptr, nlen, "title") {
+                if is_close { if skip_depth > 0 { skip_depth -= 1 } } else { skip_depth += 1 }
+            } else if skip_depth == 0 {
+                if hl_tag_eq(nptr, nlen, "h1") {
+                    if is_close { cur_fs = 14; cur_bold = false; cur_color = 0xFFE2E8F0; cur_y += 10 }
+                    else { cur_y += 6; cur_fs = 22; cur_bold = true; cur_color = 0xFFF8FAFC }
+                } else if hl_tag_eq(nptr, nlen, "h2") {
+                    if is_close { cur_fs = 14; cur_bold = false; cur_color = 0xFFE2E8F0; cur_y += 8 }
+                    else { cur_y += 8; cur_fs = 18; cur_bold = true; cur_color = 0xFF38BDF8 }
+                } else if hl_tag_eq(nptr, nlen, "h3") {
+                    if is_close { cur_fs = 14; cur_bold = false; cur_color = 0xFFE2E8F0; cur_y += 6 }
+                    else { cur_y += 6; cur_fs = 16; cur_bold = true; cur_color = 0xFFF8FAFC }
+                } else if hl_tag_eq(nptr, nlen, "p") || hl_tag_eq(nptr, nlen, "div") || hl_tag_eq(nptr, nlen, "section") || hl_tag_eq(nptr, nlen, "article") {
+                    if is_close { cur_y += 6 }
+                } else if hl_tag_eq(nptr, nlen, "b") || hl_tag_eq(nptr, nlen, "strong") {
+                    cur_bold = !is_close
+                } else if hl_tag_eq(nptr, nlen, "br") {
+                    cur_y += (cur_fs as i32) + 4
+                } else if hl_tag_eq(nptr, nlen, "hr") {
+                    let nid = next_id; next_id += 1
+                    cur_y += 6
+                    czml_enc_add_node(&enc, nid, CZML_OP_RECT, CZML_NF_VISIBLE, pad_x, cur_y, max_w, 1, 0xFF334155, 0, 0, 0, 0, 0, 0xFFFFFFFF, 0)
+                    cur_y += 10
+                } else if hl_tag_eq(nptr, nlen, "li") {
+                    in_li = !is_close
+                    if is_close { cur_y += 2 }
+                } else if hl_tag_eq(nptr, nlen, "a") {
+                    if is_close {
+                        cur_href_sid = -1; cur_color = 0xFFE2E8F0
+                    } else {
+                        cur_color = 0xFF38BDF8
+                        if hl_find_attr(attrs_ptr, attrs_len, "href", &abuf) {
+                            let hs = str { ptr: abuf.data as ptr, len: abuf.len }
+                            cur_href_sid = czml_enc_add_str(&enc, hs) as i32
+                        }
+                    }
+                } else if hl_tag_eq(nptr, nlen, "input") && !is_close {
+                    let nid = next_id; next_id += 1
+                    czml_enc_add_node(&enc, nid, CZML_OP_INPUT, CZML_NF_VISIBLE, pad_x, cur_y, max_w, 34, 0xFF1E293B, 0xFF475569, 6, 1, 13, 0, 0xFFFFFFFF, 0)
+                    if hl_find_attr(attrs_ptr, attrs_len, "placeholder", &abuf) {
+                        let ps = str { ptr: abuf.data as ptr, len: abuf.len }
+                        let psid = czml_enc_add_str(&enc, ps)
+                        let tid = next_id; next_id += 1
+                        czml_enc_add_node(&enc, tid, CZML_OP_TEXT, CZML_NF_VISIBLE, pad_x + 10, cur_y + 8, max_w - 20, 20, 0xFF94A3B8, 0, 0, 0, 12, psid, 0xFFFFFFFF, 0)
+                    }
+                    cur_y += 42
+                } else if hl_tag_eq(nptr, nlen, "button") && !is_close {
+                    let nid = next_id; next_id += 1
+                    btn_y = cur_y
+                    in_btn = true
+                    czml_enc_add_node(&enc, nid, CZML_OP_RECT, CZML_NF_VISIBLE, pad_x, cur_y, 160, 34, 0xFF06B6D4, 0, 8, 0, 0, 0, 0xFFFFFFFF, 0)
+                    cur_color = 0xFFFFFFFF; cur_bold = true
+                } else if hl_tag_eq(nptr, nlen, "button") && is_close {
+                    in_btn = false
+                    cur_color = 0xFFE2E8F0; cur_bold = false; cur_y += 14
+                } else if hl_tag_eq(nptr, nlen, "video") && !is_close {
+                    var act_m: u32 = 0
+                    if hl_find_attr(attrs_ptr, attrs_len, "src", &abuf) {
+                        let vs = str { ptr: abuf.data as ptr, len: abuf.len }
+                        let vsid = czml_enc_add_str(&enc, vs)
+                        act_m = czml_enc_add_action(&enc, CZML_ACT_MEDIA_PLAY, next_id, 0, vsid)
+                    }
+                    let mid = next_id; next_id += 1
+                    czml_enc_add_node(&enc, mid, CZML_OP_MEDIA_SLOT, CZML_NF_VISIBLE, pad_x, cur_y, max_w, 180, 0xFF0F172A, 0xFF334155, 10, 1, 0, 0, 0xFFFFFFFF, act_m)
+                    cur_y += 192
+                }
+            }
+            pos = gt + 1
+            continue
+        }
+
+        if skip_depth == 0 {
+            var ch: u8 = 0
+            let step = hl_decode_entity(html, len, pos, &ch)
+            if hl_is_ws(ch) {
+                if !prev_ws {
+                    let _p = cbuf_push(&tbuf, 32)
+                    prev_ws = true
+                }
+            } else {
+                let _p = cbuf_push(&tbuf, ch)
+                prev_ws = false
+            }
+            pos += step
+        } else {
+            pos += 1
+        }
+    }
+
+    if tbuf.len > 0 && skip_depth == 0 {
+        hl_emit_wrapped_text(&enc, &next_id, tbuf.data, tbuf.len, pad_x, &cur_y, max_w, cur_fs, cur_color, cur_bold, cur_href_sid)
+    }
+    cbuf_free(&tbuf)
+    cbuf_free(&abuf)
+
+    let st = czml_enc_finish(&enc, true, out_czml)
+    czml_enc_free(&enc)
+    return st
+}

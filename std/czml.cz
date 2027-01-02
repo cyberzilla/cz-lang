@@ -822,20 +822,45 @@ fn czml_decode_and_cache_asset(p: *CzmlPage, asset_id: u32, cache: *ImgCache, ti
 
 fn czml_paint_node(p: *CzmlPage, nd: *CzmlNode, sy: i32, dst: *ImgSurface, cache: *ImgCache, tick: u64) -> void {
     if nd.op == CZML_OP_RECT || nd.op == CZML_OP_INPUT || nd.op == CZML_OP_MEDIA_SLOT {
-        if nd.radius > 0 {
-            img_fill_rounded_rect(dst, nd.x, sy, nd.w, nd.h, nd.radius as i32,
-                czml_argb_r(nd.color), czml_argb_g(nd.color), czml_argb_b(nd.color), czml_argb_a(nd.color))
-        } else {
-            img_fill_rect(dst, nd.x, sy, nd.w, nd.h,
-                czml_argb_r(nd.color), czml_argb_g(nd.color), czml_argb_b(nd.color), czml_argb_a(nd.color))
-        }
-        if nd.stroke_w > 0 && czml_argb_a(nd.color2) > 0 {
+        let has_fill = (czml_argb_a(nd.color) > 0)
+        let has_stroke = (nd.stroke_w > 0 && czml_argb_a(nd.color2) > 0)
+        if has_stroke && nd.radius > 0 {
             let sw = nd.stroke_w as i32
-            let sr = czml_argb_r(nd.color2); let sg = czml_argb_g(nd.color2); let sb = czml_argb_b(nd.color2); let sa = czml_argb_a(nd.color2)
-            img_fill_rect(dst, nd.x, sy, nd.w, sw, sr, sg, sb, sa)
-            img_fill_rect(dst, nd.x, sy + nd.h - sw, nd.w, sw, sr, sg, sb, sa)
-            img_fill_rect(dst, nd.x, sy, sw, nd.h, sr, sg, sb, sa)
-            img_fill_rect(dst, nd.x + nd.w - sw, sy, sw, nd.h, sr, sg, sb, sa)
+            if has_fill && czml_argb_a(nd.color) == 255 && czml_argb_a(nd.color2) == 255 && nd.w > sw * 2 && nd.h > sw * 2 {
+                // Opaque fill + opaque rounded stroke: outer stroke shell + inner fill (zero AA fringe)
+                img_fill_rounded_rect(dst, nd.x, sy, nd.w, nd.h, nd.radius as i32,
+                    czml_argb_r(nd.color2), czml_argb_g(nd.color2), czml_argb_b(nd.color2), 255)
+                var in_r = (nd.radius as i32) - sw
+                if in_r < 0 { in_r = 0 }
+                img_fill_rounded_rect(dst, nd.x + sw, sy + sw, nd.w - sw * 2, nd.h - sw * 2, in_r,
+                    czml_argb_r(nd.color), czml_argb_g(nd.color), czml_argb_b(nd.color), 255)
+            } else {
+                // Transparent interior or translucent border: paint fill (if any) then crisp SDF ring
+                if has_fill {
+                    img_fill_rounded_rect(dst, nd.x, sy, nd.w, nd.h, nd.radius as i32,
+                        czml_argb_r(nd.color), czml_argb_g(nd.color), czml_argb_b(nd.color), czml_argb_a(nd.color))
+                }
+                img_stroke_rounded_rect(dst, nd.x, sy, nd.w, nd.h, nd.radius as i32, sw,
+                    czml_argb_r(nd.color2), czml_argb_g(nd.color2), czml_argb_b(nd.color2), czml_argb_a(nd.color2))
+            }
+        } else {
+            if has_fill {
+                if nd.radius > 0 {
+                    img_fill_rounded_rect(dst, nd.x, sy, nd.w, nd.h, nd.radius as i32,
+                        czml_argb_r(nd.color), czml_argb_g(nd.color), czml_argb_b(nd.color), czml_argb_a(nd.color))
+                } else {
+                    img_fill_rect(dst, nd.x, sy, nd.w, nd.h,
+                        czml_argb_r(nd.color), czml_argb_g(nd.color), czml_argb_b(nd.color), czml_argb_a(nd.color))
+                }
+            }
+            if has_stroke && nd.radius == 0 {
+                let sw = nd.stroke_w as i32
+                let sr = czml_argb_r(nd.color2); let sg = czml_argb_g(nd.color2); let sb = czml_argb_b(nd.color2); let sa = czml_argb_a(nd.color2)
+                img_fill_rect(dst, nd.x, sy, nd.w, sw, sr, sg, sb, sa)
+                img_fill_rect(dst, nd.x, sy + nd.h - sw, nd.w, sw, sr, sg, sb, sa)
+                img_fill_rect(dst, nd.x, sy, sw, nd.h, sr, sg, sb, sa)
+                img_fill_rect(dst, nd.x + nd.w - sw, sy, sw, nd.h, sr, sg, sb, sa)
+            }
         }
         // Optional poster image inside MEDIA_SLOT
         if nd.op == CZML_OP_MEDIA_SLOT && (nd.asset_id as usize) < p.asset_count {
@@ -864,7 +889,7 @@ fn czml_paint_node(p: *CzmlPage, nd: *CzmlNode, sy: i32, dst: *ImgSurface, cache
                     let _ft = sys_free_sized(tmp as ptr, tb)
                 }
             }
-        } else {
+        } else if nd.asset_id != 0xFFFFFFFF && nd.w >= 64 && nd.h >= 48 {
             img_fill_rounded_rect(dst, nd.x, sy, nd.w, nd.h, nd.radius as i32, 39, 39, 42, 255)
         }
     }

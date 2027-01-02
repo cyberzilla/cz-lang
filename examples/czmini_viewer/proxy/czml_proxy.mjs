@@ -2,19 +2,13 @@
 // Self-hosted CZML v1 Transcoding Proxy (Opera Mini Modern)
 // ZERO npm dependencies! Uses built-in Node 26 http/zlib/WebSocket + any local Chromium/Brave/Chrome via CDP.
 //
-// Features:
-//   - SSRF Guard (blocks loopback, RFC1918 private ranges, link-local, metadata, non-http/https)
-//   - AdBlock / Tracker host filter inside CDP Fetch/request interception
-//   - Full real-world HTML5 + CSS3 + JS rendering via headless Chromium CDP
-//   - Extracts computed DOM rects, colors, borders, radii, text runs, links, images, and <video> MEDIA_SLOTs
-//   - Encodes directly to binary CZML v1 (header 32B, XXH64 checksum matching std/czml.cz, zlib compressed)
-//   - Exposes simple loopback HTTP API:
-//       GET  /health
-//       GET  /czml?url=<https://...>&w=460&h=760&y=0
-//       GET  /asset?url=<https://...> (optional future asset fetch)
-//
-// Usage:
-//   node examples/czmini_viewer/proxy/czml_proxy.mjs [--port=8787] [--browser=<path>] [--allow-local-demo]
+// Upgrades:
+//   - Recursive Shadow DOM traversal (extracts Web Components like YouTube, Reddit, etc.)
+//   - Smart SPA hydration wait (waits for meaningful rendered text, up to ~4.5s)
+//   - Automatic URL normalization (e.g. "google.com" -> "https://google.com")
+//   - YouTube WebP thumbnail fallback (rewrites i.ytimg.com vi_webp -> JPEG hqdefault.jpg for std.jpeg)
+//   - SSRF Guard + AdBlock host filter + deduplicated PNG/JPEG/BMP asset bundling
+//   - Extracts <input type="submit|button"> labels, <textarea>, <video> MEDIA_SLOT, sticky headers, and links
 
 import http from "node:http";
 import fs from "node:fs";
@@ -53,20 +47,21 @@ const OP_IMAGE = 4;
 const OP_INPUT = 9;
 const OP_MEDIA_SLOT = 10;
 
-const ASSET_REF = 0;
+const NF_VISIBLE = 0x0001;
+const NF_BOLD = 0x0002;
+const NF_STICKY = 0x0004;
+const NF_CENTER = 0x0010;
+
+const ACT_NAV_URL = 5;
+const ACT_MEDIA_PLAY = 6;
+
 const ASSET_PNG = 1;
 const ASSET_JPEG = 2;
 const ASSET_BMP = 3;
 
-const MAX_ASSETS_PER_PAGE = 12;
+const MAX_ASSETS_PER_PAGE = 18;
 const MAX_ASSET_BYTES = 180 * 1024;
-
-const NF_VISIBLE = 0x0001;
-const NF_BOLD = 0x0002;
-const NF_STICKY = 0x0004;
-
-const ACT_NAV_URL = 5;
-const ACT_MEDIA_PLAY = 6;
+const MAX_NODES = 1200;
 
 const AD_BLOCK_HOSTS = [
   "doubleclick.net",
@@ -160,10 +155,21 @@ function isPrivateIp(ip) {
   return false;
 }
 
+function normalizeUserUrl(raw) {
+  let s = String(raw || "").trim();
+  if (!s) return "";
+  if (!/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(s)) {
+    if (s.startsWith("127.") || s.startsWith("localhost")) s = "http://" + s;
+    else s = "https://" + s;
+  }
+  return s;
+}
+
 async function checkUrlAllowed(rawUrl) {
+  const norm = normalizeUserUrl(rawUrl);
   let u;
   try {
-    u = new URL(rawUrl);
+    u = new URL(norm);
   } catch {
     return { ok: false, reason: "Invalid URL" };
   }
@@ -185,9 +191,7 @@ async function checkUrlAllowed(rawUrl) {
     for (const a of addrs) {
       if (isPrivateIp(a.address)) return { ok: false, reason: "Resolved private IP blocked (SSRF guard)" };
     }
-  } catch {
-    // Allow DNS check failure to surface during navigation error
-  }
+  } catch {}
   return { ok: true, url: u.href };
 }
 
@@ -278,10 +282,19 @@ class CdpBrowser {
     });
   }
 
-  send(method, params = {}) {
+  send(method, params = {}, timeoutMs = 8000) {
     return new Promise((resolve, reject) => {
       const id = this.nextId++;
-      this.pending.set(id, { resolve, reject });
+      const timer = setTimeout(() => {
+        if (this.pending.has(id)) {
+          this.pending.delete(id);
+          reject(new Error(`CDP timeout: ${method}`));
+        }
+      }, timeoutMs);
+      this.pending.set(id, {
+        resolve: (v) => { clearTimeout(timer); resolve(v); },
+        reject: (e) => { clearTimeout(timer); reject(e); },
+      });
       this.ws.send(JSON.stringify({ id, method, params }));
     });
   }
@@ -292,13 +305,43 @@ class CdpBrowser {
         width: vw,
         height: vh,
         deviceScaleFactor: 1,
-        mobile: vw <= 540,
+        mobile: false,
       });
-      await this.send("Page.navigate", { url });
-      // Wait for load / settle (bounded)
-      await new Promise((r) => setTimeout(r, 900));
+      await this.send("Page.navigate", { url }, 12000).catch(() => {});
+
+      // Wait intelligently for SPA hydration (YouTube, Reddit, X, etc.) up to ~5s
+      const isHeavySpa = /youtube\.com|youtu\.be|reddit\.com|x\.com|twitter\.com|instagram\.com/i.test(url);
+      const maxWait = isHeavySpa ? 5000 : 2400;
+      const start = Date.now();
+      while (Date.now() - start < maxWait) {
+        await new Promise((r) => setTimeout(r, 350));
+        try {
+          const chk = await this.send("Runtime.evaluate", {
+            expression: `(() => {
+              const rs = document.readyState;
+              const txt = (document.body && document.body.innerText) ? document.body.innerText.trim().length : 0;
+              const yt = document.querySelectorAll('ytd-rich-item-renderer, ytm-video-with-context-renderer, ytm-compact-video-renderer, ytd-video-renderer').length;
+              const ytImg = document.querySelectorAll('img[src*="ytimg.com"], img[src*="i9.ytimg.com"]').length;
+              return { rs, txt, yt, ytImg };
+            })()`,
+            returnByValue: true,
+          }, 2000);
+          const v = chk && chk.result ? chk.result.value : null;
+          if (!v) continue;
+          if (isHeavySpa) {
+            if (v.yt >= 2 && v.txt >= 120 && (v.ytImg >= 2 || (Date.now() - start) >= 3500)) {
+              await new Promise((r) => setTimeout(r, 450));
+              break;
+            }
+          } else if (v.rs === "complete" && v.txt >= 40) {
+            break;
+          }
+        } catch {}
+      }
+
+      // Avoid passing huge DOM loops inside createRange() — cap text-node range checks strictly
       const expr = `(() => {
-        const maxNodes = 450;
+        const maxNodes = ${MAX_NODES};
         const parseColor = (s) => {
           if (!s || s === 'transparent') return 0;
           const m = s.match(/rgba?\\((\\d+),\\s*(\\d+),\\s*(\\d+)(?:,\\s*([\\d.]+))?\\)/);
@@ -307,84 +350,188 @@ class CdpBrowser {
           if (a === 0) return 0;
           return ((a & 255) << 24) | ((+m[1] & 255) << 16) | ((+m[2] & 255) << 8) | (+m[3] & 255);
         };
-        const out = { title: document.title || '', bg: parseColor(getComputedStyle(document.body).backgroundColor) || 0xFFFFFFFF, contentH: Math.max(document.documentElement.scrollHeight, document.body.scrollHeight, ${vh}), nodes: [] };
+        const rewriteImgUrl = (u) => {
+          if (!u) return '';
+          const yt = u.match(/i\\.ytimg\\.com\\/vi(?:_webp)?\\/([a-zA-Z0-9_-]{6,})\\//);
+          if (yt) return 'https://i.ytimg.com/vi/' + yt[1] + '/mqdefault.jpg';
+          return u;
+        };
+        const bodyBg = document.body ? parseColor(getComputedStyle(document.body).backgroundColor) : 0;
+        const htmlBg = document.documentElement ? parseColor(getComputedStyle(document.documentElement).backgroundColor) : 0;
+        const out = {
+          title: document.title || '',
+          bg: bodyBg || htmlBg || 0xFFFFFFFF,
+          contentH: Math.max(document.documentElement.scrollHeight || 0, document.body ? document.body.scrollHeight : 0, ${vh}),
+          nodes: []
+        };
         const sy = window.scrollY || 0;
         const push = (n) => { if (out.nodes.length < maxNodes) out.nodes.push(n); };
+        let visited = 0;
+        const maxVisit = 5000;
 
-        const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT);
-        let cur;
-        while ((cur = walker.nextNode()) && out.nodes.length < maxNodes) {
-          if (cur.nodeType === 1) {
-            const tag = cur.tagName;
-            if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'NOSCRIPT' || tag === 'SVG') continue;
-            const st = getComputedStyle(cur);
-            if (st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity) < 0.05) continue;
-            const r = cur.getBoundingClientRect();
-            if (r.width < 2 || r.height < 2) continue;
+        // Recursive DOM + Shadow DOM walker with clip-bounds and sr-only/mask-icon filtering
+        const walk = (node, depth, inheritHref, inheritSticky, clip) => {
+          if (!node || depth > 32 || out.nodes.length >= maxNodes || visited++ > maxVisit) return;
+          if (node.nodeType === 1) {
+            const tag = node.tagName;
+            if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'NOSCRIPT' || tag === 'META' || tag === 'LINK' || tag === 'PATH') return;
+            const st = getComputedStyle(node);
+            if (st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity) < 0.05) return;
+            const r = node.getBoundingClientRect();
+            // Skip screen-reader-only / clipped 1px hidden elements (e.g. Wikipedia Vector 2022 icon labels)
+            if (tag !== 'BODY' && tag !== 'HTML') {
+              const cp = st.clip || '';
+              const cpath = st.clipPath || '';
+              if (cp === 'rect(1px, 1px, 1px, 1px)' || cp === 'rect(0px, 0px, 0px, 0px)' ||
+                  cpath.includes('inset(50%)') ||
+                  (r.width <= 1 && r.height <= 1 && (st.overflow === 'hidden' || st.overflowX === 'hidden' || st.overflowY === 'hidden'))) {
+                return;
+              }
+            }
+            const hasBox = r.width >= 2 && r.height >= 2;
             const x = Math.round(r.left);
             const y = Math.round(r.top + (st.position === 'fixed' ? 0 : sy));
             const w = Math.round(r.width);
             const h = Math.round(r.height);
-            const sticky = st.position === 'fixed' || st.position === 'sticky' ? 1 : 0;
+            const sticky = (inheritSticky || st.position === 'fixed' || st.position === 'sticky') ? 1 : 0;
+            const href = (tag === 'A' && node.href) ? node.href : inheritHref;
             const bg = parseColor(st.backgroundColor);
             const br = parseColor(st.borderTopColor);
             const bw = Math.round(parseFloat(st.borderTopWidth) || 0);
             const rad = Math.min(200, Math.round(parseFloat(st.borderTopLeftRadius) || 0));
-            const aEl = cur.closest('a[href]');
-            const href = aEl ? aEl.href : '';
+            const isMaskIcon = (st.maskImage && st.maskImage !== 'none') || (st.webkitMaskImage && st.webkitMaskImage !== 'none');
 
-            if (tag === 'VIDEO') {
-              push({ kind: 'media', x, y, w, h, color: 0xFF0F172A, color2: 0xFF334155, radius: rad, bw: 1, fs: 0, bold: 0, sticky, text: '', href: cur.currentSrc || cur.poster || '', src: cur.poster || '' });
-            } else if (tag === 'IMG') {
-              const src = cur.currentSrc || cur.src || '';
-              if (src && w >= 8 && h >= 8) {
-                push({ kind: 'img', x, y, w, h, color: bg, color2: 0, radius: rad, bw: 0, fs: 0, bold: 0, sticky, text: cur.alt || '', href, src });
-              }
-            } else if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') {
-              push({ kind: 'input', x, y, w, h, color: bg || 0xFF1F2937, color2: br || 0xFF475569, radius: rad || 6, bw: Math.max(1, bw), fs: Math.round(parseFloat(st.fontSize) || 14), bold: 0, sticky, text: cur.value || cur.placeholder || '', href: '' });
-            } else if (tag !== 'BODY' && tag !== 'HTML' && ((bg >>> 24) > 0 || (bw > 0 && (br >>> 24) > 0))) {
-              push({ kind: 'rect', x, y, w, h, color: bg, color2: br, radius: rad, bw, fs: 0, bold: 0, sticky, text: '', href });
+            // Propagate horizontal clip bounds for scrollable chip/tab bars
+            let nextClip = clip;
+            if (hasBox && w >= 20 && !sticky && (st.overflowX === 'hidden' || st.overflowX === 'clip' || st.overflowX === 'auto' || st.overflowX === 'scroll')) {
+              nextClip = {
+                x0: Math.max(clip.x0, x),
+                x1: Math.min(clip.x1, x + w),
+              };
             }
-          } else if (cur.nodeType === 3) {
-            const raw = cur.nodeValue.replace(/\\s+/g, ' ').trim();
-            if (!raw) continue;
-            const par = cur.parentElement;
-            if (!par) continue;
+            const inHorizClip = (x + w > clip.x0 + 2 && x < clip.x1 - 2);
+
+            if (hasBox && inHorizClip) {
+              if (tag === 'VIDEO') {
+                push({ kind: 'media', x, y, w, h, color: 0xFF0F172A, color2: 0xFF334155, radius: rad, bw: 1, fs: 0, bold: 0, sticky, text: '', href: node.currentSrc || node.poster || href, src: rewriteImgUrl(node.poster || '') });
+                return;
+              } else if (tag === 'IMG') {
+                const src = rewriteImgUrl(node.currentSrc || node.src || node.getAttribute('data-src') || '');
+                const sl = src.toLowerCase();
+                if (src && w >= 12 && h >= 12 && !sl.startsWith('data:image/svg') && !sl.split('?')[0].endsWith('.svg')) {
+                  push({ kind: 'img', x, y, w, h, color: bg, color2: 0, radius: rad, bw: 0, fs: 0, bold: 0, sticky, text: node.alt || '', href, src });
+                }
+                return;
+              } else if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') {
+                const itype = (node.type || '').toLowerCase();
+                if (itype === 'hidden') return;
+                const isBtn = (itype === 'submit' || itype === 'button');
+                // Preserve real transparent CSS backgrounds on textareas/inputs (e.g. Google search box!)
+                const finalBg = isBtn ? (bg || 0xFF303134) : bg;
+                const finalBr = isBtn ? (br || 0) : ((bw > 0) ? br : 0);
+                const finalBw = (finalBr >>> 24) > 0 ? bw : 0;
+                if ((finalBg >>> 24) > 0 || finalBw > 0) {
+                  push({ kind: isBtn ? 'rect' : 'input', x, y, w, h, color: finalBg, color2: finalBr, radius: rad, bw: finalBw, fs: 13, bold: 0, sticky, text: '', href: '' });
+                }
+                const lbl = (node.value || node.placeholder || '').trim();
+                if (lbl) {
+                  const fs = Math.min(16, Math.max(11, Math.round(parseFloat(st.fontSize) || 13)));
+                  if (isBtn) {
+                    push({ kind: 'text', x, y, w, h, color: parseColor(st.color) || 0xFFE8EAED, color2: 0, radius: 0, bw: 0, fs, bold: 1, center: 1, sticky, text: lbl.slice(0, 80), href: '' });
+                  } else {
+                    push({ kind: 'text', x: x + 8, y: y + Math.max(2, Math.round((h - fs - 4) / 2)), w: Math.max(16, w - 12), h: fs + 6, color: parseColor(st.color) || 0xFFE8EAED, color2: 0, radius: 0, bw: 0, fs, bold: 0, center: 0, sticky, text: lbl.slice(0, 80), href: '' });
+                  }
+                }
+                return;
+              } else if (tag === 'SVG' || tag === 'svg') {
+                // Capture large SVG logos (like Google wordmark!) via CDP clip screenshot
+                if (w >= 48 && h >= 18 && w <= 420 && h <= 180) {
+                  push({ kind: 'svg', x, y, w, h, color: 0, color2: 0, radius: 0, bw: 0, fs: 0, bold: 0, sticky, text: '', href, src: '' });
+                }
+                return;
+              } else if (!isMaskIcon && tag !== 'BODY' && tag !== 'HTML' && ((bg >>> 24) > 0 || (bw > 0 && (br >>> 24) > 0))) {
+                if (!(w >= ${vw} - 2 && h >= 1200 && bg === out.bg)) {
+                  push({ kind: 'rect', x, y, w, h, color: bg, color2: br, radius: rad, bw, fs: 0, bold: 0, sticky, text: '', href });
+                }
+              }
+            }
+
+            if (tag === 'SVG' || tag === 'svg') return;
+            if (node.shadowRoot) {
+              for (const ch of node.shadowRoot.childNodes) walk(ch, depth + 1, href, sticky, nextClip);
+            }
+            for (const ch of node.childNodes) walk(ch, depth + 1, href, sticky, nextClip);
+          } else if (node.nodeType === 3) {
+            const raw = (node.nodeValue || '').replace(/\\s+/g, ' ').trim();
+            if (!raw) return;
+            const par = node.parentElement;
+            if (!par) return;
             const pst = getComputedStyle(par);
-            if (pst.display === 'none' || pst.visibility === 'hidden' || par.tagName === 'SCRIPT' || par.tagName === 'STYLE') continue;
+            if (pst.display === 'none' || pst.visibility === 'hidden') return;
             const rng = document.createRange();
-            rng.selectNodeContents(cur);
+            rng.selectNodeContents(node);
             const rects = rng.getClientRects();
-            if (!rects.length) continue;
+            if (!rects.length) return;
             const r = rects[0];
-            if (r.width < 1 || r.height < 1) continue;
+            if (r.width < 1 || r.height < 1) return;
+            const tx = Math.round(r.left);
+            const tw = Math.round(r.width);
+            if (tx + tw <= clip.x0 + 2 || tx >= clip.x1 - 2) return;
             const fw = parseInt(pst.fontWeight, 10) || 400;
-            const aEl = par.closest('a[href]');
             push({
               kind: 'text',
-              x: Math.round(r.left),
-              y: Math.round(r.top + (pst.position === 'fixed' ? 0 : sy)),
-              w: Math.round(r.width),
+              x: tx,
+              y: Math.round(r.top + (inheritSticky || pst.position === 'fixed' ? 0 : sy)),
+              w: tw,
               h: Math.round(r.height),
               color: parseColor(pst.color) || 0xFF0F172A,
               color2: 0,
               radius: 0,
               bw: 0,
-              fs: Math.max(10, Math.min(36, Math.round(parseFloat(pst.fontSize) || 14))),
+              fs: Math.max(10, Math.min(34, Math.round(parseFloat(pst.fontSize) || 14))),
               bold: fw >= 600 ? 1 : 0,
-              sticky: (pst.position === 'fixed' || pst.position === 'sticky') ? 1 : 0,
-              text: raw.slice(0, 240),
-              href: aEl ? aEl.href : ''
+              sticky: (inheritSticky || pst.position === 'fixed' || pst.position === 'sticky') ? 1 : 0,
+              text: raw.slice(0, 260),
+              href: inheritHref
             });
           }
-        }
+        };
+
+        if (document.body) walk(document.body, 0, '', 0, { x0: 0, x1: ${vw} });
+        let mh = out.contentH;
+        for (const n of out.nodes) { if (!n.sticky && n.y + n.h > mh) mh = n.y + n.h; }
+        out.contentH = mh;
         return out;
       })()`;
-      const res = await this.send("Runtime.evaluate", { expression: expr, returnByValue: true });
+
+      const res = await this.send("Runtime.evaluate", { expression: expr, returnByValue: true }, 6000);
       if (res.exceptionDetails) {
         throw new Error(res.exceptionDetails.text || "DOM extract failed");
       }
-      return res.result.value;
+      const page = res.result.value;
+
+      // Capture up to 3 visible large SVG elements (e.g. Google/Wikipedia wordmark logos) as inline PNGs!
+      let svgDone = 0;
+      for (const n of page.nodes || []) {
+        if (n.kind !== "svg" || svgDone >= 3) continue;
+        if (n.x < 0 || n.y < 0 || n.y > vh) continue;
+        try {
+          const shot = await this.send("Page.captureScreenshot", {
+            format: "png",
+            clip: { x: n.x, y: n.y, width: n.w, height: n.h, scale: 1 },
+          }, 3000);
+          if (shot && shot.data) {
+            const pngBuf = Buffer.from(shot.data, "base64");
+            if (pngBuf.length > 0 && pngBuf.length <= MAX_ASSET_BYTES) {
+              n.kind = "img";
+              n.inlinePng = pngBuf;
+              svgDone++;
+            }
+          }
+        } catch {}
+      }
+      page.nodes = (page.nodes || []).filter((n) => n.kind !== "svg");
+      return page;
     };
     const next = this.queue.then(task, task);
     this.queue = next.catch(() => {});
@@ -393,7 +540,11 @@ class CdpBrowser {
 
   close() {
     try { if (this.ws) this.ws.close(); } catch {}
-    try { if (this.proc) this.proc.kill(); } catch {}
+    // Force hard termination of entire Chromium process tree when proxy dies
+    try { if (this.proc && this.proc.pid) {
+      if (process.platform === "win32") spawn("taskkill", ["/pid", String(this.proc.pid), "/T", "/F"], { stdio: "ignore" });
+      else this.proc.kill("SIGKILL");
+    } } catch {}
     try { fs.rmSync(this.userDir, { recursive: true, force: true }); } catch {}
   }
 }
@@ -404,7 +555,7 @@ async function fetchImageAsset(rawUrl) {
   if (!chk.ok) return null;
   try {
     const ctrl = new AbortController();
-    const t = setTimeout(() => ctrl.abort(), 3500);
+    const t = setTimeout(() => ctrl.abort(), 4500);
     const res = await fetch(chk.url, { signal: ctrl.signal, redirect: "follow" });
     clearTimeout(t);
     if (!res.ok) return null;
@@ -415,7 +566,7 @@ async function fetchImageAsset(rawUrl) {
     if (ct.includes("png") || (arr.length >= 8 && arr[0] === 0x89 && arr[1] === 0x50)) kind = ASSET_PNG;
     else if (ct.includes("jpeg") || ct.includes("jpg") || (arr.length >= 2 && arr[0] === 0xff && arr[1] === 0xd8)) kind = ASSET_JPEG;
     else if (ct.includes("bmp") || (arr.length >= 2 && arr[0] === 0x42 && arr[1] === 0x4d)) kind = ASSET_BMP;
-    else return null; // skip WebP/AVIF/SVG until client decoder or proxy transcoder handles them
+    else return null;
     return { kind, bytes: arr, hash: xxh64(arr, IMG_SEED) };
   } catch {
     return null;
@@ -439,19 +590,25 @@ async function encodeCzml(page, pageId, vw, vh) {
     return id;
   };
 
-  // Deduplicate & fetch inline PNG/JPEG/BMP assets (Opera Mini style bounded batch)
+  // Deduplicate & fetch inline PNG/JPEG/BMP assets
   const assetUrlToId = new Map();
   const assets = [];
   const assetBlobs = [];
   let assetBlobOff = 0;
-  const wantedUrls = [];
+  // Prioritize visible large images (e.g. hero photos & top video thumbnails) over tiny/offscreen ones
+  const imgCandidates = [];
+  const seenImg = new Set();
   for (const n of page.nodes || []) {
     const u = (n.kind === "img" || n.kind === "media") ? n.src : "";
-    if (u && !assetUrlToId.has(u) && wantedUrls.length < MAX_ASSETS_PER_PAGE) {
-      assetUrlToId.set(u, -1);
-      wantedUrls.push(u);
+    if (u && !seenImg.has(u)) {
+      seenImg.add(u);
+      const visRank = (n.y >= 0 && n.y < vh) ? 0 : 1;
+      imgCandidates.push({ u, visRank, area: (n.w || 0) * (n.h || 0) });
     }
   }
+  imgCandidates.sort((a, b) => (a.visRank - b.visRank) || (b.area - a.area));
+  const wantedUrls = imgCandidates.slice(0, MAX_ASSETS_PER_PAGE).map((c) => c.u);
+  for (const u of wantedUrls) assetUrlToId.set(u, -1);
   const fetched = await Promise.all(wantedUrls.map(async (u) => ({ u, asset: await fetchImageAsset(u) })));
   for (const item of fetched) {
     if (!item.asset) continue;
@@ -466,11 +623,27 @@ async function encodeCzml(page, pageId, vw, vh) {
     assetBlobOff += item.asset.bytes.length;
     assetUrlToId.set(item.u, idx);
   }
+  // Attach inline SVG->PNG snapshots
+  const inlineAssetByNode = new Map();
+  for (const n of page.nodes || []) {
+    if (n.inlinePng && assets.length < MAX_ASSETS_PER_PAGE) {
+      const idx = assets.length;
+      assets.push({
+        hash: xxh64(n.inlinePng, IMG_SEED),
+        kind: ASSET_PNG,
+        dataOff: assetBlobOff,
+        dataLen: n.inlinePng.length,
+      });
+      assetBlobs.push(n.inlinePng);
+      assetBlobOff += n.inlinePng.length;
+      inlineAssetByNode.set(n, idx);
+    }
+  }
 
   const actions = [];
   const addAction = (op, target, val, strId) => {
     actions.push({ op, target, val, strId });
-    return actions.length; // 1-based
+    return actions.length;
   };
 
   const nodes = [];
@@ -484,6 +657,7 @@ async function encodeCzml(page, pageId, vw, vh) {
     let nf = NF_VISIBLE;
     if (n.sticky) nf |= NF_STICKY;
     if (n.bold) nf |= NF_BOLD;
+    if (n.center) nf |= NF_CENTER;
 
     let sid = 0;
     let aid = 0;
@@ -497,8 +671,13 @@ async function encodeCzml(page, pageId, vw, vh) {
     } else if (n.kind === "img") {
       op = OP_IMAGE;
       sid = addStr(n.text);
-      const foundId = assetUrlToId.get(n.src);
-      if (foundId !== undefined && foundId >= 0) assetId = foundId;
+      if (inlineAssetByNode.has(n)) {
+        assetId = inlineAssetByNode.get(n);
+      } else {
+        const foundId = assetUrlToId.get(n.src);
+        if (foundId !== undefined && foundId >= 0) assetId = foundId;
+      }
+      if (assetId === 0xFFFFFFFF) continue; // skip unresolved images (no dark fallback boxes)
     } else if (n.kind === "media") {
       op = OP_MEDIA_SLOT;
       flags |= CZML_FLAG_MEDIA;
@@ -646,7 +825,7 @@ async function main() {
     try {
       const u = new URL(req.url || "/", `http://127.0.0.1:${PORT}`);
       if (u.pathname === "/health") {
-        res.writeHead(200, { "Content-Type": "application/json" });
+        res.writeHead(200, { "Content-Type": "application/json", "Connection": "close" });
         res.end(JSON.stringify({ ok: true, browser: path.basename(bin) }));
         return;
       }
@@ -656,7 +835,7 @@ async function main() {
         const vh = Math.max(240, Math.min(1600, Number(u.searchParams.get("h") || 760)));
         const chk = await checkUrlAllowed(targetUrl);
         if (!chk.ok) {
-          res.writeHead(403, { "Content-Type": "text/plain" });
+          res.writeHead(403, { "Content-Type": "text/plain", "Connection": "close" });
           res.end(chk.reason);
           return;
         }
@@ -665,6 +844,7 @@ async function main() {
         res.writeHead(200, {
           "Content-Type": "application/x-czml",
           "Content-Length": enc.buf.length,
+          "Connection": "close",
           "X-CZML-Nodes": String(enc.nodeCount),
           "X-CZML-Assets": String(enc.assetCount),
           "X-CZML-Raw-Bytes": String(enc.rawBytes),
@@ -674,10 +854,10 @@ async function main() {
         res.end(enc.buf);
         return;
       }
-      res.writeHead(404);
+      res.writeHead(404, { "Connection": "close" });
       res.end("Not Found");
     } catch (err) {
-      res.writeHead(500, { "Content-Type": "text/plain" });
+      res.writeHead(500, { "Content-Type": "text/plain", "Connection": "close" });
       res.end(String(err.message || err));
     }
   });
@@ -693,6 +873,7 @@ async function main() {
   };
   process.on("SIGINT", shutdown);
   process.on("SIGTERM", shutdown);
+  process.on("exit", () => cdp.close());
 }
 
 main().catch((e) => {
