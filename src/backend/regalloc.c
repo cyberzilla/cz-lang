@@ -286,7 +286,7 @@ void regalloc_destroy(RegAllocResult *res) {
 }
 
 static bool is_x64_call_clobber(IrOp op) {
-    return op == IR_CALL || op == IR_EXTERN_CALL ||
+    return op == IR_CALL || op == IR_EXTERN_CALL || op == IR_CALL_IND || op == IR_ATOMIC_CAS ||
            op == IR_FMT_BEGIN || op == IR_FMT_APPEND_STR || op == IR_FMT_APPEND_INT || op == IR_FMT_FINISH ||
            op == IR_UI_SET_TEXT || op == IR_UI_GET_TEXT || op == IR_UI_SET_VALUE || op == IR_UI_GET_VALUE ||
            op == IR_UI_MARK_DIRTY;

@@ -30,6 +30,26 @@ fn csprng_bytes(out: *u8, len: usize) -> bool {
     let _c = cz_linux_close(fd)
     return true
 }
+#elif target.os == "android"
+extern "libc.so" fn open(path: ptr, flags: i32, mode: i32) -> i32
+extern "libc.so" fn read(fd: i32, buf: ptr, count: usize) -> isize
+extern "libc.so" fn close(fd: i32) -> i32
+
+fn csprng_bytes(out: *u8, len: usize) -> bool {
+    if len == 0 { return true }
+    let path = "/dev/urandom"
+    let fd = open(path.ptr as ptr, 0, 0)
+    if fd < 0 { return false }
+    var got: usize = 0
+    while got < len {
+        let p = ((out as usize) + got) as ptr
+        let n = read(fd, p, len - got)
+        if n <= 0 { let _c = close(fd); return false }
+        got += n as usize
+    }
+    let _c = close(fd)
+    return true
+}
 #endif
 
 fn csprng_u64(out: *u64) -> bool {

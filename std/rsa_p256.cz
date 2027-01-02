@@ -1,0 +1,840 @@
+// std/rsa_p256.cz — Pure-Cz ECDSA P-256 (secp256r1) & RSA (PKCS#1 v1.5 / PSS, up to 4096-bit) verification
+// ZERO OpenSSL, ZERO SChannel, ZERO heap allocations! Reuses std.u256 + std.crypto (SHA-256 / SHA-384).
+use std.u256
+use std.crypto
+
+// ======================= ECDSA P-256 (NIST prime256v1 / secp256r1) =======================
+
+struct P256Point { x: U256, y: U256, inf: bool }
+struct P256Jac { x: U256, y: U256, z: U256, inf: bool }
+
+fn p256_p() -> U256 {
+    return U256 { w0: 0xFFFFFFFFFFFFFFFF, w1: 0x00000000FFFFFFFF, w2: 0x0000000000000000, w3: 0xFFFFFFFF00000001 }
+}
+
+fn p256_n() -> U256 {
+    return U256 { w0: 0xF3B9CAC2FC632551, w1: 0xBCE6FAADA7179E84, w2: 0xFFFFFFFFFFFFFFFF, w3: 0xFFFFFFFF00000000 }
+}
+
+fn p256_b() -> U256 {
+    return U256 { w0: 0x3BCE3C3E27D2604B, w1: 0x651D06B0CC53B0F6, w2: 0xB3EBBD55769886BC, w3: 0x5AC635D8AA3A93E7 }
+}
+
+fn p256_g() -> P256Point {
+    return P256Point {
+        x: U256 { w0: 0xF4A13945D898C296, w1: 0x77037D812DEB33A0, w2: 0xF8BCE6E563A440F2, w3: 0x6B17D1F2E12C4247 },
+        y: U256 { w0: 0xCBB6406837BF51F5, w1: 0x2BCE33576B315ECE, w2: 0x8EE7EB4A7C0F9E16, w3: 0x4FE342E2FE1A7F9B },
+        inf: false
+    }
+}
+
+fn p256_fadd(a: *U256, b: *U256, out: *U256) -> void { let p = p256_p(); u256_mod_add(a, b, &p, out) }
+fn p256_fsub(a: *U256, b: *U256, out: *U256) -> void { let p = p256_p(); u256_mod_sub(a, b, &p, out) }
+fn p256_fmul(a: *U256, b: *U256, out: *U256) -> void { let p = p256_p(); u256_mod_mul(a, b, &p, out) }
+fn p256_fsqr(a: *U256, out: *U256) -> void { p256_fmul(a, a, out) }
+fn p256_finv(a: *U256, out: *U256) -> void { let p = p256_p(); u256_mod_inv_prime(a, &p, out) }
+
+// P-256 Jacobian doubling (a = -3 shortcut: M = 3*(X-Z^2)*(X+Z^2))
+fn p256_jdouble(q: *P256Jac, out: *P256Jac) -> void {
+    if q.inf || u256_is_zero(&q.y) { *out = P256Jac { x: u256_zero(), y: u256_zero(), z: u256_zero(), inf: true }; return }
+    var zz = U256{}; p256_fsqr(&q.z, &zz)
+    var x_m = U256{}; p256_fsub(&q.x, &zz, &x_m)
+    var x_p = U256{}; p256_fadd(&q.x, &zz, &x_p)
+    var m0 = U256{}; p256_fmul(&x_m, &x_p, &m0)
+    var m2 = U256{}; p256_fadd(&m0, &m0, &m2)
+    var m = U256{}; p256_fadd(&m2, &m0, &m)
+
+    var yy = U256{}; p256_fsqr(&q.y, &yy)
+    var xy2 = U256{}; p256_fmul(&q.x, &yy, &xy2)
+    var s2 = U256{}; p256_fadd(&xy2, &xy2, &s2)
+    var s = U256{}; p256_fadd(&s2, &s2, &s)
+
+    var y4 = U256{}; p256_fsqr(&yy, &y4)
+    var y4_2 = U256{}; p256_fadd(&y4, &y4, &y4_2)
+    var y4_4 = U256{}; p256_fadd(&y4_2, &y4_2, &y4_4)
+    var y4_8 = U256{}; p256_fadd(&y4_4, &y4_4, &y4_8)
+
+    var mm = U256{}; p256_fsqr(&m, &mm)
+    var two_s = U256{}; p256_fadd(&s, &s, &two_s)
+    var nx = U256{}; p256_fsub(&mm, &two_s, &nx)
+
+    var smx = U256{}; p256_fsub(&s, &nx, &smx)
+    var msmx = U256{}; p256_fmul(&m, &smx, &msmx)
+    var ny = U256{}; p256_fsub(&msmx, &y4_8, &ny)
+
+    var yz = U256{}; p256_fmul(&q.y, &q.z, &yz)
+    var nz = U256{}; p256_fadd(&yz, &yz, &nz)
+    *out = P256Jac { x: nx, y: ny, z: nz, inf: false }
+}
+
+fn p256_jadd(p1: *P256Jac, p2: *P256Jac, out: *P256Jac) -> void {
+    if p1.inf { *out = *p2; return }
+    if p2.inf { *out = *p1; return }
+    var z1z1 = U256{}; p256_fsqr(&p1.z, &z1z1)
+    var z2z2 = U256{}; p256_fsqr(&p2.z, &z2z2)
+    var u1 = U256{}; p256_fmul(&p1.x, &z2z2, &u1)
+    var u2 = U256{}; p256_fmul(&p2.x, &z1z1, &u2)
+    var z2_3 = U256{}; p256_fmul(&z2z2, &p2.z, &z2_3)
+    var z1_3 = U256{}; p256_fmul(&z1z1, &p1.z, &z1_3)
+    var s1 = U256{}; p256_fmul(&p1.y, &z2_3, &s1)
+    var s2 = U256{}; p256_fmul(&p2.y, &z1_3, &s2)
+
+    if u256_eq(&u1, &u2) {
+        if u256_eq(&s1, &s2) { p256_jdouble(p1, out); return }
+        *out = P256Jac { x: u256_zero(), y: u256_zero(), z: u256_zero(), inf: true }
+        return
+    }
+    var h = U256{}; p256_fsub(&u2, &u1, &h)
+    var hh = U256{}; p256_fsqr(&h, &hh)
+    var hhh = U256{}; p256_fmul(&h, &hh, &hhh)
+    var r = U256{}; p256_fsub(&s2, &s1, &r)
+    var v = U256{}; p256_fmul(&u1, &hh, &v)
+
+    var rr = U256{}; p256_fsqr(&r, &rr)
+    var nx = U256{}; p256_fsub(&rr, &hhh, &nx)
+    var two_v = U256{}; p256_fadd(&v, &v, &two_v)
+    p256_fsub(&nx, &two_v, &nx)
+
+    var vmx = U256{}; p256_fsub(&v, &nx, &vmx)
+    var rvmx = U256{}; p256_fmul(&r, &vmx, &rvmx)
+    var s1hhh = U256{}; p256_fmul(&s1, &hhh, &s1hhh)
+    var ny = U256{}; p256_fsub(&rvmx, &s1hhh, &ny)
+
+    var z1z2 = U256{}; p256_fmul(&p1.z, &p2.z, &z1z2)
+    var nz = U256{}; p256_fmul(&z1z2, &h, &nz)
+    *out = P256Jac { x: nx, y: ny, z: nz, inf: false }
+}
+
+fn p256_mul(pt: *P256Point, k: *U256, out: *P256Jac) -> void {
+    var acc = P256Jac { x: u256_zero(), y: u256_zero(), z: u256_zero(), inf: true }
+    if pt.inf { *out = acc; return }
+    var base = P256Jac { x: pt.x, y: pt.y, z: u256_one(), inf: false }
+    var i: i32 = 255
+    while i >= 0 {
+        p256_jdouble(&acc, &acc)
+        if u256_get_bit(k, i as usize) != 0 {
+            p256_jadd(&acc, &base, &acc)
+        }
+        i -= 1
+    }
+    *out = acc
+}
+
+fn p256_jac_to_affine_x(j: *P256Jac, out_x: *U256) -> bool {
+    if j.inf || u256_is_zero(&j.z) { return false }
+    var zinv = U256{}; p256_finv(&j.z, &zinv)
+    var zinv2 = U256{}; p256_fsqr(&zinv, &zinv2)
+    p256_fmul(&j.x, &zinv2, out_x)
+    return true
+}
+
+fn p256_parse_pub(pk: *u8, pk_len: usize, out: *P256Point) -> bool {
+    if pk_len != 65 || pk[0] != 0x04 { return false }
+    var x = U256{}; var y = U256{}
+    u256_from_be(((pk as usize) + 1) as *u8, &x)
+    u256_from_be(((pk as usize) + 33) as *u8, &y)
+    let p = p256_p()
+    if u256_cmp(&x, &p) >= 0 || u256_cmp(&y, &p) >= 0 { return false }
+    // Verify point lies on y^2 = x^3 - 3x + b (mod p)
+    var lhs = U256{}; p256_fsqr(&y, &lhs)
+    var x2 = U256{}; p256_fsqr(&x, &x2)
+    var x3 = U256{}; p256_fmul(&x2, &x, &x3)
+    var tx = U256{}; p256_fadd(&x, &x, &tx); p256_fadd(&tx, &x, &tx)
+    var rhs = U256{}; p256_fsub(&x3, &tx, &rhs)
+    let b = p256_b()
+    p256_fadd(&rhs, &b, &rhs)
+    if !u256_eq(&lhs, &rhs) { return false }
+    *out = P256Point { x: x, y: y, inf: false }
+    return true
+}
+
+fn p256_parse_der_int(der: *u8, pos: usize, limit: usize, out: *U256, next_pos: *usize) -> bool {
+    if pos + 2 > limit || der[pos] != 0x02 { return false }
+    var l = der[pos + 1] as usize
+    var p = pos + 2
+    if (l & 0x80) != 0 { return false }
+    if p + l > limit || l == 0 { return false }
+    while l > 0 && der[p] == 0 { p += 1; l -= 1 }
+    if l > 32 { return false }
+    var be: [32]u8 = [0; 32]
+    let dst_off = 32 - l
+    var i: usize = 0
+    while i < l { be[dst_off + i] = der[p + i]; i += 1 }
+    u256_from_be(&be[0], out)
+    *next_pos = p + l
+    return true
+}
+
+fn ecdsa_p256_verify_der(pub_bytes: *u8, pub_len: usize, digest: *u8, digest_len: usize, sig_der: *u8, sig_len: usize) -> bool {
+    var q = P256Point{}
+    if !p256_parse_pub(pub_bytes, pub_len, &q) { return false }
+    if sig_len < 8 || sig_der[0] != 0x30 { return false }
+    var slen = sig_der[1] as usize
+    var sp: usize = 2
+    if (slen & 0x80) != 0 {
+        let nb = slen & 0x7F
+        if nb != 1 || sig_len < 4 { return false }
+        slen = sig_der[2] as usize
+        sp = 3
+    }
+    if sp + slen > sig_len { return false }
+    let send = sp + slen
+    var r = U256{}; var s = U256{}
+    var p1: usize = 0; var p2: usize = 0
+    if !p256_parse_der_int(sig_der, sp, send, &r, &p1) { return false }
+    if !p256_parse_der_int(sig_der, p1, send, &s, &p2) { return false }
+
+    let n = p256_n()
+    if u256_is_zero(&r) || u256_cmp(&r, &n) >= 0 { return false }
+    if u256_is_zero(&s) || u256_cmp(&s, &n) >= 0 { return false }
+
+    var zbe: [32]u8 = [0; 32]
+    var take = digest_len
+    if take > 32 { take = 32 }
+    var i: usize = 0
+    while i < take { zbe[32 - take + i] = digest[i]; i += 1 }
+    var z = U256{}; u256_from_be(&zbe[0], &z)
+    u256_mod_reduce(&z, &n, &z)
+
+    var w = U256{}; u256_mod_inv_prime(&s, &n, &w)
+    var u1 = U256{}; u256_mod_mul(&z, &w, &n, &u1)
+    var u2 = U256{}; u256_mod_mul(&r, &w, &n, &u2)
+
+    let g = p256_g()
+    var j1 = P256Jac{}; p256_mul(&g, &u1, &j1)
+    var j2 = P256Jac{}; p256_mul(&q, &u2, &j2)
+    var sum = P256Jac{}; p256_jadd(&j1, &j2, &sum)
+    var rx = U256{}
+    if !p256_jac_to_affine_x(&sum, &rx) { return false }
+    u256_mod_reduce(&rx, &n, &rx)
+    return u256_eq(&rx, &r)
+}
+
+// ======================= RSA PUBLIC-KEY VERIFY (up to 4096-bit, CIOS Montgomery) =======================
+
+const RSA_MAX_LIMBS: usize = 132 // 132 * 32 = 4224 bits
+
+struct RsaBig {
+    d: [132]u32, // little-endian base-2^32 limbs
+    n: usize
+}
+
+fn rsa_zero(a: *RsaBig, limbs: usize) -> void {
+    var i: usize = 0
+    while i < RSA_MAX_LIMBS { a.d[i] = 0; i += 1 }
+    a.n = limbs
+}
+
+fn rsa_from_be(src: *u8, len: usize, out: *RsaBig, limbs: usize) -> bool {
+    var s = src
+    var l = len
+    while l > 0 && s[0] == 0 { s = ((s as usize) + 1) as *u8; l -= 1 }
+    if l > limbs * 4 || limbs > RSA_MAX_LIMBS { return false }
+    rsa_zero(out, limbs)
+    var i: usize = 0
+    while i < l {
+        let b = s[l - 1 - i] as u32
+        let li = i / 4
+        let sh = ((i & 3) * 8) as u32
+        out.d[li] = out.d[li] | (b << sh)
+        i += 1
+    }
+    return true
+}
+
+fn rsa_to_be(a: *RsaBig, out: *u8, out_len: usize) -> void {
+    var i: usize = 0
+    while i < out_len {
+        let bpos = out_len - 1 - i
+        let li = i / 4
+        let sh = ((i & 3) * 8) as u32
+        if li < a.n { out[bpos] = ((a.d[li] >> sh) & 0xFF) as u8 }
+        else { out[bpos] = 0 }
+        i += 1
+    }
+}
+
+fn rsa_cmp(a: *RsaBig, b: *RsaBig, k: usize) -> i32 {
+    var i = k
+    while i > 0 {
+        i -= 1
+        if a.d[i] < b.d[i] { return -1 }
+        if a.d[i] > b.d[i] { return 1 }
+    }
+    return 0
+}
+
+fn rsa_sub_inplace(a: *RsaBig, b: *RsaBig, k: usize) -> u32 {
+    var br: u64 = 0
+    var i: usize = 0
+    while i < k {
+        let ai = a.d[i] as u64
+        let bi = (b.d[i] as u64) + br
+        if ai < bi {
+            a.d[i] = ((ai + 0x100000000) - bi) as u32
+            br = 1
+        } else {
+            a.d[i] = (ai - bi) as u32
+            br = 0
+        }
+        i += 1
+    }
+    return br as u32
+}
+
+// Compute -n[0]^{-1} mod 2^32 using 5 Newton-Raphson iterations
+fn rsa_mont_n0inv(n0: u32) -> u32 {
+    var inv: u32 = 1
+    var k: i32 = 0
+    while k < 5 {
+        inv = (inv * ((2 as u32) - n0 * inv)) as u32
+        k += 1
+    }
+    return ((0 as u32) - inv) as u32
+}
+
+// CIOS Montgomery multiplication: out = a * b * R^{-1} mod n (k limbs, R = 2^(32*k))
+fn rsa_mont_mul(a: *RsaBig, b: *RsaBig, n: *RsaBig, n0inv: u32, k: usize, out: *RsaBig) -> void {
+    var t: [135]u32 = [0; 135]
+    var i: usize = 0
+    while i < k {
+        let ai = a.d[i] as u64
+        var c: u64 = 0
+        var j: usize = 0
+        while j < k {
+            let p = (t[j] as u64) + ai * (b.d[j] as u64) + c
+            t[j] = (p & 0xFFFFFFFF) as u32
+            c = p >> 32
+            j += 1
+        }
+        let s1 = (t[k] as u64) + c
+        t[k] = (s1 & 0xFFFFFFFF) as u32
+        t[k + 1] = ((t[k + 1] as u64) + (s1 >> 32)) as u32
+
+        let m = (t[0] * n0inv) as u64
+        let p0 = (t[0] as u64) + m * (n.d[0] as u64)
+        c = p0 >> 32
+        j = 1
+        while j < k {
+            let p = (t[j] as u64) + m * (n.d[j] as u64) + c
+            t[j - 1] = (p & 0xFFFFFFFF) as u32
+            c = p >> 32
+            j += 1
+        }
+        let s2 = (t[k] as u64) + c
+        t[k - 1] = (s2 & 0xFFFFFFFF) as u32
+        t[k] = ((t[k + 1] as u64) + (s2 >> 32)) as u32
+        t[k + 1] = 0
+        i += 1
+    }
+    rsa_zero(out, k)
+    i = 0
+    while i < k { out.d[i] = t[i]; i += 1 }
+    if t[k] != 0 || rsa_cmp(out, n, k) >= 0 {
+        let _br = rsa_sub_inplace(out, n, k)
+    }
+}
+
+// Compute R^2 mod n via 2*32*k doublings mod n (R = 2^(32*k))
+fn rsa_mont_r2(n: *RsaBig, k: usize, out: *RsaBig) -> void {
+    rsa_zero(out, k)
+    out.d[0] = 1
+    let bits = k * 64
+    var b: usize = 0
+    while b < bits {
+        var c: u64 = 0
+        var i: usize = 0
+        while i < k {
+            let v = ((out.d[i] as u64) << 1) | c
+            out.d[i] = (v & 0xFFFFFFFF) as u32
+            c = v >> 32
+            i += 1
+        }
+        if c != 0 || rsa_cmp(out, n, k) >= 0 {
+            let _br = rsa_sub_inplace(out, n, k)
+        }
+        b += 1
+    }
+}
+
+fn rsa_modexp(sig_be: *u8, sig_len: usize, e_be: *u8, e_len: usize, n_be: *u8, n_len: usize, out_be: *u8) -> bool {
+    var ns = n_be; var nl = n_len
+    while nl > 0 && ns[0] == 0 { ns = ((ns as usize) + 1) as *u8; nl -= 1 }
+    if nl < 64 || nl > 512 { return false } // 512..4096 bits
+    let k = (nl + 3) / 4
+    if k >= RSA_MAX_LIMBS - 1 { return false }
+    var n = RsaBig{}
+    if !rsa_from_be(ns, nl, &n, k) { return false }
+    if (n.d[0] & 1) == 0 { return false } // RSA modulus must be odd
+    var s = RsaBig{}
+    if !rsa_from_be(sig_be, sig_len, &s, k) { return false }
+    if rsa_cmp(&s, &n, k) >= 0 { return false }
+
+    let n0inv = rsa_mont_n0inv(n.d[0])
+    var r2 = RsaBig{}; rsa_mont_r2(&n, k, &r2)
+    var s_m = RsaBig{}; rsa_mont_mul(&s, &r2, &n, n0inv, k, &s_m)
+    var one = RsaBig{}; rsa_zero(&one, k); one.d[0] = 1
+    var acc_m = RsaBig{}; rsa_mont_mul(&one, &r2, &n, n0inv, k, &acc_m)
+
+    // Left-to-right binary exponentiation over e_be
+    var started = false
+    var bi: usize = 0
+    while bi < e_len {
+        let bv = e_be[bi]
+        var bit: i32 = 7
+        while bit >= 0 {
+            let bit_on = ((bv >> (bit as u8)) & 1) != 0
+            if started {
+                rsa_mont_mul(&acc_m, &acc_m, &n, n0inv, k, &acc_m)
+                if bit_on { rsa_mont_mul(&acc_m, &s_m, &n, n0inv, k, &acc_m) }
+            } else if bit_on {
+                acc_m = s_m
+                started = true
+            }
+            bit -= 1
+        }
+        bi += 1
+    }
+    if !started { return false }
+    var res = RsaBig{}; rsa_mont_mul(&acc_m, &one, &n, n0inv, k, &res)
+    rsa_to_be(&res, out_be, nl)
+    return true
+}
+
+fn rsa_hash(hash_alg: i32, data: *u8, len: usize, out: *u8) -> usize {
+    if hash_alg == 384 { sha384_hash(data, len, out); return 48 }
+    sha256_hash(data, len, out)
+    return 32
+}
+
+// RSASSA-PKCS1-v1_5 verify (RFC 8017 §8.2.2) for SHA-256 or SHA-384
+fn rsa_verify_pkcs1_v15(n_be: *u8, n_len: usize, e_be: *u8, e_len: usize,
+                        sig_be: *u8, sig_len: usize, hash_alg: i32,
+                        digest: *u8, digest_len: usize) -> bool {
+    var ns = n_be; var nl = n_len
+    while nl > 0 && ns[0] == 0 { ns = ((ns as usize) + 1) as *u8; nl -= 1 }
+    var em: [512]u8 = [0; 512]
+    if !rsa_modexp(sig_be, sig_len, e_be, e_len, ns, nl, &em[0]) { return false }
+
+    // DigestInfo prefix
+    var pfx256: [19]u8 = [0x30,0x31,0x30,0x0d,0x06,0x09,0x60,0x86,0x48,0x01,0x65,0x03,0x04,0x02,0x01,0x05,0x00,0x04,0x20]
+    var pfx384: [19]u8 = [0x30,0x41,0x30,0x0d,0x06,0x09,0x60,0x86,0x48,0x01,0x65,0x03,0x04,0x02,0x02,0x05,0x00,0x04,0x30]
+    var pfx = &pfx256[0]
+    var want_dl: usize = 32
+    if hash_alg == 384 { pfx = &pfx384[0]; want_dl = 48 }
+    if digest_len != want_dl { return false }
+    let tlen = 19 + want_dl
+    if nl < tlen + 11 { return false }
+    if em[0] != 0x00 || em[1] != 0x01 { return false }
+    let ps_end = nl - tlen - 1
+    var i: usize = 2
+    while i < ps_end {
+        if em[i] != 0xFF { return false }
+        i += 1
+    }
+    if em[ps_end] != 0x00 { return false }
+    let dstart = ps_end + 1
+    i = 0
+    while i < 19 { if em[dstart + i] != pfx[i] { return false }; i += 1 }
+    return ct_eq(&em[dstart + 19], digest, want_dl)
+}
+
+// MGF1 (RFC 8017 Appendix B.2.1)
+fn rsa_mgf1(hash_alg: i32, seed: *u8, seed_len: usize, mask_out: *u8, mask_len: usize) -> void {
+    var hlen: usize = 32
+    if hash_alg == 384 { hlen = 48 }
+    var buf: [68]u8 = [0; 68]
+    var i: usize = 0
+    while i < seed_len && i < 64 { buf[i] = seed[i]; i += 1 }
+    var ctr: u32 = 0
+    var pos: usize = 0
+    var h: [48]u8 = [0; 48]
+    while pos < mask_len {
+        buf[seed_len]     = ((ctr >> 24) & 0xFF) as u8
+        buf[seed_len + 1] = ((ctr >> 16) & 0xFF) as u8
+        buf[seed_len + 2] = ((ctr >> 8) & 0xFF) as u8
+        buf[seed_len + 3] = (ctr & 0xFF) as u8
+        let _hl = rsa_hash(hash_alg, &buf[0], seed_len + 4, &h[0])
+        var take = mask_len - pos
+        if take > hlen { take = hlen }
+        i = 0
+        while i < take { mask_out[pos + i] = h[i]; i += 1 }
+        pos += take
+        ctr += 1
+    }
+}
+
+// RSASSA-PSS verify (RFC 8017 §8.1.2 / §9.1.2) for SHA-256 or SHA-384 (salt_len = hlen by default)
+fn rsa_verify_pss(n_be: *u8, n_len: usize, e_be: *u8, e_len: usize,
+                  sig_be: *u8, sig_len: usize, hash_alg: i32,
+                  salt_len: usize, digest: *u8, digest_len: usize) -> bool {
+    var ns = n_be; var nl = n_len
+    while nl > 0 && ns[0] == 0 { ns = ((ns as usize) + 1) as *u8; nl -= 1 }
+    var hlen: usize = 32
+    if hash_alg == 384 { hlen = 48 }
+    if digest_len != hlen || nl < hlen + salt_len + 2 { return false }
+    var em: [512]u8 = [0; 512]
+    if !rsa_modexp(sig_be, sig_len, e_be, e_len, ns, nl, &em[0]) { return false }
+    if em[nl - 1] != 0xBC { return false }
+    let db_len = nl - hlen - 1
+    var h = &em[db_len]
+    // Top bit of em[0] must be 0 for byte-aligned RSA moduli (2048/3072/4096)
+    if (em[0] & 0x80) != 0 { return false }
+
+    var mask: [512]u8 = [0; 512]
+    rsa_mgf1(hash_alg, h, hlen, &mask[0], db_len)
+    var db: [512]u8 = [0; 512]
+    var i: usize = 0
+    while i < db_len { db[i] = (em[i] ^ mask[i]) as u8; i += 1 }
+    db[0] = (db[0] & 0x7F) as u8
+
+    let pad_zeros = db_len - salt_len - 1
+    i = 0
+    while i < pad_zeros { if db[i] != 0 { return false }; i += 1 }
+    if db[pad_zeros] != 0x01 { return false }
+
+    var mp: [128]u8 = [0; 128]
+    i = 0
+    while i < 8 { mp[i] = 0; i += 1 }
+    i = 0
+    while i < hlen { mp[8 + i] = digest[i]; i += 1 }
+    i = 0
+    while i < salt_len { mp[8 + hlen + i] = db[pad_zeros + 1 + i]; i += 1 }
+    var h_exp: [48]u8 = [0; 48]
+    let _hl = rsa_hash(hash_alg, &mp[0], 8 + hlen + salt_len, &h_exp[0])
+    return ct_eq(&h_exp[0], h, hlen)
+}
+
+// ======================= ECDSA P-384 (NIST secp384r1) =======================
+
+struct U384 { d: [12]u32 }
+struct P384Jac { x: U384, y: U384, z: U384, inf: bool }
+
+fn p384_p() -> U384 {
+    return U384 { d: [0xFFFFFFFF, 0x00000000, 0x00000000, 0xFFFFFFFF, 0xFFFFFFFE, 0xFFFFFFFF,
+                      0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF] }
+}
+fn p384_p_r2() -> U384 {
+    return U384 { d: [0x00000001, 0xFFFFFFFE, 0x00000000, 0x00000002, 0x00000000, 0xFFFFFFFE,
+                      0x00000000, 0x00000002, 0x00000001, 0x00000000, 0x00000000, 0x00000000] }
+}
+fn p384_n() -> U384 {
+    return U384 { d: [0xCCC52973, 0xECEC196A, 0x48B0A77A, 0x581A0DB2, 0xF4372DDF, 0xC7634D81,
+                      0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF] }
+}
+fn p384_n_r2() -> U384 {
+    return U384 { d: [0x19B409A9, 0x2D319B24, 0xDF1AA419, 0xFF3D81E5, 0xFCB82947, 0xBC3E483A,
+                      0x4AAB1CC5, 0xD40D4917, 0x28266895, 0x3FB05B7A, 0x2B39BF21, 0x0C84EE01] }
+}
+fn p384_b() -> U384 {
+    return U384 { d: [0xD3EC2AEF, 0x2A85C8ED, 0x8A2ED19D, 0xC656398D, 0x5013875A, 0x0314088F,
+                      0xFE814112, 0x181D9C6E, 0xE3F82D19, 0x988E056B, 0xE23EE7E4, 0xB3312FA7] }
+}
+fn p384_gx() -> U384 {
+    return U384 { d: [0x72760AB7, 0x3A545E38, 0xBF55296C, 0x5502F25D, 0x82542A38, 0x59F741E0,
+                      0x8BA79B98, 0x6E1D3B62, 0xF320AD74, 0x8EB1C71E, 0xBE8B0537, 0xAA87CA22] }
+}
+fn p384_gy() -> U384 {
+    return U384 { d: [0x90EA0E5F, 0x7A431D7C, 0x1D7E819D, 0x0A60B1CE, 0xB5F0B8C0, 0xE9DA3113,
+                      0x289A147C, 0xF8F41DBD, 0x9292DC29, 0x5D9E98BF, 0x96262C6F, 0x3617DE4A] }
+}
+fn u384_zero() -> U384 { return U384 { d: [0; 12] } }
+fn u384_one() -> U384 {
+    var z = u384_zero(); z.d[0] = 1; return z
+}
+fn u384_is_zero(a: *U384) -> bool {
+    var i: usize = 0
+    while i < 12 { if a.d[i] != 0 { return false }; i += 1 }
+    return true
+}
+fn u384_eq(a: *U384, b: *U384) -> bool {
+    var i: usize = 0
+    while i < 12 { if a.d[i] != b.d[i] { return false }; i += 1 }
+    return true
+}
+fn u384_cmp(a: *U384, b: *U384) -> i32 {
+    var i: usize = 12
+    while i > 0 {
+        i -= 1
+        if a.d[i] < b.d[i] { return -1 }
+        if a.d[i] > b.d[i] { return 1 }
+    }
+    return 0
+}
+fn u384_get_bit(a: *U384, bit: usize) -> u32 {
+    return (a.d[bit / 32] >> ((bit & 31) as u32)) & 1
+}
+fn u384_from_be(be: *u8, len: usize, out: *U384) -> bool {
+    var s = be; var l = len
+    while l > 0 && s[0] == 0 { s = ((s as usize) + 1) as *u8; l -= 1 }
+    if l > 48 { return false }
+    *out = u384_zero()
+    var i: usize = 0
+    while i < l {
+        let bv = s[l - 1 - i] as u32
+        let li = i / 4
+        out.d[li] = out.d[li] | (bv << (((i & 3) * 8) as u32))
+        i += 1
+    }
+    return true
+}
+fn u384_sub_raw(a: *U384, b: *U384, out: *U384) -> u32 {
+    var br: u64 = 0
+    var i: usize = 0
+    while i < 12 {
+        let ai = a.d[i] as u64
+        let bi = (b.d[i] as u64) + br
+        if ai < bi { out.d[i] = ((ai + 0x100000000) - bi) as u32; br = 1 }
+        else { out.d[i] = (ai - bi) as u32; br = 0 }
+        i += 1
+    }
+    return br as u32
+}
+fn u384_add_raw(a: *U384, b: *U384, out: *U384) -> u32 {
+    var c: u64 = 0
+    var i: usize = 0
+    while i < 12 {
+        let s = (a.d[i] as u64) + (b.d[i] as u64) + c
+        out.d[i] = (s & 0xFFFFFFFF) as u32
+        c = s >> 32
+        i += 1
+    }
+    return c as u32
+}
+fn u384_mod_add(a: *U384, b: *U384, m: *U384, out: *U384) -> void {
+    var r = U384{}
+    let c = u384_add_raw(a, b, &r)
+    if c != 0 || u384_cmp(&r, m) >= 0 { let _b = u384_sub_raw(&r, m, &r) }
+    *out = r
+}
+fn u384_mod_sub(a: *U384, b: *U384, m: *U384, out: *U384) -> void {
+    var r = U384{}
+    let br = u384_sub_raw(a, b, &r)
+    if br != 0 { let _c = u384_add_raw(&r, m, &r) }
+    *out = r
+}
+fn u384_mont_mul(a: *U384, b: *U384, m: *U384, m0inv: u32, out: *U384) -> void {
+    var t: [14]u32 = [0; 14]
+    var i: usize = 0
+    while i < 12 {
+        let ai = a.d[i] as u64
+        var c: u64 = 0
+        var j: usize = 0
+        while j < 12 {
+            let p = (t[j] as u64) + ai * (b.d[j] as u64) + c
+            t[j] = (p & 0xFFFFFFFF) as u32
+            c = p >> 32
+            j += 1
+        }
+        let s1 = (t[12] as u64) + c
+        t[12] = (s1 & 0xFFFFFFFF) as u32
+        t[13] = ((t[13] as u64) + (s1 >> 32)) as u32
+
+        let q = (t[0] * m0inv) as u64
+        let p0 = (t[0] as u64) + q * (m.d[0] as u64)
+        c = p0 >> 32
+        j = 1
+        while j < 12 {
+            let p = (t[j] as u64) + q * (m.d[j] as u64) + c
+            t[j - 1] = (p & 0xFFFFFFFF) as u32
+            c = p >> 32
+            j += 1
+        }
+        let s2 = (t[12] as u64) + c
+        t[11] = (s2 & 0xFFFFFFFF) as u32
+        t[12] = ((t[13] as u64) + (s2 >> 32)) as u32
+        t[13] = 0
+        i += 1
+    }
+    var r = U384{}
+    i = 0
+    while i < 12 { r.d[i] = t[i]; i += 1 }
+    if t[12] != 0 || u384_cmp(&r, m) >= 0 { let _br = u384_sub_raw(&r, m, &r) }
+    *out = r
+}
+// Fermat inverse inside Montgomery domain: given a_m = a*R mod m, returns a^-1 * R mod m
+fn u384_mont_inv(a_m: *U384, m: *U384, m0inv: u32, r2: *U384, out_m: *U384) -> void {
+    var exp = *m
+    var two = u384_zero(); two.d[0] = 2
+    let _br = u384_sub_raw(&exp, &two, &exp)
+    var one = u384_one()
+    var acc = U384{}; u384_mont_mul(&one, r2, m, m0inv, &acc)
+    var i: i32 = 383
+    while i >= 0 {
+        u384_mont_mul(&acc, &acc, m, m0inv, &acc)
+        if u384_get_bit(&exp, i as usize) != 0 {
+            u384_mont_mul(&acc, a_m, m, m0inv, &acc)
+        }
+        i -= 1
+    }
+    *out_m = acc
+}
+fn p384_fmul(a: *U384, b: *U384, out: *U384) -> void { let p = p384_p(); u384_mont_mul(a, b, &p, 0x1, out) }
+fn p384_fsqr(a: *U384, out: *U384) -> void { p384_fmul(a, a, out) }
+fn p384_fadd(a: *U384, b: *U384, out: *U384) -> void { let p = p384_p(); u384_mod_add(a, b, &p, out) }
+fn p384_fsub(a: *U384, b: *U384, out: *U384) -> void { let p = p384_p(); u384_mod_sub(a, b, &p, out) }
+
+// P-384 Jacobian doubling (Montgomery domain, a = -3)
+fn p384_jdouble(q: *P384Jac, out: *P384Jac) -> void {
+    if q.inf || u384_is_zero(&q.y) { *out = P384Jac { x: u384_zero(), y: u384_zero(), z: u384_zero(), inf: true }; return }
+    var zz = U384{}; p384_fsqr(&q.z, &zz)
+    var xm = U384{}; p384_fsub(&q.x, &zz, &xm)
+    var xp = U384{}; p384_fadd(&q.x, &zz, &xp)
+    var m0 = U384{}; p384_fmul(&xm, &xp, &m0)
+    var m2 = U384{}; p384_fadd(&m0, &m0, &m2)
+    var m  = U384{}; p384_fadd(&m2, &m0, &m)
+
+    var yy = U384{}; p384_fsqr(&q.y, &yy)
+    var xy2 = U384{}; p384_fmul(&q.x, &yy, &xy2)
+    var s2 = U384{}; p384_fadd(&xy2, &xy2, &s2)
+    var s  = U384{}; p384_fadd(&s2, &s2, &s)
+
+    var y4 = U384{}; p384_fsqr(&yy, &y4)
+    var y4_2 = U384{}; p384_fadd(&y4, &y4, &y4_2)
+    var y4_4 = U384{}; p384_fadd(&y4_2, &y4_2, &y4_4)
+    var y4_8 = U384{}; p384_fadd(&y4_4, &y4_4, &y4_8)
+
+    var mm = U384{}; p384_fsqr(&m, &mm)
+    var two_s = U384{}; p384_fadd(&s, &s, &two_s)
+    var nx = U384{}; p384_fsub(&mm, &two_s, &nx)
+
+    var smx = U384{}; p384_fsub(&s, &nx, &smx)
+    var msmx = U384{}; p384_fmul(&m, &smx, &msmx)
+    var ny = U384{}; p384_fsub(&msmx, &y4_8, &ny)
+
+    var yz = U384{}; p384_fmul(&q.y, &q.z, &yz)
+    var nz = U384{}; p384_fadd(&yz, &yz, &nz)
+    *out = P384Jac { x: nx, y: ny, z: nz, inf: false }
+}
+
+fn p384_jadd(p1: *P384Jac, p2: *P384Jac, out: *P384Jac) -> void {
+    if p1.inf { *out = *p2; return }
+    if p2.inf { *out = *p1; return }
+    var z1z1 = U384{}; p384_fsqr(&p1.z, &z1z1)
+    var z2z2 = U384{}; p384_fsqr(&p2.z, &z2z2)
+    var u1 = U384{}; p384_fmul(&p1.x, &z2z2, &u1)
+    var u2 = U384{}; p384_fmul(&p2.x, &z1z1, &u2)
+    var z2_3 = U384{}; p384_fmul(&z2z2, &p2.z, &z2_3)
+    var z1_3 = U384{}; p384_fmul(&z1z1, &p1.z, &z1_3)
+    var s1 = U384{}; p384_fmul(&p1.y, &z2_3, &s1)
+    var s2 = U384{}; p384_fmul(&p2.y, &z1_3, &s2)
+    if u384_eq(&u1, &u2) {
+        if u384_eq(&s1, &s2) { p384_jdouble(p1, out); return }
+        *out = P384Jac { x: u384_zero(), y: u384_zero(), z: u384_zero(), inf: true }
+        return
+    }
+    var h = U384{}; p384_fsub(&u2, &u1, &h)
+    var hh = U384{}; p384_fsqr(&h, &hh)
+    var hhh = U384{}; p384_fmul(&h, &hh, &hhh)
+    var r = U384{}; p384_fsub(&s2, &s1, &r)
+    var v = U384{}; p384_fmul(&u1, &hh, &v)
+    var rr = U384{}; p384_fsqr(&r, &rr)
+    var nx = U384{}; p384_fsub(&rr, &hhh, &nx)
+    var two_v = U384{}; p384_fadd(&v, &v, &two_v)
+    p384_fsub(&nx, &two_v, &nx)
+    var vmx = U384{}; p384_fsub(&v, &nx, &vmx)
+    var rvmx = U384{}; p384_fmul(&r, &vmx, &rvmx)
+    var s1hhh = U384{}; p384_fmul(&s1, &hhh, &s1hhh)
+    var ny = U384{}; p384_fsub(&rvmx, &s1hhh, &ny)
+    var z1z2 = U384{}; p384_fmul(&p1.z, &p2.z, &z1z2)
+    var nz = U384{}; p384_fmul(&z1z2, &h, &nz)
+    *out = P384Jac { x: nx, y: ny, z: nz, inf: false }
+}
+
+fn p384_mul(base: *P384Jac, k: *U384, out: *P384Jac) -> void {
+    var acc = P384Jac { x: u384_zero(), y: u384_zero(), z: u384_zero(), inf: true }
+    if base.inf { *out = acc; return }
+    var i: i32 = 383
+    while i >= 0 {
+        p384_jdouble(&acc, &acc)
+        if u384_get_bit(k, i as usize) != 0 { p384_jadd(&acc, base, &acc) }
+        i -= 1
+    }
+    *out = acc
+}
+
+fn p384_parse_der_int(der: *u8, pos: usize, limit: usize, out: *U384, next_pos: *usize) -> bool {
+    if pos + 2 > limit || der[pos] != 0x02 { return false }
+    var l = der[pos + 1] as usize
+    var p = pos + 2
+    if (l & 0x80) != 0 || p + l > limit || l == 0 { return false }
+    while l > 0 && der[p] == 0 { p += 1; l -= 1 }
+    if l > 48 { return false }
+    if !u384_from_be(((der as usize) + p) as *u8, l, out) { return false }
+    *next_pos = p + l
+    return true
+}
+
+fn ecdsa_p384_verify_der(pub_bytes: *u8, pub_len: usize, digest: *u8, digest_len: usize, sig_der: *u8, sig_len: usize) -> bool {
+    if pub_len != 97 || pub_bytes[0] != 0x04 { return false }
+    let p = p384_p(); let pr2 = p384_p_r2()
+    var qx = U384{}; var qy = U384{}
+    if !u384_from_be(((pub_bytes as usize) + 1) as *u8, 48, &qx) { return false }
+    if !u384_from_be(((pub_bytes as usize) + 49) as *u8, 48, &qy) { return false }
+    if u384_cmp(&qx, &p) >= 0 || u384_cmp(&qy, &p) >= 0 { return false }
+
+    // Convert Q & b to Montgomery domain and verify y^2 = x^3 - 3x + b (mod p)
+    var qxm = U384{}; p384_fmul(&qx, &pr2, &qxm)
+    var qym = U384{}; p384_fmul(&qy, &pr2, &qym)
+    var bm = U384{}; let b = p384_b(); p384_fmul(&b, &pr2, &bm)
+    var lhs = U384{}; p384_fsqr(&qym, &lhs)
+    var x2 = U384{}; p384_fsqr(&qxm, &x2)
+    var x3 = U384{}; p384_fmul(&x2, &qxm, &x3)
+    var tx = U384{}; p384_fadd(&qxm, &qxm, &tx); p384_fadd(&tx, &qxm, &tx)
+    var rhs = U384{}; p384_fsub(&x3, &tx, &rhs); p384_fadd(&rhs, &bm, &rhs)
+    if !u384_eq(&lhs, &rhs) { return false }
+
+    if sig_len < 8 || sig_der[0] != 0x30 { return false }
+    var slen = sig_der[1] as usize
+    var sp: usize = 2
+    if (slen & 0x80) != 0 {
+        let nb = slen & 0x7F
+        if nb != 1 || sig_len < 4 { return false }
+        slen = sig_der[2] as usize
+        sp = 3
+    }
+    if sp + slen > sig_len { return false }
+    let send = sp + slen
+    var r = U384{}; var s = U384{}
+    var p1: usize = 0; var p2: usize = 0
+    if !p384_parse_der_int(sig_der, sp, send, &r, &p1) { return false }
+    if !p384_parse_der_int(sig_der, p1, send, &s, &p2) { return false }
+
+    let n = p384_n(); let nr2 = p384_n_r2()
+    if u384_is_zero(&r) || u384_cmp(&r, &n) >= 0 { return false }
+    if u384_is_zero(&s) || u384_cmp(&s, &n) >= 0 { return false }
+
+    var take = digest_len
+    if take > 48 { take = 48 }
+    var z = U384{}
+    if !u384_from_be(digest, take, &z) { return false }
+    if u384_cmp(&z, &n) >= 0 { let _br = u384_sub_raw(&z, &n, &z) }
+
+    var one = u384_one()
+    var sm = U384{}; u384_mont_mul(&s, &nr2, &n, 0xE88FDC45, &sm)
+    var wm = U384{}; u384_mont_inv(&sm, &n, 0xE88FDC45, &nr2, &wm)
+    var zm = U384{}; u384_mont_mul(&z, &nr2, &n, 0xE88FDC45, &zm)
+    var rm = U384{}; u384_mont_mul(&r, &nr2, &n, 0xE88FDC45, &rm)
+    var u1m = U384{}; u384_mont_mul(&zm, &wm, &n, 0xE88FDC45, &u1m)
+    var u2m = U384{}; u384_mont_mul(&rm, &wm, &n, 0xE88FDC45, &u2m)
+    var u1 = U384{}; u384_mont_mul(&u1m, &one, &n, 0xE88FDC45, &u1)
+    var u2 = U384{}; u384_mont_mul(&u2m, &one, &n, 0xE88FDC45, &u2)
+
+    var gxm = U384{}; let gx = p384_gx(); p384_fmul(&gx, &pr2, &gxm)
+    var gym = U384{}; let gy = p384_gy(); p384_fmul(&gy, &pr2, &gym)
+    var onem = U384{}; p384_fmul(&one, &pr2, &onem)
+
+    var gjac = P384Jac { x: gxm, y: gym, z: onem, inf: false }
+    var qjac = P384Jac { x: qxm, y: qym, z: onem, inf: false }
+    var j1 = P384Jac{}; p384_mul(&gjac, &u1, &j1)
+    var j2 = P384Jac{}; p384_mul(&qjac, &u2, &j2)
+    var sum = P384Jac{}; p384_jadd(&j1, &j2, &sum)
+    if sum.inf || u384_is_zero(&sum.z) { return false }
+
+    var zinvm = U384{}; u384_mont_inv(&sum.z, &p, 0x1, &pr2, &zinvm)
+    var zinv2m = U384{}; p384_fsqr(&zinvm, &zinv2m)
+    var rxm = U384{}; p384_fmul(&sum.x, &zinv2m, &rxm)
+    var rx = U384{}; p384_fmul(&rxm, &one, &rx)
+    if u384_cmp(&rx, &n) >= 0 { let _br = u384_sub_raw(&rx, &n, &rx) }
+    return u384_eq(&rx, &r)
+}

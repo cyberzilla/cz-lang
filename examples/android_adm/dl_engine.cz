@@ -1,0 +1,1763 @@
+// examples/android_adm/dl_engine.cz — Pure-Cz Multi-Thread Resumable Download Engine (ADM-inspired)
+// Zero-CRT, works on Android ARM64/x64 (Bionic libc.so) and Windows x64 (test harness).
+// Uses pure-Cz RFC 8446 TLS 1.3 (std.tls13: X25519 + ChaCha20-Poly1305 / AES-128-GCM / AES-256-GCM + X.509 system CA verify) for native HTTPS — ZERO Java/OpenSSL/SChannel bridge!
+use dl_plat
+use std.tls13
+
+const MAX_TASKS: usize = 32
+const MAX_SEGS: usize = 16
+const MAX_URL: usize = 512
+const MAX_NAME: usize = 160
+const MAX_PATH: usize = 512
+const MAX_ETAG: usize = 96
+const MAX_ERR: usize = 96
+
+const DL_PENDING: i32 = 0
+const DL_PROBING: i32 = 1
+const DL_DOWNLOADING: i32 = 2
+const DL_PAUSED: i32 = 3
+const DL_COMPLETED: i32 = 4
+const DL_FAILED: i32 = 5
+const DL_SCHEDULED: i32 = 6
+
+const CAT_OTHER: i32 = 0
+const CAT_VIDEO: i32 = 1
+const CAT_MUSIC: i32 = 2
+const CAT_DOCS: i32 = 3
+const CAT_ARCHIVE: i32 = 4
+const CAT_APK: i32 = 5
+const CAT_IMAGE: i32 = 6
+
+const SORT_DATE: i32 = 0
+const SORT_NAME: i32 = 1
+const SORT_SIZE: i32 = 2
+const SORT_PROGRESS: i32 = 3
+
+const CZDM_MAGIC: u32 = 0x4D445A43 // "CZDM"
+const CZDM_VERSION: u32 = 1
+const MIN_SPLIT_SIZE: i64 = 65536
+const CHUNK_SIZE: usize = 32768
+const MAX_RETRIES: i32 = 5
+
+struct DlSeg {
+    start: i64,
+    end: i64,      // inclusive; -1 if unknown size single-stream
+    done: i64,
+    state: i32,    // 0=idle, 1=active, 2=done, 3=err
+    retries: i32
+}
+
+struct DlTask {
+    used: i32,
+    id: i32,
+    state: i32,
+    cancel_flag: i32,
+    worker_alive: i32,
+    io_lock: i32,
+    category: i32,
+    threads: i32,
+    active_segs: i32,
+    accept_ranges: i32,
+    custom_name: i32,
+    is_https: i32,
+    retries: i32,
+    next_retry_ms: i64,
+    created_ms: i64,
+    sched_epoch_ms: i64,
+    total_size: i64,
+    downloaded: i64,
+    last_sample_bytes: i64,
+    last_sample_ms: i64,
+    speed_bps: i64,
+    eta_sec: i64,
+    part_fd: isize,
+    url: [512]u8,
+    name: [160]u8,
+    save_path: [512]u8,
+    part_path: [528]u8,
+    etag: [96]u8,
+    err_msg: [96]u8,
+    segs: [16]DlSeg
+}
+
+struct CzdmEngine {
+    lock: i32,
+    rl_lock: i32,
+    rl_window_ms: i64,
+    rl_bytes: i64,
+    save_dirty: i32,
+    last_save_ms: i64,
+    next_id: i32,
+    max_concurrent: i32,
+    default_threads: i32,
+    speed_limit_kbps: i32,
+    wifi_only: i32,
+    auto_resume: i32,
+    is_online: i32,
+    is_wifi: i32,
+    tls_verify_mode: i32,
+    tls_pin: [32]u8,
+    last_speed_bps: i64,
+    base_dir: [384]u8,
+    state_path: [448]u8,
+    state_tmp: [448]u8,
+    user_agent: [160]u8,
+    tasks: [32]DlTask
+}
+
+struct SegWorkerArg {
+    eng: *CzdmEngine,
+    task_idx: i32,
+    seg_idx: i32
+}
+
+struct TaskWorkerArg {
+    eng: *CzdmEngine,
+    task_idx: i32
+}
+
+struct ParsedUrl {
+    is_https: i32,
+    port: i32,
+    host: [256]u8,
+    port_str: [8]u8,
+    path: [512]u8
+}
+
+struct DlStream {
+    sock: isize,
+    tls: *Tls13Conn
+}
+
+state g_eng_singleton: ptr = null
+
+fn dl_raw_send(io_ctx: ptr, buf: ptr, len: usize) -> isize {
+    let st = io_ctx as *DlStream
+    return plat_tcp_send(st.sock, buf, len)
+}
+
+fn dl_raw_recv(io_ctx: ptr, buf: ptr, len: usize) -> isize {
+    let st = io_ctx as *DlStream
+    return plat_tcp_recv(st.sock, buf, len)
+}
+
+fn dl_stream_open(eng: *CzdmEngine, u: *ParsedUrl, timeout_ms: i32, st: *DlStream) -> i32 {
+    st.sock = -1
+    st.tls = null as *Tls13Conn
+    let s = plat_tcp_connect(&u.host[0], &u.port_str[0], timeout_ms)
+    if s < 0 { return -2 }
+    st.sock = s
+    if u.is_https != 0 {
+        let tc = plat_alloc(sizeof(Tls13Conn)) as *Tls13Conn
+        if (tc as usize) == 0 {
+            plat_tcp_close(s)
+            st.sock = -1
+            return -50
+        }
+        tc.verify_mode = eng.tls_verify_mode
+        tc.now_unix = plat_epoch_ms() / 1000
+        var k: usize = 0
+        while k < 32 { tc.pin_or_ca[k] = eng.tls_pin[k]; k += 1 }
+        let rc = t13_connect(tc, st as ptr, fn_addr(dl_raw_send), fn_addr(dl_raw_recv), &u.host[0], cstr_len(&u.host[0]))
+        if rc != 0 {
+            plat_free(tc as ptr)
+            plat_tcp_close(s)
+            st.sock = -1
+            return -50 + rc
+        }
+        st.tls = tc
+    }
+    return 0
+}
+
+fn dl_stream_send(st: *DlStream, buf: ptr, len: usize) -> isize {
+    if (st.tls as usize) != 0 { return tls13_write(st.tls, buf as *u8, len) }
+    return plat_tcp_send(st.sock, buf, len)
+}
+
+fn dl_stream_recv(st: *DlStream, buf: ptr, len: usize) -> isize {
+    if (st.tls as usize) != 0 { return tls13_read(st.tls, buf as *u8, len) }
+    return plat_tcp_recv(st.sock, buf, len)
+}
+
+fn dl_stream_close(st: *DlStream) -> void {
+    if (st.tls as usize) != 0 {
+        tls13_close(st.tls)
+        plat_free(st.tls as ptr)
+        st.tls = null as *Tls13Conn
+    }
+    if st.sock >= 0 {
+        plat_tcp_close(st.sock)
+        st.sock = -1
+    }
+}
+
+fn czdm_set_tls_verify(eng: *CzdmEngine, mode: i32, pin_or_ca32: *u8) -> void {
+    spin_lock(&eng.lock)
+    eng.tls_verify_mode = mode
+    var i: usize = 0
+    if (pin_or_ca32 as usize) != 0 {
+        while i < 32 { eng.tls_pin[i] = pin_or_ca32[i]; i += 1 }
+    } else {
+        while i < 32 { eng.tls_pin[i] = 0; i += 1 }
+    }
+    spin_unlock(&eng.lock)
+}
+
+// ---------- Tiny zero-CRT string & byte helpers ----------
+fn cstr_len(s: *u8) -> usize {
+    if (s as usize) == 0 { return 0 }
+    var n: usize = 0
+    while s[n] != 0 { n += 1 }
+    return n
+}
+
+fn cstr_copy(dst: *u8, cap: usize, src: *u8) -> usize {
+    if cap == 0 { return 0 }
+    var i: usize = 0
+    while i + 1 < cap && src[i] != 0 {
+        dst[i] = src[i]
+        i += 1
+    }
+    dst[i] = 0
+    return i
+}
+
+fn cstr_copy_str(dst: *u8, cap: usize, s: str) -> usize {
+    if cap == 0 { return 0 }
+    var n = s.len
+    if n + 1 > cap { n = cap - 1 }
+    var i: usize = 0
+    while i < n { dst[i] = s.ptr[i]; i += 1 }
+    dst[i] = 0
+    return i
+}
+
+fn cstr_append(dst: *u8, cap: usize, src: *u8) -> usize {
+    var dlen = cstr_len(dst)
+    var i: usize = 0
+    while dlen + 1 < cap && src[i] != 0 {
+        dst[dlen] = src[i]
+        dlen += 1; i += 1
+    }
+    if cap > 0 { dst[dlen] = 0 }
+    return dlen
+}
+
+fn cstr_append_str(dst: *u8, cap: usize, s: str) -> usize {
+    var dlen = cstr_len(dst)
+    var i: usize = 0
+    while dlen + 1 < cap && i < s.len {
+        dst[dlen] = s.ptr[i]
+        dlen += 1; i += 1
+    }
+    if cap > 0 { dst[dlen] = 0 }
+    return dlen
+}
+
+fn cstr_append_ch(dst: *u8, cap: usize, ch: u8) -> void {
+    let dlen = cstr_len(dst)
+    if dlen + 1 < cap { dst[dlen] = ch; dst[dlen + 1] = 0 }
+}
+
+fn cstr_append_i64(dst: *u8, cap: usize, v: i64) -> void {
+    var tmp: [24]u8 = [0; 24]
+    var n: usize = 0
+    var x = v
+    if x < 0 { cstr_append_ch(dst, cap, 45); x = -x }
+    if x == 0 { tmp[0] = 48; n = 1 }
+    else {
+        while x > 0 && n < 22 {
+            tmp[n] = (48 + (x % 10)) as u8
+            x /= 10; n += 1
+        }
+    }
+    while n > 0 { n -= 1; cstr_append_ch(dst, cap, tmp[n]) }
+}
+
+fn cstr_eq_ci(a: *u8, b: *u8) -> bool {
+    var i: usize = 0
+    while a[i] != 0 && b[i] != 0 {
+        var ca = a[i]; var cb = b[i]
+        if ca >= 65 && ca <= 90 { ca = (ca + 32) as u8 }
+        if cb >= 65 && cb <= 90 { cb = (cb + 32) as u8 }
+        if ca != cb { return false }
+        i += 1
+    }
+    return a[i] == 0 && b[i] == 0
+}
+
+fn cstr_cmp_ci(a: *u8, b: *u8) -> i32 {
+    var i: usize = 0
+    while a[i] != 0 && b[i] != 0 {
+        var ca = a[i]; var cb = b[i]
+        if ca >= 65 && ca <= 90 { ca = (ca + 32) as u8 }
+        if cb >= 65 && cb <= 90 { cb = (cb + 32) as u8 }
+        if ca < cb { return -1 }
+        if ca > cb { return 1 }
+        i += 1
+    }
+    if a[i] == 0 && b[i] == 0 { return 0 }
+    if a[i] == 0 { return -1 }
+    return 1
+}
+
+fn ascii_lower(c: u8) -> u8 {
+    if c >= 65 && c <= 90 { return (c + 32) as u8 }
+    return c
+}
+
+fn cstr_starts_ci(s: *u8, pfx: str) -> bool {
+    var i: usize = 0
+    while i < pfx.len {
+        if s[i] == 0 { return false }
+        if ascii_lower(s[i]) != ascii_lower(pfx.ptr[i]) { return false }
+        i += 1
+    }
+    return true
+}
+
+fn cstr_contains_ci(hay: *u8, needle: str) -> bool {
+    if needle.len == 0 { return true }
+    var i: usize = 0
+    while hay[i] != 0 {
+        var j: usize = 0
+        while j < needle.len && hay[i + j] != 0 && ascii_lower(hay[i + j]) == ascii_lower(needle.ptr[j]) {
+            j += 1
+        }
+        if j == needle.len { return true }
+        i += 1
+    }
+    return false
+}
+
+fn cstr_ends_ci(s: *u8, ext: str) -> bool {
+    let sl = cstr_len(s)
+    if sl < ext.len { return false }
+    let off = sl - ext.len
+    var i: usize = 0
+    while i < ext.len {
+        if ascii_lower(s[off + i]) != ascii_lower(ext.ptr[i]) { return false }
+        i += 1
+    }
+    return true
+}
+
+fn json_append_escaped(dst: *u8, cap: usize, src: *u8) -> void {
+    var dlen = cstr_len(dst)
+    var i: usize = 0
+    while src[i] != 0 && dlen + 6 < cap {
+        let c = src[i]
+        if c == 34 || c == 92 {
+            dst[dlen] = 92; dst[dlen + 1] = c; dlen += 2
+        } else if c == 10 {
+            dst[dlen] = 92; dst[dlen + 1] = 110; dlen += 2
+        } else if c == 13 {
+            dst[dlen] = 92; dst[dlen + 1] = 114; dlen += 2
+        } else if c == 9 {
+            dst[dlen] = 92; dst[dlen + 1] = 116; dlen += 2
+        } else if c >= 32 {
+            dst[dlen] = c; dlen += 1
+        }
+        i += 1
+    }
+    if cap > 0 { dst[dlen] = 0 }
+}
+
+fn fnv1a_bytes(buf: *u8, len: usize) -> u32 {
+    var h: u32 = 2166136261
+    var i: usize = 0
+    while i < len {
+        h = h ^ (buf[i] as u32)
+        h = h * 16777619
+        i += 1
+    }
+    return h
+}
+
+// ---------- URL, Filename & Category helpers ----------
+fn url_parse(url: *u8, out: *ParsedUrl) -> bool {
+    out.is_https = 0
+    out.port = 80
+    out.host[0] = 0; out.port_str[0] = 0; out.path[0] = 0
+    var p: usize = 0
+    if cstr_starts_ci(url, "https://") {
+        out.is_https = 1; out.port = 443; p = 8
+    } else if cstr_starts_ci(url, "http://") {
+        out.is_https = 0; out.port = 80; p = 7
+    } else {
+        return false
+    }
+    var hi: usize = 0
+    var in_br = false
+    if url[p] == 91 { in_br = true; p += 1 }
+    while url[p] != 0 && url[p] != 47 && url[p] != 63 && url[p] != 35 {
+        if in_br {
+            if url[p] == 93 { p += 1; break }
+        } else if url[p] == 58 {
+            break
+        }
+        if hi + 1 >= 256 { return false }
+        out.host[hi] = url[p]; hi += 1; p += 1
+    }
+    out.host[hi] = 0
+    if hi == 0 { return false }
+    if url[p] == 58 {
+        p += 1
+        var pv: i32 = 0
+        var dg: i32 = 0
+        while url[p] >= 48 && url[p] <= 57 {
+            pv = pv * 10 + ((url[p] - 48) as i32)
+            dg += 1; p += 1
+        }
+        if dg == 0 || pv <= 0 || pv > 65535 { return false }
+        out.port = pv
+    }
+    out.port_str[0] = 0
+    cstr_append_i64(&out.port_str[0], 8, out.port as i64)
+    if url[p] == 0 {
+        let _r = cstr_copy_str(&out.path[0], 512, "/")
+    } else if url[p] == 63 {
+        out.path[0] = 47; out.path[1] = 0
+        var pi: usize = 1
+        while url[p] != 0 && url[p] != 35 && pi + 1 < 512 {
+            out.path[pi] = url[p]; pi += 1; p += 1
+        }
+        out.path[pi] = 0
+    } else {
+        var pi: usize = 0
+        while url[p] != 0 && url[p] != 35 && pi + 1 < 512 {
+            out.path[pi] = url[p]; pi += 1; p += 1
+        }
+        out.path[pi] = 0
+    }
+    return true
+}
+
+fn sanitize_filename(raw: *u8, out: *u8, cap: usize) -> void {
+    var oi: usize = 0
+    var i: usize = 0
+    while raw[i] != 0 && oi + 1 < cap {
+        var c = raw[i]
+        // Percent-decode %20 etc. cleanly
+        if c == 37 && raw[i + 1] != 0 && raw[i + 2] != 0 {
+            let h1 = raw[i + 1]; let h2 = raw[i + 2]
+            var v1: i32 = -1; var v2: i32 = -1
+            if h1 >= 48 && h1 <= 57 { v1 = (h1 - 48) as i32 }
+            else if h1 >= 65 && h1 <= 70 { v1 = (h1 - 55) as i32 }
+            else if h1 >= 97 && h1 <= 102 { v1 = (h1 - 87) as i32 }
+            if h2 >= 48 && h2 <= 57 { v2 = (h2 - 48) as i32 }
+            else if h2 >= 65 && h2 <= 70 { v2 = (h2 - 55) as i32 }
+            else if h2 >= 97 && h2 <= 102 { v2 = (h2 - 87) as i32 }
+            if v1 >= 0 && v2 >= 0 {
+                let dec = ((v1 << 4) | v2) as u8
+                if dec >= 32 && dec != 47 && dec != 92 {
+                    c = dec; i += 2
+                }
+            }
+        }
+        if c == 47 || c == 92 || c == 58 || c == 42 || c == 63 || c == 34 || c == 60 || c == 62 || c == 124 || c < 32 {
+            c = 95
+        }
+        out[oi] = c; oi += 1; i += 1
+    }
+    out[oi] = 0
+    if oi == 0 {
+        let _r = cstr_copy_str(out, cap, "download.bin")
+    }
+}
+
+fn filename_from_url(url: *u8, out: *u8, cap: usize) -> void {
+    var start: usize = 0
+    var i: usize = 0
+    var scheme_end: usize = 0
+    while url[i] != 0 && url[i] != 63 && url[i] != 35 {
+        if i >= 2 && url[i] == 47 && url[i - 1] == 47 && scheme_end == 0 {
+            scheme_end = i + 1
+            start = scheme_end
+        } else if url[i] == 47 && scheme_end > 0 {
+            start = i + 1
+        }
+        i += 1
+    }
+    var tmp: [160]u8 = [0; 160]
+    if start > scheme_end && start < i {
+        var ti: usize = 0
+        var p = start
+        while p < i && ti + 1 < 160 { tmp[ti] = url[p]; ti += 1; p += 1 }
+        tmp[ti] = 0
+        sanitize_filename(&tmp[0], out, cap)
+        return
+    }
+    let _r = cstr_copy_str(out, cap, "download.bin")
+}
+
+fn detect_category(name: *u8) -> i32 {
+    if cstr_ends_ci(name, ".mp4") || cstr_ends_ci(name, ".mkv") || cstr_ends_ci(name, ".webm") ||
+       cstr_ends_ci(name, ".avi") || cstr_ends_ci(name, ".mov") || cstr_ends_ci(name, ".flv") ||
+       cstr_ends_ci(name, ".m4v") || cstr_ends_ci(name, ".3gp") || cstr_ends_ci(name, ".ts") { return CAT_VIDEO }
+    if cstr_ends_ci(name, ".mp3") || cstr_ends_ci(name, ".m4a") || cstr_ends_ci(name, ".flac") ||
+       cstr_ends_ci(name, ".wav") || cstr_ends_ci(name, ".ogg") || cstr_ends_ci(name, ".aac") ||
+       cstr_ends_ci(name, ".opus") { return CAT_MUSIC }
+    if cstr_ends_ci(name, ".pdf") || cstr_ends_ci(name, ".doc") || cstr_ends_ci(name, ".docx") ||
+       cstr_ends_ci(name, ".xls") || cstr_ends_ci(name, ".xlsx") || cstr_ends_ci(name, ".ppt") ||
+       cstr_ends_ci(name, ".pptx") || cstr_ends_ci(name, ".txt") || cstr_ends_ci(name, ".md") ||
+       cstr_ends_ci(name, ".csv") || cstr_ends_ci(name, ".epub") { return CAT_DOCS }
+    if cstr_ends_ci(name, ".zip") || cstr_ends_ci(name, ".rar") || cstr_ends_ci(name, ".7z") ||
+       cstr_ends_ci(name, ".tar") || cstr_ends_ci(name, ".gz") || cstr_ends_ci(name, ".bz2") ||
+       cstr_ends_ci(name, ".xz") || cstr_ends_ci(name, ".zst") || cstr_ends_ci(name, ".iso") { return CAT_ARCHIVE }
+    if cstr_ends_ci(name, ".apk") || cstr_ends_ci(name, ".xapk") || cstr_ends_ci(name, ".apks") ||
+       cstr_ends_ci(name, ".aab") { return CAT_APK }
+    if cstr_ends_ci(name, ".jpg") || cstr_ends_ci(name, ".jpeg") || cstr_ends_ci(name, ".png") ||
+       cstr_ends_ci(name, ".gif") || cstr_ends_ci(name, ".webp") || cstr_ends_ci(name, ".bmp") ||
+       cstr_ends_ci(name, ".svg") || cstr_ends_ci(name, ".heic") { return CAT_IMAGE }
+    return CAT_OTHER
+}
+
+fn category_folder(cat: i32) -> str {
+    if cat == CAT_VIDEO { return "Video" }
+    if cat == CAT_MUSIC { return "Music" }
+    if cat == CAT_DOCS { return "Docs" }
+    if cat == CAT_ARCHIVE { return "Archive" }
+    if cat == CAT_APK { return "APK" }
+    if cat == CAT_IMAGE { return "Image" }
+    return "Other"
+}
+
+fn build_task_paths(eng: *CzdmEngine, t: *DlTask) -> void {
+    t.category = detect_category(&t.name[0])
+    var dir_buf: [448]u8 = [0; 448]
+    let _c1 = cstr_copy(&dir_buf[0], 448, &eng.base_dir[0])
+    plat_mkdir(&dir_buf[0])
+    let _a1 = cstr_append_str(&dir_buf[0], 448, "/")
+    let _a2 = cstr_append_str(&dir_buf[0], 448, category_folder(t.category))
+    plat_mkdir(&dir_buf[0])
+
+    t.save_path[0] = 0
+    let _s1 = cstr_copy(&t.save_path[0], MAX_PATH, &dir_buf[0])
+    let _s2 = cstr_append_str(&t.save_path[0], MAX_PATH, "/")
+    let _s3 = cstr_append(&t.save_path[0], MAX_PATH, &t.name[0])
+
+    // Avoid overwriting an existing completed file
+    if plat_file_exists(&t.save_path[0]) {
+        var base: [160]u8 = [0; 160]
+        var ext: [48]u8 = [0; 48]
+        let nlen = cstr_len(&t.name[0])
+        var dot: isize = -1
+        var di: usize = nlen
+        while di > 0 {
+            di -= 1
+            if t.name[di] == 46 { dot = di as isize; break }
+        }
+        if dot > 0 {
+            var k: usize = 0
+            while k < (dot as usize) { base[k] = t.name[k]; k += 1 }
+            base[k] = 0
+            let _ce = cstr_copy(&ext[0], 48, ((&t.name[0] as usize) + (dot as usize)) as *u8)
+        } else {
+            let _cb = cstr_copy(&base[0], 160, &t.name[0])
+            ext[0] = 0
+        }
+        var num: i32 = 1
+        while num < 99 {
+            var cand: [160]u8 = [0; 160]
+            let _r1 = cstr_copy(&cand[0], 160, &base[0])
+            let _r2 = cstr_append_str(&cand[0], 160, " (")
+            cstr_append_i64(&cand[0], 160, num as i64)
+            let _r3 = cstr_append_str(&cand[0], 160, ")")
+            let _r4 = cstr_append(&cand[0], 160, &ext[0])
+            t.save_path[0] = 0
+            let _p1 = cstr_copy(&t.save_path[0], MAX_PATH, &dir_buf[0])
+            let _p2 = cstr_append_str(&t.save_path[0], MAX_PATH, "/")
+            let _p3 = cstr_append(&t.save_path[0], MAX_PATH, &cand[0])
+            if !plat_file_exists(&t.save_path[0]) {
+                let _un = cstr_copy(&t.name[0], MAX_NAME, &cand[0])
+                break
+            }
+            num += 1
+        }
+    }
+    let _pp1 = cstr_copy(&t.part_path[0], 528, &t.save_path[0])
+    let _pp2 = cstr_append_str(&t.part_path[0], 528, ".part")
+}
+
+// ---------- Persistence (.czdm_state.bin, atomic tmp + fsync + rename + FNV-1a checksum) ----------
+fn czdm_save_state_unlocked(eng: *CzdmEngine) -> void {
+    let hdr_sz: usize = 48
+    let task_sz: usize = sizeof(DlTask)
+    let total_sz = hdr_sz + task_sz * MAX_TASKS
+    let buf = plat_alloc(total_sz) as *u8
+    if (buf as usize) == 0 { return }
+
+    let p_u32 = buf as *u32
+    p_u32[0] = CZDM_MAGIC
+    p_u32[1] = CZDM_VERSION
+    p_u32[2] = eng.next_id as u32
+    p_u32[3] = eng.max_concurrent as u32
+    p_u32[4] = eng.default_threads as u32
+    p_u32[5] = eng.speed_limit_kbps as u32
+    p_u32[6] = eng.wifi_only as u32
+    p_u32[7] = eng.auto_resume as u32
+    p_u32[8] = task_sz as u32
+    p_u32[9] = MAX_TASKS as u32
+
+    let src = (&eng.tasks[0]) as *u8
+    var i: usize = 0
+    while i < task_sz * MAX_TASKS {
+        buf[hdr_sz + i] = src[i]
+        i += 1
+    }
+    // Checksum covers everything after offset 44
+    let csum = fnv1a_bytes(((buf as usize) + 48) as *u8, task_sz * MAX_TASKS)
+    p_u32[10] = csum
+    p_u32[11] = fnv1a_bytes(buf, 44)
+
+    let fd = plat_file_open_trunc(&eng.state_tmp[0])
+    if fd >= 0 {
+        let wr = plat_file_pwrite(fd, 0, buf as ptr, total_sz, null)
+        plat_file_fsync(fd)
+        plat_file_close(fd)
+        if wr == (total_sz as isize) {
+            let _rn = plat_rename(&eng.state_tmp[0], &eng.state_path[0])
+        }
+    }
+    plat_free(buf as ptr)
+    eng.save_dirty = 0
+    eng.last_save_ms = plat_mono_ms()
+}
+
+fn czdm_save_state(eng: *CzdmEngine) -> void {
+    spin_lock(&eng.lock)
+    czdm_save_state_unlocked(eng)
+    spin_unlock(&eng.lock)
+}
+
+fn czdm_load_state(eng: *CzdmEngine) -> bool {
+    let hdr_sz: usize = 48
+    let task_sz: usize = sizeof(DlTask)
+    let total_sz = hdr_sz + task_sz * MAX_TASKS
+    let fd = plat_file_open_ro(&eng.state_path[0])
+    if fd < 0 { return false }
+    let fsz = plat_file_size(fd)
+    if fsz != (total_sz as i64) {
+        plat_file_close(fd)
+        return false
+    }
+    let buf = plat_alloc(total_sz) as *u8
+    if (buf as usize) == 0 { plat_file_close(fd); return false }
+    let got = plat_file_pread(fd, 0, buf as ptr, total_sz, null)
+    plat_file_close(fd)
+    if got != (total_sz as isize) { plat_free(buf as ptr); return false }
+
+    let p_u32 = buf as *u32
+    let ok = p_u32[0] == CZDM_MAGIC && p_u32[1] == CZDM_VERSION &&
+             p_u32[8] == (task_sz as u32) && p_u32[9] == (MAX_TASKS as u32) &&
+             p_u32[10] == fnv1a_bytes(((buf as usize) + 48) as *u8, task_sz * MAX_TASKS) &&
+             p_u32[11] == fnv1a_bytes(buf, 44)
+    if !ok { plat_free(buf as ptr); return false }
+
+    eng.next_id = p_u32[2] as i32
+    if eng.next_id < 1 { eng.next_id = 1 }
+    eng.max_concurrent = p_u32[3] as i32
+    if eng.max_concurrent < 1 || eng.max_concurrent > 5 { eng.max_concurrent = 3 }
+    eng.default_threads = p_u32[4] as i32
+    if eng.default_threads < 1 || eng.default_threads > 16 { eng.default_threads = 8 }
+    eng.speed_limit_kbps = p_u32[5] as i32
+    eng.wifi_only = p_u32[6] as i32
+    eng.auto_resume = p_u32[7] as i32
+
+    let dst = (&eng.tasks[0]) as *u8
+    var i: usize = 0
+    while i < task_sz * MAX_TASKS { dst[i] = buf[hdr_sz + i]; i += 1 }
+    plat_free(buf as ptr)
+
+    // Sanitize runtime-only handles & convert previously active tasks to resumable Paused/Pending state
+    var ti: usize = 0
+    while ti < MAX_TASKS {
+        let t = &eng.tasks[ti]
+        t.worker_alive = 0
+        t.cancel_flag = 0
+        t.io_lock = 0
+        t.part_fd = -1
+        t.speed_bps = 0
+        t.eta_sec = -1
+        if t.used != 0 && (t.state == DL_DOWNLOADING || t.state == DL_PROBING) {
+            if eng.auto_resume != 0 { t.state = DL_PENDING }
+            else { t.state = DL_PAUSED }
+        }
+        if t.used != 0 {
+            var si: usize = 0
+            while si < MAX_SEGS {
+                if t.segs[si].state == 1 { t.segs[si].state = 0 }
+                si += 1
+            }
+        }
+        ti += 1
+    }
+    return true
+}
+
+// ---------- Global Real-Time Speed Limiter ----------
+fn czdm_throttle(eng: *CzdmEngine, t: *DlTask, bytes: i64) -> void {
+    let kbps = atomic_load_i32(&eng.speed_limit_kbps)
+    if kbps <= 0 || bytes <= 0 { return }
+    let budget_100ms = ((kbps as i64) * 1024) / 10
+    if budget_100ms <= 0 { return }
+    while atomic_load_i32(&t.cancel_flag) == 0 {
+        let now = plat_mono_ms()
+        spin_lock(&eng.rl_lock)
+        if now - eng.rl_window_ms >= 100 {
+            eng.rl_window_ms = now
+            eng.rl_bytes = 0
+        }
+        if eng.rl_bytes < budget_100ms {
+            eng.rl_bytes += bytes
+            spin_unlock(&eng.rl_lock)
+            return
+        }
+        let wait_ms = 100 - (now - eng.rl_window_ms)
+        spin_unlock(&eng.rl_lock)
+        var slp = wait_ms as i32
+        if slp < 5 { slp = 5 }
+        if slp > 40 { slp = 40 }
+        plat_sleep_ms(slp)
+    }
+}
+
+// ---------- HTTP/1.1 Header Parser Helpers ----------
+fn http_hdr_end(buf: *u8, len: usize) -> isize {
+    if len < 4 { return -1 }
+    var i: usize = 0
+    while i + 3 < len {
+        if buf[i] == 13 && buf[i + 1] == 10 && buf[i + 2] == 13 && buf[i + 3] == 10 {
+            return (i + 4) as isize
+        }
+        i += 1
+    }
+    return -1
+}
+
+fn http_parse_status(buf: *u8, len: usize) -> i32 {
+    var i: usize = 0
+    while i < len && buf[i] != 32 && buf[i] != 10 { i += 1 }
+    if i >= len || buf[i] != 32 { return -1 }
+    while i < len && buf[i] == 32 { i += 1 }
+    if i + 3 > len { return -1 }
+    let d0 = buf[i]; let d1 = buf[i + 1]; let d2 = buf[i + 2]
+    if d0 < 48 || d0 > 57 || d1 < 48 || d1 > 57 || d2 < 48 || d2 > 57 { return -1 }
+    return ((d0 - 48) as i32) * 100 + ((d1 - 48) as i32) * 10 + ((d2 - 48) as i32)
+}
+
+fn http_get_hdr(buf: *u8, hdr_len: usize, key_lower: str, out: *u8, cap: usize) -> bool {
+    out[0] = 0
+    var i: usize = 0
+    while i + key_lower.len < hdr_len {
+        var line_start = (i == 0)
+        if !line_start && buf[i - 1] == 10 { line_start = true }
+        if line_start {
+            var ok = true
+            var k: usize = 0
+            while k < key_lower.len {
+                if ascii_lower(buf[i + k]) != key_lower.ptr[k] { ok = false; break }
+                k += 1
+            }
+            if ok {
+                var p = i + key_lower.len
+                while p < hdr_len && (buf[p] == 32 || buf[p] == 9) { p += 1 }
+                var oi: usize = 0
+                while p < hdr_len && buf[p] != 13 && buf[p] != 10 && oi + 1 < cap {
+                    out[oi] = buf[p]; oi += 1; p += 1
+                }
+                out[oi] = 0
+                return true
+            }
+        }
+        i += 1
+    }
+    return false
+}
+
+fn parse_i64_dec(s: *u8) -> i64 {
+    var acc: i64 = 0
+    var i: usize = 0
+    var seen = false
+    while s[i] >= 48 && s[i] <= 57 {
+        acc = acc * 10 + ((s[i] - 48) as i64)
+        seen = true; i += 1
+    }
+    if seen { return acc }
+    return -1
+}
+
+fn parse_content_range_total(val: *u8) -> i64 {
+    var i: usize = 0
+    while val[i] != 0 && val[i] != 47 { i += 1 }
+    if val[i] != 47 { return -1 }
+    i += 1
+    if val[i] == 42 { return -1 }
+    return parse_i64_dec(((val as usize) + i) as *u8)
+}
+
+fn parse_content_disp_filename(val: *u8, out: *u8, cap: usize) -> bool {
+    var i: usize = 0
+    while val[i] != 0 {
+        if cstr_starts_ci(((val as usize) + i) as *u8, "filename=") {
+            var p = i + 9
+            if val[p] == 34 { p += 1 }
+            var tmp: [160]u8 = [0; 160]
+            var ti: usize = 0
+            while val[p] != 0 && val[p] != 34 && val[p] != 59 && ti + 1 < 160 {
+                tmp[ti] = val[p]; ti += 1; p += 1
+            }
+            tmp[ti] = 0
+            if ti > 0 {
+                sanitize_filename(&tmp[0], out, cap)
+                return true
+            }
+        }
+        i += 1
+    }
+    return false
+}
+
+fn resolve_redirect_url(base_url: *u8, loc: *u8, out: *u8, cap: usize) -> bool {
+    if cstr_starts_ci(loc, "http://") || cstr_starts_ci(loc, "https://") {
+        let _c = cstr_copy(out, cap, loc)
+        return true
+    }
+    var u = ParsedUrl{}
+    if !url_parse(base_url, &u) { return false }
+    out[0] = 0
+    if u.is_https != 0 { let _a = cstr_append_str(out, cap, "https://") }
+    else { let _a = cstr_append_str(out, cap, "http://") }
+    let _h = cstr_append(out, cap, &u.host[0])
+    if (u.is_https == 0 && u.port != 80) || (u.is_https != 0 && u.port != 443) {
+        let _cl = cstr_append_str(out, cap, ":")
+        let _ps = cstr_append(out, cap, &u.port_str[0])
+    }
+    if loc[0] == 47 {
+        let _lp = cstr_append(out, cap, loc)
+    } else {
+        let _sl = cstr_append_str(out, cap, "/")
+        let _lp = cstr_append(out, cap, loc)
+    }
+    return true
+}
+
+fn http_build_req(out: *u8, cap: usize, method: str, u: *ParsedUrl, ua: *u8, range_s: i64, range_e: i64) -> usize {
+    out[0] = 0
+    let _w1 = cstr_append_str(out, cap, method)
+    let _w2 = cstr_append_str(out, cap, " ")
+    let _w3 = cstr_append(out, cap, &u.path[0])
+    let _w4 = cstr_append_str(out, cap, " HTTP/1.1\r\nHost: ")
+    let _w5 = cstr_append(out, cap, &u.host[0])
+    if (u.is_https == 0 && u.port != 80) || (u.is_https != 0 && u.port != 443) {
+        let _cp = cstr_append_str(out, cap, ":")
+        let _ps = cstr_append(out, cap, &u.port_str[0])
+    }
+    let _w6 = cstr_append_str(out, cap, "\r\nUser-Agent: ")
+    let _w7 = cstr_append(out, cap, ua)
+    if range_s >= 0 {
+        let _r1 = cstr_append_str(out, cap, "\r\nRange: bytes=")
+        cstr_append_i64(out, cap, range_s)
+        let _r2 = cstr_append_str(out, cap, "-")
+        if range_e >= range_s { cstr_append_i64(out, cap, range_e) }
+    }
+    let _w8 = cstr_append_str(out, cap, "\r\nAccept: */*\r\nConnection: close\r\n\r\n")
+    return cstr_len(out)
+}
+
+// ---------- Probe URL (HEAD with GET Range:0-0 fallback + redirect follow) ----------
+fn czdm_probe_url(eng: *CzdmEngine, t: *DlTask, out_url: *u8, out_len: *i64, out_ranges: *i32, out_etag: *u8, out_cd: *u8) -> i32 {
+    var cur_url: [512]u8 = [0; 512]
+    let _cu = cstr_copy(&cur_url[0], 512, &t.url[0])
+    var hops: i32 = 0
+    while hops < 6 {
+        if atomic_load_i32(&t.cancel_flag) != 0 { return -99 }
+        var u = ParsedUrl{}
+        if !url_parse(&cur_url[0], &u) { return -1 }
+
+        // Pure-Cz HTTP/1.1 & HTTPS (TLS 1.3) HEAD probe (falls back to GET Range: 0-0 if 405/403/501)
+        var try_idx: i32 = 0
+        var final_status: i32 = -2
+        var redirected = false
+        while try_idx < 2 {
+            var st = DlStream { sock: -1, tls: null as *Tls13Conn }
+            let orc = dl_stream_open(eng, &u, 15000, &st)
+            if orc != 0 { return orc }
+            var req: [1024]u8 = [0; 1024]
+            var rlen: usize = 0
+            if try_idx == 0 {
+                rlen = http_build_req(&req[0], 1024, "HEAD", &u, &eng.user_agent[0], -1, -1)
+            } else {
+                rlen = http_build_req(&req[0], 1024, "GET", &u, &eng.user_agent[0], 0, 0)
+            }
+            if dl_stream_send(&st, &req[0] as ptr, rlen) < 0 { dl_stream_close(&st); return -3 }
+            var rbuf: [4096]u8 = [0; 4096]
+            var got_tot: usize = 0
+            var he: isize = -1
+            while got_tot < 4095 && he < 0 {
+                let n = dl_stream_recv(&st, ((&rbuf[0] as usize) + got_tot) as ptr, 4095 - got_tot)
+                if n <= 0 { break }
+                got_tot += n as usize
+                rbuf[got_tot] = 0
+                he = http_hdr_end(&rbuf[0], got_tot)
+            }
+            dl_stream_close(&st)
+            if he < 0 { return -4 }
+            let hlen = he as usize
+            let code = http_parse_status(&rbuf[0], hlen)
+            final_status = code
+            if code == 301 || code == 302 || code == 303 || code == 307 || code == 308 {
+                var loc: [512]u8 = [0; 512]
+                if http_get_hdr(&rbuf[0], hlen, "location:", &loc[0], 512) {
+                    var next_u: [512]u8 = [0; 512]
+                    if resolve_redirect_url(&cur_url[0], &loc[0], &next_u[0], 512) {
+                        let _cc = cstr_copy(&cur_url[0], 512, &next_u[0])
+                        redirected = true
+                        break
+                    }
+                }
+                return code
+            }
+            if try_idx == 0 && (code == 405 || code == 403 || code == 501) {
+                try_idx += 1
+                continue
+            }
+            var hval: [256]u8 = [0; 256]
+            *out_len = -1
+            *out_ranges = 0
+            if code == 206 {
+                *out_ranges = 1
+                if http_get_hdr(&rbuf[0], hlen, "content-range:", &hval[0], 256) {
+                    let tot = parse_content_range_total(&hval[0])
+                    if tot > 0 { *out_len = tot }
+                }
+            }
+            if *out_len < 0 && http_get_hdr(&rbuf[0], hlen, "content-length:", &hval[0], 256) {
+                if try_idx == 0 || code == 200 { *out_len = parse_i64_dec(&hval[0]) }
+            }
+            if http_get_hdr(&rbuf[0], hlen, "accept-ranges:", &hval[0], 256) {
+                if cstr_contains_ci(&hval[0], "bytes") { *out_ranges = 1 }
+            }
+            if http_get_hdr(&rbuf[0], hlen, "etag:", &hval[0], 256) {
+                let _ce = cstr_copy(out_etag, MAX_ETAG, &hval[0])
+            }
+            if http_get_hdr(&rbuf[0], hlen, "content-disposition:", &hval[0], 256) {
+                let _ok = parse_content_disp_filename(&hval[0], out_cd, MAX_NAME)
+            }
+            let _ou2 = cstr_copy(out_url, 512, &cur_url[0])
+            return code
+        }
+        if redirected { hops += 1; continue }
+        return final_status
+    }
+    return -5
+}
+
+// ---------- Segment Worker Thread ----------
+fn czdm_seg_download_once(eng: *CzdmEngine, t: *DlTask, si: usize, buf: *u8) -> i32 {
+    let seg = &t.segs[si]
+    let cur_pos = seg.start + seg.done
+    if seg.end >= 0 && cur_pos > seg.end {
+        atomic_store_i32(&seg.state, 2)
+        return 0
+    }
+    var u = ParsedUrl{}
+    if !url_parse(&t.url[0], &u) { return -1 }
+
+    // Pure-Cz HTTP/1.1 & HTTPS (TLS 1.3) segment stream with Range: bytes=cur_pos-end
+    var cur_url: [512]u8 = [0; 512]
+    let _cu = cstr_copy(&cur_url[0], 512, &t.url[0])
+    var st = DlStream { sock: -1, tls: null as *Tls13Conn }
+    var hdr_buf: [4096]u8 = [0; 4096]
+    var got_tot: usize = 0
+    var he: isize = -1
+    var hops: i32 = 0
+    while hops < 5 {
+        if !url_parse(&cur_url[0], &u) { return -1 }
+        let orc = dl_stream_open(eng, &u, 15000, &st)
+        if orc != 0 { return orc }
+        var req: [1024]u8 = [0; 1024]
+        var req_s: i64 = -1
+        var req_e: i64 = -1
+        if t.accept_ranges != 0 && seg.end >= 0 { req_s = cur_pos; req_e = seg.end }
+        let rlen = http_build_req(&req[0], 1024, "GET", &u, &eng.user_agent[0], req_s, req_e)
+        if dl_stream_send(&st, &req[0] as ptr, rlen) < 0 { dl_stream_close(&st); return -3 }
+        got_tot = 0; he = -1
+        while got_tot < 4095 && he < 0 {
+            let n = dl_stream_recv(&st, ((&hdr_buf[0] as usize) + got_tot) as ptr, 4095 - got_tot)
+            if n <= 0 { break }
+            got_tot += n as usize
+            hdr_buf[got_tot] = 0
+            he = http_hdr_end(&hdr_buf[0], got_tot)
+        }
+        if he < 0 { dl_stream_close(&st); return -4 }
+        let code = http_parse_status(&hdr_buf[0], he as usize)
+        if code == 301 || code == 302 || code == 303 || code == 307 || code == 308 {
+            var loc: [512]u8 = [0; 512]
+            dl_stream_close(&st)
+            if http_get_hdr(&hdr_buf[0], he as usize, "location:", &loc[0], 512) {
+                var nu: [512]u8 = [0; 512]
+                if resolve_redirect_url(&cur_url[0], &loc[0], &nu[0], 512) {
+                    let _cc = cstr_copy(&cur_url[0], 512, &nu[0])
+                    hops += 1; continue
+                }
+            }
+            return -5
+        }
+        if t.accept_ranges != 0 && seg.end >= 0 && cur_pos > 0 && code == 200 {
+            // Server stopped honoring Range — fail segment cleanly so caller falls back
+            dl_stream_close(&st)
+            return -7
+        }
+        if code != 200 && code != 206 {
+            dl_stream_close(&st)
+            return -8
+        }
+        break
+    }
+    if st.sock < 0 { return -5 }
+
+    // Write any body bytes already read alongside HTTP headers
+    var pos = cur_pos
+    let boff = he as usize
+    if got_tot > boff {
+        var extra = got_tot - boff
+        if seg.end >= 0 {
+            let rem = (seg.end - pos) + 1
+            if rem <= 0 { extra = 0 }
+            else if (extra as i64) > rem { extra = rem as usize }
+        }
+        if extra > 0 {
+            let wr0 = plat_file_pwrite(t.part_fd, pos, ((&hdr_buf[0] as usize) + boff) as ptr, extra, &t.io_lock)
+            if wr0 != (extra as isize) { dl_stream_close(&st); return -4 }
+            pos += extra as i64
+            seg.done = pos - seg.start
+            czdm_throttle(eng, t, extra as i64)
+        }
+    }
+
+    // Stream remaining bytes of this segment
+    while atomic_load_i32(&t.cancel_flag) == 0 {
+        var want = CHUNK_SIZE
+        if seg.end >= 0 {
+            let rem = (seg.end - pos) + 1
+            if rem <= 0 { break }
+            if rem < (want as i64) { want = rem as usize }
+        }
+        let n = dl_stream_recv(&st, buf as ptr, want)
+        if n < 0 { dl_stream_close(&st); return -3 }
+        if n == 0 { break }
+        let wr = plat_file_pwrite(t.part_fd, pos, buf as ptr, n as usize, &t.io_lock)
+        if wr != n { dl_stream_close(&st); return -4 }
+        pos += n as i64
+        seg.done = pos - seg.start
+        czdm_throttle(eng, t, n as i64)
+    }
+    dl_stream_close(&st)
+    if atomic_load_i32(&t.cancel_flag) != 0 { return 1 }
+    if seg.end >= 0 && (seg.start + seg.done) <= seg.end { return -6 }
+    return 0
+}
+
+fn czdm_seg_worker_body(arg_p: ptr) -> void {
+    let wa = arg_p as *SegWorkerArg
+    let eng = wa.eng
+    let ti = wa.task_idx as usize
+    let si = wa.seg_idx as usize
+    plat_free(arg_p)
+
+    let t = &eng.tasks[ti]
+    let seg = &t.segs[si]
+    let buf = plat_alloc(CHUNK_SIZE) as *u8
+    if (buf as usize) == 0 {
+        atomic_store_i32(&seg.state, 3)
+        let _d = atomic_faa_i32(&t.worker_alive, -1)
+        return
+    }
+    atomic_store_i32(&seg.state, 1)
+
+    var rc: i32 = -1
+    var att: i32 = 0
+    while att <= MAX_RETRIES && atomic_load_i32(&t.cancel_flag) == 0 {
+        rc = czdm_seg_download_once(eng, t, si, buf)
+        if rc == 0 || rc == 1 || rc == -7 { break }
+        att += 1
+        seg.retries = att
+        if att <= MAX_RETRIES {
+            var backoff: i32 = 1000 * ((1 as i32) << att)
+            if backoff > 8000 { backoff = 8000 }
+            var waited: i32 = 0
+            while waited < backoff && atomic_load_i32(&t.cancel_flag) == 0 {
+                plat_sleep_ms(100)
+                waited += 100
+            }
+        }
+    }
+    plat_free(buf as ptr)
+    if rc == 0 { atomic_store_i32(&seg.state, 2) }
+    else if rc == 1 { atomic_store_i32(&seg.state, 0) }
+    else { atomic_store_i32(&seg.state, 3) }
+    eng.save_dirty = 1
+    let _done = atomic_faa_i32(&t.worker_alive, -1)
+}
+
+#if target.os == "windows"
+fn czdm_seg_entry(arg: ptr) -> u32 { czdm_seg_worker_body(arg); return 0 }
+#else
+fn czdm_seg_entry(arg: ptr) -> ptr { czdm_seg_worker_body(arg); return null }
+#endif
+
+// ---------- Task Coordinator Thread ----------
+fn czdm_split_segments(t: *DlTask) -> void {
+    var n = t.threads
+    if n < 1 { n = 1 }
+    if n > (MAX_SEGS as i32) { n = MAX_SEGS as i32 }
+    if t.accept_ranges == 0 || t.total_size < MIN_SPLIT_SIZE {
+        n = 1
+    } else {
+        while n > 1 && (t.total_size / (n as i64)) < 16384 { n -= 1 }
+    }
+    t.active_segs = n
+    var i: usize = 0
+    while i < MAX_SEGS {
+        t.segs[i] = DlSeg { start: 0, end: -1, done: 0, state: 0, retries: 0 }
+        i += 1
+    }
+    if n == 1 || t.total_size <= 0 {
+        t.segs[0].start = 0
+        if t.total_size > 0 { t.segs[0].end = t.total_size - 1 }
+        else { t.segs[0].end = -1 }
+        return
+    }
+    let chunk = t.total_size / (n as i64)
+    var si: i32 = 0
+    while si < n {
+        let su = si as usize
+        let st = (si as i64) * chunk
+        var en = st + chunk - 1
+        if si == n - 1 { en = t.total_size - 1 }
+        t.segs[su] = DlSeg { start: st, end: en, done: 0, state: 0, retries: 0 }
+        si += 1
+    }
+}
+
+fn czdm_sum_progress(t: *DlTask) -> i64 {
+    var sum: i64 = 0
+    var i: i32 = 0
+    while i < t.active_segs && i < (MAX_SEGS as i32) {
+        sum += t.segs[i as usize].done
+        i += 1
+    }
+    return sum
+}
+
+fn czdm_task_worker_body(arg_p: ptr) -> void {
+    let wa = arg_p as *TaskWorkerArg
+    let eng = wa.eng
+    let ti = wa.task_idx
+    plat_free(arg_p)
+
+    let t = &eng.tasks[ti as usize]
+    t.err_msg[0] = 0
+    atomic_store_i32(&t.state, DL_PROBING)
+    eng.save_dirty = 1
+
+    // Probe only if we don't already have active segments (resume skips re-splitting if ETag unchanged!)
+    var p_url: [512]u8 = [0; 512]
+    var p_len: i64 = -1
+    var p_ranges: i32 = 0
+    var p_etag: [96]u8 = [0; 96]
+    var p_cd: [160]u8 = [0; 160]
+    let st = czdm_probe_url(eng, t, &p_url[0], &p_len, &p_ranges, &p_etag[0], &p_cd[0])
+    if atomic_load_i32(&t.cancel_flag) != 0 {
+        atomic_store_i32(&t.state, DL_PAUSED)
+        eng.save_dirty = 1
+        let _d0 = atomic_faa_i32(&t.worker_alive, -1)
+        return
+    }
+    if st < 200 || st >= 300 {
+        if st == -50 || (st < -50 && st > -90) {
+            let _e = cstr_copy_str(&t.err_msg[0], MAX_ERR, "TLS 1.3 handshake failed (")
+            cstr_append_i64(&t.err_msg[0], MAX_ERR, (st + 50) as i64)
+            let _e2 = cstr_append_str(&t.err_msg[0], MAX_ERR, ")")
+        }
+        else if st < 0 {
+            let _e = cstr_copy_str(&t.err_msg[0], MAX_ERR, "Network error (")
+            cstr_append_i64(&t.err_msg[0], MAX_ERR, st as i64)
+            let _e2 = cstr_append_str(&t.err_msg[0], MAX_ERR, ")")
+        } else {
+            let _e = cstr_copy_str(&t.err_msg[0], MAX_ERR, "HTTP ")
+            cstr_append_i64(&t.err_msg[0], MAX_ERR, st as i64)
+        }
+        atomic_store_i32(&t.state, DL_FAILED)
+        t.retries += 1
+        let bo_mul: i32 = (1 as i32) << min_i32(t.retries, 4)
+        var bo: i64 = (2000 * bo_mul) as i64
+        if bo > 30000 { bo = 30000 }
+        t.next_retry_ms = plat_epoch_ms() + bo
+        eng.save_dirty = 1
+        let _d1 = atomic_faa_i32(&t.worker_alive, -1)
+        return
+    }
+
+    // Apply redirected URL & server-provided filename (if user didn't override)
+    if p_url[0] != 0 {
+        let _cu = cstr_copy(&t.url[0], MAX_URL, &p_url[0])
+        t.is_https = 0
+        if cstr_starts_ci(&t.url[0], "https://") { t.is_https = 1 }
+    }
+    if t.custom_name == 0 && p_cd[0] != 0 && t.active_segs == 0 {
+        let _cn = cstr_copy(&t.name[0], MAX_NAME, &p_cd[0])
+        build_task_paths(eng, t)
+    }
+
+    // Safe resume check: if ETag or total size changed, reset from byte 0
+    var need_split = (t.active_segs == 0) || !plat_file_exists(&t.part_path[0])
+    if !need_split && t.etag[0] != 0 && p_etag[0] != 0 && !cstr_eq_ci(&t.etag[0], &p_etag[0]) {
+        need_split = true
+    }
+    if !need_split && p_len > 0 && t.total_size > 0 && p_len != t.total_size {
+        need_split = true
+    }
+    if need_split {
+        t.total_size = p_len
+        t.accept_ranges = p_ranges
+        if p_etag[0] != 0 { let _ce = cstr_copy(&t.etag[0], MAX_ETAG, &p_etag[0]) }
+        czdm_split_segments(t)
+        t.downloaded = 0
+        t.part_fd = plat_file_open_trunc(&t.part_path[0])
+        if t.part_fd < 0 {
+            let _e = cstr_copy_str(&t.err_msg[0], MAX_ERR, "Cannot create output file")
+            atomic_store_i32(&t.state, DL_FAILED)
+            eng.save_dirty = 1
+            let _d2 = atomic_faa_i32(&t.worker_alive, -1)
+            return
+        }
+        if t.total_size > 0 { let _tr = plat_file_truncate(t.part_fd, t.total_size) }
+    } else {
+        t.part_fd = plat_file_open_rw(&t.part_path[0], true)
+        if t.part_fd < 0 {
+            let _e = cstr_copy_str(&t.err_msg[0], MAX_ERR, "Cannot reopen .part file")
+            atomic_store_i32(&t.state, DL_FAILED)
+            eng.save_dirty = 1
+            let _d3 = atomic_faa_i32(&t.worker_alive, -1)
+            return
+        }
+    }
+
+    t.last_sample_bytes = czdm_sum_progress(t)
+    t.last_sample_ms = plat_mono_ms()
+    atomic_store_i32(&t.state, DL_DOWNLOADING)
+    eng.save_dirty = 1
+
+    // Spawn parallel segment worker threads for every incomplete segment!
+    var spawned: i32 = 0
+    var si: i32 = 0
+    while si < t.active_segs {
+        let su = si as usize
+        let seg = &t.segs[su]
+        if seg.end >= 0 && (seg.start + seg.done) > seg.end {
+            atomic_store_i32(&seg.state, 2)
+        } else {
+            atomic_store_i32(&seg.state, 0)
+            let sa = plat_alloc(sizeof(SegWorkerArg)) as *SegWorkerArg
+            if (sa as usize) != 0 {
+                sa.eng = eng; sa.task_idx = ti; sa.seg_idx = si
+                let _inc = atomic_faa_i32(&t.worker_alive, 1)
+                if plat_spawn(fn_addr(czdm_seg_entry), sa as ptr) {
+                    spawned += 1
+                } else {
+                    let _dec = atomic_faa_i32(&t.worker_alive, -1)
+                    plat_free(sa as ptr)
+                    atomic_store_i32(&seg.state, 3)
+                }
+            }
+        }
+        si += 1
+    }
+
+    // Monitor segment threads until only this coordinator thread remains alive
+    while atomic_load_i32(&t.worker_alive) > 1 {
+        t.downloaded = czdm_sum_progress(t)
+        plat_sleep_ms(60)
+    }
+    t.downloaded = czdm_sum_progress(t)
+    plat_file_fsync(t.part_fd)
+    plat_file_close(t.part_fd)
+    t.part_fd = -1
+
+    // Verify outcome across all segments
+    var all_done = true
+    var any_err = false
+    si = 0
+    while si < t.active_segs {
+        let st_s = atomic_load_i32(&t.segs[si as usize].state)
+        if st_s == 3 { any_err = true; all_done = false }
+        else if st_s != 2 { all_done = false }
+        si += 1
+    }
+
+    if atomic_load_i32(&t.cancel_flag) != 0 {
+        atomic_store_i32(&t.state, DL_PAUSED)
+        t.speed_bps = 0; t.eta_sec = -1
+    } else if all_done && (t.total_size <= 0 || t.downloaded >= t.total_size) {
+        if plat_rename(&t.part_path[0], &t.save_path[0]) {
+            if t.total_size <= 0 { t.total_size = t.downloaded }
+            atomic_store_i32(&t.state, DL_COMPLETED)
+            t.retries = 0; t.speed_bps = 0; t.eta_sec = 0
+        } else {
+            let _e = cstr_copy_str(&t.err_msg[0], MAX_ERR, "Rename failed")
+            atomic_store_i32(&t.state, DL_FAILED)
+        }
+    } else if any_err {
+        let _e = cstr_copy_str(&t.err_msg[0], MAX_ERR, "Segment transfer failed")
+        atomic_store_i32(&t.state, DL_FAILED)
+        t.retries += 1
+        let bo2_mul: i32 = (1 as i32) << min_i32(t.retries, 4)
+        var bo2: i64 = (2000 * bo2_mul) as i64
+        if bo2 > 30000 { bo2 = 30000 }
+        t.next_retry_ms = plat_epoch_ms() + bo2
+    } else {
+        atomic_store_i32(&t.state, DL_PAUSED)
+    }
+    eng.save_dirty = 1
+    let _fin = atomic_faa_i32(&t.worker_alive, -1)
+}
+
+fn min_i32(a: i32, b: i32) -> i32 { if a < b { return a } return b }
+
+#if target.os == "windows"
+fn czdm_task_entry(arg: ptr) -> u32 { czdm_task_worker_body(arg); return 0 }
+#else
+fn czdm_task_entry(arg: ptr) -> ptr { czdm_task_worker_body(arg); return null }
+#endif
+
+// ---------- Public Engine API ----------
+fn czdm_init(base_dir_z: *u8) -> *CzdmEngine {
+    let eng = plat_alloc(sizeof(CzdmEngine)) as *CzdmEngine
+    if (eng as usize) == 0 { return null as *CzdmEngine }
+    eng.next_id = 1
+    eng.max_concurrent = 3
+    eng.default_threads = 8
+    eng.speed_limit_kbps = 0
+    eng.wifi_only = 0
+    eng.auto_resume = 1
+    eng.is_online = 1
+    eng.is_wifi = 1
+    eng.tls_verify_mode = TLS13_VERIFY_SYSTEM_CA
+    let _ua = cstr_copy_str(&eng.user_agent[0], 160, "CzDM/1.0 (Android; Pure-Cz ARM64)")
+    let _bd = cstr_copy(&eng.base_dir[0], 384, base_dir_z)
+    plat_mkdir(&eng.base_dir[0])
+    let _sp = cstr_copy(&eng.state_path[0], 448, &eng.base_dir[0])
+    let _sp2 = cstr_append_str(&eng.state_path[0], 448, "/.czdm_state.bin")
+    let _st = cstr_copy(&eng.state_tmp[0], 448, &eng.base_dir[0])
+    let _st2 = cstr_append_str(&eng.state_tmp[0], 448, "/.czdm_state.tmp")
+    var i: usize = 0
+    while i < MAX_TASKS { eng.tasks[i].part_fd = -1; i += 1 }
+    let _loaded = czdm_load_state(eng)
+    g_eng_singleton = eng as ptr
+    return eng
+}
+
+fn czdm_shutdown(eng: *CzdmEngine) -> void {
+    if (eng as usize) == 0 { return }
+    var i: usize = 0
+    while i < MAX_TASKS {
+        if eng.tasks[i].used != 0 {
+            atomic_store_i32(&eng.tasks[i].cancel_flag, 1)
+        }
+        i += 1
+    }
+    var wait: i32 = 0
+    while wait < 40 {
+        var alive = false
+        i = 0
+        while i < MAX_TASKS {
+            if eng.tasks[i].used != 0 && atomic_load_i32(&eng.tasks[i].worker_alive) > 0 { alive = true }
+            i += 1
+        }
+        if !alive { break }
+        plat_sleep_ms(50)
+        wait += 1
+    }
+    czdm_save_state(eng)
+    plat_free(eng as ptr)
+    g_eng_singleton = null
+}
+
+fn czdm_find_idx(eng: *CzdmEngine, task_id: i32) -> i32 {
+    var i: usize = 0
+    while i < MAX_TASKS {
+        if eng.tasks[i].used != 0 && eng.tasks[i].id == task_id { return i as i32 }
+        i += 1
+    }
+    return -1
+}
+
+fn czdm_add_task(eng: *CzdmEngine, url_z: *u8, custom_name_z: *u8, threads: i32, sched_epoch_ms: i64) -> i32 {
+    var u = ParsedUrl{}
+    if !url_parse(url_z, &u) { return -1 }
+    spin_lock(&eng.lock)
+    var slot: isize = -1
+    var i: usize = 0
+    while i < MAX_TASKS {
+        if eng.tasks[i].used == 0 { slot = i as isize; break }
+        i += 1
+    }
+    if slot < 0 {
+        // Evict oldest completed task if list is full
+        var oldest_ms: i64 = 0x7FFFFFFFFFFFFFFF
+        i = 0
+        while i < MAX_TASKS {
+            if eng.tasks[i].state == DL_COMPLETED && eng.tasks[i].created_ms < oldest_ms {
+                oldest_ms = eng.tasks[i].created_ms
+                slot = i as isize
+            }
+            i += 1
+        }
+    }
+    if slot < 0 { spin_unlock(&eng.lock); return -2 }
+
+    let t = &eng.tasks[slot as usize]
+    var zero_p = t as *u8
+    var zi: usize = 0
+    while zi < sizeof(DlTask) { zero_p[zi] = 0; zi += 1 }
+    t.used = 1
+    t.id = eng.next_id; eng.next_id += 1
+    t.part_fd = -1
+    t.total_size = -1
+    t.eta_sec = -1
+    t.is_https = u.is_https
+    let now = plat_epoch_ms()
+    t.created_ms = now
+    t.sched_epoch_ms = sched_epoch_ms
+    var th = threads
+    if th < 1 { th = eng.default_threads }
+    if th > (MAX_SEGS as i32) { th = MAX_SEGS as i32 }
+    t.threads = th
+    let _cu = cstr_copy(&t.url[0], MAX_URL, url_z)
+    if (custom_name_z as usize) != 0 && custom_name_z[0] != 0 {
+        sanitize_filename(custom_name_z, &t.name[0], MAX_NAME)
+        t.custom_name = 1
+    } else {
+        filename_from_url(url_z, &t.name[0], MAX_NAME)
+        t.custom_name = 0
+    }
+    build_task_paths(eng, t)
+    if sched_epoch_ms > now { t.state = DL_SCHEDULED }
+    else { t.state = DL_PENDING }
+    let id_out = t.id
+    czdm_save_state_unlocked(eng)
+    spin_unlock(&eng.lock)
+    return id_out
+}
+
+fn czdm_pause_task(eng: *CzdmEngine, task_id: i32) -> bool {
+    spin_lock(&eng.lock)
+    let idx = czdm_find_idx(eng, task_id)
+    if idx < 0 { spin_unlock(&eng.lock); return false }
+    let t = &eng.tasks[idx as usize]
+    let st = atomic_load_i32(&t.state)
+    if st == DL_DOWNLOADING || st == DL_PROBING {
+        atomic_store_i32(&t.cancel_flag, 1)
+    } else if st == DL_PENDING || st == DL_SCHEDULED || st == DL_FAILED {
+        atomic_store_i32(&t.state, DL_PAUSED)
+        t.speed_bps = 0; t.eta_sec = -1
+        czdm_save_state_unlocked(eng)
+    }
+    spin_unlock(&eng.lock)
+    return true
+}
+
+fn czdm_resume_task(eng: *CzdmEngine, task_id: i32) -> bool {
+    spin_lock(&eng.lock)
+    let idx = czdm_find_idx(eng, task_id)
+    if idx < 0 { spin_unlock(&eng.lock); return false }
+    let t = &eng.tasks[idx as usize]
+    let st = atomic_load_i32(&t.state)
+    if st == DL_PAUSED || st == DL_FAILED || st == DL_SCHEDULED {
+        atomic_store_i32(&t.cancel_flag, 0)
+        t.retries = 0; t.next_retry_ms = 0; t.sched_epoch_ms = 0; t.err_msg[0] = 0
+        atomic_store_i32(&t.state, DL_PENDING)
+        czdm_save_state_unlocked(eng)
+    }
+    spin_unlock(&eng.lock)
+    return true
+}
+
+fn czdm_remove_task(eng: *CzdmEngine, task_id: i32, delete_file: i32) -> bool {
+    spin_lock(&eng.lock)
+    let idx = czdm_find_idx(eng, task_id)
+    if idx < 0 { spin_unlock(&eng.lock); return false }
+    let t = &eng.tasks[idx as usize]
+    atomic_store_i32(&t.cancel_flag, 1)
+    spin_unlock(&eng.lock)
+
+    var wait: i32 = 0
+    while atomic_load_i32(&t.worker_alive) > 0 && wait < 30 {
+        plat_sleep_ms(40); wait += 1
+    }
+    spin_lock(&eng.lock)
+    if t.part_path[0] != 0 { plat_unlink(&t.part_path[0]) }
+    if delete_file != 0 && t.save_path[0] != 0 { plat_unlink(&t.save_path[0]) }
+    t.used = 0
+    czdm_save_state_unlocked(eng)
+    spin_unlock(&eng.lock)
+    return true
+}
+
+fn czdm_pause_all(eng: *CzdmEngine) -> void {
+    var i: usize = 0
+    while i < MAX_TASKS {
+        if eng.tasks[i].used != 0 && eng.tasks[i].state != DL_COMPLETED {
+            let _ok = czdm_pause_task(eng, eng.tasks[i].id)
+        }
+        i += 1
+    }
+}
+
+fn czdm_resume_all(eng: *CzdmEngine) -> void {
+    var i: usize = 0
+    while i < MAX_TASKS {
+        if eng.tasks[i].used != 0 && (eng.tasks[i].state == DL_PAUSED || eng.tasks[i].state == DL_FAILED) {
+            let _ok = czdm_resume_task(eng, eng.tasks[i].id)
+        }
+        i += 1
+    }
+}
+
+fn czdm_set_settings(eng: *CzdmEngine, max_conc: i32, def_threads: i32, speed_kbps: i32, wifi_only: i32, auto_res: i32) -> void {
+    spin_lock(&eng.lock)
+    if max_conc >= 1 && max_conc <= 5 { eng.max_concurrent = max_conc }
+    if def_threads >= 1 && def_threads <= 16 { eng.default_threads = def_threads }
+    if speed_kbps >= 0 { atomic_store_i32(&eng.speed_limit_kbps, speed_kbps) }
+    eng.wifi_only = wifi_only
+    eng.auto_resume = auto_res
+    czdm_save_state_unlocked(eng)
+    spin_unlock(&eng.lock)
+}
+
+fn czdm_set_network(eng: *CzdmEngine, online: i32, wifi: i32) -> void {
+    let was_online = eng.is_online
+    let was_wifi = eng.is_wifi
+    eng.is_online = online
+    eng.is_wifi = wifi
+    // Auto-resume failed/paused tasks when Wi-Fi / network comes back!
+    if eng.auto_resume != 0 && ((was_online == 0 && online != 0) || (was_wifi == 0 && wifi != 0)) {
+        var i: usize = 0
+        while i < MAX_TASKS {
+            if eng.tasks[i].used != 0 && eng.tasks[i].state == DL_FAILED {
+                let _ok = czdm_resume_task(eng, eng.tasks[i].id)
+            }
+            i += 1
+        }
+    }
+}
+
+fn czdm_tick(eng: *CzdmEngine, now_epoch_ms: i64) -> void {
+    let mono = plat_mono_ms()
+    var can_run = eng.is_online != 0
+    if eng.wifi_only != 0 && eng.is_wifi == 0 { can_run = false }
+
+    var active_cnt: i32 = 0
+    var total_spd: i64 = 0
+
+    // 1. Update live speed/ETA, promote scheduled tasks, retry eligible failed tasks
+    var i: usize = 0
+    while i < MAX_TASKS {
+        let t = &eng.tasks[i]
+        if t.used != 0 {
+            let st = atomic_load_i32(&t.state)
+            if st == DL_SCHEDULED && t.sched_epoch_ms <= now_epoch_ms {
+                atomic_store_i32(&t.state, DL_PENDING)
+                eng.save_dirty = 1
+            } else if st == DL_FAILED && eng.auto_resume != 0 && can_run && t.retries <= MAX_RETRIES && t.next_retry_ms > 0 && now_epoch_ms >= t.next_retry_ms {
+                atomic_store_i32(&t.cancel_flag, 0)
+                atomic_store_i32(&t.state, DL_PENDING)
+                t.next_retry_ms = 0
+                eng.save_dirty = 1
+            } else if st == DL_DOWNLOADING || st == DL_PROBING {
+                active_cnt += 1
+                let cur_b = czdm_sum_progress(t)
+                t.downloaded = cur_b
+                let dt_ms = mono - t.last_sample_ms
+                if dt_ms >= 350 {
+                    let db = cur_b - t.last_sample_bytes
+                    var inst: i64 = 0
+                    if db > 0 { inst = (db * 1000) / dt_ms }
+                    if t.speed_bps == 0 { t.speed_bps = inst }
+                    else { t.speed_bps = (t.speed_bps * 5 + inst * 5) / 10 }
+                    t.last_sample_bytes = cur_b
+                    t.last_sample_ms = mono
+                    if t.total_size > cur_b && t.speed_bps > 16 {
+                        t.eta_sec = (t.total_size - cur_b) / t.speed_bps
+                    } else if t.total_size > 0 && cur_b >= t.total_size {
+                        t.eta_sec = 0
+                    } else {
+                        t.eta_sec = -1
+                    }
+                }
+                total_spd += t.speed_bps
+            }
+        }
+        i += 1
+    }
+    eng.last_speed_bps = total_spd
+
+    // 2. Dispatch pending tasks up to max_concurrent
+    if can_run {
+        i = 0
+        while i < MAX_TASKS && active_cnt < eng.max_concurrent {
+            let t = &eng.tasks[i]
+            if t.used != 0 && atomic_load_i32(&t.state) == DL_PENDING && atomic_load_i32(&t.worker_alive) == 0 {
+                atomic_store_i32(&t.cancel_flag, 0)
+                atomic_store_i32(&t.state, DL_PROBING)
+                let wa = plat_alloc(sizeof(TaskWorkerArg)) as *TaskWorkerArg
+                if (wa as usize) != 0 {
+                    wa.eng = eng; wa.task_idx = i as i32
+                    let _inc = atomic_faa_i32(&t.worker_alive, 1)
+                    if plat_spawn(fn_addr(czdm_task_entry), wa as ptr) {
+                        active_cnt += 1
+                    } else {
+                        let _dec = atomic_faa_i32(&t.worker_alive, -1)
+                        plat_free(wa as ptr)
+                        atomic_store_i32(&t.state, DL_PENDING)
+                    }
+                }
+            }
+            i += 1
+        }
+    }
+
+    // 3. Periodic crash-safe checkpoint flush while downloading
+    if eng.save_dirty != 0 || (active_cnt > 0 && mono - eng.last_save_ms >= 1500) {
+        czdm_save_state(eng)
+    }
+}
+
+fn task_pct_x100(t: *DlTask) -> i64 {
+    if t.total_size <= 0 { return 0 }
+    if t.downloaded >= t.total_size { return 10000 }
+    return (t.downloaded * 10000) / t.total_size
+}
+
+fn czdm_compare_tasks(a: *DlTask, b: *DlTask, sort_mode: i32) -> i32 {
+    if sort_mode == SORT_NAME { return cstr_cmp_ci(&a.name[0], &b.name[0]) }
+    if sort_mode == SORT_SIZE {
+        if a.total_size > b.total_size { return -1 }
+        if a.total_size < b.total_size { return 1 }
+    } else if sort_mode == SORT_PROGRESS {
+        let pa = task_pct_x100(a); let pb = task_pct_x100(b)
+        if pa > pb { return -1 }
+        if pa < pb { return 1 }
+    }
+    if a.created_ms > b.created_ms { return -1 }
+    if a.created_ms < b.created_ms { return 1 }
+    return 0
+}
+
+// Writes compact JSON snapshot of settings + aggregate speed + sorted/filtered task list.
+fn czdm_snapshot_json(eng: *CzdmEngine, filter_cat: i32, sort_mode: i32, out: *u8, cap: usize) -> usize {
+    out[0] = 0
+    var order: [32]i32 = [0; 32]
+    var cnt: usize = 0
+    var active: i32 = 0
+    var i: usize = 0
+    while i < MAX_TASKS {
+        let t = &eng.tasks[i]
+        if t.used != 0 {
+            if t.state == DL_DOWNLOADING || t.state == DL_PROBING { active += 1 }
+            if filter_cat < 0 || t.category == filter_cat {
+                order[cnt] = i as i32
+                cnt += 1
+            }
+        }
+        i += 1
+    }
+    // Insertion sort (tiny N <= 32)
+    i = 1
+    while i < cnt {
+        let key = order[i]
+        var j = i
+        while j > 0 && czdm_compare_tasks(&eng.tasks[order[j - 1] as usize], &eng.tasks[key as usize], sort_mode) > 0 {
+            order[j] = order[j - 1]
+            j -= 1
+        }
+        order[j] = key
+        i += 1
+    }
+
+    cstr_append_ch(out, cap, 123)
+    let _h1 = cstr_append_str(out, cap, "\"speed\":")
+    cstr_append_i64(out, cap, eng.last_speed_bps)
+    let _h2 = cstr_append_str(out, cap, ",\"active\":")
+    cstr_append_i64(out, cap, active as i64)
+    let _h3 = cstr_append_str(out, cap, ",\"max_conc\":")
+    cstr_append_i64(out, cap, eng.max_concurrent as i64)
+    let _h4 = cstr_append_str(out, cap, ",\"def_threads\":")
+    cstr_append_i64(out, cap, eng.default_threads as i64)
+    let _h5 = cstr_append_str(out, cap, ",\"speed_limit\":")
+    cstr_append_i64(out, cap, eng.speed_limit_kbps as i64)
+    let _h6 = cstr_append_str(out, cap, ",\"wifi_only\":")
+    cstr_append_i64(out, cap, eng.wifi_only as i64)
+    let _h7 = cstr_append_str(out, cap, ",\"auto_resume\":")
+    cstr_append_i64(out, cap, eng.auto_resume as i64)
+    let _h8 = cstr_append_str(out, cap, ",\"tasks\":[")
+
+    i = 0
+    while i < cnt {
+        if i > 0 { cstr_append_ch(out, cap, 44) }
+        let t = &eng.tasks[order[i] as usize]
+        cstr_append_ch(out, cap, 123)
+        let _t1 = cstr_append_str(out, cap, "\"id\":")
+        cstr_append_i64(out, cap, t.id as i64)
+        let _t2 = cstr_append_str(out, cap, ",\"name\":\"")
+        json_append_escaped(out, cap, &t.name[0])
+        let _t3 = cstr_append_str(out, cap, "\",\"url\":\"")
+        json_append_escaped(out, cap, &t.url[0])
+        let _t4 = cstr_append_str(out, cap, "\",\"path\":\"")
+        json_append_escaped(out, cap, &t.save_path[0])
+        let _t5 = cstr_append_str(out, cap, "\",\"cat\":")
+        cstr_append_i64(out, cap, t.category as i64)
+        let _t6 = cstr_append_str(out, cap, ",\"state\":")
+        cstr_append_i64(out, cap, atomic_load_i32(&t.state) as i64)
+        let _t7 = cstr_append_str(out, cap, ",\"total\":")
+        cstr_append_i64(out, cap, t.total_size)
+        let _t8 = cstr_append_str(out, cap, ",\"done\":")
+        cstr_append_i64(out, cap, t.downloaded)
+        let _t9 = cstr_append_str(out, cap, ",\"speed\":")
+        cstr_append_i64(out, cap, t.speed_bps)
+        let _t10 = cstr_append_str(out, cap, ",\"eta\":")
+        cstr_append_i64(out, cap, t.eta_sec)
+        let _t11 = cstr_append_str(out, cap, ",\"threads\":")
+        cstr_append_i64(out, cap, max_i32(1, t.active_segs) as i64)
+        let _t12 = cstr_append_str(out, cap, ",\"ranges\":")
+        cstr_append_i64(out, cap, t.accept_ranges as i64)
+        let _t13 = cstr_append_str(out, cap, ",\"sched\":")
+        cstr_append_i64(out, cap, t.sched_epoch_ms)
+        let _t14 = cstr_append_str(out, cap, ",\"err\":\"")
+        json_append_escaped(out, cap, &t.err_msg[0])
+        let _t15 = cstr_append_str(out, cap, "\",\"segs\":[")
+        var si: i32 = 0
+        while si < t.active_segs && si < (MAX_SEGS as i32) {
+            if si > 0 { cstr_append_ch(out, cap, 44) }
+            let seg = &t.segs[si as usize]
+            var slen: i64 = 0
+            if seg.end >= seg.start { slen = (seg.end - seg.start) + 1 }
+            cstr_append_ch(out, cap, 91)
+            cstr_append_i64(out, cap, seg.done)
+            cstr_append_ch(out, cap, 44)
+            cstr_append_i64(out, cap, slen)
+            cstr_append_ch(out, cap, 93)
+            si += 1
+        }
+        let _t16 = cstr_append_str(out, cap, "]}")
+        i += 1
+    }
+    let _end = cstr_append_str(out, cap, "]}")
+    return cstr_len(out)
+}
+
+fn max_i32(a: i32, b: i32) -> i32 { if a > b { return a } return b }

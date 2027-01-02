@@ -440,9 +440,139 @@ fn aes256_gcm_decrypt(key32: *u8, nonce12: *u8, aad: *u8, aad_len: usize,
         aes256_encrypt_block_rk(&rk[0], &cb[0], &ks[0])
         var take = len - pos
         if take > 16 { take = 16 }
-        i = 0
-        while i < take { pt_out[pos + i] = (ct[pos + i] ^ ks[i]) as u8; i += 1 }
-        pos += take
+    i = 0
+    while i < take { pt_out[pos + i] = (ct[pos + i] ^ ks[i]) as u8; i += 1 }
+    pos += take
+  }
+  return true
+}
+
+// ======================= AES-128 (FIPS 197) + AES-128-GCM =======================
+
+fn aes128_expand_key(key16: *u8, rk: *u8) -> void {
+  var rcon: [10]u8 = [0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x1B, 0x36]
+  var i: usize = 0
+  while i < 16 { rk[i] = key16[i]; i += 1 }
+  var bytes_gen: usize = 16
+  var rc_i: usize = 0
+  var tmp: [4]u8 = [0; 4]
+  while bytes_gen < 176 {
+    i = 0
+    while i < 4 { tmp[i] = rk[bytes_gen - 4 + i]; i += 1 }
+    if (bytes_gen % 16) == 0 {
+      let t0 = tmp[0]
+      tmp[0] = (aes_sbox(tmp[1] as usize) ^ rcon[rc_i]) as u8
+      tmp[1] = aes_sbox(tmp[2] as usize)
+      tmp[2] = aes_sbox(tmp[3] as usize)
+      tmp[3] = aes_sbox(t0 as usize)
+      rc_i += 1
     }
-    return true
+    i = 0
+    while i < 4 {
+      rk[bytes_gen] = (rk[bytes_gen - 16] ^ tmp[i]) as u8
+      bytes_gen += 1
+      i += 1
+    }
+  }
+}
+
+fn aes128_encrypt_block_rk(rk: *u8, inp16: *u8, out16: *u8) -> void {
+  var s: [16]u8 = [0; 16]
+  var i: usize = 0
+  while i < 16 { s[i] = (inp16[i] ^ rk[i]) as u8; i += 1 }
+  var r: usize = 1
+  while r <= 10 {
+    i = 0
+    while i < 16 { s[i] = aes_sbox(s[i] as usize); i += 1 }
+    var t = s[1]; s[1] = s[5]; s[5] = s[9]; s[9] = s[13]; s[13] = t
+    t = s[2]; s[2] = s[10]; s[10] = t; t = s[6]; s[6] = s[14]; s[14] = t
+    t = s[15]; s[15] = s[11]; s[11] = s[7]; s[7] = s[3]; s[3] = t
+    if r < 10 {
+      var c: usize = 0
+      while c < 4 {
+        let p = c * 4
+        let a0 = s[p]; let a1 = s[p + 1]; let a2 = s[p + 2]; let a3 = s[p + 3]
+        let x = (a0 ^ a1 ^ a2 ^ a3) as u8
+        s[p]     = (a0 ^ x ^ aes_xtime((a0 ^ a1) as u8)) as u8
+        s[p + 1] = (a1 ^ x ^ aes_xtime((a1 ^ a2) as u8)) as u8
+        s[p + 2] = (a2 ^ x ^ aes_xtime((a2 ^ a3) as u8)) as u8
+        s[p + 3] = (a3 ^ x ^ aes_xtime((a3 ^ a0) as u8)) as u8
+        c += 1
+      }
+    }
+    i = 0
+    while i < 16 { s[i] = (s[i] ^ rk[r * 16 + i]) as u8; i += 1 }
+    r += 1
+  }
+  i = 0
+  while i < 16 { out16[i] = s[i]; i += 1 }
+}
+
+fn aes128_gcm_compute_tag(rk: *u8, h: *u8, j0: *u8, aad: *u8, aad_len: usize, ct: *u8, ct_len: usize, tag16: *u8) -> void {
+  var y: [16]u8 = [0; 16]
+  ghash_update(&y[0], h, aad, aad_len)
+  ghash_update(&y[0], h, ct, ct_len)
+  var lb: [16]u8 = [0; 16]
+  sha512_put_be64(&lb[0], 0, (aad_len as u64) * 8)
+  sha512_put_be64(&lb[0], 8, (ct_len as u64) * 8)
+  ghash_update(&y[0], h, &lb[0], 16)
+  var s: [16]u8 = [0; 16]
+  aes128_encrypt_block_rk(rk, j0, &s[0])
+  var i: usize = 0
+  while i < 16 { tag16[i] = (y[i] ^ s[i]) as u8; i += 1 }
+}
+
+fn aes128_gcm_encrypt(key16: *u8, nonce12: *u8, aad: *u8, aad_len: usize,
+                      pt: *u8, len: usize, ct_out: *u8, tag16: *u8) -> void {
+  var rk: [176]u8 = [0; 176]
+  aes128_expand_key(key16, &rk[0])
+  var zero: [16]u8 = [0; 16]
+  var h: [16]u8 = [0; 16]
+  aes128_encrypt_block_rk(&rk[0], &zero[0], &h[0])
+  var j0: [16]u8 = [0; 16]
+  var i: usize = 0
+  while i < 12 { j0[i] = nonce12[i]; i += 1 }
+  j0[15] = 1
+  var cb: [16]u8 = j0
+  var pos: usize = 0
+  var ks: [16]u8 = [0; 16]
+  while pos < len {
+    aes_gcm_inc32(&cb[0])
+    aes128_encrypt_block_rk(&rk[0], &cb[0], &ks[0])
+    var take = len - pos
+    if take > 16 { take = 16 }
+    i = 0
+    while i < take { ct_out[pos + i] = (pt[pos + i] ^ ks[i]) as u8; i += 1 }
+    pos += take
+  }
+  aes128_gcm_compute_tag(&rk[0], &h[0], &j0[0], aad, aad_len, ct_out, len, tag16)
+}
+
+fn aes128_gcm_decrypt(key16: *u8, nonce12: *u8, aad: *u8, aad_len: usize,
+                      ct: *u8, len: usize, tag16: *u8, pt_out: *u8) -> bool {
+  var rk: [176]u8 = [0; 176]
+  aes128_expand_key(key16, &rk[0])
+  var zero: [16]u8 = [0; 16]
+  var h: [16]u8 = [0; 16]
+  aes128_encrypt_block_rk(&rk[0], &zero[0], &h[0])
+  var j0: [16]u8 = [0; 16]
+  var i: usize = 0
+  while i < 12 { j0[i] = nonce12[i]; i += 1 }
+  j0[15] = 1
+  var expect: [16]u8 = [0; 16]
+  aes128_gcm_compute_tag(&rk[0], &h[0], &j0[0], aad, aad_len, ct, len, &expect[0])
+  if !ct_eq(&expect[0], tag16, 16) { return false }
+  var cb: [16]u8 = j0
+  var pos: usize = 0
+  var ks: [16]u8 = [0; 16]
+  while pos < len {
+    aes_gcm_inc32(&cb[0])
+    aes128_encrypt_block_rk(&rk[0], &cb[0], &ks[0])
+    var take = len - pos
+    if take > 16 { take = 16 }
+    i = 0
+    while i < take { pt_out[pos + i] = (ct[pos + i] ^ ks[i]) as u8; i += 1 }
+    pos += take
+  }
+  return true
 }

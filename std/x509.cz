@@ -1,0 +1,736 @@
+// std/x509.cz — Pure-Cz ASN.1/DER X.509 Certificate parser, PEM decoder, hostname matcher & full chain verifier
+// Supports Ed25519, ECDSA P-256/P-384 (SHA-256/384), RSA PKCS#1 v1.5 (SHA-256/384), and RSA-PSS (SHA-256/384).
+// Cross-platform zero-CRT system CA store lookup (Windows ROOT, Android cacerts).
+use std.crypto
+use std.ed25519
+use std.rsa_p256
+use std.encoding
+
+const X509_PK_UNKNOWN: i32 = 0
+const X509_PK_ED25519: i32 = 1
+const X509_PK_EC_P256: i32 = 2
+const X509_PK_RSA: i32 = 3
+const X509_PK_EC_P384: i32 = 4
+
+const X509_SIG_UNKNOWN: i32 = 0
+const X509_SIG_ED25519: i32 = 1
+const X509_SIG_ECDSA_SHA256: i32 = 2
+const X509_SIG_ECDSA_SHA384: i32 = 3
+const X509_SIG_RSA_PKCS1_SHA256: i32 = 4
+const X509_SIG_RSA_PKCS1_SHA384: i32 = 5
+const X509_SIG_RSA_PSS_SHA256: i32 = 6
+const X509_SIG_RSA_PSS_SHA384: i32 = 7
+
+struct DerElem {
+    tag: u8,
+    hdr_len: usize,
+    val_off: usize,
+    val_len: usize,
+    end_off: usize
+}
+
+struct X509Cert {
+    ok: bool,
+    tbs_off: usize,
+    tbs_len: usize,
+    sig_alg: i32,
+    sig_alg_ed25519: bool,
+    pss_salt_len: usize,
+    sig_off: usize,
+    sig_len: usize,
+    issuer_off: usize,
+    issuer_len: usize,
+    subject_off: usize,
+    subject_len: usize,
+    spki_off: usize,
+    spki_len: usize,
+    spki_sha256: [32]u8,
+    pk_kind: i32,
+    pk_off: usize,
+    pk_len: usize,
+    cn_off: usize,
+    cn_len: usize,
+    san_ext_off: usize,
+    san_ext_len: usize,
+    is_ca: bool,
+    not_before_unix: i64,
+    not_after_unix: i64
+}
+
+fn der_read(buf: *u8, pos: usize, limit: usize, out: *DerElem) -> bool {
+    if pos + 2 > limit { return false }
+    let tag = buf[pos]
+    let l0 = buf[pos + 1]
+    var voff = pos + 2
+    var vlen: usize = 0
+    if (l0 & 0x80) == 0 {
+        vlen = l0 as usize
+    } else {
+        let nb = (l0 & 0x7F) as usize
+        if nb == 0 || nb > 4 || pos + 2 + nb > limit { return false }
+        var i: usize = 0
+        while i < nb {
+            vlen = (vlen << 8) | (buf[pos + 2 + i] as usize)
+            i += 1
+        }
+        voff = pos + 2 + nb
+    }
+    if voff + vlen > limit { return false }
+    out.tag = tag
+    out.hdr_len = voff - pos
+    out.val_off = voff
+    out.val_len = vlen
+    out.end_off = voff + vlen
+    return true
+}
+
+fn der_bytes_eq(buf: *u8, off: usize, len: usize, pat: *u8, pat_len: usize) -> bool {
+    if len != pat_len { return false }
+    var i: usize = 0
+    while i < len {
+        if buf[off + i] != pat[i] { return false }
+        i += 1
+    }
+    return true
+}
+
+fn x509_lower(c: u8) -> u8 {
+    if c >= 65 && c <= 90 { return (c + 32) as u8 }
+    return c
+}
+
+// Match DNS hostname against pattern supporting RFC 6125 leftmost single-label wildcard "*.example.com"
+fn x509_match_dns(pat: *u8, pat_len: usize, host: *u8, host_len: usize) -> bool {
+    if pat_len == 0 || host_len == 0 { return false }
+    if pat_len >= 2 && pat[0] == 42 && pat[1] == 46 {
+        var dots: i32 = 0
+        var i: usize = 2
+        while i < pat_len { if pat[i] == 46 { dots += 1 }; i += 1 }
+        if dots < 1 { return false }
+        var hdot: usize = 0
+        while hdot < host_len && host[hdot] != 46 { hdot += 1 }
+        if hdot == 0 || hdot >= host_len { return false }
+        let suffix_len = pat_len - 1
+        if (host_len - hdot) != suffix_len { return false }
+        i = 0
+        while i < suffix_len {
+            if x509_lower(pat[1 + i]) != x509_lower(host[hdot + i]) { return false }
+            i += 1
+        }
+        return true
+    }
+    if pat_len != host_len { return false }
+    var i: usize = 0
+    while i < pat_len {
+        if x509_lower(pat[i]) != x509_lower(host[i]) { return false }
+        i += 1
+    }
+    return true
+}
+
+fn x509_parse_time(buf: *u8, off: usize, len: usize, is_gen: bool) -> i64 {
+    var p = off
+    var yr: i64 = 0
+    if is_gen {
+        if len < 15 { return 0 }
+        yr = ((buf[p]-48) as i64)*1000 + ((buf[p+1]-48) as i64)*100 + ((buf[p+2]-48) as i64)*10 + ((buf[p+3]-48) as i64)
+        p += 4
+    } else {
+        if len < 13 { return 0 }
+        let y2 = ((buf[p]-48) as i64)*10 + ((buf[p+1]-48) as i64)
+        if y2 >= 50 { yr = 1900 + y2 } else { yr = 2000 + y2 }
+        p += 2
+    }
+    let mo = ((buf[p]-48) as i64)*10 + ((buf[p+1]-48) as i64); p += 2
+    let dy = ((buf[p]-48) as i64)*10 + ((buf[p+1]-48) as i64); p += 2
+    let hh = ((buf[p]-48) as i64)*10 + ((buf[p+1]-48) as i64); p += 2
+    let mi = ((buf[p]-48) as i64)*10 + ((buf[p+1]-48) as i64); p += 2
+    let sc = ((buf[p]-48) as i64)*10 + ((buf[p+1]-48) as i64)
+    if mo < 1 || mo > 12 || dy < 1 || dy > 31 { return 0 }
+    var y = yr
+    var m = mo
+    if m <= 2 { y -= 1; m += 12 }
+    var era = y / 400
+    if y < 0 && (y % 400) != 0 { era -= 1 }
+    let yoe = y - era * 400
+    let doy = (153 * (m - 3) + 2) / 5 + dy - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    let days = era * 146097 + doe - 719468
+    return days * 86400 + hh * 3600 + mi * 60 + sc
+}
+
+fn x509_parse_pss_params(der: *u8, pos: usize, end: usize, out_alg: *i32, out_salt: *usize) -> void {
+    // RFC 4055 RSASSA-PSS-params defaults: SHA-1 (we accept SHA-256 / SHA-384), saltLen = 20
+    var hash_id: i32 = 256
+    var salt_l: usize = 20
+    var seq = DerElem{}
+    if der_read(der, pos, end, &seq) && seq.tag == 0x30 {
+        var oid_sha256: [9]u8 = [0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01]
+        var oid_sha384: [9]u8 = [0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x02]
+        var p = seq.val_off
+        while p < seq.end_off {
+            var opt = DerElem{}
+            if !der_read(der, p, seq.end_off, &opt) { break }
+            if opt.tag == 0xA0 {
+                var hs = DerElem{}; var ho = DerElem{}
+                if der_read(der, opt.val_off, opt.end_off, &hs) && hs.tag == 0x30 &&
+                   der_read(der, hs.val_off, hs.end_off, &ho) && ho.tag == 0x06 {
+                    if der_bytes_eq(der, ho.val_off, ho.val_len, &oid_sha256[0], 9) { hash_id = 256 }
+                    else if der_bytes_eq(der, ho.val_off, ho.val_len, &oid_sha384[0], 9) { hash_id = 384 }
+                }
+            } else if opt.tag == 0xA2 {
+                var si = DerElem{}
+                if der_read(der, opt.val_off, opt.end_off, &si) && si.tag == 0x02 {
+                    var v: usize = 0
+                    var i: usize = 0
+                    while i < si.val_len { v = (v << 8) | (der[si.val_off + i] as usize); i += 1 }
+                    salt_l = v
+                }
+            }
+            p = opt.end_off
+        }
+    }
+    if hash_id == 384 { *out_alg = X509_SIG_RSA_PSS_SHA384 }
+    else { *out_alg = X509_SIG_RSA_PSS_SHA256 }
+    *out_salt = salt_l
+}
+
+fn x509_parse(der: *u8, der_len: usize, out: *X509Cert) -> bool {
+    *out = X509Cert{}
+    var cert = DerElem{}
+    if !der_read(der, 0, der_len, &cert) || cert.tag != 0x30 { return false }
+    let cend = cert.end_off
+
+    // 1. tbsCertificate
+    var tbs = DerElem{}
+    if !der_read(der, cert.val_off, cend, &tbs) || tbs.tag != 0x30 { return false }
+    out.tbs_off = cert.val_off
+    out.tbs_len = tbs.end_off - cert.val_off
+
+    // 2. signatureAlgorithm
+    var sig_alg = DerElem{}
+    if !der_read(der, tbs.end_off, cend, &sig_alg) || sig_alg.tag != 0x30 { return false }
+    var oid_sa = DerElem{}
+    var oid_ed25519: [3]u8     = [0x2B, 0x65, 0x70]
+    var oid_ecdsa_256: [8]u8   = [0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x02]
+    var oid_ecdsa_384: [8]u8   = [0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x03]
+    var oid_rsa_256: [9]u8     = [0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x0B]
+    var oid_rsa_384: [9]u8     = [0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x0C]
+    var oid_rsa_pss: [9]u8     = [0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x0A]
+    if der_read(der, sig_alg.val_off, sig_alg.end_off, &oid_sa) && oid_sa.tag == 0x06 {
+        if der_bytes_eq(der, oid_sa.val_off, oid_sa.val_len, &oid_ed25519[0], 3) {
+            out.sig_alg = X509_SIG_ED25519
+            out.sig_alg_ed25519 = true
+        } else if der_bytes_eq(der, oid_sa.val_off, oid_sa.val_len, &oid_ecdsa_256[0], 8) {
+            out.sig_alg = X509_SIG_ECDSA_SHA256
+        } else if der_bytes_eq(der, oid_sa.val_off, oid_sa.val_len, &oid_ecdsa_384[0], 8) {
+            out.sig_alg = X509_SIG_ECDSA_SHA384
+        } else if der_bytes_eq(der, oid_sa.val_off, oid_sa.val_len, &oid_rsa_256[0], 9) {
+            out.sig_alg = X509_SIG_RSA_PKCS1_SHA256
+        } else if der_bytes_eq(der, oid_sa.val_off, oid_sa.val_len, &oid_rsa_384[0], 9) {
+            out.sig_alg = X509_SIG_RSA_PKCS1_SHA384
+        } else if der_bytes_eq(der, oid_sa.val_off, oid_sa.val_len, &oid_rsa_pss[0], 9) {
+            x509_parse_pss_params(der, oid_sa.end_off, sig_alg.end_off, &out.sig_alg, &out.pss_salt_len)
+        }
+    }
+
+    // 3. signatureValue (BIT STRING)
+    var sig_bs = DerElem{}
+    if !der_read(der, sig_alg.end_off, cend, &sig_bs) || sig_bs.tag != 0x03 || sig_bs.val_len < 2 { return false }
+    out.sig_off = sig_bs.val_off + 1
+    out.sig_len = sig_bs.val_len - 1
+
+    // Walk inside tbsCertificate
+    var p = tbs.val_off
+    let tend = tbs.end_off
+    var el = DerElem{}
+    if !der_read(der, p, tend, &el) { return false }
+    if el.tag == 0xA0 {
+        p = el.end_off
+        if !der_read(der, p, tend, &el) { return false }
+    }
+    p = el.end_off // serialNumber
+    if !der_read(der, p, tend, &el) { return false } // signature
+    p = el.end_off
+
+    // issuer
+    var iss = DerElem{}
+    if !der_read(der, p, tend, &iss) || iss.tag != 0x30 { return false }
+    out.issuer_off = p
+    out.issuer_len = iss.end_off - p
+    p = iss.end_off
+
+    // validity
+    var val = DerElem{}
+    if !der_read(der, p, tend, &val) || val.tag != 0x30 { return false }
+    var t1 = DerElem{}; var t2 = DerElem{}
+    if der_read(der, val.val_off, val.end_off, &t1) {
+        out.not_before_unix = x509_parse_time(der, t1.val_off, t1.val_len, t1.tag == 0x18)
+        if der_read(der, t1.end_off, val.end_off, &t2) {
+            out.not_after_unix = x509_parse_time(der, t2.val_off, t2.val_len, t2.tag == 0x18)
+        }
+    }
+    p = val.end_off
+
+    // subject
+    var subj = DerElem{}
+    if !der_read(der, p, tend, &subj) || subj.tag != 0x30 { return false }
+    out.subject_off = p
+    out.subject_len = subj.end_off - p
+    var oid_cn: [3]u8 = [0x55, 0x04, 0x03]
+    var sp = subj.val_off
+    while sp < subj.end_off {
+        var rdn = DerElem{}
+        if !der_read(der, sp, subj.end_off, &rdn) { break }
+        if rdn.tag == 0x31 {
+            var atv = DerElem{}
+            if der_read(der, rdn.val_off, rdn.end_off, &atv) && atv.tag == 0x30 {
+                var aoid = DerElem{}; var aval = DerElem{}
+                if der_read(der, atv.val_off, atv.end_off, &aoid) && aoid.tag == 0x06 &&
+                   der_bytes_eq(der, aoid.val_off, aoid.val_len, &oid_cn[0], 3) &&
+                   der_read(der, aoid.end_off, atv.end_off, &aval) {
+                    out.cn_off = aval.val_off
+                    out.cn_len = aval.val_len
+                }
+            }
+        }
+        sp = rdn.end_off
+    }
+    p = subj.end_off
+
+    // subjectPublicKeyInfo
+    var spki = DerElem{}
+    if !der_read(der, p, tend, &spki) || spki.tag != 0x30 { return false }
+    out.spki_off = p
+    out.spki_len = spki.end_off - p
+    sha256_hash(((der as usize) + out.spki_off) as *u8, out.spki_len, &out.spki_sha256[0])
+
+    var pk_alg = DerElem{}; var pk_oid = DerElem{}; var pk_bs = DerElem{}
+    var oid_ec: [7]u8    = [0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x02, 0x01]
+    var oid_p256: [8]u8  = [0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07]
+    var oid_p384: [5]u8  = [0x2B, 0x81, 0x04, 0x00, 0x22]
+    var oid_rsa: [9]u8   = [0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x01]
+    if der_read(der, spki.val_off, spki.end_off, &pk_alg) && pk_alg.tag == 0x30 &&
+       der_read(der, pk_alg.val_off, pk_alg.end_off, &pk_oid) && pk_oid.tag == 0x06 &&
+       der_read(der, pk_alg.end_off, spki.end_off, &pk_bs) && pk_bs.tag == 0x03 && pk_bs.val_len >= 2 {
+        out.pk_off = pk_bs.val_off + 1
+        out.pk_len = pk_bs.val_len - 1
+        if der_bytes_eq(der, pk_oid.val_off, pk_oid.val_len, &oid_ed25519[0], 3) {
+            out.pk_kind = X509_PK_ED25519
+        } else if der_bytes_eq(der, pk_oid.val_off, pk_oid.val_len, &oid_ec[0], 7) {
+            var curve_oid = DerElem{}
+            if der_read(der, pk_oid.end_off, pk_alg.end_off, &curve_oid) && curve_oid.tag == 0x06 {
+                if der_bytes_eq(der, curve_oid.val_off, curve_oid.val_len, &oid_p256[0], 8) {
+                    out.pk_kind = X509_PK_EC_P256
+                } else if der_bytes_eq(der, curve_oid.val_off, curve_oid.val_len, &oid_p384[0], 5) {
+                    out.pk_kind = X509_PK_EC_P384
+                }
+            }
+        } else if der_bytes_eq(der, pk_oid.val_off, pk_oid.val_len, &oid_rsa[0], 9) {
+            out.pk_kind = X509_PK_RSA
+        }
+    }
+    p = spki.end_off
+
+    // Extensions: SAN (2.5.29.17) and BasicConstraints (2.5.29.19)
+    var oid_san: [3]u8 = [0x55, 0x1D, 0x11]
+    var oid_bc: [3]u8  = [0x55, 0x1D, 0x13]
+    while p < tend {
+        var opt = DerElem{}
+        if !der_read(der, p, tend, &opt) { break }
+        if opt.tag == 0xA3 {
+            var exts = DerElem{}
+            if der_read(der, opt.val_off, opt.end_off, &exts) && exts.tag == 0x30 {
+                var ep = exts.val_off
+                while ep < exts.end_off {
+                    var ext = DerElem{}
+                    if !der_read(der, ep, exts.end_off, &ext) { break }
+                    var eoid = DerElem{}; var ecur = DerElem{}
+                    if der_read(der, ext.val_off, ext.end_off, &eoid) && eoid.tag == 0x06 {
+                        var is_san = der_bytes_eq(der, eoid.val_off, eoid.val_len, &oid_san[0], 3)
+                        var is_bc  = der_bytes_eq(der, eoid.val_off, eoid.val_len, &oid_bc[0], 3)
+                        if is_san || is_bc {
+                            var qp = eoid.end_off
+                            if der_read(der, qp, ext.end_off, &ecur) {
+                                if ecur.tag == 0x01 {
+                                    qp = ecur.end_off
+                                    if !der_read(der, qp, ext.end_off, &ecur) { break }
+                                }
+                                if ecur.tag == 0x04 {
+                                    if is_san {
+                                        out.san_ext_off = ecur.val_off
+                                        out.san_ext_len = ecur.val_len
+                                    } else {
+                                        var bseq = DerElem{}; var bca = DerElem{}
+                                        if der_read(der, ecur.val_off, ecur.end_off, &bseq) && bseq.tag == 0x30 &&
+                                           der_read(der, bseq.val_off, bseq.end_off, &bca) && bca.tag == 0x01 && bca.val_len >= 1 {
+                                            if der[bca.val_off] != 0 { out.is_ca = true }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    ep = ext.end_off
+                }
+            }
+        }
+        p = opt.end_off
+    }
+    out.ok = true
+    return true
+}
+
+fn x509_extract_rsa_pk(der: *u8, cert: *X509Cert, n_off: *usize, n_len: *usize, e_off: *usize, e_len: *usize) -> bool {
+    if !cert.ok || cert.pk_kind != X509_PK_RSA { return false }
+    var seq = DerElem{}; var mod_el = DerElem{}; var exp_el = DerElem{}
+    let pend = cert.pk_off + cert.pk_len
+    if !der_read(der, cert.pk_off, pend, &seq) || seq.tag != 0x30 { return false }
+    if !der_read(der, seq.val_off, seq.end_off, &mod_el) || mod_el.tag != 0x02 { return false }
+    if !der_read(der, mod_el.end_off, seq.end_off, &exp_el) || exp_el.tag != 0x02 { return false }
+    *n_off = mod_el.val_off; *n_len = mod_el.val_len
+    *e_off = exp_el.val_off; *e_len = exp_el.val_len
+    return true
+}
+
+fn x509_verify_hostname(der: *u8, cert: *X509Cert, host_z: *u8, host_len: usize) -> bool {
+    if !cert.ok || host_len == 0 { return false }
+    if cert.san_ext_len > 0 {
+        var seq = DerElem{}
+        let send = cert.san_ext_off + cert.san_ext_len
+        if !der_read(der, cert.san_ext_off, send, &seq) || seq.tag != 0x30 { return false }
+        var p = seq.val_off
+        while p < seq.end_off {
+            var gn = DerElem{}
+            if !der_read(der, p, seq.end_off, &gn) { break }
+            if gn.tag == 0x82 {
+                if x509_match_dns(((der as usize) + gn.val_off) as *u8, gn.val_len, host_z, host_len) {
+                    return true
+                }
+            }
+            p = gn.end_off
+        }
+        return false
+    }
+    if cert.cn_len > 0 {
+        return x509_match_dns(((der as usize) + cert.cn_off) as *u8, cert.cn_len, host_z, host_len)
+    }
+    return false
+}
+
+fn x509_verify_pin_spki(cert: *X509Cert, pin32: *u8) -> bool {
+    if !cert.ok { return false }
+    return ct_eq(&cert.spki_sha256[0], pin32, 32)
+}
+
+fn x509_verify_ed25519_sig(der: *u8, cert: *X509Cert, issuer_pub32: *u8) -> bool {
+    if !cert.ok || !cert.sig_alg_ed25519 || cert.sig_len != 64 { return false }
+    return ed25519_verify(
+        issuer_pub32,
+        ((der as usize) + cert.tbs_off) as *u8,
+        cert.tbs_len,
+        ((der as usize) + cert.sig_off) as *u8
+    )
+}
+
+// Verify child cert's signature using issuer cert's public key (Ed25519, ECDSA P-256, RSA PKCS#1 v1.5, RSA-PSS)
+fn x509_verify_sig(child_der: *u8, child: *X509Cert, iss_der: *u8, iss: *X509Cert) -> bool {
+    if !child.ok || !iss.ok { return false }
+    let tbs = ((child_der as usize) + child.tbs_off) as *u8
+    let sig = ((child_der as usize) + child.sig_off) as *u8
+    if child.sig_alg == X509_SIG_ED25519 {
+        if iss.pk_kind != X509_PK_ED25519 || iss.pk_len != 32 || child.sig_len != 64 { return false }
+        return ed25519_verify(((iss_der as usize) + iss.pk_off) as *u8, tbs, child.tbs_len, sig)
+    }
+    var h: [48]u8 = [0; 48]
+    var hash_alg: i32 = 256
+    var hlen: usize = 32
+    if child.sig_alg == X509_SIG_ECDSA_SHA384 || child.sig_alg == X509_SIG_RSA_PKCS1_SHA384 || child.sig_alg == X509_SIG_RSA_PSS_SHA384 {
+        hash_alg = 384; hlen = 48
+        sha384_hash(tbs, child.tbs_len, &h[0])
+    } else {
+        sha256_hash(tbs, child.tbs_len, &h[0])
+    }
+    if child.sig_alg == X509_SIG_ECDSA_SHA256 || child.sig_alg == X509_SIG_ECDSA_SHA384 {
+        if iss.pk_kind == X509_PK_EC_P256 {
+            return ecdsa_p256_verify_der(((iss_der as usize) + iss.pk_off) as *u8, iss.pk_len, &h[0], hlen, sig, child.sig_len)
+        }
+        if iss.pk_kind == X509_PK_EC_P384 {
+            return ecdsa_p384_verify_der(((iss_der as usize) + iss.pk_off) as *u8, iss.pk_len, &h[0], hlen, sig, child.sig_len)
+        }
+        return false
+    }
+    if child.sig_alg == X509_SIG_RSA_PKCS1_SHA256 || child.sig_alg == X509_SIG_RSA_PKCS1_SHA384 {
+        var no: usize = 0; var nl: usize = 0; var eo: usize = 0; var el: usize = 0
+        if !x509_extract_rsa_pk(iss_der, iss, &no, &nl, &eo, &el) { return false }
+        return rsa_verify_pkcs1_v15(((iss_der as usize) + no) as *u8, nl, ((iss_der as usize) + eo) as *u8, el, sig, child.sig_len, hash_alg, &h[0], hlen)
+    }
+    if child.sig_alg == X509_SIG_RSA_PSS_SHA256 || child.sig_alg == X509_SIG_RSA_PSS_SHA384 {
+        var no: usize = 0; var nl: usize = 0; var eo: usize = 0; var el: usize = 0
+        if !x509_extract_rsa_pk(iss_der, iss, &no, &nl, &eo, &el) { return false }
+        return rsa_verify_pss(((iss_der as usize) + no) as *u8, nl, ((iss_der as usize) + eo) as *u8, el, sig, child.sig_len, hash_alg, child.pss_salt_len, &h[0], hlen)
+    }
+    return false
+}
+
+fn x509_name_eq(a_der: *u8, a_off: usize, a_len: usize, b_der: *u8, b_off: usize, b_len: usize) -> bool {
+    return der_bytes_eq(a_der, a_off, a_len, ((b_der as usize) + b_off) as *u8, b_len)
+}
+
+// Decode next PEM "-----BEGIN CERTIFICATE-----" block starting at *pos_io. Returns DER length or <=0.
+fn x509_load_pem_next(pem: *u8, pem_len: usize, pos_io: *usize, out_der: *u8, out_cap: usize) -> isize {
+    let hdr = "-----BEGIN CERTIFICATE-----"
+    let ftr = "-----END CERTIFICATE-----"
+    var p = *pos_io
+    var found: isize = -1
+    while p + hdr.len <= pem_len {
+        var ok = true
+        var k: usize = 0
+        while k < hdr.len {
+            if pem[p + k] != hdr.ptr[k] { ok = false; break }
+            k += 1
+        }
+        if ok { found = (p + hdr.len) as isize; break }
+        p += 1
+    }
+    if found < 0 { return 0 }
+    p = found as usize
+    var end_p: isize = -1
+    while p + ftr.len <= pem_len {
+        var ok = true
+        var k: usize = 0
+        while k < ftr.len {
+            if pem[p + k] != ftr.ptr[k] { ok = false; break }
+            k += 1
+        }
+        if ok { end_p = p as isize; break }
+        p += 1
+    }
+    if end_p < 0 { return -1 }
+    *pos_io = (end_p as usize) + ftr.len
+
+    // Strip whitespace into compact base64 buffer
+    var b64: [8192]u8 = [0; 8192]
+    var bl: usize = 0
+    var q = found as usize
+    while q < (end_p as usize) {
+        let ch = pem[q]
+        if ch != 10 && ch != 13 && ch != 32 && ch != 9 {
+            if bl >= 8192 { return -2 }
+            b64[bl] = ch; bl += 1
+        }
+        q += 1
+    }
+    return base64_decode(&b64[0], bl, out_der, out_cap)
+}
+
+// Verify leaf cert against intermediates + trusted DER root candidate.
+fn x509_verify_chain_with_root(leaf_der: *u8, leaf_len: usize, inter_ders: *ptr, inter_lens: *usize, inter_cnt: usize,
+                               root_der: *u8, root_len: usize, host_z: *u8, host_len: usize, now_unix: i64) -> bool {
+    var root = X509Cert{}
+    if !x509_parse(root_der, root_len, &root) || !root.is_ca { return false }
+    if now_unix > 0 && (now_unix < root.not_before_unix || now_unix > root.not_after_unix) { return false }
+
+    var cur_der = leaf_der
+    var cur_len = leaf_len
+    var cur = X509Cert{}
+    if !x509_parse(cur_der, cur_len, &cur) { return false }
+    if host_len > 0 && !x509_verify_hostname(cur_der, &cur, host_z, host_len) { return false }
+    if now_unix > 0 && (now_unix < cur.not_before_unix || now_unix > cur.not_after_unix) { return false }
+
+    var depth: usize = 0
+    while depth <= inter_cnt {
+        // Check if current cert is signed directly by candidate root
+        if x509_name_eq(cur_der, cur.issuer_off, cur.issuer_len, root_der, root.subject_off, root.subject_len) {
+            return x509_verify_sig(cur_der, &cur, root_der, &root)
+        }
+        // Otherwise advance to matching intermediate in chain
+        var found = false
+        var i: usize = 0
+        while i < inter_cnt {
+            let ider = inter_ders[i] as *u8
+            let ilen = inter_lens[i]
+            var ic = X509Cert{}
+            if x509_parse(ider, ilen, &ic) && ic.is_ca &&
+               x509_name_eq(cur_der, cur.issuer_off, cur.issuer_len, ider, ic.subject_off, ic.subject_len) {
+                if now_unix > 0 && (now_unix < ic.not_before_unix || now_unix > ic.not_after_unix) { return false }
+                if !x509_verify_sig(cur_der, &cur, ider, &ic) { return false }
+                cur_der = ider; cur_len = ilen; cur = ic
+                found = true
+                break
+            }
+            i += 1
+        }
+        if !found { return false }
+        depth += 1
+    }
+    return false
+}
+
+// ======================= OS System Root CA Store Verification =======================
+#if target.os == "windows"
+extern "crypt32.dll" fn CertOpenSystemStoreA(prov: ptr, name: ptr) -> ptr
+extern "crypt32.dll" fn CertEnumCertificatesInStore(store: ptr, prev: ptr) -> ptr
+extern "crypt32.dll" fn CertFreeCertificateContext(ctx: ptr) -> bool
+extern "crypt32.dll" fn CertCloseStore(store: ptr, flags: u32) -> bool
+
+fn x509_verify_system_ca(ders: *ptr, lens: *usize, cnt: usize, host_z: *u8, host_len: usize, now_unix: i64) -> bool {
+    if cnt == 0 { return false }
+    let leaf_der = ders[0] as *u8; let leaf_len = lens[0]
+    var leaf = X509Cert{}
+    if !x509_parse(leaf_der, leaf_len, &leaf) { return false }
+    if host_len > 0 && !x509_verify_hostname(leaf_der, &leaf, host_z, host_len) { return false }
+    if now_unix > 0 && (now_unix < leaf.not_before_unix || now_unix > leaf.not_after_unix) { return false }
+
+    // Build verified prefix chain (supports cross-signed roots at any depth!)
+    var chain: [8]X509Cert = [X509Cert{}; 8]
+    var cders: [8]ptr = [null; 8]
+    var vlen: usize = 1
+    chain[0] = leaf
+    cders[0] = leaf_der as ptr
+    while vlen < cnt && vlen < 8 {
+        let prev_der = cders[vlen - 1] as *u8
+        let next_der = ders[vlen] as *u8; let next_len = lens[vlen]
+        var next_c = X509Cert{}
+        if !x509_parse(next_der, next_len, &next_c) || !next_c.is_ca { break }
+        if !x509_name_eq(prev_der, chain[vlen - 1].issuer_off, chain[vlen - 1].issuer_len, next_der, next_c.subject_off, next_c.subject_len) { break }
+        if now_unix > 0 && (now_unix < next_c.not_before_unix || now_unix > next_c.not_after_unix) { break }
+        if !x509_verify_sig(prev_der, &chain[vlen - 1], next_der, &next_c) { break }
+        chain[vlen] = next_c
+        cders[vlen] = next_der as ptr
+        vlen += 1
+    }
+
+    let store = CertOpenSystemStoreA(null, "ROOT".ptr as ptr)
+    if store == null { return false }
+    var ctx: ptr = null
+    var verified = false
+    while !verified {
+        ctx = CertEnumCertificatesInStore(store, ctx)
+        if ctx == null { break }
+        // Win64 CERT_CONTEXT: pbCertEncoded @ offset 8, cbCertEncoded (u32) @ offset 16
+        let rder = *(((ctx as usize) + sizeof(ptr)) as *ptr) as *u8
+        let rlen = *(((ctx as usize) + sizeof(ptr) * 2) as *u32) as usize
+        if (rder as usize) != 0 && rlen > 0 {
+            var rc = X509Cert{}
+            if x509_parse(rder, rlen, &rc) {
+                var r_ok_time = true
+                if now_unix > 0 && (now_unix < rc.not_before_unix || now_unix > rc.not_after_unix) { r_ok_time = false }
+                if r_ok_time {
+                    var j = vlen
+                    while j > 0 {
+                        j -= 1
+                        let cder = cders[j] as *u8
+                        if x509_name_eq(cder, chain[j].issuer_off, chain[j].issuer_len, rder, rc.subject_off, rc.subject_len) {
+                            if x509_verify_sig(cder, &chain[j], rder, &rc) {
+                                verified = true
+                                break
+                            }
+                        }
+                    }
+                    if verified {
+                        let _fc = CertFreeCertificateContext(ctx)
+                        break
+                    }
+                }
+            }
+        }
+    }
+    let _cs = CertCloseStore(store, 0)
+    return verified
+}
+#elif target.os == "android"
+extern "libc.so" fn opendir(name: ptr) -> ptr
+extern "libc.so" fn readdir(dirp: ptr) -> ptr
+extern "libc.so" fn closedir(dirp: ptr) -> i32
+extern "libc.so" fn open(path: ptr, flags: i32, mode: i32) -> i32
+extern "libc.so" fn read(fd: i32, buf: ptr, count: usize) -> isize
+extern "libc.so" fn close(fd: i32) -> i32
+
+fn x509_verify_system_ca(ders: *ptr, lens: *usize, cnt: usize, host_z: *u8, host_len: usize, now_unix: i64) -> bool {
+    if cnt == 0 { return false }
+    let leaf_der = ders[0] as *u8; let leaf_len = lens[0]
+    var leaf = X509Cert{}
+    if !x509_parse(leaf_der, leaf_len, &leaf) { return false }
+    if host_len > 0 && !x509_verify_hostname(leaf_der, &leaf, host_z, host_len) { return false }
+    if now_unix > 0 && (now_unix < leaf.not_before_unix || now_unix > leaf.not_after_unix) { return false }
+
+    var chain: [8]X509Cert = [X509Cert{}; 8]
+    var cders: [8]ptr = [null; 8]
+    var vlen: usize = 1
+    chain[0] = leaf
+    cders[0] = leaf_der as ptr
+    while vlen < cnt && vlen < 8 {
+        let prev_der = cders[vlen - 1] as *u8
+        let next_der = ders[vlen] as *u8; let next_len = lens[vlen]
+        var next_c = X509Cert{}
+        if !x509_parse(next_der, next_len, &next_c) || !next_c.is_ca { break }
+        if !x509_name_eq(prev_der, chain[vlen - 1].issuer_off, chain[vlen - 1].issuer_len, next_der, next_c.subject_off, next_c.subject_len) { break }
+        if now_unix > 0 && (now_unix < next_c.not_before_unix || now_unix > next_c.not_after_unix) { break }
+        if !x509_verify_sig(prev_der, &chain[vlen - 1], next_der, &next_c) { break }
+        chain[vlen] = next_c
+        cders[vlen] = next_der as ptr
+        vlen += 1
+    }
+
+    let dir_path = "/system/etc/security/cacerts"
+    let dp = opendir(dir_path.ptr as ptr)
+    if dp == null { return false }
+    var pem: [16384]u8 = [0; 16384]
+    var rder: [8192]u8 = [0; 8192]
+    var fpath: [320]u8 = [0; 320]
+    var verified = false
+    while !verified {
+        let ent = readdir(dp)
+        if ent == null { break }
+        // Linux/Bionic LP64 struct dirent: d_name at offset 19
+        let nm = ((ent as usize) + 19) as *u8
+        if nm[0] == 46 { continue }
+        var p: usize = 0
+        while p < dir_path.len { fpath[p] = dir_path.ptr[p]; p += 1 }
+        fpath[p] = 47; p += 1
+        var ni: usize = 0
+        while nm[ni] != 0 && p + 1 < 320 { fpath[p] = nm[ni]; p += 1; ni += 1 }
+        fpath[p] = 0
+        let fd = open(&fpath[0] as ptr, 0, 0)
+        if fd < 0 { continue }
+        var tot: usize = 0
+        while tot < 16384 {
+            let n = read(fd, ((&pem[0] as usize) + tot) as ptr, 16384 - tot)
+            if n <= 0 { break }
+            tot += n as usize
+        }
+        let _cl = close(fd)
+        if tot == 0 { continue }
+        var pos: usize = 0
+        let dlen = x509_load_pem_next(&pem[0], tot, &pos, &rder[0], 8192)
+        if dlen > 0 {
+            var rc = X509Cert{}
+            if x509_parse(&rder[0], dlen as usize, &rc) {
+                var r_ok_time = true
+                if now_unix > 0 && (now_unix < rc.not_before_unix || now_unix > rc.not_after_unix) { r_ok_time = false }
+                if r_ok_time {
+                    var j = vlen
+                    while j > 0 {
+                        j -= 1
+                        let cder = cders[j] as *u8
+                        if x509_name_eq(cder, chain[j].issuer_off, chain[j].issuer_len, &rder[0], rc.subject_off, rc.subject_len) {
+                            if x509_verify_sig(cder, &chain[j], &rder[0], &rc) {
+                                verified = true
+                                break
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let _cd = closedir(dp)
+    return verified
+}
+#else
+fn x509_verify_system_ca(ders: *ptr, lens: *usize, cnt: usize, host_z: *u8, host_len: usize, now_unix: i64) -> bool {
+    let _d = ders; let _l = lens; let _c = cnt; let _h = host_z; let _hl = host_len; let _t = now_unix
+    return false
+}
+#endif

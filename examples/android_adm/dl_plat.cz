@@ -1,0 +1,477 @@
+// examples/android_adm/dl_plat.cz — Zero-CRT OS abstraction for CzDM (Android Bionic libc.so, Windows Win32/Winsock, Linux glibc)
+// Provides: heap alloc, monotonic/epoch ms, sleep, pthreads/CreateThread, atomic spinlock, positional file I/O, TCP sockets + DNS.
+
+#if target.os == "android"
+const O_RDONLY: i32 = 0
+const O_WRONLY: i32 = 1
+const O_RDWR: i32 = 2
+const O_CREAT: i32 = 64
+const O_TRUNC: i32 = 512
+const SEEK_SET: i32 = 0
+const SEEK_END: i32 = 2
+const AF_INET: i32 = 2
+const AF_INET6: i32 = 10
+const SOCK_STREAM: i32 = 1
+const IPPROTO_TCP: i32 = 6
+const SOL_SOCKET: i32 = 1
+const SO_RCVTIMEO: i32 = 20
+const SO_SNDTIMEO: i32 = 21
+const CLOCK_MONOTONIC: i32 = 1
+const CLOCK_REALTIME: i32 = 0
+
+extern "libc.so" fn calloc(nmemb: usize, size: usize) -> ptr
+extern "libc.so" fn free(p: ptr) -> void
+extern "libc.so" fn open(path: ptr, flags: i32, mode: i32) -> i32
+extern "libc.so" fn close(fd: i32) -> i32
+extern "libc.so" fn pread(fd: i32, buf: ptr, count: usize, off: i64) -> isize
+extern "libc.so" fn pwrite(fd: i32, buf: ptr, count: usize, off: i64) -> isize
+extern "libc.so" fn ftruncate(fd: i32, length: i64) -> i32
+extern "libc.so" fn fsync(fd: i32) -> i32
+extern "libc.so" fn lseek(fd: i32, off: i64, whence: i32) -> i64
+extern "libc.so" fn unlink(path: ptr) -> i32
+extern "libc.so" fn rename(oldp: ptr, newp: ptr) -> i32
+extern "libc.so" fn mkdir(path: ptr, mode: u32) -> i32
+extern "libc.so" fn socket(domain: i32, kind: i32, proto: i32) -> i32
+extern "libc.so" fn connect(fd: i32, addr: ptr, addrlen: u32) -> i32
+extern "libc.so" fn send(fd: i32, buf: ptr, len: usize, flags: i32) -> isize
+extern "libc.so" fn recv(fd: i32, buf: ptr, len: usize, flags: i32) -> isize
+extern "libc.so" fn setsockopt(fd: i32, level: i32, opt: i32, val: ptr, vlen: u32) -> i32
+extern "libc.so" fn getaddrinfo(node: ptr, service: ptr, hints: ptr, res: *ptr) -> i32
+extern "libc.so" fn freeaddrinfo(res: ptr) -> void
+extern "libc.so" fn pthread_create(tid: *u64, attr: ptr, entry: ptr, arg: ptr) -> i32
+extern "libc.so" fn pthread_detach(tid: u64) -> i32
+extern "libc.so" fn sched_yield() -> i32
+extern "libc.so" fn clock_gettime(clk: i32, ts: ptr) -> i32
+extern "libc.so" fn nanosleep(req: ptr, rem: ptr) -> i32
+
+struct TimeSpec { sec: i64, nsec: i64 }
+struct TimeVal { sec: i64, usec: i64 }
+// Android Bionic LP64 struct addrinfo (BSD order: ai_canonname @ 0x18, ai_addr @ 0x20, ai_next @ 0x28!)
+struct AddrInfoBionic {
+    ai_flags: i32, ai_family: i32, ai_socktype: i32, ai_protocol: i32,
+    ai_addrlen: u32, ai_pad: u32,
+    ai_canonname: ptr, ai_addr: ptr, ai_next: ptr
+}
+
+fn plat_alloc(sz: usize) -> ptr { return calloc(1, sz) }
+fn plat_free(p: ptr) -> void { if p != null { free(p) } }
+
+fn plat_mono_ms() -> i64 {
+    var ts = TimeSpec { sec: 0, nsec: 0 }
+    let _r = clock_gettime(CLOCK_MONOTONIC, &ts as ptr)
+    return ts.sec * 1000 + ts.nsec / 1000000
+}
+
+fn plat_epoch_ms() -> i64 {
+    var ts = TimeSpec { sec: 0, nsec: 0 }
+    let _r = clock_gettime(CLOCK_REALTIME, &ts as ptr)
+    return ts.sec * 1000 + ts.nsec / 1000000
+}
+
+fn plat_sleep_ms(ms: i32) -> void {
+    if ms <= 0 { return }
+    var req = TimeSpec { sec: (ms / 1000) as i64, nsec: ((ms % 1000) as i64) * 1000000 }
+    let _r = nanosleep(&req as ptr, null)
+}
+
+fn plat_yield() -> void { let _r = sched_yield() }
+
+fn plat_spawn(entry: ptr, arg: ptr) -> bool {
+    var tid: u64 = 0
+    if pthread_create(&tid, null, entry, arg) != 0 { return false }
+    let _d = pthread_detach(tid)
+    return true
+}
+
+fn plat_mkdir(path_z: *u8) -> void { let _r = mkdir(path_z as ptr, 493) }
+fn plat_unlink(path_z: *u8) -> void { let _r = unlink(path_z as ptr) }
+fn plat_rename(old_z: *u8, new_z: *u8) -> bool { return rename(old_z as ptr, new_z as ptr) == 0 }
+
+fn plat_file_exists(path_z: *u8) -> bool {
+    let fd = open(path_z as ptr, O_RDONLY, 0)
+    if fd < 0 { return false }
+    let _c = close(fd)
+    return true
+}
+
+fn plat_file_open_rw(path_z: *u8, create: bool) -> isize {
+    var fl = O_RDWR
+    if create { fl = O_RDWR | O_CREAT }
+    return open(path_z as ptr, fl, 420) as isize
+}
+
+fn plat_file_open_trunc(path_z: *u8) -> isize {
+    return open(path_z as ptr, O_RDWR | O_CREAT | O_TRUNC, 420) as isize
+}
+
+fn plat_file_open_ro(path_z: *u8) -> isize {
+    return open(path_z as ptr, O_RDONLY, 0) as isize
+}
+
+fn plat_file_close(fd: isize) -> void {
+    if fd >= 0 { let _c = close(fd as i32) }
+}
+
+fn plat_file_size(fd: isize) -> i64 {
+    if fd < 0 { return -1 }
+    return lseek(fd as i32, 0, SEEK_END)
+}
+
+fn plat_file_truncate(fd: isize, sz: i64) -> bool {
+    if fd < 0 { return false }
+    return ftruncate(fd as i32, sz) == 0
+}
+
+fn plat_file_fsync(fd: isize) -> void {
+    if fd >= 0 { let _f = fsync(fd as i32) }
+}
+
+fn plat_file_pwrite(fd: isize, off: i64, buf: ptr, len: usize, _io_lock: *i32) -> isize {
+    var done: usize = 0
+    while done < len {
+        let p = ((buf as usize) + done) as ptr
+        let n = pwrite(fd as i32, p, len - done, off + (done as i64))
+        if n <= 0 { return -1 }
+        done += n as usize
+    }
+    return done as isize
+}
+
+fn plat_file_pread(fd: isize, off: i64, buf: ptr, len: usize, _io_lock: *i32) -> isize {
+    var done: usize = 0
+    while done < len {
+        let p = ((buf as usize) + done) as ptr
+        let n = pread(fd as i32, p, len - done, off + (done as i64))
+        if n < 0 { return -1 }
+        if n == 0 { break }
+        done += n as usize
+    }
+    return done as isize
+}
+
+fn plat_net_init() -> bool { return true }
+
+fn plat_tcp_connect(host_z: *u8, port_z: *u8, timeout_ms: i32) -> isize {
+    var hints = AddrInfoBionic {
+        ai_flags: 0, ai_family: 0, ai_socktype: SOCK_STREAM, ai_protocol: IPPROTO_TCP,
+        ai_addrlen: 0, ai_pad: 0, ai_canonname: null, ai_addr: null, ai_next: null
+    }
+    var res: ptr = null
+    if getaddrinfo(host_z as ptr, port_z as ptr, &hints as ptr, &res) != 0 || res == null {
+        return -1
+    }
+    var cur = res
+    var chosen: i32 = -1
+    var tv = TimeVal { sec: (timeout_ms / 1000) as i64, usec: ((timeout_ms % 1000) as i64) * 1000 }
+    while cur != null {
+        let ai = cur as *AddrInfoBionic
+        if ai.ai_family == AF_INET || ai.ai_family == AF_INET6 {
+            let s = socket(ai.ai_family, ai.ai_socktype, ai.ai_protocol)
+            if s >= 0 {
+                let _r1 = setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv as ptr, 16)
+                let _r2 = setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &tv as ptr, 16)
+                if connect(s, ai.ai_addr, ai.ai_addrlen) == 0 {
+                    chosen = s
+                    break
+                }
+                let _c = close(s)
+            }
+        }
+        cur = ai.ai_next
+    }
+    freeaddrinfo(res)
+    return chosen as isize
+}
+
+fn plat_tcp_send(s: isize, buf: ptr, len: usize) -> isize {
+    var sent: usize = 0
+    while sent < len {
+        let n = send(s as i32, ((buf as usize) + sent) as ptr, len - sent, 0)
+        if n <= 0 { return -1 }
+        sent += n as usize
+    }
+    return sent as isize
+}
+
+fn plat_tcp_recv(s: isize, buf: ptr, len: usize) -> isize {
+    return recv(s as i32, buf, len, 0)
+}
+
+fn plat_tcp_close(s: isize) -> void {
+    if s >= 0 { let _c = close(s as i32) }
+}
+
+#elif target.os == "windows"
+const MEM_COMMIT_RESERVE: u32 = 0x3000
+const MEM_RELEASE: u32 = 0x8000
+const PAGE_READWRITE: u32 = 0x04
+const GENERIC_READ: u32 = 0x80000000
+const GENERIC_WRITE: u32 = 0x40000000
+const FILE_SHARE_RW: u32 = 3
+const CREATE_ALWAYS: u32 = 2
+const OPEN_ALWAYS: u32 = 4
+const OPEN_EXISTING: u32 = 3
+const FILE_BEGIN: u32 = 0
+const FILE_END: u32 = 2
+const AF_INET: i32 = 2
+const AF_INET6: i32 = 23
+const SOCK_STREAM: i32 = 1
+const IPPROTO_TCP: i32 = 6
+const CP_UTF8: u32 = 65001
+
+extern "kernel32.dll" fn VirtualAlloc(addr: ptr, sz: usize, at: u32, pr: u32) -> ptr
+extern "kernel32.dll" fn VirtualFree(addr: ptr, sz: usize, ft: u32) -> bool
+extern "kernel32.dll" fn GetTickCount64() -> u64
+extern "kernel32.dll" fn GetSystemTimeAsFileTime(ft: *u64) -> void
+extern "kernel32.dll" fn Sleep(ms: u32) -> void
+extern "kernel32.dll" fn SwitchToThread() -> bool
+extern "kernel32.dll" fn CreateThread(attr: ptr, st: usize, entry: ptr, arg: ptr, fl: u32, tid: *u32) -> ptr
+extern "kernel32.dll" fn CloseHandle(h: ptr) -> bool
+extern "kernel32.dll" fn CreateFileW(name: ptr, acc: u32, sh: u32, sec: ptr, disp: u32, fl: u32, tmpl: ptr) -> ptr
+extern "kernel32.dll" fn ReadFile(h: ptr, buf: ptr, n: u32, got: *u32, ov: ptr) -> bool
+extern "kernel32.dll" fn WriteFile(h: ptr, buf: ptr, n: u32, wr: *u32, ov: ptr) -> bool
+extern "kernel32.dll" fn SetFilePointerEx(h: ptr, dist: i64, out_p: *i64, meth: u32) -> bool
+extern "kernel32.dll" fn SetEndOfFile(h: ptr) -> bool
+extern "kernel32.dll" fn FlushFileBuffers(h: ptr) -> bool
+extern "kernel32.dll" fn GetFileSizeEx(h: ptr, sz: *i64) -> bool
+extern "kernel32.dll" fn DeleteFileW(path: ptr) -> bool
+extern "kernel32.dll" fn MoveFileExW(oldp: ptr, newp: ptr, flags: u32) -> bool
+extern "kernel32.dll" fn CreateDirectoryW(path: ptr, sec: ptr) -> bool
+extern "kernel32.dll" fn MultiByteToWideChar(cp: u32, fl: u32, src: ptr, slen: i32, dst: ptr, dcap: i32) -> i32
+extern "ws2_32.dll" fn WSAStartup(ver: u16, data: ptr) -> i32
+extern "ws2_32.dll" fn socket(af: i32, kind: i32, proto: i32) -> isize
+extern "ws2_32.dll" fn connect(s: isize, addr: ptr, alen: i32) -> i32
+extern "ws2_32.dll" fn send(s: isize, buf: ptr, len: i32, flags: i32) -> i32
+extern "ws2_32.dll" fn recv(s: isize, buf: ptr, len: i32, flags: i32) -> i32
+extern "ws2_32.dll" fn setsockopt(s: isize, level: i32, opt: i32, val: ptr, vlen: i32) -> i32
+extern "ws2_32.dll" fn closesocket(s: isize) -> i32
+extern "ws2_32.dll" fn getaddrinfo(node: ptr, service: ptr, hints: ptr, res: *ptr) -> i32
+extern "ws2_32.dll" fn freeaddrinfo(res: ptr) -> void
+
+// Windows Win64 struct addrinfo (ai_addrlen is size_t @ 0x10, ai_canonname @ 0x18, ai_addr @ 0x20, ai_next @ 0x28!)
+struct AddrInfoWin64 {
+    ai_flags: i32, ai_family: i32, ai_socktype: i32, ai_protocol: i32,
+    ai_addrlen: usize,
+    ai_canonname: ptr, ai_addr: ptr, ai_next: ptr
+}
+
+fn plat_alloc(sz: usize) -> ptr { return VirtualAlloc(null, sz, MEM_COMMIT_RESERVE, PAGE_READWRITE) }
+fn plat_free(p: ptr) -> void { if p != null { let _r = VirtualFree(p, 0, MEM_RELEASE) } }
+fn plat_mono_ms() -> i64 { return GetTickCount64() as i64 }
+
+fn plat_epoch_ms() -> i64 {
+    var ft: u64 = 0
+    GetSystemTimeAsFileTime(&ft)
+    // Convert 100ns ticks since 1601-01-01 to Unix epoch ms
+    let unix_100ns = ft - 116444736000000000
+    return (unix_100ns / 10000) as i64
+}
+
+fn plat_sleep_ms(ms: i32) -> void { if ms > 0 { Sleep(ms as u32) } }
+fn plat_yield() -> void { let _r = SwitchToThread() }
+
+fn plat_spawn(entry: ptr, arg: ptr) -> bool {
+    var tid: u32 = 0
+    let h = CreateThread(null, 0, entry, arg, 0, &tid)
+    if h == null { return false }
+    let _c = CloseHandle(h)
+    return true
+}
+
+fn plat_to_wide(path_z: *u8, out: *u16, cap: i32) -> bool {
+    let n = MultiByteToWideChar(CP_UTF8, 0, path_z as ptr, -1, out as ptr, cap)
+    return n > 0
+}
+
+fn plat_mkdir(path_z: *u8) -> void {
+    var w: [512]u16 = [0; 512]
+    if plat_to_wide(path_z, &w[0], 512) { let _r = CreateDirectoryW(&w[0] as ptr, null) }
+}
+
+fn plat_unlink(path_z: *u8) -> void {
+    var w: [512]u16 = [0; 512]
+    if plat_to_wide(path_z, &w[0], 512) { let _r = DeleteFileW(&w[0] as ptr) }
+}
+
+fn plat_rename(old_z: *u8, new_z: *u8) -> bool {
+    var wo: [512]u16 = [0; 512]
+    var wn: [512]u16 = [0; 512]
+    if !plat_to_wide(old_z, &wo[0], 512) || !plat_to_wide(new_z, &wn[0], 512) { return false }
+    return MoveFileExW(&wo[0] as ptr, &wn[0] as ptr, 1) // MOVEFILE_REPLACE_EXISTING
+}
+
+fn plat_file_exists(path_z: *u8) -> bool {
+    var w: [512]u16 = [0; 512]
+    if !plat_to_wide(path_z, &w[0], 512) { return false }
+    let h = CreateFileW(&w[0] as ptr, GENERIC_READ, FILE_SHARE_RW, null, OPEN_EXISTING, 0, null)
+    if h == (-1 as isize as ptr) { return false }
+    let _c = CloseHandle(h)
+    return true
+}
+
+fn plat_file_open_rw(path_z: *u8, create: bool) -> isize {
+    var w: [512]u16 = [0; 512]
+    if !plat_to_wide(path_z, &w[0], 512) { return -1 }
+    var disp = OPEN_EXISTING
+    if create { disp = OPEN_ALWAYS }
+    let h = CreateFileW(&w[0] as ptr, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_RW, null, disp, 0, null)
+    return h as isize
+}
+
+fn plat_file_open_trunc(path_z: *u8) -> isize {
+    var w: [512]u16 = [0; 512]
+    if !plat_to_wide(path_z, &w[0], 512) { return -1 }
+    let h = CreateFileW(&w[0] as ptr, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_RW, null, CREATE_ALWAYS, 0, null)
+    return h as isize
+}
+
+fn plat_file_open_ro(path_z: *u8) -> isize {
+    var w: [512]u16 = [0; 512]
+    if !plat_to_wide(path_z, &w[0], 512) { return -1 }
+    let h = CreateFileW(&w[0] as ptr, GENERIC_READ, FILE_SHARE_RW, null, OPEN_EXISTING, 0, null)
+    return h as isize
+}
+
+fn plat_file_close(fd: isize) -> void {
+    if fd != -1 && fd != 0 { let _c = CloseHandle(fd as ptr) }
+}
+
+fn plat_file_size(fd: isize) -> i64 {
+    if fd == -1 || fd == 0 { return -1 }
+    var sz: i64 = -1
+    if !GetFileSizeEx(fd as ptr, &sz) { return -1 }
+    return sz
+}
+
+fn plat_file_truncate(fd: isize, sz: i64) -> bool {
+    if fd == -1 || fd == 0 { return false }
+    var np: i64 = 0
+    if !SetFilePointerEx(fd as ptr, sz, &np, FILE_BEGIN) { return false }
+    return SetEndOfFile(fd as ptr)
+}
+
+fn plat_file_fsync(fd: isize) -> void {
+    if fd != -1 && fd != 0 { let _f = FlushFileBuffers(fd as ptr) }
+}
+
+fn plat_lock_acq(lk: *i32) -> void {
+    var sp: i32 = 0
+    while atomic_cas_i32(lk, 0, 1) != 0 {
+        sp += 1
+        if sp >= 16 { plat_yield(); sp = 0 }
+    }
+}
+
+fn plat_lock_rel(lk: *i32) -> void { atomic_store_i32(lk, 0) }
+
+fn plat_file_pwrite(fd: isize, off: i64, buf: ptr, len: usize, io_lock: *i32) -> isize {
+    if io_lock != null { plat_lock_acq(io_lock) }
+    var np: i64 = 0
+    var ok = SetFilePointerEx(fd as ptr, off, &np, FILE_BEGIN)
+    var done: usize = 0
+    while ok && done < len {
+        var wr: u32 = 0
+        if !WriteFile(fd as ptr, ((buf as usize) + done) as ptr, (len - done) as u32, &wr, null) || wr == 0 {
+            ok = false
+            break
+        }
+        done += wr as usize
+    }
+    if io_lock != null { plat_lock_rel(io_lock) }
+    if !ok { return -1 }
+    return done as isize
+}
+
+fn plat_file_pread(fd: isize, off: i64, buf: ptr, len: usize, io_lock: *i32) -> isize {
+    if io_lock != null { plat_lock_acq(io_lock) }
+    var np: i64 = 0
+    var ok = SetFilePointerEx(fd as ptr, off, &np, FILE_BEGIN)
+    var done: usize = 0
+    while ok && done < len {
+        var got: u32 = 0
+        if !ReadFile(fd as ptr, ((buf as usize) + done) as ptr, (len - done) as u32, &got, null) {
+            ok = false
+            break
+        }
+        if got == 0 { break }
+        done += got as usize
+    }
+    if io_lock != null { plat_lock_rel(io_lock) }
+    if !ok { return -1 }
+    return done as isize
+}
+
+state g_wsa_ready: i32 = 0
+fn plat_net_init() -> bool {
+    if atomic_load_i32(&g_wsa_ready) == 1 { return true }
+    var wsa: [408]u8 = [0; 408]
+    if WSAStartup(0x0202, &wsa[0] as ptr) == 0 {
+        atomic_store_i32(&g_wsa_ready, 1)
+        return true
+    }
+    return false
+}
+
+fn plat_tcp_connect(host_z: *u8, port_z: *u8, timeout_ms: i32) -> isize {
+    if !plat_net_init() { return -1 }
+    var hints = AddrInfoWin64 {
+        ai_flags: 0, ai_family: 0, ai_socktype: SOCK_STREAM, ai_protocol: IPPROTO_TCP,
+        ai_addrlen: 0, ai_canonname: null, ai_addr: null, ai_next: null
+    }
+    var res: ptr = null
+    if getaddrinfo(host_z as ptr, port_z as ptr, &hints as ptr, &res) != 0 || res == null {
+        return -1
+    }
+    var cur = res
+    var chosen: isize = -1
+    var tv: u32 = timeout_ms as u32
+    while cur != null {
+        let ai = cur as *AddrInfoWin64
+        if ai.ai_family == AF_INET || ai.ai_family == AF_INET6 {
+            let s = socket(ai.ai_family, ai.ai_socktype, ai.ai_protocol)
+            if s >= 0 {
+                let _r1 = setsockopt(s, 0xFFFF, 0x1006, &tv as ptr, 4)
+                let _r2 = setsockopt(s, 0xFFFF, 0x1005, &tv as ptr, 4)
+                if connect(s, ai.ai_addr, ai.ai_addrlen as i32) == 0 {
+                    chosen = s
+                    break
+                }
+                let _c = closesocket(s)
+            }
+        }
+        cur = ai.ai_next
+    }
+    freeaddrinfo(res)
+    return chosen
+}
+
+fn plat_tcp_send(s: isize, buf: ptr, len: usize) -> isize {
+    var sent: usize = 0
+    while sent < len {
+        let n = send(s, ((buf as usize) + sent) as ptr, (len - sent) as i32, 0)
+        if n <= 0 { return -1 }
+        sent += n as usize
+    }
+    return sent as isize
+}
+
+fn plat_tcp_recv(s: isize, buf: ptr, len: usize) -> isize {
+    return recv(s, buf, len as i32, 0) as isize
+}
+
+fn plat_tcp_close(s: isize) -> void {
+    if s >= 0 { let _c = closesocket(s) }
+}
+#endif
+
+fn spin_lock(lk: *i32) -> void {
+    var sp: i32 = 0
+    while atomic_cas_i32(lk, 0, 1) != 0 {
+        sp += 1
+        if sp >= 16 { plat_yield(); sp = 0 }
+    }
+}
+
+fn spin_unlock(lk: *i32) -> void {
+    atomic_store_i32(lk, 0)
+}

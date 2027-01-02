@@ -604,6 +604,67 @@ fn sha512_hash(data: *u8, len: usize, out64: *u8) -> void {
     sha512_final(&ctx, out64)
 }
 
+// SHA-384 (FIPS 180-4) — shares Sha512Ctx & sha512_compress with distinct IV & 48-byte digest
+fn sha384_init(ctx: *Sha512Ctx) -> void {
+    ctx.st[0] = 0xcbbb9d5dc1059ed8; ctx.st[1] = 0x629a292a367cd507
+    ctx.st[2] = 0x9159015a3070dd17; ctx.st[3] = 0x152fecd8f70e5939
+    ctx.st[4] = 0x67332667ffc00b31; ctx.st[5] = 0x8eb44a8768581511
+    ctx.st[6] = 0xdb0c2e0d64f98fa7; ctx.st[7] = 0x47b5481dbefa4fa4
+    ctx.buflen = 0; ctx.total_len = 0
+}
+
+fn sha384_final(ctx: *Sha512Ctx, out48: *u8) -> void {
+    var rem = ctx.buflen
+    ctx.buf[rem] = 0x80; rem += 1
+    if rem > 112 {
+        while rem < 128 { ctx.buf[rem] = 0; rem += 1 }
+        sha512_compress(&ctx.st[0], &ctx.buf[0])
+        rem = 0
+    }
+    while rem < 120 { ctx.buf[rem] = 0; rem += 1 }
+    sha512_put_be64(&ctx.buf[0], 120, ctx.total_len * 8)
+    sha512_compress(&ctx.st[0], &ctx.buf[0])
+    var i: usize = 0
+    while i < 6 { sha512_put_be64(out48, i * 8, ctx.st[i]); i += 1 }
+}
+
+fn sha384_hash(data: *u8, len: usize, out48: *u8) -> void {
+    var ctx = Sha512Ctx{}
+    sha384_init(&ctx)
+    sha512_update(&ctx, data, len)
+    sha384_final(&ctx, out48)
+}
+
+fn hmac_sha384(key: *u8, key_len: usize, msg: *u8, msg_len: usize, out48: *u8) -> void {
+    var kpad: [128]u8 = [0; 128]
+    var klen = key_len
+    if klen > 128 {
+        sha384_hash(key, key_len, &kpad[0])
+        klen = 48
+    } else {
+        var i: usize = 0
+        while i < klen { kpad[i] = key[i]; i += 1 }
+    }
+    var ipad: [128]u8 = [0; 128]
+    var opad: [128]u8 = [0; 128]
+    var i: usize = 0
+    while i < 128 {
+        ipad[i] = (kpad[i] ^ 0x36) as u8
+        opad[i] = (kpad[i] ^ 0x5C) as u8
+        i += 1
+    }
+    var inner: [48]u8 = [0; 48]
+    var ctx = Sha512Ctx{}
+    sha384_init(&ctx)
+    sha512_update(&ctx, &ipad[0], 128)
+    sha512_update(&ctx, msg, msg_len)
+    sha384_final(&ctx, &inner[0])
+    sha384_init(&ctx)
+    sha512_update(&ctx, &opad[0], 128)
+    sha512_update(&ctx, &inner[0], 48)
+    sha384_final(&ctx, out48)
+}
+
 fn hmac_sha512(key: *u8, key_len: usize, msg: *u8, msg_len: usize, out64: *u8) -> void {
     var kpad: [128]u8 = [0; 128]
     var klen = key_len
