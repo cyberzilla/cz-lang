@@ -30,8 +30,12 @@ const WM_SIZE: u32 = 0x0005
 const WM_MOUSEWHEEL: u32 = 0x020A
 const WM_LBUTTONDOWN: u32 = 0x0201
 const WM_KEYDOWN: u32 = 0x0100
+const WM_CHAR: u32 = 0x0102
 const WM_ERASEBKGND: u32 = 0x0014
 const VK_ESCAPE: usize = 0x1B
+const VK_BACK: usize = 0x08
+const VK_RETURN: usize = 0x0D
+const CHROME_H: i32 = 42
 const SRCCOPY: u32 = 0x00CC0020
 const TRANSPARENT_BK: i32 = 1
 const FW_NORMAL: i32 = 400
@@ -141,6 +145,14 @@ state g_page_bg: u32 = 0xFF09090B
 state g_live_mode: bool = false
 state g_last_url_ptr: ptr = null
 state g_last_url_len: usize = 0
+state g_addr_focus: bool = false
+state g_addr_ptr: ptr = null
+state g_addr_len: usize = 0
+state g_hist_ptr: ptr = null
+state g_hist_lens_ptr: ptr = null
+state g_hist_count: usize = 0
+state g_nav_err: bool = false
+state g_arena_cap: usize = 2097152 // 2 MB per tab (supports pages + inline PNG/JPEG assets)
 
 fn cstr_find_opt(hay: ptr, key: str, out_buf: *u8, out_cap: usize) -> usize {
     if hay == null || out_cap == 0 { return 0 }
@@ -166,7 +178,7 @@ fn cstr_find_opt(hay: ptr, key: str, out_buf: *u8, out_cap: usize) -> usize {
     return 0
 }
 
-fn fetch_url_via_proxy(target_url: *u8, target_len: usize, out_czml: *CodecBuf) -> bool {
+fn fetch_url_via_proxy(target_url: *u8, target_len: usize, out_czml: *CodecBuf, out_bg: *u32) -> bool {
     if !net_init() { return false }
     let sock = net_tcp_open()
     if sock < 0 { return false }
@@ -227,26 +239,79 @@ fn fetch_url_via_proxy(target_url: *u8, target_len: usize, out_czml: *CodecBuf) 
         cbuf_free(&resp)
         return false
     }
+    // Parse optional X-CZML-Bg hex header for accurate live page background color
+    let key = "X-CZML-Bg: "
+    let kp = key.ptr as *u8
+    var hk: usize = 0
+    while hk + key.len < body_off {
+        var m: usize = 0
+        while m < key.len && resp.data[hk + m] == kp[m] { m += 1 }
+        if m == key.len {
+            var val: u32 = 0
+            var hp = hk + key.len
+            while hp < body_off && resp.data[hp] != 13 && resp.data[hp] != 10 {
+                let c = resp.data[hp]
+                var nib: u32 = 0
+                if c >= 48 && c <= 57 { nib = (c - 48) as u32 }
+                else if c >= 97 && c <= 102 { nib = (c - 87) as u32 }
+                else if c >= 65 && c <= 70 { nib = (c - 55) as u32 }
+                val = (val << 4) | nib
+                hp += 1
+            }
+            if (val >> 24) > 0 { *out_bg = val }
+            break
+        }
+        hk += 1
+    }
     cbuf_clear(out_czml)
     let st = cbuf_append(out_czml, cptr_add(resp.data, body_off), resp.len - body_off)
     cbuf_free(&resp)
     return st == CODEC_OK
 }
 
-fn navigate_live(url_ptr: *u8, url_len: usize) -> bool {
+fn push_history(url_ptr: *u8, url_len: usize) -> void {
+    if g_hist_ptr == null || g_hist_lens_ptr == null || g_hist_count >= 16 { return }
+    let dst = cptr_add(g_hist_ptr as *u8, g_hist_count * 512)
+    let lens = g_hist_lens_ptr as *usize
+    var n = url_len; if n > 511 { n = 511 }
+    var i: usize = 0
+    while i < n { dst[i] = url_ptr[i]; i += 1 }
+    dst[n] = 0
+    lens[g_hist_count] = n
+    g_hist_count += 1
+}
+
+fn set_addr_text(src: *u8, len: usize) -> void {
+    if g_addr_ptr == null { return }
+    let dp = g_addr_ptr as *u8
+    var n = len; if n > 511 { n = 511 }
+    var i: usize = 0
+    while i < n { dp[i] = src[i]; i += 1 }
+    dp[n] = 0
+    g_addr_len = n
+}
+
+fn navigate_live(url_ptr: *u8, url_len: usize, record_hist: bool) -> bool {
     var wire = CodecBuf{}; cbuf_init(&wire)
-    if !fetch_url_via_proxy(url_ptr, url_len, &wire) {
+    var parsed_bg: u32 = 0xFF0F172A
+    if !fetch_url_via_proxy(url_ptr, url_len, &wire, &parsed_bg) {
         cbuf_free(&wire)
+        g_nav_err = true
         return false
     }
     let t0 = time_now_ms()
-    let ds = czml_decode(wire.data, wire.len, g_arena_buf as *u8, 512 * 1024, page_p())
+    let ds = czml_decode(wire.data, wire.len, g_arena_buf as *u8, g_arena_cap, page_p())
     g_decode_ms = time_now_ms() - t0
     g_wire_bytes = wire.len as u32
     cbuf_free(&wire)
-    if ds != CZML_OK { return false }
+    if ds != CZML_OK { g_nav_err = true; return false }
+    g_nav_err = false
+    g_media_msg = false
+    if record_hist && g_live_mode && g_last_url_len > 0 && g_last_url_ptr != null {
+        push_history(g_last_url_ptr as *u8, g_last_url_len)
+    }
     g_live_mode = true
-    g_page_bg = 0xFFFFFFFF
+    g_page_bg = parsed_bg
     page_p().scroll_y = 0
     if g_last_url_ptr != null {
         let dp = g_last_url_ptr as *u8
@@ -255,6 +320,7 @@ fn navigate_live(url_ptr: *u8, url_len: usize) -> bool {
         dp[i] = 0
         g_last_url_len = i
     }
+    set_addr_text(url_ptr, url_len)
     return true
 }
 
@@ -346,39 +412,39 @@ fn build_demo_czml(out: *CodecBuf) -> void {
 
     // Scrollable content nodes
     // Node 10: Video MEDIA_SLOT with embedded compressed PNG poster
-    czml_enc_add_node(&enc, 10, CZML_OP_MEDIA_SLOT, CZML_NF_VISIBLE, 12, 68, 436, 210, 0xFF0F172A, 0xFF334155, 12, 1, 0, 0, a_poster, act_media)
-    czml_enc_add_node(&enc, 11, CZML_OP_GRADIENT, CZML_NF_VISIBLE, 12, 224, 436, 54, 0x00000000, 0xCC09090B, 0, 0, 0, 0, 0, 0)
-    czml_enc_add_node(&enc, 12, CZML_OP_TEXT, CZML_NF_VISIBLE | CZML_NF_BOLD, 24, 246, 390, 20, 0xFFF8FAFC, 0, 0, 0, 12, s_play, 0, 0)
+    czml_enc_add_node(&enc, 10, CZML_OP_MEDIA_SLOT, CZML_NF_VISIBLE, 12, CHROME_H + 68, 436, 210, 0xFF0F172A, 0xFF334155, 12, 1, 0, 0, a_poster, act_media)
+    czml_enc_add_node(&enc, 11, CZML_OP_GRADIENT, CZML_NF_VISIBLE, 12, CHROME_H + 224, 436, 54, 0x00000000, 0xCC09090B, 0, 0, 0, 0, 0, 0)
+    czml_enc_add_node(&enc, 12, CZML_OP_TEXT, CZML_NF_VISIBLE | CZML_NF_BOLD, 24, CHROME_H + 246, 390, 20, 0xFFF8FAFC, 0, 0, 0, 12, s_play, 0, 0)
 
     // Video title & metadata
-    czml_enc_add_node(&enc, 20, CZML_OP_TEXT, CZML_NF_VISIBLE | CZML_NF_BOLD, 14, 290, 430, 22, 0xFFF8FAFC, 0, 0, 0, 15, s_vtitle, 0, 0)
-    czml_enc_add_node(&enc, 21, CZML_OP_TEXT, CZML_NF_VISIBLE, 14, 316, 430, 18, 0xFF94A3B8, 0, 0, 0, 12, s_meta, 0, 0)
+    czml_enc_add_node(&enc, 20, CZML_OP_TEXT, CZML_NF_VISIBLE | CZML_NF_BOLD, 14, CHROME_H + 290, 430, 22, 0xFFF8FAFC, 0, 0, 0, 15, s_vtitle, 0, 0)
+    czml_enc_add_node(&enc, 21, CZML_OP_TEXT, CZML_NF_VISIBLE, 14, CHROME_H + 316, 430, 18, 0xFF94A3B8, 0, 0, 0, 12, s_meta, 0, 0)
 
     // Action row (Subscribe + Toggle Description)
-    czml_enc_add_node(&enc, 30, CZML_OP_RECT, CZML_NF_VISIBLE, 14, 344, 118, 34, 0xFFEF4444, 0, 17, 0, 0, 0, 0, act_sub)
-    czml_enc_add_node(&enc, 31, CZML_OP_TEXT, CZML_NF_VISIBLE | CZML_NF_BOLD, 36, 353, 90, 18, 0xFFFFFFFF, 0, 0, 0, 12, s_sub, 0, 0)
-    czml_enc_add_node(&enc, 32, CZML_OP_RECT, CZML_NF_VISIBLE, 142, 344, 150, 34, 0xFF27272A, 0xFF3F3F46, 17, 1, 0, 0, 0, act_desc)
-    czml_enc_add_node(&enc, 33, CZML_OP_TEXT, CZML_NF_VISIBLE, 160, 353, 126, 18, 0xFFE4E4E7, 0, 0, 0, 12, s_desc_btn, 0, 0)
+    czml_enc_add_node(&enc, 30, CZML_OP_RECT, CZML_NF_VISIBLE, 14, CHROME_H + 344, 118, 34, 0xFFEF4444, 0, 17, 0, 0, 0, 0, act_sub)
+    czml_enc_add_node(&enc, 31, CZML_OP_TEXT, CZML_NF_VISIBLE | CZML_NF_BOLD, 36, CHROME_H + 353, 90, 18, 0xFFFFFFFF, 0, 0, 0, 12, s_sub, 0, 0)
+    czml_enc_add_node(&enc, 32, CZML_OP_RECT, CZML_NF_VISIBLE, 142, CHROME_H + 344, 150, 34, 0xFF27272A, 0xFF3F3F46, 17, 1, 0, 0, 0, act_desc)
+    czml_enc_add_node(&enc, 33, CZML_OP_TEXT, CZML_NF_VISIBLE, 160, CHROME_H + 353, 126, 18, 0xFFE4E4E7, 0, 0, 0, 12, s_desc_btn, 0, 0)
 
     // Node 40/41: Collapsible Description card (0-ms TOGGLE_VIS)
-    czml_enc_add_node(&enc, 40, CZML_OP_RECT, CZML_NF_VISIBLE, 12, 392, 436, 56, 0xFF18181B, 0xFF27272A, 10, 1, 0, 0, 0, act_desc)
-    czml_enc_add_node(&enc, 41, CZML_OP_TEXT, CZML_NF_VISIBLE, 24, 410, 410, 20, 0xFFCBD5E1, 0, 0, 0, 12, s_desc, 0, 0)
+    czml_enc_add_node(&enc, 40, CZML_OP_RECT, CZML_NF_VISIBLE, 12, CHROME_H + 392, 436, 56, 0xFF18181B, 0xFF27272A, 10, 1, 0, 0, 0, act_desc)
+    czml_enc_add_node(&enc, 41, CZML_OP_TEXT, CZML_NF_VISIBLE, 24, CHROME_H + 410, 410, 20, 0xFFCBD5E1, 0, 0, 0, 12, s_desc, 0, 0)
 
     // Scrollable feed cards (demonstrating Y-bucket culling)
     let msgs: [5]u32 = [s_c1, s_c2, s_c3, s_c4, s_c5]
     var ci: usize = 0
     while ci < 18 {
-        let cy = 466 + (ci as i32) * 84
+        let cy = CHROME_H + 466 + (ci as i32) * 84
         czml_enc_add_node(&enc, (100 + ci * 2) as u32, CZML_OP_RECT, CZML_NF_VISIBLE, 12, cy, 436, 72, 0xFF18181B, 0xFF27272A, 10, 1, 0, 0, 0, 0)
         czml_enc_add_node(&enc, (101 + ci * 2) as u32, CZML_OP_TEXT, CZML_NF_VISIBLE, 26, cy + 26, 404, 20, 0xFFE2E8F0, 0, 0, 0, 13, msgs[ci % 5], 0, 0)
         ci += 1
     }
 
     // Sticky top header drawn last on top
-    czml_enc_add_node(&enc, 1, CZML_OP_RECT, CZML_NF_VISIBLE | CZML_NF_STICKY, 0, 0, VIEW_W, 54, 0xFF111827, 0xFF1F2937, 0, 1, 0, 0, 0, 0)
-    czml_enc_add_node(&enc, 2, CZML_OP_TEXT, CZML_NF_VISIBLE | CZML_NF_STICKY | CZML_NF_BOLD, 16, 16, 220, 24, 0xFF38BDF8, 0, 0, 0, 16, s_logo, 0, 0)
-    czml_enc_add_node(&enc, 3, CZML_OP_RECT, CZML_NF_VISIBLE | CZML_NF_STICKY, 368, 11, 78, 32, 0xFF27272A, 0xFF3F3F46, 8, 1, 0, 0, 0, act_theme)
-    czml_enc_add_node(&enc, 4, CZML_OP_TEXT, CZML_NF_VISIBLE | CZML_NF_STICKY, 384, 18, 52, 18, 0xFFF8FAFC, 0, 0, 0, 12, s_theme, 0, 0)
+    czml_enc_add_node(&enc, 1, CZML_OP_RECT, CZML_NF_VISIBLE | CZML_NF_STICKY, 0, CHROME_H, VIEW_W, 54, 0xFF111827, 0xFF1F2937, 0, 1, 0, 0, 0, 0)
+    czml_enc_add_node(&enc, 2, CZML_OP_TEXT, CZML_NF_VISIBLE | CZML_NF_STICKY | CZML_NF_BOLD, 16, CHROME_H + 16, 220, 24, 0xFF38BDF8, 0, 0, 0, 16, s_logo, 0, 0)
+    czml_enc_add_node(&enc, 3, CZML_OP_RECT, CZML_NF_VISIBLE | CZML_NF_STICKY, 368, CHROME_H + 11, 78, 32, 0xFF27272A, 0xFF3F3F46, 8, 1, 0, 0, 0, act_theme)
+    czml_enc_add_node(&enc, 4, CZML_OP_TEXT, CZML_NF_VISIBLE | CZML_NF_STICKY, 384, CHROME_H + 18, 52, 18, 0xFFF8FAFC, 0, 0, 0, 12, s_theme, 0, 0)
 
     let _ok = czml_enc_finish(&enc, true, out)
     czml_enc_free(&enc)
@@ -392,12 +458,17 @@ fn render_frame(hdc_dst: ptr) -> void {
     if !g_live_mode && !g_dark { bg = 0xFFF1F5F9 }
 
     var surf = img_surface_init(g_bits as *u8, VIEW_W as usize, VIEW_H as usize, (VIEW_W * 4) as usize, IMG_FMT_BGRA8)
+    let saved_sy = p.scroll_y
+    if g_live_mode { p.scroll_y = saved_sy - CHROME_H }
     let drawn = czml_paint_page(p, &surf, c, g_tick, bg)
+    p.scroll_y = saved_sy
     g_tick += 1
 
     // Crisp OS-native ClearType text overlay (matches CZML painter order: non-sticky then sticky)
     let _bm = SetBkMode(g_memdc, TRANSPARENT_BK)
-    let vy0 = p.scroll_y
+    var y_off: i32 = 0
+    if g_live_mode { y_off = CHROME_H }
+    let vy0 = p.scroll_y - y_off
     let vy1 = p.scroll_y + VIEW_H
     var i: usize = 0
     while i < p.node_count {
@@ -408,9 +479,9 @@ fn render_frame(hdc_dst: ptr) -> void {
                 var tl: usize = 0
                 if czml_get_str(p, nd.str_id, &tp, &tl) {
                     var tc = nd.color
-                    if !g_dark && tc == 0xFFF8FAFC { tc = 0xFF0F172A }
-                    if !g_dark && tc == 0xFFE2E8F0 { tc = 0xFF1E293B }
-                    draw_text_utf8(g_memdc, nd.x, nd.y - p.scroll_y, tp, tl, tc, (nd.flags & CZML_NF_BOLD) != 0, nd.font_size <= 12)
+                    if !g_dark && !g_live_mode && tc == 0xFFF8FAFC { tc = 0xFF0F172A }
+                    if !g_dark && !g_live_mode && tc == 0xFFE2E8F0 { tc = 0xFF1E293B }
+                    draw_text_utf8(g_memdc, nd.x, nd.y - p.scroll_y + y_off, tp, tl, tc, (nd.flags & CZML_NF_BOLD) != 0, nd.font_size <= 12)
                 }
             }
         }
@@ -423,7 +494,7 @@ fn render_frame(hdc_dst: ptr) -> void {
             var tp: ptr = null
             var tl: usize = 0
             if czml_get_str(p, nd.str_id, &tp, &tl) {
-                draw_text_utf8(g_memdc, nd.x, nd.y, tp, tl, nd.color, (nd.flags & CZML_NF_BOLD) != 0, nd.font_size <= 12)
+                draw_text_utf8(g_memdc, nd.x, nd.y + y_off, tp, tl, nd.color, (nd.flags & CZML_NF_BOLD) != 0, nd.font_size <= 12)
             }
         }
         i += 1
@@ -431,11 +502,30 @@ fn render_frame(hdc_dst: ptr) -> void {
 
     // Bottom performance HUD bar (real measurements)
     img_fill_rect(&surf, 0, VIEW_H - 28, VIEW_W, 28, 17, 24, 39, 235)
-    let hud = "CZML: {g_wire_bytes}B | dec {g_decode_ms}ms | nodes {drawn}/{p.node_count} | frame {g_last_paint_ms}ms | cache H:{c.hits}/M:{c.misses}"
+    var hud = "CZML: {g_wire_bytes}B | dec {g_decode_ms}ms | A:{p.asset_count} | {drawn}/{p.node_count} | {g_last_paint_ms}ms | H:{c.hits}/M:{c.misses}"
+    if g_nav_err { hud = "Proxy error (is czml_proxy.mjs running on :8787?)" }
     draw_text_utf8(g_memdc, 10, VIEW_H - 21, hud.ptr as ptr, hud.len, 0xFF38BDF8, false, true)
     if g_media_msg {
-        let mtxt = "MEDIA_SLOT #10 triggered (ready for MediaFoundation / libmpv)"
+        let mtxt = "MEDIA_SLOT triggered (ready for MediaFoundation / libmpv)"
         draw_text_utf8(g_memdc, 22, 74, mtxt.ptr as ptr, mtxt.len, 0xFFF59E0B, true, true)
+    }
+
+    // Top browser chrome bar (Back | Address Bar | Go) — drawn over viewport top
+    img_fill_rect(&surf, 0, 0, VIEW_W, CHROME_H, 15, 23, 42, 245)
+    img_fill_rounded_rect(&surf, 6, 6, 32, 30, 6, 39, 39, 42, 255)
+    var addr_bg_r: u8 = 30; var addr_bg_g: u8 = 41; var addr_bg_b: u8 = 59
+    if g_addr_focus { addr_bg_r = 39; addr_bg_g = 55; addr_bg_b = 77 }
+    img_fill_rounded_rect(&surf, 44, 6, VIEW_W - 102, 30, 6, addr_bg_r, addr_bg_g, addr_bg_b, 255)
+    img_fill_rounded_rect(&surf, VIEW_W - 52, 6, 46, 30, 6, 6, 182, 212, 255)
+    let b_lbl = "‹"
+    draw_text_utf8(g_memdc, 18, 12, b_lbl.ptr as ptr, b_lbl.len, 0xFFF8FAFC, true, false)
+    let g_lbl = "Go"
+    draw_text_utf8(g_memdc, VIEW_W - 39, 13, g_lbl.ptr as ptr, g_lbl.len, 0xFFFFFFFF, true, true)
+    if g_addr_len > 0 && g_addr_ptr != null {
+        draw_text_utf8(g_memdc, 52, 13, g_addr_ptr, g_addr_len, 0xFFE2E8F0, false, true)
+    } else {
+        let ph = "Type URL (e.g. https://example.com) + Enter..."
+        draw_text_utf8(g_memdc, 52, 13, ph.ptr as ptr, ph.len, 0xFF94A3B8, false, true)
     }
 
     if hdc_dst != null {
@@ -468,18 +558,44 @@ fn wnd_proc(hwnd: ptr, msg: u32, wp: usize, lp: isize) -> isize {
         let mx = (lp & 0xFFFF) as i32
         let my = ((lp >> 16) & 0xFFFF) as i32
         let p = page_p()
-        let hit = czml_hit_test(p, mx, my)
+        // Handle top browser chrome bar first
+        if my < CHROME_H {
+            if mx >= 6 && mx < 38 {
+                g_addr_focus = false
+                if g_hist_count > 0 && g_hist_ptr != null && g_hist_lens_ptr != null {
+                    g_hist_count -= 1
+                    let hp = cptr_add(g_hist_ptr as *u8, g_hist_count * 512)
+                    let hl = (g_hist_lens_ptr as *usize)[g_hist_count]
+                    let _ok = navigate_live(hp, hl, false)
+                    let _ir = InvalidateRect(hwnd, null, false)
+                }
+            } else if mx >= 44 && mx < VIEW_W - 56 {
+                g_addr_focus = true
+                let _ir = InvalidateRect(hwnd, null, false)
+            } else if mx >= VIEW_W - 52 && mx < VIEW_W - 6 {
+                g_addr_focus = false
+                if g_addr_len > 0 && g_addr_ptr != null {
+                    let _ok = navigate_live(g_addr_ptr as *u8, g_addr_len, true)
+                    let _ir = InvalidateRect(hwnd, null, false)
+                }
+            }
+            return 0
+        }
+        g_addr_focus = false
+        var hit_y = my
+        if g_live_mode { hit_y = my - CHROME_H }
+        let hit = czml_hit_test(p, mx, hit_y)
         if g_live_mode && hit > 0 {
             let idx = czml_find_node(p, hit as u32)
             if idx >= 0 && p.nodes[idx as usize].action_id > 0 {
                 p.last_nav_str_id = -1
+                p.last_media_slot_id = -1
                 let _ex = czml_exec_action(p, p.nodes[idx as usize].action_id)
                 if p.last_nav_str_id >= 0 {
                     var up: ptr = null; var ul: usize = 0
                     if czml_get_str(p, p.last_nav_str_id as u32, &up, &ul) {
-                        if navigate_live(up as *u8, ul) {
-                            let _ir = InvalidateRect(hwnd, null, false)
-                        }
+                        let _ok = navigate_live(up as *u8, ul, true)
+                        let _ir = InvalidateRect(hwnd, null, false)
                     }
                 } else if p.last_media_slot_id >= 0 {
                     g_media_msg = !g_media_msg
@@ -515,7 +631,25 @@ fn wnd_proc(hwnd: ptr, msg: u32, wp: usize, lp: isize) -> isize {
         }
         return 0
     }
+    if msg == WM_CHAR && g_addr_focus && g_addr_ptr != null {
+        let ch = wp as u32
+        let ap = g_addr_ptr as *u8
+        if ch == 8 {
+            if g_addr_len > 0 { g_addr_len -= 1; ap[g_addr_len] = 0; let _ir = InvalidateRect(hwnd, null, false) }
+        } else if ch == 13 {
+            g_addr_focus = false
+            if g_addr_len > 0 { let _ok = navigate_live(ap, g_addr_len, true) }
+            let _ir = InvalidateRect(hwnd, null, false)
+        } else if ch >= 32 && ch < 127 && g_addr_len < 510 {
+            ap[g_addr_len] = ch as u8
+            g_addr_len += 1
+            ap[g_addr_len] = 0
+            let _ir = InvalidateRect(hwnd, null, false)
+        }
+        return 0
+    }
     if msg == WM_KEYDOWN && wp == VK_ESCAPE {
+        if g_addr_focus { g_addr_focus = false; let _ir = InvalidateRect(hwnd, null, false); return 0 }
         let _dw = DestroyWindow(hwnd)
         return 0
     }
@@ -530,18 +664,21 @@ fn main() -> i32 {
     g_smoke = cstr_contains(GetCommandLineA(), "--smoke-test")
     let hinst = GetModuleHandleA(null)
 
-    let arena_cap: usize = 512 * 1024
+    let arena_cap = g_arena_cap
     g_arena_buf = sys_alloc(arena_cap)
     g_page_ptr = sys_alloc(sizeof(CzmlPage))
     g_cache_ptr = sys_alloc(sizeof(ImgCache))
     g_entries_ptr = sys_alloc(sizeof(ImgCacheEntry) * 16)
     g_last_url_ptr = sys_alloc(512)
-    img_cache_init(cache_p(), g_entries_ptr as *ImgCacheEntry, 16, 8 * 1024 * 1024)
+    g_addr_ptr = sys_alloc(512)
+    g_hist_ptr = sys_alloc(16 * 512)
+    g_hist_lens_ptr = sys_alloc(16 * sizeof(usize))
+    img_cache_init(cache_p(), g_entries_ptr as *ImgCacheEntry, 16, 16 * 1024 * 1024)
 
     var cli_url: [512]u8 = [0; 512]
     let cli_url_len = cstr_find_opt(GetCommandLineA(), "--url=", &cli_url[0], 512)
     if cli_url_len > 0 {
-        if !navigate_live(&cli_url[0], cli_url_len) {
+        if !navigate_live(&cli_url[0], cli_url_len, false) {
             sys.println("LIVE_PROXY_ERR: failed to fetch/decode CZML from http://127.0.0.1:8787")
             return 5
         }
@@ -573,13 +710,13 @@ fn main() -> i32 {
     g_font_bold = CreateFontW(-15, 0, 0, 0, FW_BOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, &face[0] as ptr)
     g_font_sm = CreateFontW(-12, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, &face[0] as ptr)
 
-    if g_smoke {
-        render_frame(null)
-        let _a = wnd_proc(null, WM_LBUTTONDOWN, 0, ((120 << 16) | 100) as isize) // click MEDIA_SLOT
-        render_frame(null)
-        let _b = wnd_proc(null, WM_LBUTTONDOWN, 0, ((356 << 16) | 180) as isize) // click Subscribe
-        render_frame(null)
-        sys.println("SMOKE_OK wire={g_wire_bytes}B dec={g_decode_ms}ms nodes={page_p().node_count} cache_hits={cache_p().hits}")
+        if g_smoke {
+            render_frame(null)
+            let _a = wnd_proc(null, WM_LBUTTONDOWN, 0, (((CHROME_H + 120) << 16) | 100) as isize) // click MEDIA_SLOT
+            render_frame(null)
+            let _b = wnd_proc(null, WM_LBUTTONDOWN, 0, (((CHROME_H + 356) << 16) | 180) as isize) // click Toggle Description
+            render_frame(null)
+            sys.println("SMOKE_OK wire={g_wire_bytes}B dec={g_decode_ms}ms nodes={page_p().node_count} assets={page_p().asset_count} cache_hits={cache_p().hits}")
         img_cache_clear(cache_p())
         let _d1 = DeleteObject(g_font_reg); let _d2 = DeleteObject(g_font_bold); let _d3 = DeleteObject(g_font_sm)
         let _d4 = DeleteObject(g_dib); let _d5 = DeleteDC(g_memdc)

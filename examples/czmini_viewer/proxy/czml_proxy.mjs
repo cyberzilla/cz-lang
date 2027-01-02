@@ -53,6 +53,14 @@ const OP_IMAGE = 4;
 const OP_INPUT = 9;
 const OP_MEDIA_SLOT = 10;
 
+const ASSET_REF = 0;
+const ASSET_PNG = 1;
+const ASSET_JPEG = 2;
+const ASSET_BMP = 3;
+
+const MAX_ASSETS_PER_PAGE = 12;
+const MAX_ASSET_BYTES = 180 * 1024;
+
 const NF_VISIBLE = 0x0001;
 const NF_BOLD = 0x0002;
 const NF_STICKY = 0x0004;
@@ -390,7 +398,31 @@ class CdpBrowser {
   }
 }
 
-function encodeCzml(page, pageId, vw, vh) {
+async function fetchImageAsset(rawUrl) {
+  if (!rawUrl || (!rawUrl.startsWith("http://") && !rawUrl.startsWith("https://"))) return null;
+  const chk = await checkUrlAllowed(rawUrl);
+  if (!chk.ok) return null;
+  try {
+    const ctrl = new AbortController();
+    const t = setTimeout(() => ctrl.abort(), 3500);
+    const res = await fetch(chk.url, { signal: ctrl.signal, redirect: "follow" });
+    clearTimeout(t);
+    if (!res.ok) return null;
+    const ct = (res.headers.get("content-type") || "").toLowerCase();
+    const arr = Buffer.from(await res.arrayBuffer());
+    if (arr.length === 0 || arr.length > MAX_ASSET_BYTES) return null;
+    let kind = 0;
+    if (ct.includes("png") || (arr.length >= 8 && arr[0] === 0x89 && arr[1] === 0x50)) kind = ASSET_PNG;
+    else if (ct.includes("jpeg") || ct.includes("jpg") || (arr.length >= 2 && arr[0] === 0xff && arr[1] === 0xd8)) kind = ASSET_JPEG;
+    else if (ct.includes("bmp") || (arr.length >= 2 && arr[0] === 0x42 && arr[1] === 0x4d)) kind = ASSET_BMP;
+    else return null; // skip WebP/AVIF/SVG until client decoder or proxy transcoder handles them
+    return { kind, bytes: arr, hash: xxh64(arr, IMG_SEED) };
+  } catch {
+    return null;
+  }
+}
+
+async function encodeCzml(page, pageId, vw, vh) {
   const strMap = new Map();
   const strSpans = [];
   const strBufs = [];
@@ -406,6 +438,34 @@ function encodeCzml(page, pageId, vw, vh) {
     strMap.set(key, id);
     return id;
   };
+
+  // Deduplicate & fetch inline PNG/JPEG/BMP assets (Opera Mini style bounded batch)
+  const assetUrlToId = new Map();
+  const assets = [];
+  const assetBlobs = [];
+  let assetBlobOff = 0;
+  const wantedUrls = [];
+  for (const n of page.nodes || []) {
+    const u = (n.kind === "img" || n.kind === "media") ? n.src : "";
+    if (u && !assetUrlToId.has(u) && wantedUrls.length < MAX_ASSETS_PER_PAGE) {
+      assetUrlToId.set(u, -1);
+      wantedUrls.push(u);
+    }
+  }
+  const fetched = await Promise.all(wantedUrls.map(async (u) => ({ u, asset: await fetchImageAsset(u) })));
+  for (const item of fetched) {
+    if (!item.asset) continue;
+    const idx = assets.length;
+    assets.push({
+      hash: item.asset.hash,
+      kind: item.asset.kind,
+      dataOff: assetBlobOff,
+      dataLen: item.asset.bytes.length,
+    });
+    assetBlobs.push(item.asset.bytes);
+    assetBlobOff += item.asset.bytes.length;
+    assetUrlToId.set(item.u, idx);
+  }
 
   const actions = [];
   const addAction = (op, target, val, strId) => {
@@ -427,6 +487,7 @@ function encodeCzml(page, pageId, vw, vh) {
 
     let sid = 0;
     let aid = 0;
+    let assetId = 0xFFFFFFFF;
     if (n.kind === "text") {
       op = OP_TEXT;
       sid = addStr(n.text);
@@ -436,9 +497,13 @@ function encodeCzml(page, pageId, vw, vh) {
     } else if (n.kind === "img") {
       op = OP_IMAGE;
       sid = addStr(n.text);
+      const foundId = assetUrlToId.get(n.src);
+      if (foundId !== undefined && foundId >= 0) assetId = foundId;
     } else if (n.kind === "media") {
       op = OP_MEDIA_SLOT;
       flags |= CZML_FLAG_MEDIA;
+      const foundId = assetUrlToId.get(n.src);
+      if (foundId !== undefined && foundId >= 0) assetId = foundId;
       aid = addAction(ACT_MEDIA_PLAY, id, 0, addStr(n.href));
     }
     if (n.href && n.kind !== "media") {
@@ -459,7 +524,7 @@ function encodeCzml(page, pageId, vw, vh) {
       sw: Math.max(0, Math.min(65535, n.bw | 0)),
       fs: Math.max(0, Math.min(65535, n.fs | 0)),
       sid: sid >>> 0,
-      assetId: 0,
+      assetId: assetId >>> 0,
       actId: aid >>> 0,
     });
     if (!n.sticky && n.y + n.h > contentH) contentH = n.y + n.h;
@@ -479,6 +544,25 @@ function encodeCzml(page, pageId, vw, vh) {
       spBuf.writeUInt32LE(sp.len, idx * 8 + 4);
     });
     sections.push(hdr, spBuf, ...strBufs);
+    secCount++;
+  }
+
+  if (assets.length > 0) {
+    const hdr = Buffer.alloc(9);
+    hdr.writeUInt8(SEC_ASSETS, 0);
+    hdr.writeUInt32LE(assets.length, 1);
+    hdr.writeUInt32LE(assetBlobOff, 5);
+    const ab = Buffer.alloc(assets.length * 20);
+    assets.forEach((a, idx) => {
+      const o = idx * 20;
+      ab.writeBigUInt64LE(a.hash, o);
+      ab.writeUInt8(a.kind, o + 8);
+      ab.writeUInt8(0, o + 9);
+      ab.writeUInt16LE(0, o + 10);
+      ab.writeUInt32LE(a.dataOff >>> 0, o + 12);
+      ab.writeUInt32LE(a.dataLen >>> 0, o + 16);
+    });
+    sections.push(hdr, ab, ...assetBlobs);
     secCount++;
   }
 
@@ -549,7 +633,7 @@ function encodeCzml(page, pageId, vw, vh) {
   header.writeUInt16LE(0, 22);
   header.writeUInt32LE(wire.length, 24);
   header.writeUInt32LE(csum, 28);
-  return { buf: Buffer.concat([header, wire]), nodeCount: nodes.length, rawBytes: payload.length, wireBytes: wire.length + 32 };
+  return { buf: Buffer.concat([header, wire]), nodeCount: nodes.length, assetCount: assets.length, rawBytes: payload.length, wireBytes: wire.length + 32 };
 }
 
 async function main() {
@@ -577,11 +661,12 @@ async function main() {
           return;
         }
         const dom = await cdp.extractPage(chk.url, vw, vh);
-        const enc = encodeCzml(dom, pageSeq++, vw, vh);
+        const enc = await encodeCzml(dom, pageSeq++, vw, vh);
         res.writeHead(200, {
           "Content-Type": "application/x-czml",
           "Content-Length": enc.buf.length,
           "X-CZML-Nodes": String(enc.nodeCount),
+          "X-CZML-Assets": String(enc.assetCount),
           "X-CZML-Raw-Bytes": String(enc.rawBytes),
           "X-CZML-Title": encodeURIComponent(dom.title || ""),
           "X-CZML-Bg": String((dom.bg >>> 0).toString(16)),
