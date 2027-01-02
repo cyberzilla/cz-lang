@@ -95,11 +95,12 @@ fn dbw_align_flush(w: *DefBitWriter) -> i32 {
     return CODEC_OK
 }
 
-// ======================= CANONICAL HUFFMAN (BIT-REVERSED) =======================
+// ======================= CANONICAL HUFFMAN (9-BIT LUT + CANONICAL FALLBACK) =======================
 
 struct DefHuff {
     counts: [16]u16,
     symbols: [288]u16,
+    lut: [512]u16, // packed (sym << 4) | len for len <= 9; 0 means len > 9 or invalid
     max_bits: u32
 }
 
@@ -118,6 +119,8 @@ fn def_bit_rev(code: u32, len: u32) -> u32 {
 fn def_huff_build(h: *DefHuff, lens: *u8, n: usize) -> bool {
     var i: usize = 0
     while i < 16 { h.counts[i] = 0; i += 1 }
+    i = 0
+    while i < 512 { h.lut[i] = 0; i += 1 }
     var max_b: u32 = 0
     i = 0
     while i < n {
@@ -138,9 +141,13 @@ fn def_huff_build(h: *DefHuff, lens: *u8, n: usize) -> bool {
         b += 1
     }
     var offs: [16]u16 = [0; 16]
+    var next_code: [16]u32 = [0; 16]
+    var code_acc: u32 = 0
     b = 1
     while b < 15 {
         offs[b + 1] = (offs[b] + h.counts[b]) as u16
+        code_acc = (code_acc + (h.counts[b] as u32)) << 1
+        next_code[b + 1] = code_acc
         b += 1
     }
     i = 0
@@ -150,6 +157,18 @@ fn def_huff_build(h: *DefHuff, lens: *u8, n: usize) -> bool {
             let idx = offs[l] as usize
             h.symbols[idx] = i as u16
             offs[l] = (offs[l] + 1) as u16
+            let cw = next_code[l]
+            next_code[l] = cw + 1
+            if l <= 9 {
+                let rev = def_bit_rev(cw, l as u32) as usize
+                let step = ((1 as u64) << (l as u64)) as usize
+                let ent = (((i as u32) << 4) | (l as u32)) as u16
+                var slot = rev
+                while slot < 512 {
+                    h.lut[slot] = ent
+                    slot += step
+                }
+            }
         }
         i += 1
     }
@@ -157,6 +176,20 @@ fn def_huff_build(h: *DefHuff, lens: *u8, n: usize) -> bool {
 }
 
 fn def_huff_decode(h: *DefHuff, r: *DefBitReader, ok: *bool) -> u32 {
+    while r.bits < 9 && r.pos < r.len {
+        r.acc = r.acc | ((r.src[r.pos] as u64) << (r.bits as u64))
+        r.pos += 1
+        r.bits += 8
+    }
+    if r.bits > 0 {
+        let entry = h.lut[(r.acc & 511) as usize] as u32
+        let elen = entry & 15
+        if elen > 0 && elen <= r.bits {
+            r.acc = r.acc >> (elen as u64)
+            r.bits -= elen
+            return entry >> 4
+        }
+    }
     var code: u32 = 0
     var first: i32 = 0
     var index: usize = 0
@@ -321,11 +354,42 @@ fn deflate_decompress_ex(src: *u8, src_len: usize, out: *CodecBuf, out_consumed:
                     let dist = (def_dist_base(dsym as usize) + dbr_read(&r, def_dist_extra(dsym as usize), &ok)) as usize
                     if !ok || dist == 0 || dist > out.len { return CODEC_ERR_FORMAT }
                     if cbuf_reserve(out, mlen) != CODEC_OK { return CODEC_ERR_OOM }
-                    var m: usize = 0
-                    while m < mlen {
-                        out.data[out.len] = out.data[out.len - dist]
-                        out.len += 1
-                        m += 1
+                    let db = out.data as usize
+                    var olen = out.len
+                    if dist == 1 {
+                        let fill_b = *((db + olen - 1) as *u8)
+                        var m: usize = 0
+                        if mlen >= 8 {
+                            let pat = (fill_b as u64) * 0x0101010101010101
+                            while m + 8 <= mlen {
+                                *((db + olen + m) as *u64) = pat
+                                m += 8
+                            }
+                        }
+                        while m < mlen {
+                            *((db + olen + m) as *u8) = fill_b
+                            m += 1
+                        }
+                        out.len = olen + mlen
+                    } else if dist >= 8 && mlen >= 8 {
+                        var m: usize = 0
+                        while m + 8 <= mlen {
+                            *((db + olen + m) as *u64) = *((db + olen + m - dist) as *u64)
+                            m += 8
+                        }
+                        while m < mlen {
+                            *((db + olen + m) as *u8) = *((db + olen + m - dist) as *u8)
+                            m += 1
+                        }
+                        out.len = olen + mlen
+                    } else {
+                        var m: usize = 0
+                        while m < mlen {
+                            out.data[olen] = out.data[olen - dist]
+                            olen += 1
+                            m += 1
+                        }
+                        out.len = olen
                     }
                 } else {
                     return CODEC_ERR_FORMAT
@@ -500,11 +564,29 @@ fn deflate_compress(src: *u8, len: usize, out: *CodecBuf) -> i32 {
 fn deflate_adler32(data: *u8, len: usize) -> u32 {
     var a: u32 = 1
     var b: u32 = 0
-    var i: usize = 0
-    while i < len {
-        a = (a + (data[i] as u32)) % 65521
-        b = (b + a) % 65521
-        i += 1
+    var pos: usize = 0
+    while pos < len {
+        var blk = len - pos
+        if blk > 5552 { blk = 5552 }
+        var end = pos + blk
+        while pos + 8 <= end {
+            a += data[pos] as u32; b += a
+            a += data[pos + 1] as u32; b += a
+            a += data[pos + 2] as u32; b += a
+            a += data[pos + 3] as u32; b += a
+            a += data[pos + 4] as u32; b += a
+            a += data[pos + 5] as u32; b += a
+            a += data[pos + 6] as u32; b += a
+            a += data[pos + 7] as u32; b += a
+            pos += 8
+        }
+        while pos < end {
+            a += data[pos] as u32
+            b += a
+            pos += 1
+        }
+        a = a % 65521
+        b = b % 65521
     }
     return (b << 16) | a
 }

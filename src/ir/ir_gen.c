@@ -111,6 +111,9 @@ const char *ir_op_name(IrOp op) {
         case IR_FENCE:          return "FENCE";
         case IR_ADDR_FN:        return "ADDR_FN";
         case IR_TRAP:           return "TRAP";
+        case IR_SIMD_DOT_F32:      return "SIMD_DOT_F32";
+        case IR_SIMD_DOT_F64:      return "SIMD_DOT_F64";
+        case IR_SIMD_BLEND_PREMUL: return "SIMD_BLEND_PREMUL";
         case IR_FMT_BEGIN:      return "FMT_BEGIN";
         case IR_FMT_APPEND_STR: return "FMT_APPEND_STR";
         case IR_FMT_APPEND_INT: return "FMT_APPEND_INT";
@@ -1341,6 +1344,23 @@ static int32_t lower_expr(IrGenCtx *ctx, const Expr *e) {
                 StrView bn = e->as.call.callee->as.ident.name;
                 if (str_eq_cstr(bn, "atomic_fence")) {
                     (void)emit(fn, IR_FENCE);
+                    return -1;
+                }
+                if (str_eq_cstr(bn, "hw_dot_f32") || str_eq_cstr(bn, "hw_dot_f64")) {
+                    bool is_f32 = str_eq_cstr(bn, "hw_dot_f32");
+                    Type *rt = is_f32 ? ctx->sema->ty_f32 : ctx->sema->ty_f64;
+                    int32_t dst = new_slot(fn, rt, false, 0);
+                    IrInstr *ins = emit(fn, is_f32 ? IR_SIMD_DOT_F32 : IR_SIMD_DOT_F64);
+                    ins->dst = dst; ins->a = arg_slots[0]; ins->b = arg_slots[1];
+                    ins->args = &arg_slots[2]; ins->arg_count = 1u;
+                    ins->type = rt; ins->src_type = rt;
+                    return dst;
+                }
+                if (str_eq_cstr(bn, "hw_blend_premul")) {
+                    IrInstr *ins = emit(fn, IR_SIMD_BLEND_PREMUL);
+                    ins->a = arg_slots[0]; ins->b = arg_slots[1];
+                    ins->args = &arg_slots[2]; ins->arg_count = 1u;
+                    ins->type = ctx->sema->ty_void; ins->src_type = ctx->sema->ty_u32;
                     return -1;
                 }
                 bool is_i32 = str_eq_cstr(bn, "atomic_load_i32") || str_eq_cstr(bn, "atomic_store_i32") ||

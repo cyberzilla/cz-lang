@@ -219,6 +219,33 @@ static Type *check_call(SemaCtx *ctx, Expr *e, Type *expected) {
             e->sym_id = -1;
             return ctx->res->ty_void;
         }
+        if (str_eq_cstr(bn, "hw_dot_f32") || str_eq_cstr(bn, "hw_dot_f64") || str_eq_cstr(bn, "hw_blend_premul")) {
+            if (e->as.call.arg_count != 3u) {
+                diag_error(ctx->diags, 24, e->span, ctx->source_text,
+                           "'%.*s' membutuhkan tepat 3 argumen (ptr_a, ptr_b, count)", (int)bn.len, bn.data);
+                return ctx->res->ty_error;
+            }
+            bool is_f32 = str_eq_cstr(bn, "hw_dot_f32");
+            bool is_f64 = str_eq_cstr(bn, "hw_dot_f64");
+            Type *elem_t = is_f32 ? ctx->res->ty_f32 : (is_f64 ? ctx->res->ty_f64 : ctx->res->ty_u32);
+            Type *pt = sema_make_ptr_type(ctx, elem_t);
+            Type *a0 = sema_check_expr(ctx, e->as.call.args[0].value, pt);
+            Type *a1 = sema_check_expr(ctx, e->as.call.args[1].value, pt);
+            Type *a2 = sema_check_expr(ctx, e->as.call.args[2].value, ctx->res->ty_usize);
+            if ((a0->kind != TY_ERROR && !sema_type_assignable(pt, a0)) ||
+                (a1->kind != TY_ERROR && !sema_type_assignable(pt, a1))) {
+                diag_error(ctx->diags, 21, e->span, ctx->source_text,
+                           "argumen pointer '%.*s' tidak cocok", (int)bn.len, bn.data);
+                return ctx->res->ty_error;
+            }
+            if (a2->kind != TY_ERROR && !type_is_int(a2)) {
+                diag_error(ctx->diags, 21, e->as.call.args[2].span, ctx->source_text,
+                           "argumen count pada '%.*s' harus integer", (int)bn.len, bn.data);
+                return ctx->res->ty_error;
+            }
+            e->sym_id = -1;
+            return is_f32 ? ctx->res->ty_f32 : (is_f64 ? ctx->res->ty_f64 : ctx->res->ty_void);
+        }
         if (is_i32 || is_i64) {
             Type *vt = is_i32 ? ctx->res->ty_i32 : ctx->res->ty_i64;
             Type *pt = sema_make_ptr_type(ctx, vt);

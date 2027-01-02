@@ -1,0 +1,174 @@
+// std/img_cache.cz — [stable: pure-Cz] Content-Addressed LRU Image Cache (strict RAM budget, pin-aware)
+// Built for zero-CRT thin-client browsers and viewers (keyed by std.xxh64 hash).
+use std.sys
+use std.image
+use std.xxh64
+use std.mem
+
+struct ImgCacheEntry {
+    key_hash: u64,
+    pixels: *u8,
+    w: usize,
+    h: usize,
+    stride: usize,
+    fmt: i32,
+    byte_size: usize,
+    last_tick: u64,
+    pin_count: u32,
+    occupied: bool
+}
+
+struct ImgCache {
+    entries: *ImgCacheEntry,
+    cap_entries: usize,
+    used_entries: usize,
+    max_bytes: usize,
+    used_bytes: usize,
+    hits: u64,
+    misses: u64
+}
+
+fn img_cache_init(c: *ImgCache, entries_buf: *ImgCacheEntry, cap_entries: usize, max_bytes: usize) -> void {
+    c.entries = entries_buf
+    c.cap_entries = cap_entries
+    c.used_entries = 0
+    c.max_bytes = max_bytes
+    c.used_bytes = 0
+    c.hits = 0
+    c.misses = 0
+    var i: usize = 0
+    while i < cap_entries {
+        entries_buf[i] = ImgCacheEntry{}
+        i += 1
+    }
+}
+
+fn img_cache_key_bytes(data: *u8, len: usize) -> u64 {
+    return xxh64(data, len, 0x435A494D473031)
+}
+
+fn img_cache_find(c: *ImgCache, key_hash: u64) -> isize {
+    var i: usize = 0
+    while i < c.cap_entries {
+        if c.entries[i].occupied && c.entries[i].key_hash == key_hash {
+            return i as isize
+        }
+        i += 1
+    }
+    return -1
+}
+
+fn img_cache_drop_slot(c: *ImgCache, idx: usize) -> void {
+    if !c.entries[idx].occupied { return }
+    if (c.entries[idx].pixels as usize) != 0 && c.entries[idx].byte_size > 0 {
+        let _ok = sys_free_sized(c.entries[idx].pixels as ptr, c.entries[idx].byte_size)
+    }
+    if c.used_bytes >= c.entries[idx].byte_size { c.used_bytes -= c.entries[idx].byte_size } else { c.used_bytes = 0 }
+    if c.used_entries > 0 { c.used_entries -= 1 }
+    c.entries[idx] = ImgCacheEntry{}
+}
+
+// Evicts the least-recently-used unpinned entry. Returns true if one entry was evicted.
+fn img_cache_evict_one(c: *ImgCache) -> bool {
+    var best_idx: isize = -1
+    var best_tick: u64 = 0xFFFFFFFFFFFFFFFF
+    var i: usize = 0
+    while i < c.cap_entries {
+        if c.entries[i].occupied && c.entries[i].pin_count == 0 {
+            if c.entries[i].last_tick <= best_tick {
+                best_tick = c.entries[i].last_tick
+                best_idx = i as isize
+            }
+        }
+        i += 1
+    }
+    if best_idx < 0 { return false }
+    img_cache_drop_slot(c, best_idx as usize)
+    return true
+}
+
+fn img_cache_get(c: *ImgCache, key_hash: u64, now_tick: u64, out_surf: *ImgSurface) -> bool {
+    let idx = img_cache_find(c, key_hash)
+    if idx < 0 {
+        c.misses += 1
+        return false
+    }
+    let e = &c.entries[idx as usize]
+    e.last_tick = now_tick
+    c.hits += 1
+    *out_surf = ImgSurface { pixels: e.pixels, w: e.w, h: e.h, stride: e.stride, fmt: e.fmt }
+    return true
+}
+
+// Copies decoded pixel surface into cache under strict byte budget.
+fn img_cache_put(c: *ImgCache, key_hash: u64, src: *ImgSurface, now_tick: u64) -> bool {
+    let sz = src.stride * src.h
+    if sz == 0 || sz > c.max_bytes || c.cap_entries == 0 { return false }
+
+    let existing = img_cache_find(c, key_hash)
+    if existing >= 0 {
+        c.entries[existing as usize].last_tick = now_tick
+        return true
+    }
+
+    while c.used_entries >= c.cap_entries {
+        if !img_cache_evict_one(c) { return false }
+    }
+    while c.used_bytes + sz > c.max_bytes {
+        if !img_cache_evict_one(c) { return false }
+    }
+
+    var slot: isize = -1
+    var i: usize = 0
+    while i < c.cap_entries {
+        if !c.entries[i].occupied { slot = i as isize; break }
+        i += 1
+    }
+    if slot < 0 { return false }
+
+    let buf = sys_alloc(sz) as *u8
+    if (buf as usize) == 0 { return false }
+    mem_copy(buf, src.pixels, sz)
+
+    c.entries[slot as usize] = ImgCacheEntry {
+        key_hash: key_hash,
+        pixels: buf,
+        w: src.w,
+        h: src.h,
+        stride: src.stride,
+        fmt: src.fmt,
+        byte_size: sz,
+        last_tick: now_tick,
+        pin_count: 0,
+        occupied: true
+    }
+    c.used_entries += 1
+    c.used_bytes += sz
+    return true
+}
+
+fn img_cache_pin(c: *ImgCache, key_hash: u64) -> bool {
+    let idx = img_cache_find(c, key_hash)
+    if idx < 0 { return false }
+    c.entries[idx as usize].pin_count += 1
+    return true
+}
+
+fn img_cache_unpin(c: *ImgCache, key_hash: u64) -> bool {
+    let idx = img_cache_find(c, key_hash)
+    if idx < 0 { return false }
+    if c.entries[idx as usize].pin_count > 0 {
+        c.entries[idx as usize].pin_count -= 1
+    }
+    return true
+}
+
+fn img_cache_clear(c: *ImgCache) -> void {
+    var i: usize = 0
+    while i < c.cap_entries {
+        if c.entries[i].occupied { img_cache_drop_slot(c, i) }
+        i += 1
+    }
+    c.used_entries = 0
+    c.used_bytes = 0
+}

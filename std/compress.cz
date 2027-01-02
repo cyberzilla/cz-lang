@@ -4,11 +4,29 @@
 fn adler32(data: *u8, len: usize) -> u32 {
     var s1: u32 = 1
     var s2: u32 = 0
-    var i: usize = 0
-    while i < len {
-        s1 = (s1 + (data[i] as u32)) % 65521
-        s2 = (s2 + s1) % 65521
-        i += 1
+    var pos: usize = 0
+    while pos < len {
+        var blk = len - pos
+        if blk > 5552 { blk = 5552 }
+        let end = pos + blk
+        while pos + 8 <= end {
+            s1 += data[pos] as u32; s2 += s1
+            s1 += data[pos + 1] as u32; s2 += s1
+            s1 += data[pos + 2] as u32; s2 += s1
+            s1 += data[pos + 3] as u32; s2 += s1
+            s1 += data[pos + 4] as u32; s2 += s1
+            s1 += data[pos + 5] as u32; s2 += s1
+            s1 += data[pos + 6] as u32; s2 += s1
+            s1 += data[pos + 7] as u32; s2 += s1
+            pos += 8
+        }
+        while pos < end {
+            s1 += data[pos] as u32
+            s2 += s1
+            pos += 1
+        }
+        s1 = s1 % 65521
+        s2 = s2 % 65521
     }
     return (s2 << 16) | s1
 }

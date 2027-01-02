@@ -1,17 +1,17 @@
-# Cz-lang Standard Library Reference (`std/*.cz` — **79** Embedded Modules)
+# Cz-lang Standard Library Reference (`std/*.cz` — **81** Embedded Modules)
 
-All **79** `std/*.cz` modules are embedded directly inside `build\cz.exe` via `src/driver/embedded_std.h` (comment-stripped by `scripts/gen_embedded_std.ps1`). Under `--opt=1`, `ir_shake_unused()` tree-shakes unreachable functions, globals, externs, and strings.
+All **81** `std/*.cz` modules are embedded directly inside `build\cz.exe` via `src/driver/embedded_std.h` (comment-stripped by `scripts/gen_embedded_std.ps1`). Under `--opt=1`, `ir_shake_unused()` tree-shakes unreachable functions, globals, externs, and strings.
 
-> **Note:** `docs/STDLIB.md` still reflects an older count of `73` modules. This list reflects the actual `79` files on disk in `std/*.cz`.
+> **Note:** `docs/STDLIB.md` still reflects an older count of `73` modules. This list reflects the actual `81` files on disk in `std/*.cz`.
 
 ---
 
-## Category Summary (`79` Total)
+## Category Summary (`81` Total)
 
 | Category | Count | Modules |
 | :--- | ---: | :--- |
 | 1. Core, Collections, Threads & Scheduler | 16 | `arena`, `encoding`, `fmt`, `fs`, `map`, `math`, `mem`, `result`, `sched`, `simd`, `strbuf`, `sync`, `sys`, `thread`, `time`, `vec` |
-| 2. UI, Dialog, COM/Desktop, WebView, Image & Data | 14 | `barcode`, `com`, `compress`, `csv`, `desktop`, `dialog`, `image`, `json`, `matrix2d`, `regex`, `sqlite`, `toml`, `ui`, `webview` |
+| 2. UI, Dialog, COM/Desktop, WebView, Image & Data | 16 | `barcode`, `com`, `compress`, `csv`, `desktop`, `dialog`, `image`, `img_cache`, `jpeg`, `json`, `matrix2d`, `regex`, `sqlite`, `toml`, `ui`, `webview` |
 | 3. Android Native, JNI & Host UI | 3 | `android_native`, `android_ui`, `jni` |
 | 4. Networking, Web & ORM | 8 | `http`, `mqtt`, `net`, `orm`, `tls`, `tls13`, `web`, `ws` |
 | 5. Cryptography, PKI, PQC & Web3 | 12 | `aead`, `crypto`, `csprng`, `ed25519`, `pqc`, `rsa_p256`, `secp256k1`, `u256`, `wallet`, `web3`, `x25519`, `x509` |
@@ -23,8 +23,8 @@ All **79** `std/*.cz` modules are embedded directly inside `build\cz.exe` via `s
 ## 1. Core, Collections, Threads & Scheduler (`16`)
 
 - `std.sys` — `print`, `println`, `sys_alloc`, `sys_free`, `sys_free_sized`, `sys_ticks`, `sys_exit`.
-- `std.mem` — pure-Cz `mem_copy`, `mem_set`, `mem_eq`.
-- `std.arena` — linear bump allocator (`arena_init`, `arena_align_up`, `arena_alloc`, `arena_reset`, `arena_remaining`).
+- `std.mem` — word-chunked `u64` `mem_copy`, `mem_set`, `mem_eq`, `mem_cmp`, overlap-safe `mem_move`, SWAR `mem_find_byte`.
+- `std.arena` — overflow-safe linear bump allocator (`arena_init`, `arena_align_up`, `arena_alloc`, `arena_alloc_zero`, `arena_mark`, `arena_rewind`, `arena_reset`, `arena_used`, `arena_remaining`).
 - `std.strbuf` — zero-alloc string/int/hex builder (`strbuf_init`, `strbuf_clear`, `strbuf_push_byte`, `strbuf_push_str`, `strbuf_push_bytes`, `strbuf_push_u64`, `strbuf_push_i64`, `strbuf_push_hex_u8`, `strbuf_eq`).
 - `std.fmt` — `fmt_byte_at`, `str_eq`, `str_starts_with`, `str_find_byte`, `parse_i64`, `fmt_hex_nibble`, `fmt_u32_hex`.
 - `std.math` — `abs_i64`, `min_i64`, `max_i64`, `clamp_i64`, `abs_f64`, `min_f64`, `max_f64`, `clamp_f64`, `sqrt_f64`, `pow_i64`, `gcd_i64`, `lerp_f64`.
@@ -35,11 +35,11 @@ All **79** `std/*.cz` modules are embedded directly inside `build\cz.exe` via `s
 - `std.vec` — caller-buffered `VecI64`, `VecU8` (`vec_i64_*`, `vec_u8_*`, `swap_remove`, `contains`, `push_bytes`).
 - `std.map` — open-addressing FNV-1a hash maps `MapU64`, `MapStr` (`init`, `set`, `get`, `get_or`, `has`, `del`, `clear`).
 - `std.sched` — zero-alloc cooperative event loop & ring channel (`SchedLoop`, `SchedTask`, `SchedChanI64`: `sched_loop_init`, `sched_spawn`, `sched_spawn_after_ms`, `sched_spawn_interval_ms`, `sched_wait_fd`, `sched_wake_fd`, `sched_next_ready`, `sched_complete`, `sched_cancel`, `sched_chan_*`).
-- `std.simd` — **important reality check:** pure-Cz scalar structs (`F32x4`, `F64x2`, `I32x4`, `f32x4_*`, `f64x2_*`, `i32x4_*`, `simd_dot_f64`, `simd_dot_f32`, `simd_find_byte3`), **not** hardware AVX/NEON/v128 codegen yet.
+- `std.simd` — `simd_dot_f32`/`simd_dot_f64` lowered to real **SSE2 (`x86_64`)** and **NEON (`aarch64`)** kernels (`hw_dot_f32`, `hw_dot_f64`, plus `hw_blend_premul` used by `std.image`), 8-byte SWAR `simd_find_byte3`, plus scalar structs `F32x4`/`F64x2`/`I32x4`.
 - `std.sync` — atomic `SpinLock` and bounded `ChanI64` (`atomic_cas_i32`/`atomic_store_i32`).
 - `std.thread` — OS threads (`CreateThread` / `pthread_create` + `Once`, `Mutex`, `RwLock`) paired with `fn_addr()`.
 
-## 2. UI, Dialog, COM/Desktop, WebView, Image & Data (`14`)
+## 2. UI, Dialog, COM/Desktop, WebView, Image & Data (`16`)
 
 - `std.ui` — theme constants & layout helpers (`ui_default_window_size`, `ui_default_padding`, `ui_clamp_dim`).
 - `std.com` — pure-Cz COM vtable helpers (`Guid`, `HRESULT`, `iid_iunknown`, `iid_iclassfactory`, `com_vtbl_slot`, `com_query_interface`, `com_add_ref`, `com_release`) + Windows `ole32`/`advapi32`/`shell32` (`CoInitializeEx`, `CoCreateInstance`, `com_reg_inproc_hkcu`, `com_unreg_clsid_hkcu`, `com_notify_assoc_changed`).
@@ -54,7 +54,9 @@ All **79** `std/*.cz` modules are embedded directly inside `build\cz.exe` via `s
 - `std.csv` — RFC 4180 zero-alloc `csv_next_field`, `csv_write_field`.
 - `std.toml` — section-aware `toml_get_str`, `toml_get_i64`.
 - `std.compress` — `adler32`, `rle_*`, stored `zlib_store_*`, stored `gzip_store_*`.
-- `std.image` — PNG (RGBA stored zlib), BMP 24-bit encode/decode, PPM `P6` encode/decode, nearest-neighbor RGB resize.
+- `std.image` — `ImgSurface` (`RGBA8`/`BGRA8`/`ARGB8_PREMUL`/`RGBA8_PREMUL`), clipped `img_clear`/`img_fill_rect`/`img_fill_rounded_rect`/`img_blit_opaque`/SIMD `img_blit_alpha`, `img_convert_fmt`, fixed-point 16.16 `img_resize_nearest`/`img_resize_bilinear`/`img_resize_box_downscale`, **full PNG decoder** (Gray/RGB/Indexed+`tRNS`/GrayA/RGBA, 1–16-bit, all 5 filters), **unlimited compressed PNG encoder** (`image_encode_png_rgba_full`), BMP 24/32-bit bottom-up/top-down decode, PPM `P6`.
+- `std.jpeg` — baseline sequential DCT (SOF0) JPEG decoder (Gray, 4:4:4, 4:2:2, 1×2, 4:2:0 with `libjpeg`-compatible 1:3 triangle chroma upsampling, DRI restart, 8-bit fast Huffman LUT, Loeffler integer IDCT, direct RGBA8/BGRA8 output via `image_decode_jpeg_fmt`/`image_decode_jpeg_rgba`).
+- `std.img_cache` — content-addressed (`std.xxh64`) LRU image cache with strict byte cap and pin/unpin protection (`img_cache_init`, `img_cache_get`, `img_cache_put`, `img_cache_pin`, `img_cache_unpin`, `img_cache_clear`).
 
 ## 3. Android Native, JNI & Host UI (`3` — added after `docs/STDLIB.md`)
 

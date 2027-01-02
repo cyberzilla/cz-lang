@@ -1,4 +1,4 @@
-// std/arena.cz — Linear bump allocator berbasis buffer caller (zero-malloc, zero-CRT)
+// std/arena.cz — Overflow-safe linear bump allocator with mark/rewind scratch scopes (zero-malloc, zero-CRT)
 
 struct Arena {
     base: *u8,
@@ -13,18 +13,56 @@ fn arena_init(base: *u8, cap: usize) -> Arena {
 fn arena_align_up(val: usize, align: usize) -> usize {
     if align <= 1 { return val }
     let mask = align - 1
+    if val > (0 - align) { return 0 }
     return (val + mask) & (0 - align)
 }
 
 fn arena_alloc(a: *Arena, size: usize, align: usize) -> ptr {
-    let off = arena_align_up(a.pos, align)
-    if off + size > a.cap { return null }
+    if (a.base as usize) == 0 { return null }
+    var al = align
+    if al == 0 { al = 1 }
+    if (al & (al - 1)) != 0 { return null }
+    if a.pos > a.cap { return null }
+    let mask = al - 1
+    if a.pos > (0 - al) { return null }
+    let off = (a.pos + mask) & (0 - al)
+    if off > a.cap || size > a.cap - off { return null }
     a.pos = off + size
     return ((a.base as usize) + off) as ptr
 }
 
+fn arena_alloc_zero(a: *Arena, size: usize, align: usize) -> ptr {
+    let p = arena_alloc(a, size, align)
+    if p == null { return null }
+    let base = p as usize
+    var i: usize = 0
+    while i + 8 <= size {
+        *((base + i) as *u64) = 0
+        i += 8
+    }
+    while i < size {
+        *((base + i) as *u8) = 0
+        i += 1
+    }
+    return p
+}
+
+fn arena_mark(a: *Arena) -> usize {
+    return a.pos
+}
+
+fn arena_rewind(a: *Arena, mark: usize) -> void {
+    if mark <= a.pos && mark <= a.cap {
+        a.pos = mark
+    }
+}
+
 fn arena_reset(a: *Arena) -> void {
     a.pos = 0
+}
+
+fn arena_used(a: *Arena) -> usize {
+    return a.pos
 }
 
 fn arena_remaining(a: *Arena) -> usize {

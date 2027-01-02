@@ -813,6 +813,11 @@ static bool w_emit_func_body(
                 case IR_TRAP:
                     db_u8(&body, 0x00u); /* unreachable */
                     break;
+                case IR_SIMD_DOT_F32:
+                case IR_SIMD_DOT_F64:
+                case IR_SIMD_BLEND_PREMUL:
+                    db_u8(&body, 0x00u); /* guarded in std.simd/std.image to x86_64/aarch64 */
+                    break;
                 case IR_ATOMIC_LOAD: {
                     const Type *lt = in->src_type ? in->src_type : dt;
                     w_read_slot(&ctx, (uint32_t)in->a, 0x7Fu);
@@ -984,9 +989,23 @@ static bool w_emit_func_body(
                     w_write_slot(&ctx, (uint32_t)in->dst, dvt);
                     break;
                 case IR_NOT:
-                    w_read_slot(&ctx, (uint32_t)in->a, 0x7Fu);
-                    db_u8(&body, 0x45u);
-                    w_write_slot(&ctx, (uint32_t)in->dst, 0x7Fu);
+                    if (dt && dt->kind == TY_BOOL) {
+                        w_read_slot(&ctx, (uint32_t)in->a, 0x7Fu);
+                        db_u8(&body, 0x45u); /* i32.eqz */
+                        w_write_slot(&ctx, (uint32_t)in->dst, 0x7Fu);
+                    } else if (dvt == 0x7Eu) {
+                        w_read_slot(&ctx, (uint32_t)in->a, 0x7Eu);
+                        db_u8(&body, 0x42u); db_u8(&body, 0x7Fu); /* i64.const -1 */
+                        db_u8(&body, 0x85u); /* i64.xor */
+                        w_write_slot(&ctx, (uint32_t)in->dst, 0x7Eu);
+                    } else {
+                        w_read_slot(&ctx, (uint32_t)in->a, 0x7Fu);
+                        db_u8(&body, 0x41u); db_u8(&body, 0x7Fu); /* i32.const -1 */
+                        db_u8(&body, 0x73u); /* i32.xor */
+                        if (dt && dt->size == 1u) { db_u8(&body, 0x41u); w_sleb(&body, 0xFF); db_u8(&body, 0x71u); }
+                        else if (dt && dt->size == 2u) { db_u8(&body, 0x41u); w_sleb(&body, 0xFFFF); db_u8(&body, 0x71u); }
+                        w_write_slot(&ctx, (uint32_t)in->dst, 0x7Fu);
+                    }
                     break;
                 case IR_FADD: case IR_FSUB: case IR_FMUL: case IR_FDIV: {
                     bool is64 = (dvt == 0x7Cu);

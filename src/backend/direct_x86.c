@@ -447,6 +447,11 @@ bool x32_emit_module(
                 case IR_TRAP:
                     db_bytes(code, "\x0F\x0B", 2); /* ud2 */
                     break;
+                case IR_SIMD_DOT_F32:
+                case IR_SIMD_DOT_F64:
+                case IR_SIMD_BLEND_PREMUL:
+                    db_bytes(code, "\x0F\x0B", 2); /* guarded in std.simd/std.image to x86_64/aarch64 */
+                    break;
                 case IR_ATOMIC_LOAD: {
                     const Type *lt = in->src_type ? in->src_type : dt;
                     x32_ld32(code, &ra, in->a, sa);

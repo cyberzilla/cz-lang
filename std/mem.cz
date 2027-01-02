@@ -1,33 +1,130 @@
-// std/mem.cz — Utilitas memori byte tingkat rendah (zero-dependency)
+// std/mem.cz — Fast low-level byte memory operations (zero-dependency, word-chunked u64 + SWAR)
 
 fn mem_set(dst: *u8, value: u8, count: usize) -> void {
+    let base = dst as usize
     var i: usize = 0
+    if count >= 8 {
+        let pat = (value as u64) * 0x0101010101010101
+        while i + 32 <= count {
+            *((base + i) as *u64) = pat
+            *((base + i + 8) as *u64) = pat
+            *((base + i + 16) as *u64) = pat
+            *((base + i + 24) as *u64) = pat
+            i += 32
+        }
+        while i + 8 <= count {
+            *((base + i) as *u64) = pat
+            i += 8
+        }
+    }
     while i < count {
-        let p = ((dst as usize) + i) as *u8
-        *p = value
+        *((base + i) as *u8) = value
         i += 1
     }
 }
 
 fn mem_copy(dst: *u8, src: *u8, count: usize) -> void {
+    let db = dst as usize
+    let sb = src as usize
     var i: usize = 0
+    if count >= 8 {
+        while i + 32 <= count {
+            *((db + i) as *u64) = *((sb + i) as *u64)
+            *((db + i + 8) as *u64) = *((sb + i + 8) as *u64)
+            *((db + i + 16) as *u64) = *((sb + i + 16) as *u64)
+            *((db + i + 24) as *u64) = *((sb + i + 24) as *u64)
+            i += 32
+        }
+        while i + 8 <= count {
+            *((db + i) as *u64) = *((sb + i) as *u64)
+            i += 8
+        }
+    }
     while i < count {
-        let dp = ((dst as usize) + i) as *u8
-        let sp = ((src as usize) + i) as *u8
-        *dp = *sp
+        *((db + i) as *u8) = *((sb + i) as *u8)
         i += 1
     }
 }
 
+fn mem_move(dst: *u8, src: *u8, count: usize) -> void {
+    let db = dst as usize
+    let sb = src as usize
+    if db == sb || count == 0 { return }
+    if db < sb || db >= sb + count {
+        mem_copy(dst, src, count)
+        return
+    }
+    var rem = count
+    while rem >= 8 {
+        rem -= 8
+        *((db + rem) as *u64) = *((sb + rem) as *u64)
+    }
+    while rem > 0 {
+        rem -= 1
+        *((db + rem) as *u8) = *((sb + rem) as *u8)
+    }
+}
+
 fn mem_eq(a: *u8, b: *u8, count: usize) -> bool {
+    let ab = a as usize
+    let bb = b as usize
+    if ab == bb { return true }
     var i: usize = 0
+    while i + 16 <= count {
+        if *((ab + i) as *u64) != *((bb + i) as *u64) { return false }
+        if *((ab + i + 8) as *u64) != *((bb + i + 8) as *u64) { return false }
+        i += 16
+    }
+    while i + 8 <= count {
+        if *((ab + i) as *u64) != *((bb + i) as *u64) { return false }
+        i += 8
+    }
     while i < count {
-        let ap = ((a as usize) + i) as *u8
-        let bp = ((b as usize) + i) as *u8
-        if *ap != *bp {
-            return false
-        }
+        if *((ab + i) as *u8) != *((bb + i) as *u8) { return false }
         i += 1
     }
     return true
+}
+
+fn mem_cmp(a: *u8, b: *u8, count: usize) -> i32 {
+    let ab = a as usize
+    let bb = b as usize
+    if ab == bb { return 0 }
+    var i: usize = 0
+    while i + 8 <= count {
+        if *((ab + i) as *u64) != *((bb + i) as *u64) { break }
+        i += 8
+    }
+    while i < count {
+        let av = *((ab + i) as *u8) as i32
+        let bv = *((bb + i) as *u8) as i32
+        if av != bv { return av - bv }
+        i += 1
+    }
+    return 0
+}
+
+// SWAR 8-byte byte scanner (returns index or -1).
+fn mem_find_byte(buf: *u8, len: usize, needle: u8) -> isize {
+    let base = buf as usize
+    let pat = (needle as u64) * 0x0101010101010101
+    let ones: u64 = 0x0101010101010101
+    let highs: u64 = 0x8080808080808080
+    var i: usize = 0
+    while i + 8 <= len {
+        let w = *((base + i) as *u64) ^ pat
+        if ((w - ones) & (~w) & highs) != 0 {
+            var k: usize = 0
+            while k < 8 {
+                if *((base + i + k) as *u8) == needle { return (i + k) as isize }
+                k += 1
+            }
+        }
+        i += 8
+    }
+    while i < len {
+        if *((base + i) as *u8) == needle { return i as isize }
+        i += 1
+    }
+    return -1
 }

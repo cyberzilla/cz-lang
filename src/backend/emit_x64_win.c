@@ -679,6 +679,11 @@ static bool emit_function(
             case IR_TRAP:
                 strbuf_push_cstr(out, "    ud2\n");
                 break;
+            case IR_SIMD_DOT_F32:
+            case IR_SIMD_DOT_F64:
+            case IR_SIMD_BLEND_PREMUL:
+                strbuf_push_cstr(out, "    ud2\n");
+                break;
             case IR_ATOMIC_LOAD:
                 emit_load_slot(out, d, "rcx", fn, offsets, ra, ins->a);
                 emit_load_scalar_addr(out, d, "rax", ins->type, "rcx");

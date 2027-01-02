@@ -426,6 +426,40 @@ static uint64_t lvm_exec(LpCtx *ctx, uint32_t fn_idx, const uint8_t **args, uint
         switch (ins->op) {
             case IR_NOP: case IR_LABEL: case IR_ASM: case IR_FENCE: break;
             case IR_TRAP: free(offs); free(mem); return false;
+            case IR_SIMD_DOT_F32: {
+                const float *pa = (const float *)(uintptr_t)lvm_rd(mem + offs[ins->a], NULL);
+                const float *pb = (const float *)(uintptr_t)lvm_rd(mem + offs[ins->b], NULL);
+                size_t n = (size_t)lvm_rd(mem + offs[ins->args[0]], fn->slots[ins->args[0]].type);
+                float sum = 0.0f;
+                if (pa && pb) { for (size_t i = 0; i < n; i++) sum += pa[i] * pb[i]; }
+                memcpy(mem + offs[ins->dst], &sum, 4);
+                break;
+            }
+            case IR_SIMD_DOT_F64: {
+                const double *pa = (const double *)(uintptr_t)lvm_rd(mem + offs[ins->a], NULL);
+                const double *pb = (const double *)(uintptr_t)lvm_rd(mem + offs[ins->b], NULL);
+                size_t n = (size_t)lvm_rd(mem + offs[ins->args[0]], fn->slots[ins->args[0]].type);
+                double sum = 0.0;
+                if (pa && pb) { for (size_t i = 0; i < n; i++) sum += pa[i] * pb[i]; }
+                memcpy(mem + offs[ins->dst], &sum, 8);
+                break;
+            }
+            case IR_SIMD_BLEND_PREMUL: {
+                uint8_t *pd = (uint8_t *)(uintptr_t)lvm_rd(mem + offs[ins->a], NULL);
+                const uint8_t *ps = (const uint8_t *)(uintptr_t)lvm_rd(mem + offs[ins->b], NULL);
+                size_t n = (size_t)lvm_rd(mem + offs[ins->args[0]], fn->slots[ins->args[0]].type);
+                if (pd && ps) {
+                    for (size_t i = 0; i < n; i++) {
+                        uint32_t inv = 255u - (uint32_t)ps[i * 4 + 3];
+                        for (size_t c = 0; c < 4; c++) {
+                            uint32_t t = (uint32_t)pd[i * 4 + c] * inv + 128u;
+                            uint32_t v = ((t + (t >> 8)) >> 8) + (uint32_t)ps[i * 4 + c];
+                            pd[i * 4 + c] = (uint8_t)(v > 255u ? 255u : v);
+                        }
+                    }
+                }
+                break;
+            }
             case IR_ATOMIC_LOAD: memcpy(mem + offs[ins->dst], (const void *)(uintptr_t)lvm_rd(mem + offs[ins->a], NULL), lvm_sz(ins->type)); break;
             case IR_ATOMIC_STORE: memcpy((void *)(uintptr_t)lvm_rd(mem + offs[ins->a], NULL), mem + offs[ins->b], lvm_sz(ins->src_type)); break;
             case IR_ATOMIC_FAA: {

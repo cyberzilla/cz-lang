@@ -106,6 +106,11 @@ typedef enum IrOp {
     IR_ADDR_FN,        /* dst = &func[sym_index] (native code pointer) */
     IR_TRAP,           /* deterministic hardware trap (ud2 / brk #1 / unreachable) for --safe */
 
+    /* Hardware SIMD kernels (SSE2 on x86_64, NEON on aarch64) */
+    IR_SIMD_DOT_F32,      /* dst: f32 = dot(a: *f32, b: *f32, args[0]: usize) */
+    IR_SIMD_DOT_F64,      /* dst: f64 = dot(a: *f64, b: *f64, args[0]: usize) */
+    IR_SIMD_BLEND_PREMUL, /* dst_rgba/bgra(a: *u32) = src_over(a, b: *u32, args[0]: usize) */
+
     /* Minimal string interpolation runtime (emitted only when used) */
     IR_FMT_BEGIN,      /* dst: str */
     IR_FMT_APPEND_STR, /* dst: str (updated), a: str */

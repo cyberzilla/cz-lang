@@ -1019,6 +1019,150 @@ bool emit_direct_code(
                 case IR_TRAP:
                     db_bytes(code, "\x0F\x0B", 2); /* ud2 */
                     break;
+                case IR_SIMD_DOT_F32: {
+                    em_load_rax_rbp(code, NULL, offs[ins->a]);
+                    db_bytes(code, "\x49\x89\xC2", 3); /* mov r10, rax (a) */
+                    em_load_rax_rbp(code, NULL, offs[ins->b]);
+                    db_bytes(code, "\x48\x89\xC1", 3); /* mov rcx, rax (b) */
+                    em_load_rax_rbp(code, fn->slots[ins->args[0]].type, offs[ins->args[0]]);
+                    db_bytes(code, "\x48\x89\xC2", 3); /* mov rdx, rax (n) */
+                    db_bytes(code, "\x0F\x57\xC0", 3); /* xorps xmm0, xmm0 */
+                    db_bytes(code, "\x48\x83\xFA\x04", 4); /* cmp rdx, 4 */
+                    db_u8(code, 0x72); size_t j_tail = code->len; db_u8(code, 0); /* jb tail */
+                    size_t vec_lp = code->len;
+                    db_bytes(code, "\x41\x0F\x10\x0A", 4); /* movups xmm1, [r10] */
+                    db_bytes(code, "\x0F\x10\x11", 3);     /* movups xmm2, [rcx] */
+                    db_bytes(code, "\x0F\x59\xCA", 3);     /* mulps xmm1, xmm2 */
+                    db_bytes(code, "\x0F\x58\xC1", 3);     /* addps xmm0, xmm1 */
+                    db_bytes(code, "\x49\x83\xC2\x10", 4); /* add r10, 16 */
+                    db_bytes(code, "\x48\x83\xC1\x10", 4); /* add rcx, 16 */
+                    db_bytes(code, "\x48\x83\xEA\x04", 4); /* sub rdx, 4 */
+                    db_bytes(code, "\x48\x83\xFA\x04", 4); /* cmp rdx, 4 */
+                    db_u8(code, 0x73); db_u8(code, (uint8_t)(int8_t)((int)vec_lp - (int)(code->len + 1))); /* jae vec_lp */
+                    db_bytes(code, "\x0F\x12\xC8", 3);     /* movhlps xmm1, xmm0 */
+                    db_bytes(code, "\x0F\x58\xC1", 3);     /* addps xmm0, xmm1 */
+                    db_bytes(code, "\x66\x0F\x70\xC8\x01", 5); /* pshufd xmm1, xmm0, 1 */
+                    db_bytes(code, "\xF3\x0F\x58\xC1", 4); /* addss xmm0, xmm1 */
+                    size_t tail_pos = code->len;
+                    code->data[j_tail] = (uint8_t)(tail_pos - (j_tail + 1));
+                    db_bytes(code, "\x48\x85\xD2", 3);     /* test rdx, rdx */
+                    db_u8(code, 0x74); size_t j_done = code->len; db_u8(code, 0); /* jz done */
+                    size_t sc_lp = code->len;
+                    db_bytes(code, "\xF3\x41\x0F\x10\x0A", 5); /* movss xmm1, [r10] */
+                    db_bytes(code, "\xF3\x0F\x10\x11", 4);     /* movss xmm2, [rcx] */
+                    db_bytes(code, "\xF3\x0F\x59\xCA", 4);     /* mulss xmm1, xmm2 */
+                    db_bytes(code, "\xF3\x0F\x58\xC1", 4);     /* addss xmm0, xmm1 */
+                    db_bytes(code, "\x49\x83\xC2\x04", 4);     /* add r10, 4 */
+                    db_bytes(code, "\x48\x83\xC1\x04", 4);     /* add rcx, 4 */
+                    db_bytes(code, "\x48\x83\xEA\x01", 4);     /* sub rdx, 1 */
+                    db_u8(code, 0x75); db_u8(code, (uint8_t)(int8_t)((int)sc_lp - (int)(code->len + 1))); /* jnz sc_lp */
+                    size_t done_pos = code->len;
+                    code->data[j_done] = (uint8_t)(done_pos - (j_done + 1));
+                    em_store_xmm0_rbp(code, ins->type, offs[ins->dst]);
+                    break;
+                }
+                case IR_SIMD_DOT_F64: {
+                    em_load_rax_rbp(code, NULL, offs[ins->a]);
+                    db_bytes(code, "\x49\x89\xC2", 3);
+                    em_load_rax_rbp(code, NULL, offs[ins->b]);
+                    db_bytes(code, "\x48\x89\xC1", 3);
+                    em_load_rax_rbp(code, fn->slots[ins->args[0]].type, offs[ins->args[0]]);
+                    db_bytes(code, "\x48\x89\xC2", 3);
+                    db_bytes(code, "\x66\x0F\x57\xC0", 4); /* xorpd xmm0, xmm0 */
+                    db_bytes(code, "\x48\x83\xFA\x02", 4); /* cmp rdx, 2 */
+                    db_u8(code, 0x72); size_t j_tail = code->len; db_u8(code, 0);
+                    size_t vec_lp = code->len;
+                    db_bytes(code, "\x66\x41\x0F\x10\x0A", 5); /* movupd xmm1, [r10] */
+                    db_bytes(code, "\x66\x0F\x10\x11", 4);     /* movupd xmm2, [rcx] */
+                    db_bytes(code, "\x66\x0F\x59\xCA", 4);     /* mulpd xmm1, xmm2 */
+                    db_bytes(code, "\x66\x0F\x58\xC1", 4);     /* addpd xmm0, xmm1 */
+                    db_bytes(code, "\x49\x83\xC2\x10", 4);     /* add r10, 16 */
+                    db_bytes(code, "\x48\x83\xC1\x10", 4);     /* add rcx, 16 */
+                    db_bytes(code, "\x48\x83\xEA\x02", 4);     /* sub rdx, 2 */
+                    db_bytes(code, "\x48\x83\xFA\x02", 4);     /* cmp rdx, 2 */
+                    db_u8(code, 0x73); db_u8(code, (uint8_t)(int8_t)((int)vec_lp - (int)(code->len + 1)));
+                    db_bytes(code, "\x0F\x12\xC8", 3);         /* movhlps xmm1, xmm0 */
+                    db_bytes(code, "\xF2\x0F\x58\xC1", 4);     /* addsd xmm0, xmm1 */
+                    size_t tail_pos = code->len;
+                    code->data[j_tail] = (uint8_t)(tail_pos - (j_tail + 1));
+                    db_bytes(code, "\x48\x85\xD2", 3);
+                    db_u8(code, 0x74); size_t j_done = code->len; db_u8(code, 0);
+                    db_bytes(code, "\xF2\x41\x0F\x10\x0A", 5); /* movsd xmm1, [r10] */
+                    db_bytes(code, "\xF2\x0F\x10\x11", 4);     /* movsd xmm2, [rcx] */
+                    db_bytes(code, "\xF2\x0F\x59\xCA", 4);     /* mulsd xmm1, xmm2 */
+                    db_bytes(code, "\xF2\x0F\x58\xC1", 4);     /* addsd xmm0, xmm1 */
+                    size_t done_pos = code->len;
+                    code->data[j_done] = (uint8_t)(done_pos - (j_done + 1));
+                    em_store_xmm0_rbp(code, ins->type, offs[ins->dst]);
+                    break;
+                }
+                case IR_SIMD_BLEND_PREMUL: {
+                    em_load_rax_rbp(code, NULL, offs[ins->a]);
+                    db_bytes(code, "\x49\x89\xC2", 3); /* r10 = dst */
+                    em_load_rax_rbp(code, NULL, offs[ins->b]);
+                    db_bytes(code, "\x48\x89\xC1", 3); /* rcx = src */
+                    em_load_rax_rbp(code, fn->slots[ins->args[0]].type, offs[ins->args[0]]);
+                    db_bytes(code, "\x48\x89\xC2", 3); /* rdx = n */
+                    db_bytes(code, "\x48\x85\xD2", 3); /* test rdx, rdx */
+                    db_bytes(code, "\x0F\x84", 2); size_t j_done0 = code->len; db_u32(code, 0); /* jz rel32 done */
+                    db_bytes(code, "\x66\x0F\x75\xE4", 4);     /* pcmpeqw xmm4, xmm4 */
+                    db_bytes(code, "\x66\x0F\x71\xD4\x0F", 5); /* psrlw xmm4, 15 */
+                    db_bytes(code, "\x66\x0F\x71\xF4\x07", 5); /* psllw xmm4, 7  (0x0080 x8) */
+                    db_bytes(code, "\x66\x0F\x75\xED", 4);     /* pcmpeqw xmm5, xmm5 */
+                    db_bytes(code, "\x66\x0F\x71\xD5\x08", 5); /* psrlw xmm5, 8  (0x00FF x8) */
+                    db_bytes(code, "\x48\x83\xFA\x02", 4);     /* cmp rdx, 2 */
+                    db_bytes(code, "\x0F\x82", 2); size_t j_tail = code->len; db_u32(code, 0); /* jb rel32 tail */
+                    size_t vec_lp = code->len;
+                    db_bytes(code, "\xF3\x41\x0F\x7E\x02", 5); /* movq xmm0, [r10] */
+                    db_bytes(code, "\xF3\x0F\x7E\x09", 4);     /* movq xmm1, [rcx] */
+                    db_bytes(code, "\x66\x0F\xEF\xD2", 4);     /* pxor xmm2, xmm2 */
+                    db_bytes(code, "\x66\x0F\x60\xC2", 4);     /* punpcklbw xmm0, xmm2 */
+                    db_bytes(code, "\x66\x0F\x60\xCA", 4);     /* punpcklbw xmm1, xmm2 */
+                    db_bytes(code, "\xF2\x0F\x70\xD1\xFF", 5); /* pshuflw xmm2, xmm1, 0xFF */
+                    db_bytes(code, "\xF3\x0F\x70\xD2\xFF", 5); /* pshufhw xmm2, xmm2, 0xFF */
+                    db_bytes(code, "\x66\x0F\x6F\xDD", 4);     /* movdqa xmm3, xmm5 */
+                    db_bytes(code, "\x66\x0F\xF9\xDA", 4);     /* psubw xmm3, xmm2 */
+                    db_bytes(code, "\x66\x0F\xD5\xC3", 4);     /* pmullw xmm0, xmm3 */
+                    db_bytes(code, "\x66\x0F\xFD\xC4", 4);     /* paddw xmm0, xmm4 */
+                    db_bytes(code, "\x66\x0F\x6F\xD0", 4);     /* movdqa xmm2, xmm0 */
+                    db_bytes(code, "\x66\x0F\x71\xD2\x08", 5); /* psrlw xmm2, 8 */
+                    db_bytes(code, "\x66\x0F\xFD\xC2", 4);     /* paddw xmm0, xmm2 */
+                    db_bytes(code, "\x66\x0F\x71\xD0\x08", 5); /* psrlw xmm0, 8 */
+                    db_bytes(code, "\x66\x0F\xDD\xC1", 4);     /* paddusw xmm0, xmm1 */
+                    db_bytes(code, "\x66\x0F\x67\xC0", 4);     /* packuswb xmm0, xmm0 */
+                    db_bytes(code, "\x66\x41\x0F\xD6\x02", 5); /* movq [r10], xmm0 */
+                    db_bytes(code, "\x49\x83\xC2\x08", 4);     /* add r10, 8 */
+                    db_bytes(code, "\x48\x83\xC1\x08", 4);     /* add rcx, 8 */
+                    db_bytes(code, "\x48\x83\xEA\x02", 4);     /* sub rdx, 2 */
+                    db_bytes(code, "\x48\x83\xFA\x02", 4);     /* cmp rdx, 2 */
+                    db_bytes(code, "\x0F\x83", 2); size_t j_vlp = code->len; db_u32(code, 0);
+                    patch_u32(code, j_vlp, (uint32_t)(int32_t)((int64_t)vec_lp - (int64_t)(j_vlp + 4)));
+                    size_t tail_pos = code->len;
+                    patch_u32(code, j_tail, (uint32_t)(tail_pos - (j_tail + 4)));
+                    db_bytes(code, "\x48\x85\xD2", 3);
+                    db_bytes(code, "\x0F\x84", 2); size_t j_done1 = code->len; db_u32(code, 0);
+                    db_bytes(code, "\x66\x41\x0F\x6E\x02", 5); /* movd xmm0, [r10] */
+                    db_bytes(code, "\x66\x0F\x6E\x09", 4);     /* movd xmm1, [rcx] */
+                    db_bytes(code, "\x66\x0F\xEF\xD2", 4);     /* pxor xmm2, xmm2 */
+                    db_bytes(code, "\x66\x0F\x60\xC2", 4);     /* punpcklbw xmm0, xmm2 */
+                    db_bytes(code, "\x66\x0F\x60\xCA", 4);     /* punpcklbw xmm1, xmm2 */
+                    db_bytes(code, "\xF2\x0F\x70\xD1\xFF", 5); /* pshuflw xmm2, xmm1, 0xFF */
+                    db_bytes(code, "\x66\x0F\x6F\xDD", 4);     /* movdqa xmm3, xmm5 */
+                    db_bytes(code, "\x66\x0F\xF9\xDA", 4);     /* psubw xmm3, xmm2 */
+                    db_bytes(code, "\x66\x0F\xD5\xC3", 4);     /* pmullw xmm0, xmm3 */
+                    db_bytes(code, "\x66\x0F\xFD\xC4", 4);     /* paddw xmm0, xmm4 */
+                    db_bytes(code, "\x66\x0F\x6F\xD0", 4);     /* movdqa xmm2, xmm0 */
+                    db_bytes(code, "\x66\x0F\x71\xD2\x08", 5); /* psrlw xmm2, 8 */
+                    db_bytes(code, "\x66\x0F\xFD\xC2", 4);     /* paddw xmm0, xmm2 */
+                    db_bytes(code, "\x66\x0F\x71\xD0\x08", 5); /* psrlw xmm0, 8 */
+                    db_bytes(code, "\x66\x0F\xDD\xC1", 4);     /* paddusw xmm0, xmm1 */
+                    db_bytes(code, "\x66\x0F\x67\xC0", 4);     /* packuswb xmm0, xmm0 */
+                    db_bytes(code, "\x66\x41\x0F\x7E\x02", 5); /* movd [r10], xmm0 */
+                    size_t done_pos = code->len;
+                    patch_u32(code, j_done0, (uint32_t)(done_pos - (j_done0 + 4)));
+                    patch_u32(code, j_done1, (uint32_t)(done_pos - (j_done1 + 4)));
+                    break;
+                }
                 case IR_ATOMIC_LOAD:
                     em_load_rcx_keep_rax(code, offs[ins->a]);
                     em_load_rax_from_rcx(code, ins->type);

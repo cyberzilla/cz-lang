@@ -752,7 +752,8 @@ static bool can_inline_leaf(const IrFunc *cal, uint32_t max_instrs) {
             op == IR_UI_SET_TEXT || op == IR_UI_GET_TEXT || op == IR_UI_SET_VALUE ||
             op == IR_UI_GET_VALUE || op == IR_UI_MARK_DIRTY ||
             op == IR_ATOMIC_LOAD || op == IR_ATOMIC_STORE ||
-            op == IR_ATOMIC_CAS || op == IR_ATOMIC_FAA || op == IR_FENCE || op == IR_ADDR_FN || op == IR_TRAP) {
+            op == IR_ATOMIC_CAS || op == IR_ATOMIC_FAA || op == IR_FENCE || op == IR_ADDR_FN || op == IR_TRAP ||
+            op == IR_SIMD_DOT_F32 || op == IR_SIMD_DOT_F64 || op == IR_SIMD_BLEND_PREMUL) {
             return false;
         }
         if (op == IR_RET && i + 1u != cal->instr_count) return false;

@@ -749,6 +749,111 @@ bool a64_emit_ir_funcs(
                 case IR_TRAP:
                     a64_i(&code, 0xD4200020u); /* brk #1 */
                     break;
+                case IR_SIMD_DOT_F32: {
+                    a64_ld_slot(&code, 9, NULL, offs[ins->a]);
+                    a64_ld_slot(&code, 10, NULL, offs[ins->b]);
+                    a64_ld_slot(&code, 11, fn->slots[ins->args[0]].type, offs[ins->args[0]]);
+                    a64_i(&code, 0x6F00E400u); /* movi v0.2d, #0 */
+                    a64_i(&code, 0xF100117Fu); /* cmp x11, #4 */
+                    size_t b_tail = a64_bcond_ph(&code, 3u); /* b.lo tail */
+                    size_t vec_lp = code.len;
+                    a64_i(&code, 0x3CC10521u); /* ldr q1, [x9], #16 */
+                    a64_i(&code, 0x3CC10542u); /* ldr q2, [x10], #16 */
+                    a64_i(&code, 0x4E22CC20u); /* fmla v0.4s, v1.4s, v2.4s */
+                    a64_i(&code, 0xF100116Bu); /* subs x11, x11, #4 */
+                    a64_i(&code, 0xF100117Fu); /* cmp x11, #4 */
+                    size_t b_vlp = a64_bcond_ph(&code, 2u); /* b.hs vec_lp */
+                    a64_patch_cb(&code, b_vlp, vec_lp);
+                    a64_i(&code, 0x6E20D400u); /* faddp v0.4s, v0.4s, v0.4s */
+                    a64_i(&code, 0x7E30D800u); /* faddp s0, v0.2s */
+                    a64_patch_cb(&code, b_tail, code.len);
+                    size_t b_done = a64_cbz_ph(&code, 11u);
+                    size_t sc_lp = code.len;
+                    a64_i(&code, 0xBC404521u); /* ldr s1, [x9], #4 */
+                    a64_i(&code, 0xBC404542u); /* ldr s2, [x10], #4 */
+                    a64_i(&code, 0x1F020020u); /* fmadd s0, s1, s2, s0 */
+                    a64_i(&code, 0xF100056Bu); /* subs x11, x11, #1 */
+                    size_t b_slp = a64_cbnz_ph(&code, 11u);
+                    a64_patch_cb(&code, b_slp, sc_lp);
+                    a64_patch_cb(&code, b_done, code.len);
+                    a64_st_fp(&code, 0, ins->type, offs[ins->dst]);
+                    break;
+                }
+                case IR_SIMD_DOT_F64: {
+                    a64_ld_slot(&code, 9, NULL, offs[ins->a]);
+                    a64_ld_slot(&code, 10, NULL, offs[ins->b]);
+                    a64_ld_slot(&code, 11, fn->slots[ins->args[0]].type, offs[ins->args[0]]);
+                    a64_i(&code, 0x6F00E400u); /* movi v0.2d, #0 */
+                    a64_i(&code, 0xF100097Fu); /* cmp x11, #2 */
+                    size_t b_tail = a64_bcond_ph(&code, 3u);
+                    size_t vec_lp = code.len;
+                    a64_i(&code, 0x3CC10521u); /* ldr q1, [x9], #16 */
+                    a64_i(&code, 0x3CC10542u); /* ldr q2, [x10], #16 */
+                    a64_i(&code, 0x4E62CC20u); /* fmla v0.2d, v1.2d, v2.2d */
+                    a64_i(&code, 0xF100096Bu); /* subs x11, x11, #2 */
+                    a64_i(&code, 0xF100097Fu); /* cmp x11, #2 */
+                    size_t b_vlp = a64_bcond_ph(&code, 2u);
+                    a64_patch_cb(&code, b_vlp, vec_lp);
+                    a64_i(&code, 0x7E70D800u); /* faddp d0, v0.2d */
+                    a64_patch_cb(&code, b_tail, code.len);
+                    size_t b_done = a64_cbz_ph(&code, 11u);
+                    a64_i(&code, 0xFC408521u); /* ldr d1, [x9], #8 */
+                    a64_i(&code, 0xFC408542u); /* ldr d2, [x10], #8 */
+                    a64_i(&code, 0x1F420020u); /* fmadd d0, d1, d2, d0 */
+                    a64_patch_cb(&code, b_done, code.len);
+                    a64_st_fp(&code, 0, ins->type, offs[ins->dst]);
+                    break;
+                }
+                case IR_SIMD_BLEND_PREMUL: {
+                    a64_ld_slot(&code, 9, NULL, offs[ins->a]);
+                    a64_ld_slot(&code, 10, NULL, offs[ins->b]);
+                    a64_ld_slot(&code, 11, fn->slots[ins->args[0]].type, offs[ins->args[0]]);
+                    size_t b_done0 = a64_cbz_ph(&code, 11u);
+                    a64_i(&code, 0x4F048404u); /* movi v4.8h, #128 */
+                    a64_i(&code, 0x4F0787E5u); /* movi v5.8h, #255 */
+                    a64_i(&code, 0xF100097Fu); /* cmp x11, #2 */
+                    size_t b_tail = a64_bcond_ph(&code, 3u);
+                    size_t vec_lp = code.len;
+                    a64_i(&code, 0xFD400120u); /* ldr d0, [x9] */
+                    a64_i(&code, 0xFC408541u); /* ldr d1, [x10], #8 */
+                    a64_i(&code, 0x2F08A400u); /* uxtl v0.8h, v0.8b */
+                    a64_i(&code, 0x2F08A421u); /* uxtl v1.8h, v1.8b */
+                    a64_i(&code, 0x0E0E0422u); /* dup v2.4h, v1.h[3] */
+                    a64_i(&code, 0x0E1E0423u); /* dup v3.4h, v1.h[7] */
+                    a64_i(&code, 0x6E180462u); /* ins v2.d[1], v3.d[0] */
+                    a64_i(&code, 0x6E6284A3u); /* sub v3.8h, v5.8h, v2.8h */
+                    a64_i(&code, 0x4E639C00u); /* mul v0.8h, v0.8h, v3.8h */
+                    a64_i(&code, 0x4E648400u); /* add v0.8h, v0.8h, v4.8h */
+                    a64_i(&code, 0x6F180402u); /* ushr v2.8h, v0.8h, #8 */
+                    a64_i(&code, 0x4E628400u); /* add v0.8h, v0.8h, v2.8h */
+                    a64_i(&code, 0x6F180400u); /* ushr v0.8h, v0.8h, #8 */
+                    a64_i(&code, 0x6E610C00u); /* uqadd v0.8h, v0.8h, v1.8h */
+                    a64_i(&code, 0x0E212800u); /* xtn v0.8b, v0.8h */
+                    a64_i(&code, 0xFC008520u); /* str d0, [x9], #8 */
+                    a64_i(&code, 0xF100096Bu); /* subs x11, x11, #2 */
+                    a64_i(&code, 0xF100097Fu); /* cmp x11, #2 */
+                    size_t b_vlp = a64_bcond_ph(&code, 2u);
+                    a64_patch_cb(&code, b_vlp, vec_lp);
+                    a64_patch_cb(&code, b_tail, code.len);
+                    size_t b_done1 = a64_cbz_ph(&code, 11u);
+                    a64_i(&code, 0xBD400120u); /* ldr s0, [x9] */
+                    a64_i(&code, 0xBC404541u); /* ldr s1, [x10], #4 */
+                    a64_i(&code, 0x2F08A400u); /* uxtl v0.8h, v0.8b */
+                    a64_i(&code, 0x2F08A421u); /* uxtl v1.8h, v1.8b */
+                    a64_i(&code, 0x0E0E0422u); /* dup v2.4h, v1.h[3] */
+                    a64_i(&code, 0x6E6284A3u); /* sub v3.8h, v5.8h, v2.8h */
+                    a64_i(&code, 0x4E639C00u); /* mul v0.8h, v0.8h, v3.8h */
+                    a64_i(&code, 0x4E648400u); /* add v0.8h, v0.8h, v4.8h */
+                    a64_i(&code, 0x6F180402u); /* ushr v2.8h, v0.8h, #8 */
+                    a64_i(&code, 0x4E628400u); /* add v0.8h, v0.8h, v2.8h */
+                    a64_i(&code, 0x6F180400u); /* ushr v0.8h, v0.8h, #8 */
+                    a64_i(&code, 0x6E610C00u); /* uqadd v0.8h, v0.8h, v1.8h */
+                    a64_i(&code, 0x0E212800u); /* xtn v0.8b, v0.8h */
+                    a64_i(&code, 0xBC004520u); /* str s0, [x9], #4 */
+                    a64_patch_cb(&code, b_done0, code.len);
+                    a64_patch_cb(&code, b_done1, code.len);
+                    break;
+                }
                 case IR_ATOMIC_LOAD: {
                     bool is64 = (ins->type && ins->type->size == 8u);
                     a64_ld_slot(&code, 10, NULL, offs[ins->a]);
