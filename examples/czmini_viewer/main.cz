@@ -1,0 +1,468 @@
+// examples/czmini_viewer/main.cz — czMini v0.1: Zero-Edge Standalone CZML v1 Desktop Viewer (Win32 + OS ClearType)
+// Demonstrates Opera Mini OBML-inspired thin-client rendering:
+//   - Single arena flat scene graph (std.czml) + zlib wire payload
+//   - Anti-aliased rounded rects, gradients, embedded PNG poster (decoded via std.image + std.img_cache LRU)
+//   - Crisp OS-native Win32 ClearType text shaping (CreateFontW / TextOutW)
+//   - Sticky header, mouse-wheel virtualized scrolling, 0-ms local Micro-Action buttons (Subscribe / Toggle Desc / Theme / Media Slot)
+//   - Zero Edge, zero WebView2, zero external DLLs!
+//
+// Build: .\build\cz.exe build examples/czmini_viewer/main.cz --mode=gui --app-name="czMini Viewer" -o build/czmini_viewer.exe
+// Smoke: .\build\czmini_viewer.exe --smoke-test
+
+use std.sys
+use std.time
+use std.mem
+use std.codec_common
+use std.image
+use std.img_cache
+use std.czml
+
+#if target.os == "windows"
+const WS_OVERLAPPEDWINDOW: u32 = 0x00CF0000
+const WS_VISIBLE: u32 = 0x10000000
+const CW_USEDEFAULT: i32 = -2147483648
+const WM_DESTROY: u32 = 0x0002
+const WM_PAINT: u32 = 0x000F
+const WM_SIZE: u32 = 0x0005
+const WM_MOUSEWHEEL: u32 = 0x020A
+const WM_LBUTTONDOWN: u32 = 0x0201
+const WM_KEYDOWN: u32 = 0x0100
+const WM_ERASEBKGND: u32 = 0x0014
+const VK_ESCAPE: usize = 0x1B
+const SRCCOPY: u32 = 0x00CC0020
+const TRANSPARENT_BK: i32 = 1
+const FW_NORMAL: i32 = 400
+const FW_BOLD: i32 = 700
+const DEFAULT_CHARSET: u32 = 1
+const CLEARTYPE_QUALITY: u32 = 5
+const CP_UTF8: u32 = 65001
+
+const VIEW_W: i32 = 460
+const VIEW_H: i32 = 760
+
+struct BitmapInfoHeader {
+    biSize: u32,
+    biWidth: i32,
+    biHeight: i32,
+    biPlanes: u16,
+    biBitCount: u16,
+    biCompression: u32,
+    biSizeImage: u32,
+    biXPelsPerMeter: i32,
+    biYPelsPerMeter: i32,
+    biClrUsed: u32,
+    biClrImportant: u32
+}
+
+struct PaintStruct {
+    hdc: ptr,
+    fErase: i32,
+    rcL: i32, rcT: i32, rcR: i32, rcB: i32,
+    fRestore: i32,
+    fIncUpdate: i32,
+    rgbReserved: [32]u8
+}
+
+struct WndClassA {
+    style: u32,
+    lpfnWndProc: ptr,
+    cbClsExtra: i32,
+    cbWndExtra: i32,
+    hInstance: ptr,
+    hIcon: ptr,
+    hCursor: ptr,
+    hbrBackground: ptr,
+    lpszMenuName: ptr,
+    lpszClassName: ptr
+}
+
+struct WinMsg {
+    hwnd: ptr,
+    message: u32,
+    wParam: usize,
+    lParam: isize,
+    time: u32,
+    ptX: i32,
+    ptY: i32
+}
+
+struct WinRect { left: i32, top: i32, right: i32, bottom: i32 }
+
+extern "kernel32.dll" fn GetModuleHandleA(name: ptr) -> ptr
+extern "kernel32.dll" fn GetCommandLineA() -> ptr
+extern "kernel32.dll" fn MultiByteToWideChar(cp: u32, flags: u32, src: ptr, slen: i32, dst: ptr, dcap: i32) -> i32
+extern "user32.dll" fn RegisterClassA(wc: ptr) -> u16
+extern "user32.dll" fn AdjustWindowRect(rect: ptr, style: u32, menu: bool) -> bool
+extern "user32.dll" fn CreateWindowExA(ex: u32, cls: ptr, title: ptr, style: u32, x: i32, y: i32, w: i32, h: i32, p: ptr, m: ptr, hi: ptr, pr: ptr) -> ptr
+extern "user32.dll" fn DestroyWindow(hwnd: ptr) -> bool
+extern "user32.dll" fn DefWindowProcA(hwnd: ptr, msg: u32, wp: usize, lp: isize) -> isize
+extern "user32.dll" fn GetMessageA(msg: ptr, hwnd: ptr, mn: u32, mx: u32) -> i32
+extern "user32.dll" fn TranslateMessage(msg: ptr) -> bool
+extern "user32.dll" fn DispatchMessageA(msg: ptr) -> isize
+extern "user32.dll" fn PostQuitMessage(code: i32) -> void
+extern "user32.dll" fn InvalidateRect(hwnd: ptr, rc: ptr, erase: bool) -> bool
+extern "user32.dll" fn BeginPaint(hwnd: ptr, ps: ptr) -> ptr
+extern "user32.dll" fn EndPaint(hwnd: ptr, ps: ptr) -> bool
+extern "user32.dll" fn LoadCursorA(hi: ptr, name: ptr) -> ptr
+extern "gdi32.dll" fn CreateCompatibleDC(hdc: ptr) -> ptr
+extern "gdi32.dll" fn DeleteDC(hdc: ptr) -> bool
+extern "gdi32.dll" fn CreateDIBSection(hdc: ptr, bmi: ptr, usage: u32, bits: *ptr, sec: ptr, off: u32) -> ptr
+extern "gdi32.dll" fn SelectObject(hdc: ptr, obj: ptr) -> ptr
+extern "gdi32.dll" fn DeleteObject(obj: ptr) -> bool
+extern "gdi32.dll" fn BitBlt(dst: ptr, x: i32, y: i32, w: i32, h: i32, src: ptr, sx: i32, sy: i32, rop: u32) -> bool
+extern "gdi32.dll" fn SetBkMode(hdc: ptr, mode: i32) -> i32
+extern "gdi32.dll" fn SetTextColor(hdc: ptr, color: u32) -> u32
+extern "gdi32.dll" fn TextOutW(hdc: ptr, x: i32, y: i32, s: ptr, len: i32) -> bool
+extern "gdi32.dll" fn CreateFontW(h: i32, w: i32, esc: i32, ori: i32, wt: i32, it: u32, ul: u32, so: u32, cs: u32, op: u32, cp: u32, q: u32, pf: u32, face: ptr) -> ptr
+
+state g_hwnd: ptr = null
+state g_memdc: ptr = null
+state g_dib: ptr = null
+state g_bits: ptr = null
+state g_font_reg: ptr = null
+state g_font_bold: ptr = null
+state g_font_sm: ptr = null
+state g_arena_buf: ptr = null
+state g_page_ptr: ptr = null
+state g_cache_ptr: ptr = null
+state g_entries_ptr: ptr = null
+state g_wire_bytes: u32 = 0
+state g_decode_ms: i64 = 0
+state g_last_paint_ms: i64 = 0
+state g_tick: u64 = 1
+state g_dark: bool = true
+state g_smoke: bool = false
+state g_media_msg: bool = false
+state g_subbed: bool = false
+
+fn page_p() -> *CzmlPage { return g_page_ptr as *CzmlPage }
+fn cache_p() -> *ImgCache { return g_cache_ptr as *ImgCache }
+
+fn argb_to_cref(c: u32) -> u32 {
+    let r = (c >> 16) & 0xFF
+    let g = (c >> 8) & 0xFF
+    let b = c & 0xFF
+    return r | (g << 8) | (b << 16)
+}
+
+fn cstr_contains(hay: ptr, needle: str) -> bool {
+    if hay == null { return false }
+    let hp = hay as *u8
+    let np = needle.ptr as *u8
+    var i: usize = 0
+    while hp[i] != 0 {
+        var j: usize = 0
+        while j < needle.len && hp[i + j] == np[j] { j += 1 }
+        if j == needle.len { return true }
+        i += 1
+    }
+    return false
+}
+
+fn draw_text_utf8(hdc: ptr, x: i32, y: i32, s_ptr: ptr, s_len: usize, color_argb: u32, bold: bool, small: bool) -> void {
+    if s_len == 0 || s_ptr == null { return }
+    var wbuf: [256]u16 = [0; 256]
+    let wlen = MultiByteToWideChar(CP_UTF8, 0, s_ptr, s_len as i32, &wbuf[0] as ptr, 255)
+    if wlen <= 0 { return }
+    var f = g_font_reg
+    if bold { f = g_font_bold } else if small { f = g_font_sm }
+    let _old = SelectObject(hdc, f)
+    let _tk = SetTextColor(hdc, argb_to_cref(color_argb))
+    let _ok = TextOutW(hdc, x, y, &wbuf[0] as ptr, wlen)
+}
+
+// Builds a rich mock YouTube-style CZML v1 page encoded with zlib + embedded PNG poster.
+fn build_demo_czml(out: *CodecBuf) -> void {
+    var enc = CzmlEncoder{}
+    czml_enc_init(&enc, 1, VIEW_W as u16, VIEW_H as u16)
+
+    let s_logo = czml_enc_add_str(&enc, "czMini  •  CZML v1")
+    let s_theme = czml_enc_add_str(&enc, "Theme")
+    let s_vtitle = czml_enc_add_str(&enc, "Building a Zero-Edge Browser Engine in Cz-lang")
+    let s_meta = czml_enc_add_str(&enc, "Cyberzilla  •  128K views  •  1080p60 Native Slot")
+    let s_sub = czml_enc_add_str(&enc, "Subscribe")
+    let s_subbed = czml_enc_add_str(&enc, "Subscribed")
+    let s_desc_btn = czml_enc_add_str(&enc, "Toggle Description")
+    let s_desc = czml_enc_add_str(&enc, "UI stays tiny via CZML display-list + SSE2/NEON blit; video plays in native MEDIA_SLOT.")
+    let s_play = czml_enc_add_str(&enc, "▶  Native MEDIA_SLOT (Click to trigger)")
+    let s_c1 = czml_enc_add_str(&enc, "Zero Edge / Zero WebView2 / Zero Gradle")
+    let s_c2 = czml_enc_add_str(&enc, "Single arena allocator — 0 memory leaks on navigation")
+    let s_c3 = czml_enc_add_str(&enc, "Y-bucket viewport culling keeps scrolling O(viewport)")
+    let s_c4 = czml_enc_add_str(&enc, "Hardware SSE2 (x64) & NEON (ARM64) alpha compositing")
+    let s_c5 = czml_enc_add_str(&enc, "Ready for Fase 2: Self-hosted TLS 1.3 CZML Proxy")
+
+    // Synthesize a rich 436x210 video poster PNG inside pure-Cz memory
+    let pw: usize = 436
+    let ph: usize = 210
+    let pbytes = pw * ph * 4
+    let poster = sys_alloc(pbytes) as *u8
+    var ps = img_surface_init(poster, pw, ph, pw * 4, IMG_FMT_RGBA8)
+    var yy: usize = 0
+    while yy < ph {
+        let rr = (14 + (yy * 32) / ph) as u8
+        let gg = (20 + (yy * 56) / ph) as u8
+        let bb = (44 + (yy * 130) / ph) as u8
+        img_fill_rect(&ps, 0, yy as i32, pw as i32, 1, rr, gg, bb, 255)
+        yy += 1
+    }
+    img_fill_rounded_rect(&ps, 24, 24, 150, 32, 16, 6, 182, 212, 220)
+    img_fill_rounded_rect(&ps, 182, 69, 72, 72, 36, 239, 68, 68, 245)
+    img_fill_rect(&ps, 208, 89, 8, 32, 255, 255, 255, 255)
+    img_fill_rect(&ps, 216, 95, 8, 20, 255, 255, 255, 255)
+    img_fill_rect(&ps, 224, 101, 6, 8, 255, 255, 255, 255)
+    var png = CodecBuf{}; cbuf_init(&png)
+    let _pe = image_encode_png_rgba_full(poster, pw, ph, &png)
+    let _fp = sys_free_sized(poster as ptr, pbytes)
+    let a_poster = czml_enc_add_asset(&enc, CZML_ASSET_PNG, png.data, png.len, true)
+    cbuf_free(&png)
+
+    let act_theme = czml_enc_add_action(&enc, CZML_ACT_SET_COLOR, 10, 0xFF2563EB, 0)
+    let act_media = czml_enc_add_action(&enc, CZML_ACT_MEDIA_PLAY, 10, 0, 0)
+    let act_sub = czml_enc_add_action(&enc, CZML_ACT_SET_TEXT, 31, 0, s_subbed)
+    let act_desc = czml_enc_add_action(&enc, CZML_ACT_TOGGLE_VIS, 40, 0, 0)
+
+    // Scrollable content nodes
+    // Node 10: Video MEDIA_SLOT with embedded compressed PNG poster
+    czml_enc_add_node(&enc, 10, CZML_OP_MEDIA_SLOT, CZML_NF_VISIBLE, 12, 68, 436, 210, 0xFF0F172A, 0xFF334155, 12, 1, 0, 0, a_poster, act_media)
+    czml_enc_add_node(&enc, 11, CZML_OP_GRADIENT, CZML_NF_VISIBLE, 12, 224, 436, 54, 0x00000000, 0xCC09090B, 0, 0, 0, 0, 0, 0)
+    czml_enc_add_node(&enc, 12, CZML_OP_TEXT, CZML_NF_VISIBLE | CZML_NF_BOLD, 24, 246, 390, 20, 0xFFF8FAFC, 0, 0, 0, 12, s_play, 0, 0)
+
+    // Video title & metadata
+    czml_enc_add_node(&enc, 20, CZML_OP_TEXT, CZML_NF_VISIBLE | CZML_NF_BOLD, 14, 290, 430, 22, 0xFFF8FAFC, 0, 0, 0, 15, s_vtitle, 0, 0)
+    czml_enc_add_node(&enc, 21, CZML_OP_TEXT, CZML_NF_VISIBLE, 14, 316, 430, 18, 0xFF94A3B8, 0, 0, 0, 12, s_meta, 0, 0)
+
+    // Action row (Subscribe + Toggle Description)
+    czml_enc_add_node(&enc, 30, CZML_OP_RECT, CZML_NF_VISIBLE, 14, 344, 118, 34, 0xFFEF4444, 0, 17, 0, 0, 0, 0, act_sub)
+    czml_enc_add_node(&enc, 31, CZML_OP_TEXT, CZML_NF_VISIBLE | CZML_NF_BOLD, 36, 353, 90, 18, 0xFFFFFFFF, 0, 0, 0, 12, s_sub, 0, 0)
+    czml_enc_add_node(&enc, 32, CZML_OP_RECT, CZML_NF_VISIBLE, 142, 344, 150, 34, 0xFF27272A, 0xFF3F3F46, 17, 1, 0, 0, 0, act_desc)
+    czml_enc_add_node(&enc, 33, CZML_OP_TEXT, CZML_NF_VISIBLE, 160, 353, 126, 18, 0xFFE4E4E7, 0, 0, 0, 12, s_desc_btn, 0, 0)
+
+    // Node 40/41: Collapsible Description card (0-ms TOGGLE_VIS)
+    czml_enc_add_node(&enc, 40, CZML_OP_RECT, CZML_NF_VISIBLE, 12, 392, 436, 56, 0xFF18181B, 0xFF27272A, 10, 1, 0, 0, 0, act_desc)
+    czml_enc_add_node(&enc, 41, CZML_OP_TEXT, CZML_NF_VISIBLE, 24, 410, 410, 20, 0xFFCBD5E1, 0, 0, 0, 12, s_desc, 0, 0)
+
+    // Scrollable feed cards (demonstrating Y-bucket culling)
+    let msgs: [5]u32 = [s_c1, s_c2, s_c3, s_c4, s_c5]
+    var ci: usize = 0
+    while ci < 18 {
+        let cy = 466 + (ci as i32) * 84
+        czml_enc_add_node(&enc, (100 + ci * 2) as u32, CZML_OP_RECT, CZML_NF_VISIBLE, 12, cy, 436, 72, 0xFF18181B, 0xFF27272A, 10, 1, 0, 0, 0, 0)
+        czml_enc_add_node(&enc, (101 + ci * 2) as u32, CZML_OP_TEXT, CZML_NF_VISIBLE, 26, cy + 26, 404, 20, 0xFFE2E8F0, 0, 0, 0, 13, msgs[ci % 5], 0, 0)
+        ci += 1
+    }
+
+    // Sticky top header drawn last on top
+    czml_enc_add_node(&enc, 1, CZML_OP_RECT, CZML_NF_VISIBLE | CZML_NF_STICKY, 0, 0, VIEW_W, 54, 0xFF111827, 0xFF1F2937, 0, 1, 0, 0, 0, 0)
+    czml_enc_add_node(&enc, 2, CZML_OP_TEXT, CZML_NF_VISIBLE | CZML_NF_STICKY | CZML_NF_BOLD, 16, 16, 220, 24, 0xFF38BDF8, 0, 0, 0, 16, s_logo, 0, 0)
+    czml_enc_add_node(&enc, 3, CZML_OP_RECT, CZML_NF_VISIBLE | CZML_NF_STICKY, 368, 11, 78, 32, 0xFF27272A, 0xFF3F3F46, 8, 1, 0, 0, 0, act_theme)
+    czml_enc_add_node(&enc, 4, CZML_OP_TEXT, CZML_NF_VISIBLE | CZML_NF_STICKY, 384, 18, 52, 18, 0xFFF8FAFC, 0, 0, 0, 12, s_theme, 0, 0)
+
+    let _ok = czml_enc_finish(&enc, true, out)
+    czml_enc_free(&enc)
+}
+
+fn render_frame(hdc_dst: ptr) -> void {
+    let p = page_p()
+    let c = cache_p()
+    let t0 = time_now_ms()
+    var bg: u32 = 0xFF09090B
+    if !g_dark { bg = 0xFFF1F5F9 }
+
+    var surf = img_surface_init(g_bits as *u8, VIEW_W as usize, VIEW_H as usize, (VIEW_W * 4) as usize, IMG_FMT_BGRA8)
+    let drawn = czml_paint_page(p, &surf, c, g_tick, bg)
+    g_tick += 1
+
+    // Crisp OS-native ClearType text overlay (matches CZML painter order: non-sticky then sticky)
+    let _bm = SetBkMode(g_memdc, TRANSPARENT_BK)
+    let vy0 = p.scroll_y
+    let vy1 = p.scroll_y + VIEW_H
+    var i: usize = 0
+    while i < p.node_count {
+        let nd = &p.nodes[i]
+        if nd.op == CZML_OP_TEXT && (nd.flags & CZML_NF_VISIBLE) != 0 && (nd.flags & CZML_NF_STICKY) == 0 {
+            if nd.y + nd.h >= vy0 && nd.y <= vy1 {
+                var tp: ptr = null
+                var tl: usize = 0
+                if czml_get_str(p, nd.str_id, &tp, &tl) {
+                    var tc = nd.color
+                    if !g_dark && tc == 0xFFF8FAFC { tc = 0xFF0F172A }
+                    if !g_dark && tc == 0xFFE2E8F0 { tc = 0xFF1E293B }
+                    draw_text_utf8(g_memdc, nd.x, nd.y - p.scroll_y, tp, tl, tc, (nd.flags & CZML_NF_BOLD) != 0, nd.font_size <= 12)
+                }
+            }
+        }
+        i += 1
+    }
+    i = 0
+    while i < p.node_count {
+        let nd = &p.nodes[i]
+        if nd.op == CZML_OP_TEXT && (nd.flags & CZML_NF_VISIBLE) != 0 && (nd.flags & CZML_NF_STICKY) != 0 {
+            var tp: ptr = null
+            var tl: usize = 0
+            if czml_get_str(p, nd.str_id, &tp, &tl) {
+                draw_text_utf8(g_memdc, nd.x, nd.y, tp, tl, nd.color, (nd.flags & CZML_NF_BOLD) != 0, nd.font_size <= 12)
+            }
+        }
+        i += 1
+    }
+
+    // Bottom performance HUD bar (real measurements)
+    img_fill_rect(&surf, 0, VIEW_H - 28, VIEW_W, 28, 17, 24, 39, 235)
+    let hud = "CZML: {g_wire_bytes}B | dec {g_decode_ms}ms | nodes {drawn}/{p.node_count} | frame {g_last_paint_ms}ms | cache H:{c.hits}/M:{c.misses}"
+    draw_text_utf8(g_memdc, 10, VIEW_H - 21, hud.ptr as ptr, hud.len, 0xFF38BDF8, false, true)
+    if g_media_msg {
+        let mtxt = "MEDIA_SLOT #10 triggered (ready for MediaFoundation / libmpv)"
+        draw_text_utf8(g_memdc, 22, 74, mtxt.ptr as ptr, mtxt.len, 0xFFF59E0B, true, true)
+    }
+
+    if hdc_dst != null {
+        let _bb = BitBlt(hdc_dst, 0, 0, VIEW_W, VIEW_H, g_memdc, 0, 0, SRCCOPY)
+    }
+    g_last_paint_ms = time_now_ms() - t0
+}
+
+fn wnd_proc(hwnd: ptr, msg: u32, wp: usize, lp: isize) -> isize {
+    if msg == WM_ERASEBKGND { return 1 }
+    if msg == WM_PAINT {
+        var ps = PaintStruct{}
+        let hdc = BeginPaint(hwnd, &ps as ptr)
+        render_frame(hdc)
+        let _ep = EndPaint(hwnd, &ps as ptr)
+        return 0
+    }
+    if msg == WM_MOUSEWHEEL {
+        let delta = ((wp >> 16) as i16) as i32
+        let p = page_p()
+        p.scroll_y -= (delta / 120) * 56
+        if p.scroll_y < 0 { p.scroll_y = 0 }
+        let max_sc = (p.header.content_h as i32) - (VIEW_H - 60)
+        if max_sc > 0 && p.scroll_y > max_sc { p.scroll_y = max_sc }
+        p.dirty_flags = p.dirty_flags | CZML_DIRTY_COMPOSITE
+        let _ir = InvalidateRect(hwnd, null, false)
+        return 0
+    }
+    if msg == WM_LBUTTONDOWN {
+        let mx = (lp & 0xFFFF) as i32
+        let my = ((lp >> 16) & 0xFFFF) as i32
+        let p = page_p()
+        let hit = czml_hit_test(p, mx, my)
+        if hit == 3 {
+            g_dark = !g_dark
+            p.dirty_flags = p.dirty_flags | CZML_DIRTY_PAINT
+            let _ir = InvalidateRect(hwnd, null, false)
+        } else if hit == 30 {
+            if !g_subbed {
+                g_subbed = true
+                let idx = czml_find_node(p, 30)
+                if idx >= 0 { p.nodes[idx as usize].color = 0xFF3F3F46 }
+                let _ex = czml_exec_action(p, p.nodes[idx as usize].action_id)
+                let _ir = InvalidateRect(hwnd, null, false)
+            }
+        } else if hit == 32 || hit == 40 {
+            let idx = czml_find_node(p, 40)
+            if idx >= 0 {
+                let _ex = czml_exec_action(p, p.nodes[idx as usize].action_id)
+                let idx_t = czml_find_node(p, 41)
+                if idx_t >= 0 { p.nodes[idx_t as usize].flags = p.nodes[idx_t as usize].flags ^ CZML_NF_VISIBLE }
+                let _ir = InvalidateRect(hwnd, null, false)
+            }
+        } else if hit == 10 {
+            g_media_msg = !g_media_msg
+            p.dirty_flags = p.dirty_flags | CZML_DIRTY_PAINT
+            let _ir = InvalidateRect(hwnd, null, false)
+        }
+        return 0
+    }
+    if msg == WM_KEYDOWN && wp == VK_ESCAPE {
+        let _dw = DestroyWindow(hwnd)
+        return 0
+    }
+    if msg == WM_DESTROY {
+        PostQuitMessage(0)
+        return 0
+    }
+    return DefWindowProcA(hwnd, msg, wp, lp)
+}
+
+fn main() -> i32 {
+    g_smoke = cstr_contains(GetCommandLineA(), "--smoke-test")
+    let hinst = GetModuleHandleA(null)
+
+    let arena_cap: usize = 512 * 1024
+    g_arena_buf = sys_alloc(arena_cap)
+    g_page_ptr = sys_alloc(sizeof(CzmlPage))
+    g_cache_ptr = sys_alloc(sizeof(ImgCache))
+    g_entries_ptr = sys_alloc(sizeof(ImgCacheEntry) * 16)
+    img_cache_init(cache_p(), g_entries_ptr as *ImgCacheEntry, 16, 8 * 1024 * 1024)
+
+    var wire = CodecBuf{}; cbuf_init(&wire)
+    build_demo_czml(&wire)
+    g_wire_bytes = wire.len as u32
+    let t0 = time_now_ms()
+    let ds = czml_decode(wire.data, wire.len, g_arena_buf as *u8, arena_cap, page_p())
+    g_decode_ms = time_now_ms() - t0
+    cbuf_free(&wire)
+    if ds != CZML_OK { return 2 }
+
+    // Create top-down 32-bit DIB section (zero GDI+ dependency!)
+    g_memdc = CreateCompatibleDC(null)
+    var bmi = BitmapInfoHeader {
+        biSize: 40, biWidth: VIEW_W, biHeight: 0 - VIEW_H,
+        biPlanes: 1, biBitCount: 32, biCompression: 0,
+        biSizeImage: (VIEW_W * VIEW_H * 4) as u32,
+        biXPelsPerMeter: 0, biYPelsPerMeter: 0, biClrUsed: 0, biClrImportant: 0
+    }
+    g_dib = CreateDIBSection(g_memdc, &bmi as ptr, 0, &g_bits, null, 0)
+    if g_dib == null || g_bits == null { return 3 }
+    let _so = SelectObject(g_memdc, g_dib)
+
+    var face: [9]u16 = [83, 101, 103, 111, 101, 32, 85, 73, 0] // "Segoe UI"
+    g_font_reg = CreateFontW(-14, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, &face[0] as ptr)
+    g_font_bold = CreateFontW(-15, 0, 0, 0, FW_BOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, &face[0] as ptr)
+    g_font_sm = CreateFontW(-12, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, &face[0] as ptr)
+
+    if g_smoke {
+        render_frame(null)
+        let _a = wnd_proc(null, WM_LBUTTONDOWN, 0, ((120 << 16) | 100) as isize) // click MEDIA_SLOT
+        render_frame(null)
+        let _b = wnd_proc(null, WM_LBUTTONDOWN, 0, ((356 << 16) | 180) as isize) // click Subscribe
+        render_frame(null)
+        sys.println("SMOKE_OK wire={g_wire_bytes}B dec={g_decode_ms}ms nodes={page_p().node_count} cache_hits={cache_p().hits}")
+        img_cache_clear(cache_p())
+        let _d1 = DeleteObject(g_font_reg); let _d2 = DeleteObject(g_font_bold); let _d3 = DeleteObject(g_font_sm)
+        let _d4 = DeleteObject(g_dib); let _d5 = DeleteDC(g_memdc)
+        return 0
+    }
+
+    let cls_name = "CzMiniViewerClass"
+    var wc = WndClassA {
+        style: 3, lpfnWndProc: fn_addr(wnd_proc), cbClsExtra: 0, cbWndExtra: 0,
+        hInstance: hinst, hIcon: null, hCursor: LoadCursorA(null, 32512 as ptr),
+        hbrBackground: null, lpszMenuName: null, lpszClassName: cls_name.ptr as ptr
+    }
+    let _rc = RegisterClassA(&wc as ptr)
+    var rect = WinRect { left: 0, top: 0, right: VIEW_W, bottom: VIEW_H }
+    let _ar = AdjustWindowRect(&rect as ptr, WS_OVERLAPPEDWINDOW, false)
+    let title = "czMini — Zero-Edge CZML v1 Viewer"
+    g_hwnd = CreateWindowExA(0, cls_name.ptr as ptr, title.ptr as ptr, WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+        CW_USEDEFAULT, CW_USEDEFAULT, rect.right - rect.left, rect.bottom - rect.top, null, null, hinst, null)
+    if g_hwnd == null { return 4 }
+
+    var msg = WinMsg{}
+    while GetMessageA(&msg as ptr, null, 0, 0) > 0 {
+        let _tm = TranslateMessage(&msg as ptr)
+        let _dm = DispatchMessageA(&msg as ptr)
+    }
+
+    img_cache_clear(cache_p())
+    let _d1 = DeleteObject(g_font_reg); let _d2 = DeleteObject(g_font_bold); let _d3 = DeleteObject(g_font_sm)
+    let _d4 = DeleteObject(g_dib); let _d5 = DeleteDC(g_memdc)
+    let _fa = sys_free_sized(g_arena_buf, arena_cap)
+    return 0
+}
+#else
+fn main() -> i32 {
+    sys.println("czmini_viewer GUI demo targets win-x64 (run _test_czml.cz for cross-OS headless test).")
+    return 0
+}
+#endif

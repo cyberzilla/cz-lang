@@ -1,0 +1,201 @@
+// examples/czmini_viewer/_test_czml.cz — Comprehensive CZML v1 unit, security & 10k-node stress benchmark
+use std.sys
+use std.time
+use std.mem
+use std.codec_common
+use std.image
+use std.img_cache
+use std.czml
+
+fn main() -> i32 {
+    var passes: i32 = 0
+    var fails: i32 = 0
+
+    // 1. Encode rich page with strings, embedded PNG asset, micro-actions, sticky header, media slot
+    var enc = CzmlEncoder{}
+    czml_enc_init(&enc, 7, 420, 780)
+    let s_title = czml_enc_add_str(&enc, "czMini — Opera Mini Modern")
+    let s_sub = czml_enc_add_str(&enc, "Subscribe")
+    let s_subbed = czml_enc_add_str(&enc, "Subscribed")
+    let s_url = czml_enc_add_str(&enc, "https://github.com/cyberzilla/cz-lang")
+
+    // Generate 64x40 RGBA PNG thumbnail in-memory
+    var thumb_px: [10240]u8 = [0; 10240]
+    var i: usize = 0
+    while i < 64 * 40 {
+        let x = i % 64; let y = i / 64
+        thumb_px[i * 4 + 0] = (x * 4) as u8
+        thumb_px[i * 4 + 1] = (y * 6) as u8
+        thumb_px[i * 4 + 2] = 220
+        thumb_px[i * 4 + 3] = 255
+        i += 1
+    }
+    var png_buf = CodecBuf{}; cbuf_init(&png_buf)
+    let _pe = image_encode_png_rgba_full(&thumb_px[0], 64, 40, &png_buf)
+    let a_thumb = czml_enc_add_asset(&enc, CZML_ASSET_PNG, png_buf.data, png_buf.len, true)
+    cbuf_free(&png_buf)
+
+    let act_toggle = czml_enc_add_action(&enc, CZML_ACT_TOGGLE_VIS, 5, 0, 0)
+    let act_sub_txt = czml_enc_add_action(&enc, CZML_ACT_SET_TEXT, 3, 0, s_subbed)
+    let act_media = czml_enc_add_action(&enc, CZML_ACT_MEDIA_PLAY, 4, 0, 0)
+    let act_nav = czml_enc_add_action(&enc, CZML_ACT_NAV_URL, 0, 0, s_url)
+
+    // Node 1: sticky header
+    czml_enc_add_node(&enc, 1, CZML_OP_RECT, CZML_NF_VISIBLE | CZML_NF_STICKY, 0, 0, 420, 56, 0xFF18181B, 0, 0, 0, 0, 0, 0, act_nav)
+    // Node 2: header title text
+    czml_enc_add_node(&enc, 2, CZML_OP_TEXT, CZML_NF_VISIBLE | CZML_NF_STICKY | CZML_NF_BOLD, 16, 16, 300, 24, 0xFFF8FAFC, 0, 0, 0, 18, s_title, 0, 0)
+    // Node 3: Subscribe button
+    czml_enc_add_node(&enc, 3, CZML_OP_RECT, CZML_NF_VISIBLE, 280, 300, 120, 36, 0xFFEF4444, 0, 8, 0, 13, s_sub, 0, act_sub_txt)
+    // Node 4: Media slot (video poster)
+    czml_enc_add_node(&enc, 4, CZML_OP_MEDIA_SLOT, CZML_NF_VISIBLE, 12, 70, 396, 220, 0xFF111827, 0xFF334155, 12, 1, 0, 0, a_thumb, act_media)
+    // Node 5: Collapsible description box
+    czml_enc_add_node(&enc, 5, CZML_OP_RECT, CZML_NF_VISIBLE, 12, 350, 396, 80, 0xFF1E293B, 0, 10, 0, 0, 0, 0, act_toggle)
+
+    var wire = CodecBuf{}; cbuf_init(&wire)
+    let es = czml_enc_finish(&enc, true, &wire)
+    czml_enc_free(&enc)
+    if es == CZML_OK && wire.len > 32 {
+        passes += 1
+        sys.println("PASS encode_zlib bytes={wire.len}")
+    } else {
+        fails += 1; sys.println("FAIL encode_zlib es={es}")
+    }
+
+    // 2. Decode into single arena
+    let arena_cap: usize = 262144
+    let abuf = sys_alloc(arena_cap) as *u8
+    var page = CzmlPage{}
+    let ds = czml_decode(wire.data, wire.len, abuf, arena_cap, &page)
+    if ds == CZML_OK && page.node_count == 5 && page.asset_count == 1 && page.action_count == 4 && page.str_count == 4 {
+        passes += 1; sys.println("PASS decode ok nodes={page.node_count} arena_used={arena_used(&page.arena)}")
+    } else {
+        fails += 1; sys.println("FAIL decode ds={ds}")
+    }
+
+    // 3. Security checks: corrupted checksum + truncated buffer + bad magic
+    wire.data[wire.len - 1] = wire.data[wire.len - 1] ^ 0xFF
+    let bad_cs = czml_decode(wire.data, wire.len, abuf, arena_cap, &page)
+    wire.data[wire.len - 1] = wire.data[wire.len - 1] ^ 0xFF
+    let bad_tr = czml_decode(wire.data, 12, abuf, arena_cap, &page)
+    wire.data[0] = 0x58
+    let bad_mg = czml_decode(wire.data, wire.len, abuf, arena_cap, &page)
+    wire.data[0] = 0x43
+    if bad_cs == CZML_ERR_CHECKSUM && bad_tr == CZML_ERR_BOUNDS && bad_mg == CZML_ERR_INVALID {
+        passes += 1; sys.println("PASS security guards (checksum/bounds/magic)")
+    } else {
+        fails += 1; sys.println("FAIL security cs={bad_cs} tr={bad_tr} mg={bad_mg}")
+    }
+    let _ds2 = czml_decode(wire.data, wire.len, abuf, arena_cap, &page)
+
+    // 4. Hit-test (sticky header priority + scrolled content)
+    let h_sticky = czml_hit_test(&page, 50, 20)
+    let h_media = czml_hit_test(&page, 100, 150)
+    page.scroll_y = 100
+    let h_sub = czml_hit_test(&page, 310, 215) // doc_y = 315 inside node 3 [300..336]
+    let h_sticky_scrolled = czml_hit_test(&page, 50, 20)
+    if h_sticky == 1 && h_media == 4 && h_sub == 3 && h_sticky_scrolled == 1 {
+        passes += 1; sys.println("PASS hit_test (sticky + scroll)")
+    } else {
+        fails += 1; sys.println("FAIL hit_test {h_sticky},{h_media},{h_sub},{h_sticky_scrolled}")
+    }
+
+    // 5. Local Micro-Action VM (0 ms)
+    let _a1 = czml_exec_action(&page, act_toggle)
+    let n5_hidden = (page.nodes[czml_find_node(&page, 5) as usize].flags & CZML_NF_VISIBLE) == 0
+    let _a2 = czml_exec_action(&page, act_sub_txt)
+    let n3_txt = page.nodes[czml_find_node(&page, 3) as usize].str_id == s_subbed
+    let _a3 = czml_exec_action(&page, act_media)
+    let media_ok = page.last_media_slot_id == 4
+    let _a4 = czml_exec_action(&page, act_nav)
+    let nav_ok = page.last_nav_str_id == (s_url as i32)
+    if n5_hidden && n3_txt && media_ok && nav_ok {
+        passes += 1; sys.println("PASS micro_action VM (0ms)")
+    } else {
+        fails += 1; sys.println("FAIL micro_action")
+    }
+
+    // 6. Delta patch + Paint + LRU Asset Cache hit verification
+    let _dp = czml_apply_patch(&page, 5, CZML_NF_VISIBLE, 0xFF06B6D4, 0, 3)
+    var centries: [8]ImgCacheEntry = [ImgCacheEntry{}, ImgCacheEntry{}, ImgCacheEntry{}, ImgCacheEntry{}, ImgCacheEntry{}, ImgCacheEntry{}, ImgCacheEntry{}, ImgCacheEntry{}]
+    var cache = ImgCache{}
+    img_cache_init(&cache, &centries[0], 8, 2 * 1024 * 1024)
+    let fb = sys_alloc(420 * 780 * 4) as *u8
+    var surf = img_surface_init(fb, 420, 780, 420 * 4, IMG_FMT_BGRA8)
+    page.scroll_y = 0
+    let drawn1 = czml_paint_page(&page, &surf, &cache, 1, 0xFF09090B)
+    let m1 = cache.misses
+    let drawn2 = czml_paint_page(&page, &surf, &cache, 2, 0xFF09090B)
+    let h2 = cache.hits
+    if drawn1 == 5 && drawn2 == 5 && m1 == 1 && h2 == 1 {
+        passes += 1; sys.println("PASS paint + asset cache hit (miss={m1}, hit={h2})")
+    } else {
+        fails += 1; sys.println("FAIL paint/cache d1={drawn1} d2={drawn2} m1={m1} h2={h2}")
+    }
+    img_cache_clear(&cache)
+    let _ffb = sys_free_sized(fb as ptr, 420 * 780 * 4)
+
+    // 7. Duplex frames
+    var msg = CodecBuf{}; cbuf_init(&msg)
+    czml_msg_build_nav(&msg, 7, "https://example.com")
+    let ok_nav = msg.len == 1 + 4 + 2 + 19 && msg.data[0] == CZML_MSG_NAV_URL
+    czml_msg_build_click(&msg, 7, 3)
+    let ok_clk = msg.len == 9 && msg.data[0] == CZML_MSG_EVENT_CLICK
+    czml_msg_build_viewport(&msg, 7, 512, 780, 200)
+    let ok_vp = msg.len == 13 && msg.data[0] == CZML_MSG_VIEWPORT
+    cbuf_free(&msg)
+    if ok_nav && ok_clk && ok_vp {
+        passes += 1; sys.println("PASS duplex frame codec")
+    } else {
+        fails += 1; sys.println("FAIL duplex frame codec")
+    }
+
+    // 8. 10,000-node / 100,000-px stress test & benchmark!
+    var enc2 = CzmlEncoder{}
+    czml_enc_init(&enc2, 99, 800, 600)
+    var k: usize = 0
+    while k < 10000 {
+        let yy = (k * 10) as i32
+        czml_enc_add_node(&enc2, (k + 1) as u32, CZML_OP_RECT, CZML_NF_VISIBLE,
+            ((k % 4) * 195 + 12) as i32, yy, 180, 8,
+            0xFF27272A, 0, 0, 0, 0, 0, 0, 1)
+        k += 1
+    }
+    let _es2 = czml_enc_finish(&enc2, true, &wire)
+    czml_enc_free(&enc2)
+
+    let big_cap: usize = 2 * 1024 * 1024
+    let big_abuf = sys_alloc(big_cap) as *u8
+    let t0 = time_now_ms()
+    let ds_big = czml_decode(wire.data, wire.len, big_abuf, big_cap, &page)
+    let t1 = time_now_ms()
+
+    let sfb = sys_alloc(800 * 600 * 4) as *u8
+    var ssurf = img_surface_init(sfb, 800, 600, 800 * 4, IMG_FMT_BGRA8)
+    page.scroll_y = 50000
+    let t2 = time_now_ms()
+    var drawn_big: u32 = 0
+    var fi: i32 = 0
+    while fi < 60 {
+        page.scroll_y = 20000 + fi * 120
+        drawn_big = czml_paint_page(&page, &ssurf, &cache, (fi + 1) as u64, 0xFF09090B)
+        fi += 1
+    }
+    let t3 = time_now_ms()
+    let hit_big = czml_hit_test(&page, 20, page.nodes[5000].y - page.scroll_y)
+    let _ = hit_big
+
+    if ds_big == CZML_OK && page.node_count == 10000 && drawn_big < 300 {
+        passes += 1
+        sys.println("PASS stress_10k_nodes wire_zlib={wire.len}B decode_ms={t1 - t0} culled_drawn={drawn_big}/10000 paint60_ms={t3 - t2}")
+    } else {
+        fails += 1
+        sys.println("FAIL stress_10k_nodes ds={ds_big} nodes={page.node_count} drawn={drawn_big}")
+    }
+
+    let _fsfb = sys_free_sized(sfb as ptr, 800 * 600 * 4)
+    let _fbig = sys_free_sized(big_abuf as ptr, big_cap)
+    let _fab = sys_free_sized(abuf as ptr, arena_cap)
+    cbuf_free(&wire)
+    sys.println("CZML_TEST PASS={passes} FAIL={fails}")
+    return fails
+}

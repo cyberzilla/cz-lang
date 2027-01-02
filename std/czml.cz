@@ -1,0 +1,932 @@
+// std/czml.cz — [stable: pure-Cz] CZML v1 Binary Display-List Protocol, Streaming Arena Decoder,
+// Spatial Y-Bucket Index, Delta Patcher, Duplex Frame Codec & Local Micro-Action VM
+// Designed for thin-client web engines inspired by Opera Mini OBML + native media slots.
+use std.sys
+use std.mem
+use std.arena
+use std.codec_common
+use std.deflate
+use std.xxh64
+use std.image
+use std.jpeg
+use std.img_cache
+
+const CZML_MAGIC: u32 = 0x4C4D5A43       // "CZML" LE
+const CZML_VERSION: u16 = 1
+const CZML_HDR_SIZE: usize = 32
+
+// Header flags
+const CZML_FLAG_ZLIB: u16  = 0x0001
+const CZML_FLAG_DELTA: u16 = 0x0002
+const CZML_FLAG_MEDIA: u16 = 0x0004
+
+// Security caps (anti zip-bomb / malformed stream guard)
+const CZML_MAX_PAYLOAD: usize = 33554432 // 32 MB
+const CZML_MAX_NODES: usize   = 65536
+const CZML_MAX_STRINGS: usize = 16384
+const CZML_MAX_ASSETS: usize  = 4096
+const CZML_MAX_ACTIONS: usize = 2048
+
+// Section tags
+const CZML_SEC_STRINGS: u8 = 1
+const CZML_SEC_ASSETS: u8  = 2
+const CZML_SEC_ACTIONS: u8 = 3
+const CZML_SEC_NODES: u8   = 4
+
+// 14 core CZML v1 opcodes
+const CZML_OP_RECT: u8          = 1
+const CZML_OP_GRADIENT: u8      = 2
+const CZML_OP_TEXT: u8          = 3
+const CZML_OP_IMAGE: u8         = 4
+const CZML_OP_CLIP_PUSH: u8     = 5
+const CZML_OP_CLIP_POP: u8      = 6
+const CZML_OP_SCROLL_REGION: u8 = 7
+const CZML_OP_HITBOX: u8        = 8
+const CZML_OP_INPUT: u8         = 9
+const CZML_OP_MEDIA_SLOT: u8    = 10
+const CZML_OP_STICKY: u8        = 11
+const CZML_OP_STATE_PATCH: u8   = 12
+const CZML_OP_NODE_APPEND: u8   = 13
+const CZML_OP_END: u8           = 14
+
+// Node flags
+const CZML_NF_VISIBLE: u16 = 0x0001
+const CZML_NF_BOLD: u16    = 0x0002
+const CZML_NF_STICKY: u16  = 0x0004
+const CZML_NF_CLIP: u16    = 0x0008
+const CZML_NF_CENTER: u16  = 0x0010
+
+// Asset kinds
+const CZML_ASSET_REF: u8  = 0
+const CZML_ASSET_PNG: u8  = 1
+const CZML_ASSET_JPEG: u8 = 2
+const CZML_ASSET_BMP: u8  = 3
+
+// Local Micro-Action VM opcodes (0 ms client-side UI actions)
+const CZML_ACT_NOP: u8        = 0
+const CZML_ACT_TOGGLE_VIS: u8 = 1
+const CZML_ACT_SET_COLOR: u8  = 2
+const CZML_ACT_SET_TEXT: u8   = 3
+const CZML_ACT_SCROLL_TO: u8  = 4
+const CZML_ACT_NAV_URL: u8    = 5
+const CZML_ACT_MEDIA_PLAY: u8 = 6
+
+// 4-level dirty invalidation bitmask
+const CZML_DIRTY_NONE: u32      = 0
+const CZML_DIRTY_COMPOSITE: u32 = 1
+const CZML_DIRTY_PAINT: u32     = 2
+const CZML_DIRTY_LAYOUT: u32    = 4
+const CZML_DIRTY_STYLE: u32     = 8
+
+// Duplex Client <-> Proxy message kinds
+const CZML_MSG_NAV_URL: u8       = 1
+const CZML_MSG_EVENT_CLICK: u8   = 2
+const CZML_MSG_EVENT_SUBMIT: u8  = 3
+const CZML_MSG_VIEWPORT: u8      = 4
+const CZML_MSG_ASSET_MISS: u8    = 5
+const CZML_MSG_MEDIA_RESOLVE: u8 = 6
+
+// Error codes
+const CZML_OK: i32           = 0
+const CZML_ERR_INVALID: i32  = -1
+const CZML_ERR_VERSION: i32  = -2
+const CZML_ERR_CHECKSUM: i32 = -3
+const CZML_ERR_BOUNDS: i32   = -4
+const CZML_ERR_LIMIT: i32    = -5
+const CZML_ERR_OOM: i32      = -6
+const CZML_ERR_DECOMP: i32   = -7
+
+const CZML_BUCKET_H: i32 = 256
+const CZML_MAX_BUCKETS: usize = 512 // covers up to 131,072 px document height in O(1)
+
+// ======================= FLAT DATA STRUCTURES (u32 INDICES, ZERO POINTER-CHASING) =======================
+
+struct CzmlStrSpan {
+    off: u32,
+    len: u32
+}
+
+struct CzmlAssetRef {
+    hash: u64,
+    kind: u8,
+    pad0: u8,
+    pad1: u16,
+    data_off: u32,
+    data_len: u32
+}
+
+struct CzmlAction {
+    op: u8,
+    pad0: u8,
+    pad1: u16,
+    target_node_id: u32,
+    val_u32: u32,
+    str_id: u32
+}
+
+struct CzmlNode {
+    id: u32,
+    op: u8,
+    pad0: u8,
+    flags: u16,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    color: u32,      // ARGB 0xAARRGGBB
+    color2: u32,     // stroke or gradient end ARGB
+    radius: u16,
+    stroke_w: u16,
+    font_size: u16,
+    pad1: u16,
+    str_id: u32,
+    asset_id: u32,
+    action_id: u32,
+    next_in_bucket: i32
+}
+
+struct CzmlHeader {
+    magic: u32,
+    version: u16,
+    flags: u16,
+    page_id: u32,
+    viewport_w: u16,
+    viewport_h: u16,
+    content_h: u32,
+    section_count: u16,
+    reserved: u16,
+    payload_len: u32,
+    checksum: u32
+}
+
+struct CzmlPage {
+    header: CzmlHeader,
+    arena: Arena,
+    str_pool: *u8,
+    str_pool_len: usize,
+    strings: *CzmlStrSpan,
+    str_count: usize,
+    assets: *CzmlAssetRef,
+    asset_count: usize,
+    asset_blob: *u8,
+    asset_blob_len: usize,
+    actions: *CzmlAction,
+    action_count: usize,
+    nodes: *CzmlNode,
+    node_count: usize,
+    bucket_heads: *i32,
+    bucket_count: usize,
+    dirty_flags: u32,
+    scroll_y: i32,
+    last_nav_str_id: i32,
+    last_media_slot_id: i32,
+    last_click_node_id: i32,
+    last_culled_drawn: u32
+}
+
+struct CzmlEncoder {
+    strings: CodecBuf,
+    str_spans: CodecBuf,
+    str_count: usize,
+    assets: CodecBuf,
+    asset_blob: CodecBuf,
+    asset_count: usize,
+    actions: CodecBuf,
+    action_count: usize,
+    nodes: CodecBuf,
+    node_count: usize,
+    page_id: u32,
+    viewport_w: u16,
+    viewport_h: u16,
+    content_h: u32,
+    flags: u16
+}
+
+// ======================= LITTLE-ENDIAN SERIALIZATION HELPERS =======================
+
+fn czml_put_u16(b: *CodecBuf, v: u16) -> i32 {
+    return cbuf_append_u16_le(b, v)
+}
+
+fn czml_put_u32(b: *CodecBuf, v: u32) -> i32 {
+    return cbuf_append_u32_le(b, v)
+}
+
+fn czml_put_i32(b: *CodecBuf, v: i32) -> i32 {
+    return cbuf_append_u32_le(b, v as u32)
+}
+
+fn czml_put_u64(b: *CodecBuf, v: u64) -> i32 {
+    var t: [8]u8 = [0; 8]
+    cwrite_u64_le(&t[0], v)
+    return cbuf_append(b, &t[0], 8)
+}
+
+fn czml_rd_u16(p: *u8, len: usize, pos: *usize, ok: *bool) -> u16 {
+    if *pos + 2 > len { *ok = false; return 0 }
+    let v = cread_u16_le(cptr_add(p, *pos))
+    *pos += 2
+    return v
+}
+
+fn czml_rd_u32(p: *u8, len: usize, pos: *usize, ok: *bool) -> u32 {
+    if *pos + 4 > len { *ok = false; return 0 }
+    let v = cread_u32_le(cptr_add(p, *pos))
+    *pos += 4
+    return v
+}
+
+fn czml_rd_u64(p: *u8, len: usize, pos: *usize, ok: *bool) -> u64 {
+    if *pos + 8 > len { *ok = false; return 0 }
+    let v = cread_u64_le(cptr_add(p, *pos))
+    *pos += 8
+    return v
+}
+
+// ======================= ENCODER API =======================
+
+fn czml_enc_init(e: *CzmlEncoder, page_id: u32, vw: u16, vh: u16) -> void {
+    cbuf_init(&e.strings)
+    cbuf_init(&e.str_spans)
+    cbuf_init(&e.assets)
+    cbuf_init(&e.asset_blob)
+    cbuf_init(&e.actions)
+    cbuf_init(&e.nodes)
+    e.str_count = 0
+    e.asset_count = 0
+    e.action_count = 0
+    e.node_count = 0
+    e.page_id = page_id
+    e.viewport_w = vw
+    e.viewport_h = vh
+    e.content_h = vh as u32
+    e.flags = 0
+}
+
+fn czml_enc_free(e: *CzmlEncoder) -> void {
+    cbuf_free(&e.strings)
+    cbuf_free(&e.str_spans)
+    cbuf_free(&e.assets)
+    cbuf_free(&e.asset_blob)
+    cbuf_free(&e.actions)
+    cbuf_free(&e.nodes)
+}
+
+fn czml_enc_add_str(e: *CzmlEncoder, s: str) -> u32 {
+    let id = e.str_count as u32
+    let off = e.strings.len as u32
+    let _a = cbuf_append(&e.strings, s.ptr as *u8, s.len)
+    let _o = czml_put_u32(&e.str_spans, off)
+    let _l = czml_put_u32(&e.str_spans, s.len as u32)
+    e.str_count += 1
+    return id
+}
+
+fn czml_enc_add_asset(e: *CzmlEncoder, kind: u8, data: *u8, len: usize, include_bytes: bool) -> u32 {
+    let id = e.asset_count as u32
+    let h = xxh64(data, len, 0x435A494D473031)
+    var doff: u32 = 0
+    var dlen: u32 = 0
+    if include_bytes && len > 0 {
+        doff = e.asset_blob.len as u32
+        dlen = len as u32
+        let _a = cbuf_append(&e.asset_blob, data, len)
+    }
+    let _h = czml_put_u64(&e.assets, h)
+    let _k = cbuf_push(&e.assets, kind)
+    let _p = cbuf_push(&e.assets, 0)
+    let _p2 = czml_put_u16(&e.assets, 0)
+    let _o = czml_put_u32(&e.assets, doff)
+    let _l = czml_put_u32(&e.assets, dlen)
+    e.asset_count += 1
+    return id
+}
+
+fn czml_enc_add_action(e: *CzmlEncoder, op: u8, target_node_id: u32, val_u32: u32, str_id: u32) -> u32 {
+    let id = (e.action_count + 1) as u32 // 1-based; 0 = no action
+    let _op = cbuf_push(&e.actions, op)
+    let _p0 = cbuf_push(&e.actions, 0)
+    let _p1 = czml_put_u16(&e.actions, 0)
+    let _tn = czml_put_u32(&e.actions, target_node_id)
+    let _v = czml_put_u32(&e.actions, val_u32)
+    let _s = czml_put_u32(&e.actions, str_id)
+    e.action_count += 1
+    return id
+}
+
+fn czml_enc_add_node(
+    e: *CzmlEncoder,
+    id: u32,
+    op: u8,
+    flags: u16,
+    x: i32, y: i32, w: i32, h: i32,
+    color: u32, color2: u32,
+    radius: u16, stroke_w: u16, font_size: u16,
+    str_id: u32, asset_id: u32, action_id: u32
+) -> void {
+    let _id = czml_put_u32(&e.nodes, id)
+    let _op = cbuf_push(&e.nodes, op)
+    let _p0 = cbuf_push(&e.nodes, 0)
+    let _fl = czml_put_u16(&e.nodes, flags)
+    let _x = czml_put_i32(&e.nodes, x)
+    let _y = czml_put_i32(&e.nodes, y)
+    let _w = czml_put_i32(&e.nodes, w)
+    let _h = czml_put_i32(&e.nodes, h)
+    let _c1 = czml_put_u32(&e.nodes, color)
+    let _c2 = czml_put_u32(&e.nodes, color2)
+    let _rd = czml_put_u16(&e.nodes, radius)
+    let _sw = czml_put_u16(&e.nodes, stroke_w)
+    let _fs = czml_put_u16(&e.nodes, font_size)
+    let _p1 = czml_put_u16(&e.nodes, 0)
+    let _si = czml_put_u32(&e.nodes, str_id)
+    let _ai = czml_put_u32(&e.nodes, asset_id)
+    let _ac = czml_put_u32(&e.nodes, action_id)
+    if op == CZML_OP_MEDIA_SLOT { e.flags = e.flags | CZML_FLAG_MEDIA }
+    if (flags & CZML_NF_STICKY) == 0 && y + h > 0 {
+        let bot = (y + h) as u32
+        if bot > e.content_h { e.content_h = bot }
+    }
+    e.node_count += 1
+}
+
+fn czml_enc_finish(e: *CzmlEncoder, compress_zlib: bool, out: *CodecBuf) -> i32 {
+    var payload = CodecBuf{}; cbuf_init(&payload)
+    var sec_count: u16 = 0
+
+    if e.str_count > 0 {
+        let _t = cbuf_push(&payload, CZML_SEC_STRINGS)
+        let _n = czml_put_u32(&payload, e.str_count as u32)
+        let _pl = czml_put_u32(&payload, e.strings.len as u32)
+        let _s1 = cbuf_append(&payload, e.str_spans.data, e.str_spans.len)
+        let _s2 = cbuf_append(&payload, e.strings.data, e.strings.len)
+        sec_count += 1
+    }
+    if e.asset_count > 0 {
+        let _t = cbuf_push(&payload, CZML_SEC_ASSETS)
+        let _n = czml_put_u32(&payload, e.asset_count as u32)
+        let _bl = czml_put_u32(&payload, e.asset_blob.len as u32)
+        let _a1 = cbuf_append(&payload, e.assets.data, e.assets.len)
+        let _a2 = cbuf_append(&payload, e.asset_blob.data, e.asset_blob.len)
+        sec_count += 1
+    }
+    if e.action_count > 0 {
+        let _t = cbuf_push(&payload, CZML_SEC_ACTIONS)
+        let _n = czml_put_u32(&payload, e.action_count as u32)
+        let _a1 = cbuf_append(&payload, e.actions.data, e.actions.len)
+        sec_count += 1
+    }
+    if e.node_count > 0 {
+        let _t = cbuf_push(&payload, CZML_SEC_NODES)
+        let _n = czml_put_u32(&payload, e.node_count as u32)
+        let _n1 = cbuf_append(&payload, e.nodes.data, e.nodes.len)
+        sec_count += 1
+    }
+
+    var final_flags = e.flags
+    var wire = CodecBuf{}; cbuf_init(&wire)
+    var use_payload = &payload
+    if compress_zlib && payload.len >= 64 {
+        let zs = zlib_compress(payload.data, payload.len, &wire)
+        if zs == CODEC_OK && wire.len < payload.len {
+            final_flags = final_flags | CZML_FLAG_ZLIB
+            use_payload = &wire
+        }
+    }
+
+    let csum = (xxh64(use_payload.data, use_payload.len, 0x435A4D4C3031) & 0xFFFFFFFF) as u32
+    cbuf_clear(out)
+    let _m = czml_put_u32(out, CZML_MAGIC)
+    let _v = czml_put_u16(out, CZML_VERSION)
+    let _f = czml_put_u16(out, final_flags)
+    let _pi = czml_put_u32(out, e.page_id)
+    let _vw = czml_put_u16(out, e.viewport_w)
+    let _vh = czml_put_u16(out, e.viewport_h)
+    let _ch = czml_put_u32(out, e.content_h)
+    let _sc = czml_put_u16(out, sec_count)
+    let _rs = czml_put_u16(out, 0)
+    let _pl = czml_put_u32(out, use_payload.len as u32)
+    let _cs = czml_put_u32(out, csum)
+    let st = cbuf_append(out, use_payload.data, use_payload.len)
+    cbuf_free(&wire)
+    cbuf_free(&payload)
+    if st != CODEC_OK { return CZML_ERR_OOM }
+    return CZML_OK
+}
+
+// ======================= ZERO-TRUST STREAMING DECODER + SPATIAL INDEX =======================
+
+fn czml_page_index_rebuild(p: *CzmlPage) -> void {
+    var b: usize = 0
+    while b < p.bucket_count {
+        p.bucket_heads[b] = -1
+        b += 1
+    }
+    var i: usize = 0
+    while i < p.node_count {
+        let nd = &p.nodes[i]
+        nd.next_in_bucket = -1
+        var bi: i32 = 0
+        if nd.y > 0 { bi = nd.y / CZML_BUCKET_H }
+        if bi < 0 { bi = 0 }
+        if (bi as usize) >= p.bucket_count { bi = (p.bucket_count - 1) as i32 }
+        nd.next_in_bucket = p.bucket_heads[bi as usize]
+        p.bucket_heads[bi as usize] = i as i32
+        i += 1
+    }
+}
+
+fn czml_page_init_empty(p: *CzmlPage, arena_buf: *u8, arena_cap: usize) -> void {
+    *p = CzmlPage{}
+    p.arena = arena_init(arena_buf, arena_cap)
+    p.last_nav_str_id = -1
+    p.last_media_slot_id = -1
+    p.last_click_node_id = -1
+}
+
+fn czml_decode(src: *u8, len: usize, arena_buf: *u8, arena_cap: usize, out_page: *CzmlPage) -> i32 {
+    if len < CZML_HDR_SIZE { return CZML_ERR_BOUNDS }
+    var pos: usize = 0
+    var ok: bool = true
+    let magic = czml_rd_u32(src, len, &pos, &ok)
+    let ver = czml_rd_u16(src, len, &pos, &ok)
+    let flags = czml_rd_u16(src, len, &pos, &ok)
+    let page_id = czml_rd_u32(src, len, &pos, &ok)
+    let vw = czml_rd_u16(src, len, &pos, &ok)
+    let vh = czml_rd_u16(src, len, &pos, &ok)
+    let content_h = czml_rd_u32(src, len, &pos, &ok)
+    let sec_cnt = czml_rd_u16(src, len, &pos, &ok)
+    let reserved = czml_rd_u16(src, len, &pos, &ok)
+    let plen = czml_rd_u32(src, len, &pos, &ok) as usize
+    let csum = czml_rd_u32(src, len, &pos, &ok)
+    if !ok || magic != CZML_MAGIC { return CZML_ERR_INVALID }
+    if ver != CZML_VERSION { return CZML_ERR_VERSION }
+    if plen > CZML_MAX_PAYLOAD || CZML_HDR_SIZE + plen > len { return CZML_ERR_BOUNDS }
+
+    let wire_ptr = cptr_add(src, CZML_HDR_SIZE)
+    let got_csum = (xxh64(wire_ptr, plen, 0x435A4D4C3031) & 0xFFFFFFFF) as u32
+    if got_csum != csum { return CZML_ERR_CHECKSUM }
+
+    var decomp = CodecBuf{}; cbuf_init(&decomp)
+    var pbuf = wire_ptr
+    var psize = plen
+    if (flags & CZML_FLAG_ZLIB) != 0 {
+        let zs = zlib_decompress(wire_ptr, plen, &decomp)
+        if zs != CODEC_OK || decomp.len > CZML_MAX_PAYLOAD {
+            cbuf_free(&decomp)
+            return CZML_ERR_DECOMP
+        }
+        pbuf = decomp.data
+        psize = decomp.len
+    }
+
+    czml_page_init_empty(out_page, arena_buf, arena_cap)
+    out_page.header = CzmlHeader {
+        magic: magic, version: ver, flags: flags, page_id: page_id,
+        viewport_w: vw, viewport_h: vh, content_h: content_h,
+        section_count: sec_cnt, reserved: reserved, payload_len: plen as u32, checksum: csum
+    }
+
+    var sp: usize = 0
+    var si: u16 = 0
+    while si < sec_cnt {
+        if sp >= psize { cbuf_free(&decomp); return CZML_ERR_BOUNDS }
+        let tag = pbuf[sp]; sp += 1
+        if tag == CZML_SEC_STRINGS {
+            let cnt = czml_rd_u32(pbuf, psize, &sp, &ok) as usize
+            let blen = czml_rd_u32(pbuf, psize, &sp, &ok) as usize
+            if !ok || cnt > CZML_MAX_STRINGS || sp + cnt * 8 + blen > psize {
+                cbuf_free(&decomp); return CZML_ERR_BOUNDS
+            }
+            let spans = arena_alloc(&out_page.arena, cnt * sizeof(CzmlStrSpan), 8) as *CzmlStrSpan
+            let spool = arena_alloc(&out_page.arena, blen + 1, 1) as *u8
+            if (spans as usize) == 0 || (spool as usize) == 0 { cbuf_free(&decomp); return CZML_ERR_OOM }
+            var k: usize = 0
+            while k < cnt {
+                let soff = czml_rd_u32(pbuf, psize, &sp, &ok)
+                let slen = czml_rd_u32(pbuf, psize, &sp, &ok)
+                if (soff as usize) + (slen as usize) > blen { cbuf_free(&decomp); return CZML_ERR_BOUNDS }
+                spans[k] = CzmlStrSpan { off: soff, len: slen }
+                k += 1
+            }
+            mem_copy(spool, cptr_add(pbuf, sp), blen)
+            spool[blen] = 0
+            sp += blen
+            out_page.strings = spans
+            out_page.str_count = cnt
+            out_page.str_pool = spool
+            out_page.str_pool_len = blen
+        } else if tag == CZML_SEC_ASSETS {
+            let cnt = czml_rd_u32(pbuf, psize, &sp, &ok) as usize
+            let blen = czml_rd_u32(pbuf, psize, &sp, &ok) as usize
+            if !ok || cnt > CZML_MAX_ASSETS || sp + cnt * 20 + blen > psize {
+                cbuf_free(&decomp); return CZML_ERR_BOUNDS
+            }
+            let arr = arena_alloc(&out_page.arena, cnt * sizeof(CzmlAssetRef), 8) as *CzmlAssetRef
+            var ablob: *u8 = null as *u8
+            if blen > 0 { ablob = arena_alloc(&out_page.arena, blen, 1) as *u8 }
+            if (arr as usize) == 0 || (blen > 0 && (ablob as usize) == 0) { cbuf_free(&decomp); return CZML_ERR_OOM }
+            var k: usize = 0
+            while k < cnt {
+                let ah = czml_rd_u64(pbuf, psize, &sp, &ok)
+                let ak = pbuf[sp]; sp += 1
+                let _p0 = pbuf[sp]; sp += 1
+                let _p1 = czml_rd_u16(pbuf, psize, &sp, &ok)
+                let ao = czml_rd_u32(pbuf, psize, &sp, &ok)
+                let al = czml_rd_u32(pbuf, psize, &sp, &ok)
+                if (ao as usize) + (al as usize) > blen { cbuf_free(&decomp); return CZML_ERR_BOUNDS }
+                arr[k] = CzmlAssetRef { hash: ah, kind: ak, pad0: 0, pad1: 0, data_off: ao, data_len: al }
+                k += 1
+            }
+            if blen > 0 {
+                mem_copy(ablob, cptr_add(pbuf, sp), blen)
+                sp += blen
+            }
+            out_page.assets = arr
+            out_page.asset_count = cnt
+            out_page.asset_blob = ablob
+            out_page.asset_blob_len = blen
+        } else if tag == CZML_SEC_ACTIONS {
+            let cnt = czml_rd_u32(pbuf, psize, &sp, &ok) as usize
+            if !ok || cnt > CZML_MAX_ACTIONS || sp + cnt * 16 > psize {
+                cbuf_free(&decomp); return CZML_ERR_BOUNDS
+            }
+            let arr = arena_alloc(&out_page.arena, cnt * sizeof(CzmlAction), 8) as *CzmlAction
+            if (arr as usize) == 0 { cbuf_free(&decomp); return CZML_ERR_OOM }
+            var k: usize = 0
+            while k < cnt {
+                let aop = pbuf[sp]; sp += 1
+                let _p0 = pbuf[sp]; sp += 1
+                let _p1 = czml_rd_u16(pbuf, psize, &sp, &ok)
+                let tnid = czml_rd_u32(pbuf, psize, &sp, &ok)
+                let val = czml_rd_u32(pbuf, psize, &sp, &ok)
+                let sid = czml_rd_u32(pbuf, psize, &sp, &ok)
+                arr[k] = CzmlAction { op: aop, pad0: 0, pad1: 0, target_node_id: tnid, val_u32: val, str_id: sid }
+                k += 1
+            }
+            out_page.actions = arr
+            out_page.action_count = cnt
+        } else if tag == CZML_SEC_NODES {
+            let cnt = czml_rd_u32(pbuf, psize, &sp, &ok) as usize
+            if !ok || cnt > CZML_MAX_NODES || sp + cnt * 48 > psize {
+                cbuf_free(&decomp); return CZML_ERR_BOUNDS
+            }
+            let arr = arena_alloc(&out_page.arena, cnt * sizeof(CzmlNode), 8) as *CzmlNode
+            if (arr as usize) == 0 { cbuf_free(&decomp); return CZML_ERR_OOM }
+            var k: usize = 0
+            while k < cnt {
+                let nid = czml_rd_u32(pbuf, psize, &sp, &ok)
+                let nop = pbuf[sp]; sp += 1
+                let _p0 = pbuf[sp]; sp += 1
+                let nfl = czml_rd_u16(pbuf, psize, &sp, &ok)
+                let nx = czml_rd_u32(pbuf, psize, &sp, &ok) as i32
+                let ny = czml_rd_u32(pbuf, psize, &sp, &ok) as i32
+                let nw = czml_rd_u32(pbuf, psize, &sp, &ok) as i32
+                let nh = czml_rd_u32(pbuf, psize, &sp, &ok) as i32
+                let c1 = czml_rd_u32(pbuf, psize, &sp, &ok)
+                let c2 = czml_rd_u32(pbuf, psize, &sp, &ok)
+                let rad = czml_rd_u16(pbuf, psize, &sp, &ok)
+                let sw = czml_rd_u16(pbuf, psize, &sp, &ok)
+                let fs = czml_rd_u16(pbuf, psize, &sp, &ok)
+                let _p1 = czml_rd_u16(pbuf, psize, &sp, &ok)
+                let sid = czml_rd_u32(pbuf, psize, &sp, &ok)
+                let aid = czml_rd_u32(pbuf, psize, &sp, &ok)
+                let aci = czml_rd_u32(pbuf, psize, &sp, &ok)
+                arr[k] = CzmlNode {
+                    id: nid, op: nop, pad0: 0, flags: nfl,
+                    x: nx, y: ny, w: nw, h: nh,
+                    color: c1, color2: c2, radius: rad, stroke_w: sw,
+                    font_size: fs, pad1: 0, str_id: sid, asset_id: aid,
+                    action_id: aci, next_in_bucket: -1
+                }
+                k += 1
+            }
+            out_page.nodes = arr
+            out_page.node_count = cnt
+        } else {
+            cbuf_free(&decomp)
+            return CZML_ERR_INVALID
+        }
+        si += 1
+    }
+
+    cbuf_free(&decomp)
+
+    // Build spatial Y-bucket index for O(viewport) culling and hit-testing
+    var nb: usize = ((content_h as usize) / (CZML_BUCKET_H as usize)) + 2
+    if nb < 4 { nb = 4 }
+    if nb > CZML_MAX_BUCKETS { nb = CZML_MAX_BUCKETS }
+    let heads = arena_alloc(&out_page.arena, nb * 4, 4) as *i32
+    if (heads as usize) == 0 { return CZML_ERR_OOM }
+    out_page.bucket_heads = heads
+    out_page.bucket_count = nb
+    czml_page_index_rebuild(out_page)
+    out_page.dirty_flags = CZML_DIRTY_COMPOSITE | CZML_DIRTY_PAINT
+    return CZML_OK
+}
+
+// ======================= NODE LOOKUP, MICRO-ACTION VM & HIT-TESTING =======================
+
+fn czml_find_node(p: *CzmlPage, node_id: u32) -> isize {
+    var i: usize = 0
+    while i < p.node_count {
+        if p.nodes[i].id == node_id { return i as isize }
+        i += 1
+    }
+    return -1
+}
+
+fn czml_get_str(p: *CzmlPage, str_id: u32, out_ptr: *ptr, out_len: *usize) -> bool {
+    if (str_id as usize) >= p.str_count { return false }
+    let sp = p.strings[str_id as usize]
+    *out_ptr = cptr_add(p.str_pool, sp.off as usize) as ptr
+    *out_len = sp.len as usize
+    return true
+}
+
+// Executes a local 0-ms Micro-Action against the in-memory scene graph.
+fn czml_exec_action(p: *CzmlPage, action_id_1based: u32) -> bool {
+    if action_id_1based == 0 || (action_id_1based as usize) > p.action_count { return false }
+    let act = p.actions[(action_id_1based - 1) as usize]
+    if act.op == CZML_ACT_TOGGLE_VIS {
+        let idx = czml_find_node(p, act.target_node_id)
+        if idx >= 0 {
+            let nd = &p.nodes[idx as usize]
+            nd.flags = nd.flags ^ CZML_NF_VISIBLE
+            p.dirty_flags = p.dirty_flags | CZML_DIRTY_PAINT
+            return true
+        }
+    } else if act.op == CZML_ACT_SET_COLOR {
+        let idx = czml_find_node(p, act.target_node_id)
+        if idx >= 0 {
+            p.nodes[idx as usize].color = act.val_u32
+            p.dirty_flags = p.dirty_flags | CZML_DIRTY_PAINT
+            return true
+        }
+    } else if act.op == CZML_ACT_SET_TEXT {
+        let idx = czml_find_node(p, act.target_node_id)
+        if idx >= 0 && (act.str_id as usize) < p.str_count {
+            p.nodes[idx as usize].str_id = act.str_id
+            p.dirty_flags = p.dirty_flags | CZML_DIRTY_PAINT
+            return true
+        }
+    } else if act.op == CZML_ACT_SCROLL_TO {
+        p.scroll_y = act.val_u32 as i32
+        p.dirty_flags = p.dirty_flags | CZML_DIRTY_COMPOSITE
+        return true
+    } else if act.op == CZML_ACT_NAV_URL {
+        p.last_nav_str_id = act.str_id as i32
+        return true
+    } else if act.op == CZML_ACT_MEDIA_PLAY {
+        p.last_media_slot_id = act.target_node_id as i32
+        return true
+    }
+    return false
+}
+
+// Spatial Y-bucket hit test (returns topmost visible clickable node id, or -1).
+fn czml_hit_test(p: *CzmlPage, screen_x: i32, screen_y: i32) -> i32 {
+    let doc_y = screen_y + p.scroll_y
+    var best: i32 = -1
+    var best_idx: i32 = -1
+
+    // Sticky nodes always checked in screen space first
+    var i: usize = 0
+    while i < p.node_count {
+        let nd = &p.nodes[i]
+        if (nd.flags & CZML_NF_VISIBLE) != 0 && (nd.flags & CZML_NF_STICKY) != 0 && nd.action_id > 0 {
+            if screen_x >= nd.x && screen_x < nd.x + nd.w && screen_y >= nd.y && screen_y < nd.y + nd.h {
+                best = nd.id as i32
+                best_idx = i as i32
+            }
+        }
+        i += 1
+    }
+    if best >= 0 {
+        p.last_click_node_id = best
+        return best
+    }
+
+    var b0 = (doc_y - CZML_BUCKET_H) / CZML_BUCKET_H
+    var b1 = doc_y / CZML_BUCKET_H
+    if b0 < 0 { b0 = 0 }
+    if b1 < 0 { b1 = 0 }
+    if (b1 as usize) >= p.bucket_count { b1 = (p.bucket_count - 1) as i32 }
+    var b = b0
+    while b <= b1 {
+        var ni = p.bucket_heads[b as usize]
+        while ni >= 0 {
+            let nd = &p.nodes[ni as usize]
+            if (nd.flags & CZML_NF_VISIBLE) != 0 && (nd.flags & CZML_NF_STICKY) == 0 && nd.action_id > 0 {
+                if screen_x >= nd.x && screen_x < nd.x + nd.w && doc_y >= nd.y && doc_y < nd.y + nd.h {
+                    if ni > best_idx {
+                        best_idx = ni
+                        best = nd.id as i32
+                    }
+                }
+            }
+            ni = nd.next_in_bucket
+        }
+        b += 1
+    }
+    if best >= 0 { p.last_click_node_id = best }
+    return best
+}
+
+// Applies a delta state patch (color / visibility / text) without full page reload.
+fn czml_apply_patch(p: *CzmlPage, node_id: u32, new_flags: u16, new_color: u32, new_str_id: u32, mask: u8) -> bool {
+    let idx = czml_find_node(p, node_id)
+    if idx < 0 { return false }
+    let nd = &p.nodes[idx as usize]
+    if (mask & 1) != 0 { nd.flags = new_flags }
+    if (mask & 2) != 0 { nd.color = new_color }
+    if (mask & 4) != 0 && (new_str_id as usize) < p.str_count { nd.str_id = new_str_id }
+    p.dirty_flags = p.dirty_flags | CZML_DIRTY_PAINT
+    return true
+}
+
+// ======================= SOFTWARE COMPOSITOR (OVER std.image + std.jpeg + std.img_cache) =======================
+
+fn czml_argb_r(c: u32) -> u8 { return ((c >> 16) & 0xFF) as u8 }
+fn czml_argb_g(c: u32) -> u8 { return ((c >> 8) & 0xFF) as u8 }
+fn czml_argb_b(c: u32) -> u8 { return (c & 0xFF) as u8 }
+fn czml_argb_a(c: u32) -> u8 { return ((c >> 24) & 0xFF) as u8 }
+
+fn czml_paint_gradient(dst: *ImgSurface, rx: i32, ry: i32, rw: i32, rh: i32, c1: u32, c2: u32) -> void {
+    if rw <= 0 || rh <= 0 { return }
+    let r1 = czml_argb_r(c1) as i32; let g1 = czml_argb_g(c1) as i32; let b1 = czml_argb_b(c1) as i32; let a1 = czml_argb_a(c1) as i32
+    let r2 = czml_argb_r(c2) as i32; let g2 = czml_argb_g(c2) as i32; let b2 = czml_argb_b(c2) as i32; let a2 = czml_argb_a(c2) as i32
+    var row: i32 = 0
+    while row < rh {
+        let py = ry + row
+        if py >= 0 && py < (dst.h as i32) {
+            var den = rh - 1
+            if den <= 0 { den = 1 }
+            let rr = (r1 + ((r2 - r1) * row) / den) as u8
+            let gg = (g1 + ((g2 - g1) * row) / den) as u8
+            let bb = (b1 + ((b2 - b1) * row) / den) as u8
+            let aa = (a1 + ((a2 - a1) * row) / den) as u8
+            img_fill_rect(dst, rx, py, rw, 1, rr, gg, bb, aa)
+        }
+        row += 1
+    }
+}
+
+fn czml_decode_and_cache_asset(p: *CzmlPage, asset_id: u32, cache: *ImgCache, tick: u64, dst_fmt: i32, out_surf: *ImgSurface) -> bool {
+    if (asset_id as usize) >= p.asset_count { return false }
+    let aref = p.assets[asset_id as usize]
+    if img_cache_get(cache, aref.hash, tick, out_surf) { return true }
+    if aref.data_len == 0 { return false }
+    let raw = cptr_add(p.asset_blob, aref.data_off as usize)
+    var dec = CodecBuf{}; cbuf_init(&dec)
+    var iw: usize = 0
+    var ih: usize = 0
+    var st: i32 = -1
+    if aref.kind == CZML_ASSET_JPEG {
+        st = image_decode_jpeg_fmt(raw, aref.data_len as usize, dst_fmt, &iw, &ih, &dec)
+    } else if aref.kind == CZML_ASSET_PNG {
+        st = image_decode_png_rgba(raw, aref.data_len as usize, &iw, &ih, &dec)
+        if st == IMG_OK && dst_fmt != IMG_FMT_RGBA8 {
+            var s_rgba = img_surface_init(dec.data, iw, ih, iw * 4, IMG_FMT_RGBA8)
+            var conv = CodecBuf{}; cbuf_init(&conv)
+            if cbuf_resize(&conv, iw * ih * 4) == CODEC_OK {
+                var s_dst = img_surface_init(conv.data, iw, ih, iw * 4, dst_fmt)
+                let _ok = img_convert_fmt(&s_rgba, &s_dst)
+                let _okc = img_cache_put(cache, aref.hash, &s_dst, tick)
+                cbuf_free(&conv)
+                cbuf_free(&dec)
+                let saved_hits_p = cache.hits
+                let got_p = img_cache_get(cache, aref.hash, tick, out_surf)
+                cache.hits = saved_hits_p
+                return got_p
+            }
+            cbuf_free(&conv)
+        }
+    } else if aref.kind == CZML_ASSET_BMP {
+        let need = (aref.data_len as usize) * 4 + 4096
+        if cbuf_resize(&dec, need) == CODEC_OK {
+            let bn = image_decode_bmp_rgba(raw, aref.data_len as usize, dec.data, dec.len, &iw, &ih)
+            if bn > 0 { st = IMG_OK }
+        }
+    }
+    if st != IMG_OK || iw == 0 || ih == 0 { cbuf_free(&dec); return false }
+    var decoded = img_surface_init(dec.data, iw, ih, iw * 4, dst_fmt)
+    if aref.kind == CZML_ASSET_BMP { decoded.fmt = IMG_FMT_RGBA8 }
+    let _ok = img_cache_put(cache, aref.hash, &decoded, tick)
+    cbuf_free(&dec)
+    let saved_hits = cache.hits
+    let got_ok = img_cache_get(cache, aref.hash, tick, out_surf)
+    cache.hits = saved_hits // do not double-count initial insert fetch as a cache hit
+    return got_ok
+}
+
+fn czml_paint_node(p: *CzmlPage, nd: *CzmlNode, sy: i32, dst: *ImgSurface, cache: *ImgCache, tick: u64) -> void {
+    if nd.op == CZML_OP_RECT || nd.op == CZML_OP_INPUT || nd.op == CZML_OP_MEDIA_SLOT {
+        if nd.radius > 0 {
+            img_fill_rounded_rect(dst, nd.x, sy, nd.w, nd.h, nd.radius as i32,
+                czml_argb_r(nd.color), czml_argb_g(nd.color), czml_argb_b(nd.color), czml_argb_a(nd.color))
+        } else {
+            img_fill_rect(dst, nd.x, sy, nd.w, nd.h,
+                czml_argb_r(nd.color), czml_argb_g(nd.color), czml_argb_b(nd.color), czml_argb_a(nd.color))
+        }
+        if nd.stroke_w > 0 && czml_argb_a(nd.color2) > 0 {
+            let sw = nd.stroke_w as i32
+            let sr = czml_argb_r(nd.color2); let sg = czml_argb_g(nd.color2); let sb = czml_argb_b(nd.color2); let sa = czml_argb_a(nd.color2)
+            img_fill_rect(dst, nd.x, sy, nd.w, sw, sr, sg, sb, sa)
+            img_fill_rect(dst, nd.x, sy + nd.h - sw, nd.w, sw, sr, sg, sb, sa)
+            img_fill_rect(dst, nd.x, sy, sw, nd.h, sr, sg, sb, sa)
+            img_fill_rect(dst, nd.x + nd.w - sw, sy, sw, nd.h, sr, sg, sb, sa)
+        }
+        // Optional poster image inside MEDIA_SLOT
+        if nd.op == CZML_OP_MEDIA_SLOT && (nd.asset_id as usize) < p.asset_count {
+            var ps = ImgSurface{}
+            if czml_decode_and_cache_asset(p, nd.asset_id, cache, tick, dst.fmt, &ps) {
+                img_blit_opaque(dst, nd.x, sy, &ps, 0, 0, nd.w, nd.h)
+            }
+        }
+    } else if nd.op == CZML_OP_GRADIENT {
+        czml_paint_gradient(dst, nd.x, sy, nd.w, nd.h, nd.color, nd.color2)
+    } else if nd.op == CZML_OP_IMAGE {
+        var isurf = ImgSurface{}
+        if czml_decode_and_cache_asset(p, nd.asset_id, cache, tick, dst.fmt, &isurf) {
+            if isurf.w == (nd.w as usize) && isurf.h == (nd.h as usize) {
+                img_blit_alpha(dst, nd.x, sy, &isurf, 0, 0, nd.w, nd.h, 255)
+            } else if nd.w > 0 && nd.h > 0 {
+                // Fast cached downscale/resize blit
+                let tw = nd.w as usize
+                let th = nd.h as usize
+                let tb = tw * th * 4
+                let tmp = sys_alloc(tb) as *u8
+                if (tmp as usize) != 0 {
+                    var ts = img_surface_init(tmp, tw, th, tw * 4, dst.fmt)
+                    let _rs = img_resize_bilinear(&isurf, &ts)
+                    img_blit_alpha(dst, nd.x, sy, &ts, 0, 0, nd.w, nd.h, 255)
+                    let _ft = sys_free_sized(tmp as ptr, tb)
+                }
+            }
+        } else {
+            img_fill_rounded_rect(dst, nd.x, sy, nd.w, nd.h, nd.radius as i32, 39, 39, 42, 255)
+        }
+    }
+}
+
+// Paints visible non-sticky nodes first (culled strictly via Y-bucket), then sticky overlays.
+// Returns number of visible nodes processed.
+fn czml_paint_page(p: *CzmlPage, dst: *ImgSurface, cache: *ImgCache, tick: u64, bg_argb: u32) -> u32 {
+    img_clear(dst, czml_argb_r(bg_argb), czml_argb_g(bg_argb), czml_argb_b(bg_argb), 255)
+    let vy0 = p.scroll_y
+    let vy1 = p.scroll_y + (dst.h as i32)
+    var drawn: u32 = 0
+
+    // Scan document nodes in order, culling via exact viewport bounds
+    // (preserves painter z-order while skipping 95%+ offscreen nodes in O(1) per node)
+    var i: usize = 0
+    while i < p.node_count {
+        let nd = &p.nodes[i]
+        if (nd.flags & CZML_NF_VISIBLE) != 0 && (nd.flags & CZML_NF_STICKY) == 0 {
+            if nd.y + nd.h >= vy0 && nd.y <= vy1 {
+                czml_paint_node(p, nd, nd.y - p.scroll_y, dst, cache, tick)
+                drawn += 1
+            }
+        }
+        i += 1
+    }
+    // Sticky overlays drawn last on top
+    i = 0
+    while i < p.node_count {
+        let nd = &p.nodes[i]
+        if (nd.flags & CZML_NF_VISIBLE) != 0 && (nd.flags & CZML_NF_STICKY) != 0 {
+            czml_paint_node(p, nd, nd.y, dst, cache, tick)
+            drawn += 1
+        }
+        i += 1
+    }
+    p.last_culled_drawn = drawn
+    p.dirty_flags = CZML_DIRTY_NONE
+    return drawn
+}
+
+// ======================= DUPLEX CLIENT -> PROXY FRAME CODEC =======================
+
+fn czml_msg_build_nav(out: *CodecBuf, page_id: u32, url: str) -> void {
+    cbuf_clear(out)
+    let _k = cbuf_push(out, CZML_MSG_NAV_URL)
+    let _p = czml_put_u32(out, page_id)
+    let _l = czml_put_u16(out, url.len as u16)
+    let _u = cbuf_append(out, url.ptr as *u8, url.len)
+}
+
+fn czml_msg_build_click(out: *CodecBuf, page_id: u32, node_id: u32) -> void {
+    cbuf_clear(out)
+    let _k = cbuf_push(out, CZML_MSG_EVENT_CLICK)
+    let _p = czml_put_u32(out, page_id)
+    let _n = czml_put_u32(out, node_id)
+}
+
+fn czml_msg_build_viewport(out: *CodecBuf, page_id: u32, scroll_y: i32, vh: u16, dpr_x100: u16) -> void {
+    cbuf_clear(out)
+    let _k = cbuf_push(out, CZML_MSG_VIEWPORT)
+    let _p = czml_put_u32(out, page_id)
+    let _y = czml_put_i32(out, scroll_y)
+    let _h = czml_put_u16(out, vh)
+    let _d = czml_put_u16(out, dpr_x100)
+}

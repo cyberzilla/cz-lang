@@ -1,6 +1,6 @@
 ---
 name: cz-lang
-description: Complete guide to Cz-lang (compiler v8.5.0) — syntax, type system, zero-CRT memory & FFI, universal declarative .czi v2 UI, all 81 embedded std/*.cz modules, cross-platform builds (Windows PE, Linux ELF, Android zero-NDK APK via embedded CzHost, macOS Mach-O, WASM32), CLI tooling, and debugging. Make sure to use this skill whenever reading, writing, editing, reviewing, compiling, testing, or debugging *.cz or *.czi files, cz.toml manifests, runtime/android/com/czlang/host/* Java shims, std/*.cz modules, or any task mentioning Cz-lang, cz.exe, CzHost, CzCziRenderer, or Cz-lang APKs/desktop/WASM apps — even if the user doesn't ask for the skill explicitly.
+description: Complete guide to Cz-lang (compiler v8.5.0) — syntax, type system, zero-CRT memory & FFI, universal declarative .czi v2 UI, all 82 embedded std/*.cz modules, cross-platform builds (Windows PE, Linux ELF, Android zero-NDK APK via embedded CzHost, macOS Mach-O, WASM32), CLI tooling, and debugging. Make sure to use this skill whenever reading, writing, editing, reviewing, compiling, testing, or debugging *.cz or *.czi files, cz.toml manifests, runtime/android/com/czlang/host/* Java shims, std/*.cz modules, or any task mentioning Cz-lang, cz.exe, CzHost, CzCziRenderer, or Cz-lang APKs/desktop/WASM apps — even if the user doesn't ask for the skill explicitly.
 ---
 
 # Cz-lang Skill (Compiler `v8.5.0`)
@@ -12,7 +12,7 @@ Read only the reference file relevant to your current task:
 | Reference | Load when working on... |
 | :--- | :--- |
 | [references/language.md](references/language.md) | `*.cz` syntax, keywords, types, `[N]T` arrays, `Option`/`Result`, `struct`/`packed struct`/`enum`/`match`, `defer`, generics, traits, `async`/`await`, `#if target.*`, `fn_addr`/`call_ptr`, inline `asm`, zero-CRT memory patterns |
-| [references/stdlib.md](references/stdlib.md) | Choosing or calling any of the **81** embedded `std/*.cz` modules (including `std.image`, `std.jpeg`, `std.img_cache`, `std.android_ui`, `std.android_native`, `std.jni`, `std.tls13`, `std.x509`, `std.rsa_p256`, codecs, crypto, net, hardware) |
+| [references/stdlib.md](references/stdlib.md) | Choosing or calling any of the **82** embedded `std/*.cz` modules (including `std.czml`, `std.image`, `std.jpeg`, `std.img_cache`, `std.android_ui`, `std.android_native`, `std.jni`, `std.tls13`, `std.x509`, `std.rsa_p256`, codecs, crypto, net, hardware) |
 | [references/czi-v2.md](references/czi-v2.md) | Authoring or debugging universal declarative `*.czi` v2 UIs, containers/widgets `3..20`, `A\|k=v` attributes, themes, window styles, `on Window.widget.event` handlers, or `eid:` hybrid bindings |
 | [references/android-and-ffi.md](references/android-and-ffi.md) | `extern "lib"` C-FFI, `bindgen-c`, zero-NDK Android `.so` & APK builds (`build_czi_apk.ps1` / `cz emit-android-host`), `CzActivity`/`CzCziRenderer`, manifest flags, JNI safety, Bionic LP64 quirks, re-embedding `std/` or Java host |
 | [references/cli-and-testing.md](references/cli-and-testing.md) | Exact `cz.exe v8.5.0` CLI flags, `cz.toml`, `cz pkg`, all 11 targets, compiler rebuild (`build.ps1`), test suites, headless UI/LSP checks, APK/WASM verification, `CZxxx` diagnostic codes |
@@ -102,7 +102,7 @@ window App(title: "My App", width: 420, height: 780, theme: dark, bg: #FF09090B)
 1. **No `cz check` subcommand:** `cz.exe` returns `error[CZ072]`. Type-check/verify with `cz build`, `cz run`, `cz preview --headless-test`, or `cz lsp --self-test`.
 2. **String literals passed to `ptr`:** Cast explicitly as `"text".ptr as ptr` (or `"text".ptr as *u8` for `*u8`) to avoid `error[CZ021]`.
 3. **Array & expression rules:** Arrays are `[N]T` (never `[T; N]`) and need `=`. `if` and `match` are statements, not expressions (`let x = if ...` fails with `CZ012`). Do not redeclare `struct Result` or `struct Option` (use `std.result`'s `ResultI64`/`OptionI64`/`ResultPtr` if concrete structs are needed).
-4. **Re-embed after stdlib or Java host edits:** `cz.exe` embeds `std/*.cz` (`src/driver/embedded_std.h`, **81 modules**) and `runtime/android/com/czlang/host/*.java` (`src/driver/embedded_android_host.h`, **6 files**). Run the generator scripts before `.\build.ps1`, or changes will not take effect.
+4. **Re-embed after stdlib or Java host edits:** `cz.exe` embeds `std/*.cz` (`src/driver/embedded_std.h`, **82 modules**) and `runtime/android/com/czlang/host/*.java` (`src/driver/embedded_android_host.h`, **6 files**). Run the generator scripts before `.\build.ps1`, or changes will not take effect.
 5. **Android zero-CRT / API 36–37 traps:**
    - Do **not** call `getentropy` (API 28+ missing on `minSdk 24/26`); read `/dev/urandom` via `open`/`read`/`close`.
    - Set `android:enableOnBackInvokedCallback="false"` in `<application>` for `targetSdk 36+` when using `czOnBack()` / `Activity.onBackPressed()`.
@@ -110,7 +110,7 @@ window App(title: "My App", width: 420, height: 780, theme: dark, bg: #FF09090B)
    - JNI `NewStringUTF` uses **Modified UTF-8**: keep UI strings ASCII or BMP (`<= U+FFFF`); avoid 4-byte supplementary emojis.
    - Bionic LP64 `struct addrinfo` uses BSD order (`ai_canonname @ 0x18`, `ai_addr @ 0x20`, `ai_next @ 0x28`), and `dirent.d_name` is at offset `19`.
    - `SeekBar.onProgressChanged` must ignore programmatic updates (`fromUser` check — already built into `CzActivity`/`CzCziRenderer`).
-6. **Stale doc count & `std.simd` reality:** `docs/STDLIB.md` lists 73 modules, while the repo actually has **81** (`android_native`, `android_ui`, `img_cache`, `jni`, `jpeg`, `rsa_p256`, `tls13`, `x509` were added later). `std.simd` exposes hardware SSE2 (`x86_64`) / NEON (`aarch64`) kernels via `hw_dot_f32`, `hw_dot_f64`, and `hw_blend_premul` (plus SWAR `simd_find_byte3`), while `F32x4`/`F64x2`/`I32x4` remain portable scalar structs.
+6. **Stale doc count & `std.simd` reality:** `docs/STDLIB.md` lists 73 modules, while the repo actually has **82** (`android_native`, `android_ui`, `czml`, `img_cache`, `jni`, `jpeg`, `rsa_p256`, `tls13`, `x509` were added later). `std.simd` exposes hardware SSE2 (`x86_64`) / NEON (`aarch64`) kernels via `hw_dot_f32`, `hw_dot_f64`, and `hw_blend_premul` (plus SWAR `simd_find_byte3`), while `F32x4`/`F64x2`/`I32x4` remain portable scalar structs.
 7. **`cz test` filename convention:** Standalone test scripts prefixed with `_test_*.cz` (e.g., `examples/cz_player/_test_core.cz`) should be run directly via `.\build\cz.exe run <file>`.
 8. **Windows JDK for APK tools:** Set `$env:JAVA_HOME = "C:\Program Files\Android\Android Studio\jbr"` if `javac`/`apksigner` is not on `PATH` (build scripts handle this automatically).
 9. **Never duplicate-export symbols** in `--exports=` or `.so` builds, and always verify APKs with `zipalign -c -P 16 4` and `apksigner verify --print-certs`.

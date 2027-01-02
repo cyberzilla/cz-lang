@@ -53,4 +53,29 @@ fn time_sleep_ms(ms: u32) -> void {
     var req = LinuxTimespec{ tv_sec: sec, tv_nsec: nsec }
     cz_linux_nanosleep(&req, null)
 }
+#elif target.os == "android"
+struct AndroidTimespec {
+    tv_sec: i64,
+    tv_nsec: i64
+}
+
+extern "libc.so" fn clock_gettime(clk_id: i32, ts: *AndroidTimespec) -> i32
+extern "libc.so" fn nanosleep(req: *AndroidTimespec, rem: *AndroidTimespec) -> i32
+
+fn time_now_ms() -> i64 {
+    var ts = AndroidTimespec{ tv_sec: 0, tv_nsec: 0 }
+    let _r = clock_gettime(1, &ts)
+    return ts.tv_sec * 1000 + ts.tv_nsec / 1000000
+}
+
+fn time_now_us() -> i64 {
+    var ts = AndroidTimespec{ tv_sec: 0, tv_nsec: 0 }
+    let _r = clock_gettime(1, &ts)
+    return ts.tv_sec * 1000000 + ts.tv_nsec / 1000
+}
+
+fn time_sleep_ms(ms: u32) -> void {
+    var req = AndroidTimespec{ tv_sec: (ms / 1000) as i64, tv_nsec: ((ms % 1000) as i64) * 1000000 }
+    let _r = nanosleep(&req, null)
+}
 #endif
