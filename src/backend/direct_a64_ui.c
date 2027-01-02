@@ -740,3 +740,263 @@ void a64_emit_lx_ui_stubs(
     a64_i(c, 0xD65F03C0u);
 }
 
+void a64_emit_czi_so_stubs(
+    DirectBin *c, A64FixList *fl, const DirectUiLayout *ul,
+    UiStubOffs *ui_out, CziJniOffs *jni_out
+) {
+    memset(ui_out, 0, sizeof(*ui_out));
+    memset(jni_out, 0, sizeof(*jni_out));
+
+    /* cz_ui_set_text(x0=wid, x1=ptr, x2=len) */
+    ui_out->set_text_off = c->len;
+    a64_adr_sym(c, fl, 9, A64S_UI_NODES);
+    a64_adr_sym(c, fl, 10, A64S_UI_TEXTS);
+    a64_movz(c, 11, 0, 0);
+    size_t stl = c->len;
+    a64_movz(c, 12, (uint16_t)ul->count, 0);
+    a64_i(c, 0xEB0C017Fu); /* cmp x11, x12 */
+    size_t st_done = a64_bcond_ph(c, 2u); /* b.hs */
+    a64_i(c, 0xB940052Du); /* ldr w13, [x9, #4] */
+    a64_i(c, 0x6B0001BFu); /* cmp w13, w0 */
+    size_t st_hit = a64_bcond_ph(c, 0u); /* b.eq */
+    a64_add_imm(c, 9, 9, 32); a64_add_imm(c, 10, 10, 512); a64_add_imm(c, 11, 11, 1);
+    a64_b_to(c, stl);
+    a64_patch_cb(c, st_hit, c->len);
+    a64_movz(c, 12, (uint16_t)(CZ_UI_TEXT_CAP - 1u), 0);
+    a64_i(c, 0xEB0C005Fu); /* cmp x2, x12 */
+    size_t st_len_ok = a64_bcond_ph(c, 9u); /* b.ls */
+    a64_mov_reg(c, 2, 12);
+    a64_patch_cb(c, st_len_ok, c->len);
+    a64_movz(c, 11, 0, 0);
+    size_t st_cp = c->len;
+    a64_i(c, 0xEB02017Fu); /* cmp x11, x2 */
+    size_t st_ce = a64_bcond_ph(c, 2u); /* b.hs */
+    a64_i(c, 0x386B682Du); /* ldrb w13, [x1, x11] */
+    a64_i(c, 0x382B694Du); /* strb w13, [x10, x11] */
+    a64_add_imm(c, 11, 11, 1);
+    a64_b_to(c, st_cp);
+    a64_patch_cb(c, st_ce, c->len);
+    a64_i(c, 0x382B695Fu); /* strb wzr, [x10, x11] */
+    a64_patch_cb(c, st_done, c->len);
+    a64_i(c, 0xD65F03C0u); /* ret */
+
+    /* cz_ui_get_text(x0=wid) -> x0=ptr, x1=len */
+    ui_out->get_text_off = c->len;
+    a64_adr_sym(c, fl, 9, A64S_UI_NODES);
+    a64_adr_sym(c, fl, 10, A64S_UI_TEXTS);
+    a64_movz(c, 11, 0, 0);
+    size_t gtl = c->len;
+    a64_movz(c, 12, (uint16_t)ul->count, 0);
+    a64_i(c, 0xEB0C017Fu);
+    size_t gt_miss = a64_bcond_ph(c, 2u);
+    a64_i(c, 0xB940052Du);
+    a64_i(c, 0x6B0001BFu);
+    size_t gt_hit = a64_bcond_ph(c, 0u);
+    a64_add_imm(c, 9, 9, 32); a64_add_imm(c, 10, 10, 512); a64_add_imm(c, 11, 11, 1);
+    a64_b_to(c, gtl);
+    a64_patch_cb(c, gt_hit, c->len);
+    a64_mov_reg(c, 0, 10); a64_movz(c, 1, 0, 0);
+    size_t gt_ll = c->len;
+    a64_i(c, 0x3861680Du);
+    size_t gt_le = a64_cbz_ph(c, 13);
+    a64_add_imm(c, 1, 1, 1);
+    a64_i(c, 0xF107FC3Fu); /* cmp x1, #511 */
+    size_t gt_lc = a64_bcond_ph(c, 2u);
+    a64_b_to(c, gt_ll);
+    a64_patch_cb(c, gt_le, c->len); a64_patch_cb(c, gt_lc, c->len);
+    a64_i(c, 0xD65F03C0u);
+    a64_patch_cb(c, gt_miss, c->len);
+    a64_adr_sym(c, fl, 0, A64S_RT_EMPTY); a64_movz(c, 1, 0, 0);
+    a64_i(c, 0xD65F03C0u);
+
+    /* cz_ui_set_value(x0=wid, x1=val) */
+    ui_out->set_value_off = c->len;
+    a64_adr_sym(c, fl, 9, A64S_UI_NODES);
+    a64_movz(c, 11, 0, 0);
+    size_t svl = c->len;
+    a64_movz(c, 12, (uint16_t)ul->count, 0);
+    a64_i(c, 0xEB0C017Fu);
+    size_t svd = a64_bcond_ph(c, 2u);
+    a64_i(c, 0xB940052Du);
+    a64_i(c, 0x6B0001BFu);
+    size_t svf = a64_bcond_ph(c, 0u);
+    a64_add_imm(c, 9, 9, 32); a64_add_imm(c, 11, 11, 1);
+    a64_b_to(c, svl);
+    a64_patch_cb(c, svf, c->len);
+    a64_i(c, 0xB9001D21u); /* str w1, [x9, #28] */
+    a64_patch_cb(c, svd, c->len);
+    a64_i(c, 0xD65F03C0u);
+
+    /* cz_ui_get_value(x0=wid) -> x0 */
+    ui_out->get_value_off = c->len;
+    a64_adr_sym(c, fl, 9, A64S_UI_NODES);
+    a64_movz(c, 11, 0, 0);
+    size_t gvl = c->len;
+    a64_movz(c, 12, (uint16_t)ul->count, 0);
+    a64_i(c, 0xEB0C017Fu);
+    size_t gvd = a64_bcond_ph(c, 2u);
+    a64_i(c, 0xB940052Du);
+    a64_i(c, 0x6B0001BFu);
+    size_t gvf = a64_bcond_ph(c, 0u);
+    a64_add_imm(c, 9, 9, 32); a64_add_imm(c, 11, 11, 1);
+    a64_b_to(c, gvl);
+    a64_patch_cb(c, gvf, c->len);
+    a64_i(c, 0xB9801D20u); /* ldrsw x0, [x9, #28] */
+    a64_i(c, 0xD65F03C0u);
+    a64_patch_cb(c, gvd, c->len);
+    a64_movz(c, 0, 0, 0);
+    a64_i(c, 0xD65F03C0u);
+
+    /* cz_ui_mark_dirty(x0=wid) */
+    ui_out->mark_dirty_off = c->len;
+    a64_adr_sym(c, fl, 9, A64S_UI_DIRTY);
+    a64_movz(c, 10, 1, 0);
+    a64_i(c, 0xB900012Au); /* str w10, [x9] */
+    a64_i(c, 0xD65F03C0u);
+
+    /* [0] JNI_OnLoad(vm, reserved) -> 0x00010006 */
+    jni_out->offs[0] = c->len;
+    a64_mov_imm64(c, 0, 0x00010006ULL);
+    a64_i(c, 0xD65F03C0u);
+    jni_out->sizes[0] = c->len - jni_out->offs[0];
+
+    /* [1] czCziSpec(x0=env, x1=thiz) -> NewStringUTF(env, czi_spec) */
+    jni_out->offs[1] = c->len;
+    a64_i(c, 0xF9400009u); /* ldr x9, [x0] */
+    a64_adr_sym(c, fl, 1, A64S_CZI_SPEC);
+    a64_i(c, 0xF9400000u | (167u << 10) | (9u << 5) | 16u); /* slot 167 NewStringUTF */
+    a64_i(c, 0xD61F0200u); /* br x16 */
+    jni_out->sizes[1] = c->len - jni_out->offs[1];
+
+    /* [2] czCziLoad(x0=env, x1=thiz) */
+    jni_out->offs[2] = c->len;
+    if (ul->load_fn_idx >= 0) {
+        a64_i(c, 0xA9BF7BFDu); /* stp x29, x30, [sp, #-16]! */
+        a64_fix(fl, A64F_BL_FN, c->len, 0, (uint32_t)ul->load_fn_idx, 0);
+        a64_i(c, 0x94000000u);
+        a64_i(c, 0xA8C17BFDu); /* ldp x29, x30, [sp], #16 */
+    }
+    a64_i(c, 0xD65F03C0u);
+    jni_out->sizes[2] = c->len - jni_out->offs[2];
+
+    /* [3] czCziEvent(x0=env, x1=thiz, w2=wid, w3=val, x4=jtext) */
+    jni_out->offs[3] = c->len;
+    a64_i(c, 0xA9BC7BFDu); /* stp x29, x30, [sp, #-64]! */
+    a64_i(c, 0xA90153F3u); /* stp x19, x20, [sp, #16] */
+    a64_i(c, 0xA9025BF5u); /* stp x21, x22, [sp, #32] */
+    a64_i(c, 0xA90363F7u); /* stp x23, x24, [sp, #48] */
+    a64_mov_reg(c, 19, 0); /* x19 = env */
+    a64_mov_reg(c, 20, 2); /* x20 = wid */
+    a64_mov_reg(c, 21, 3); /* x21 = val */
+    a64_mov_reg(c, 22, 4); /* x22 = jtext */
+    a64_adr_sym(c, fl, 9, A64S_UI_NODES);
+    a64_adr_sym(c, fl, 23, A64S_UI_TEXTS);
+    a64_movz(c, 11, 0, 0);
+    size_t ev_fl = c->len;
+    a64_movz(c, 12, (uint16_t)ul->count, 0);
+    a64_i(c, 0xEB0C017Fu);
+    size_t ev_miss = a64_bcond_ph(c, 2u);
+    a64_i(c, 0xB940052Du); /* ldr w13, [x9, #4] */
+    a64_i(c, 0x6B1401BFu); /* cmp w13, w20 */
+    size_t ev_hit = a64_bcond_ph(c, 0u);
+    a64_add_imm(c, 9, 9, 32); a64_add_imm(c, 23, 23, 512); a64_add_imm(c, 11, 11, 1);
+    a64_b_to(c, ev_fl);
+    a64_patch_cb(c, ev_hit, c->len);
+    a64_i(c, 0xB9001D35u); /* str w21, [x9, #28] */
+    size_t ev_no_str1 = a64_cbz_ph(c, 22);
+    a64_mov_reg(c, 0, 19);
+    a64_mov_reg(c, 1, 22);
+    a64_movz(c, 2, 0, 0);
+    a64_i(c, 0xF9400009u); /* ldr x9, [x0] */
+    a64_i(c, 0xF9400000u | (169u << 10) | (9u << 5) | 16u); /* slot 169 GetStringUTFChars */
+    a64_i(c, 0xD63F0200u); /* blr x16 */
+    size_t ev_no_str2 = a64_cbz_ph(c, 0);
+    a64_mov_reg(c, 21, 0); /* x21 = utf (val already written) */
+    a64_movz(c, 12, 0, 0);
+    size_t ev_cp = c->len;
+    a64_i(c, 0xF107FD9Fu); /* cmp x12, #511 */
+    size_t ev_ce1 = a64_bcond_ph(c, 2u);
+    a64_i(c, 0x38606800u | (12u << 16) | (21u << 5) | 13u); /* ldrb w13, [x21, x12] */
+    size_t ev_ce2 = a64_cbz_ph(c, 13);
+    a64_i(c, 0x38206800u | (12u << 16) | (23u << 5) | 13u); /* strb w13, [x23, x12] */
+    a64_add_imm(c, 12, 12, 1);
+    a64_b_to(c, ev_cp);
+    a64_patch_cb(c, ev_ce1, c->len); a64_patch_cb(c, ev_ce2, c->len);
+    a64_i(c, 0x38206800u | (12u << 16) | (23u << 5) | 31u); /* strb wzr, [x23, x12] */
+    a64_mov_reg(c, 0, 19);
+    a64_mov_reg(c, 1, 22);
+    a64_mov_reg(c, 2, 21);
+    a64_i(c, 0xF9400009u); /* ldr x9, [x0] */
+    a64_i(c, 0xF9400000u | (170u << 10) | (9u << 5) | 16u); /* slot 170 ReleaseStringUTFChars */
+    a64_i(c, 0xD63F0200u); /* blr x16 */
+    a64_patch_cb(c, ev_no_str1, c->len);
+    a64_patch_cb(c, ev_no_str2, c->len);
+    a64_patch_cb(c, ev_miss, c->len);
+    for (uint32_t i = 0; i < ul->count; i++) {
+        const DirectUiLeaf *lf = &ul->leaves[i];
+        if (lf->event_fn_idx < 0 || lf->widget_id < 0) continue;
+        a64_movz(c, 12, (uint16_t)lf->widget_id, 0);
+        a64_i(c, 0x6B0C029Fu); /* cmp w20, w12 */
+        size_t skip = a64_bcond_ph(c, 1u); /* b.ne */
+        a64_fix(fl, A64F_BL_FN, c->len, 0, (uint32_t)lf->event_fn_idx, 0);
+        a64_i(c, 0x94000000u);
+        a64_patch_cb(c, skip, c->len);
+    }
+    a64_i(c, 0xA94363F7u);
+    a64_i(c, 0xA9425BF5u);
+    a64_i(c, 0xA94153F3u);
+    a64_i(c, 0xA8C47BFDu);
+    a64_i(c, 0xD65F03C0u);
+    jni_out->sizes[3] = c->len - jni_out->offs[3];
+
+    /* [4] czCziTick(x0=env, x1=thiz) */
+    jni_out->offs[4] = c->len;
+    if (ul->timer_fn_idx >= 0) {
+        a64_i(c, 0xA9BF7BFDu);
+        a64_fix(fl, A64F_BL_FN, c->len, 0, (uint32_t)ul->timer_fn_idx, 0);
+        a64_i(c, 0x94000000u);
+        a64_i(c, 0xA8C17BFDu);
+    }
+    a64_i(c, 0xD65F03C0u);
+    jni_out->sizes[4] = c->len - jni_out->offs[4];
+
+    /* [5] czCziGetText(x0=env, x1=thiz, w2=wid) -> NewStringUTF(env, text) */
+    jni_out->offs[5] = c->len;
+    a64_adr_sym(c, fl, 9, A64S_UI_NODES);
+    a64_adr_sym(c, fl, 10, A64S_UI_TEXTS);
+    a64_movz(c, 11, 0, 0);
+    size_t jgtl = c->len;
+    a64_movz(c, 12, (uint16_t)ul->count, 0);
+    a64_i(c, 0xEB0C017Fu);
+    size_t jgt_miss = a64_bcond_ph(c, 2u);
+    a64_i(c, 0xB940052Du); /* ldr w13, [x9, #4] */
+    a64_i(c, 0x6B0201BFu); /* cmp w13, w2 */
+    size_t jgt_hit = a64_bcond_ph(c, 0u);
+    a64_add_imm(c, 9, 9, 32); a64_add_imm(c, 10, 10, 512); a64_add_imm(c, 11, 11, 1);
+    a64_b_to(c, jgtl);
+    a64_patch_cb(c, jgt_hit, c->len);
+    a64_mov_reg(c, 1, 10);
+    size_t jgt_go = a64_b_ph(c);
+    a64_patch_cb(c, jgt_miss, c->len);
+    a64_adr_sym(c, fl, 1, A64S_RT_EMPTY);
+    a64_patch_b(c, jgt_go, c->len);
+    a64_i(c, 0xF9400009u); /* ldr x9, [x0] */
+    a64_i(c, 0xF9400000u | (167u << 10) | (9u << 5) | 16u); /* slot 167 NewStringUTF */
+    a64_i(c, 0xD61F0200u); /* br x16 */
+    jni_out->sizes[5] = c->len - jni_out->offs[5];
+
+    /* [6] czCziGetVal(x0=env, x1=thiz, w2=wid) -> i32 */
+    jni_out->offs[6] = c->len;
+    a64_mov_reg(c, 0, 2);
+    a64_b_to(c, ui_out->get_value_off);
+    jni_out->sizes[6] = c->len - jni_out->offs[6];
+
+    /* [7] czCziTakeDirty(x0=env, x1=thiz) -> i32 */
+    jni_out->offs[7] = c->len;
+    a64_adr_sym(c, fl, 9, A64S_UI_DIRTY);
+    a64_i(c, 0xB9400120u); /* ldr w0, [x9] */
+    a64_i(c, 0xB900013Fu); /* str wzr, [x9] */
+    a64_i(c, 0xD65F03C0u);
+    jni_out->sizes[7] = c->len - jni_out->offs[7];
+}
+

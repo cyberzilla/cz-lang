@@ -642,9 +642,9 @@ bool emit_direct_code(
         dxra_bind(fn, &xra, offs);
         uint32_t max_args = 0;
         for (uint32_t i = 0; i < fn->instr_count; i++) {
-            if ((fn->instrs[i].op == IR_CALL || fn->instrs[i].op == IR_EXTERN_CALL || fn->instrs[i].op == IR_CALL_IND) &&
-                fn->instrs[i].arg_count > max_args) {
-                max_args = fn->instrs[i].arg_count;
+            if (fn->instrs[i].op == IR_CALL || fn->instrs[i].op == IR_EXTERN_CALL || fn->instrs[i].op == IR_CALL_IND) {
+                uint32_t needed = fn->instrs[i].arg_count + (type_needs_indirect_abi(fn->instrs[i].type) ? 1u : 0u);
+                if (needed > max_args) max_args = needed;
             }
         }
         size_t out_area = is_win ? align_up((size_t)(max_args > 4u ? max_args : 4u) * 8u, 16u)

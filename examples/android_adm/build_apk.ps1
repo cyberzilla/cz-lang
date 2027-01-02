@@ -67,7 +67,8 @@ $exports = @(
     "Java_com_czlang_host_CzActivity_czOnIntent",
     "Java_com_czlang_host_CzActivity_czOnEvent",
     "Java_com_czlang_host_CzActivity_czOnTick",
-    "Java_com_czlang_host_CzActivity_czOnDestroy"
+    "Java_com_czlang_host_CzActivity_czOnDestroy",
+    "Java_com_czlang_host_CzActivity_czOnBack"
 ) -join ","
 
 $work = Join-Path ([System.IO.Path]::GetTempPath()) ("czdm_apk_" + [System.Guid]::NewGuid().ToString("N"))
@@ -94,8 +95,8 @@ try {
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.czlang.adm"
-    android:versionCode="1"
-    android:versionName="1.0.0">
+    android:versionCode="2"
+    android:versionName="2.0.0">
     <uses-sdk android:minSdkVersion="$MinSdk" android:targetSdkVersion="$TargetSdk" />
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
@@ -107,6 +108,7 @@ try {
         android:label="CzDM"
         android:usesCleartextTraffic="true"
         android:extractNativeLibs="$extractVal"
+        android:enableOnBackInvokedCallback="false"
         android:theme="@android:style/Theme.Material.NoActionBar">
         <activity
             android:name="com.czlang.host.CzActivity"
@@ -152,10 +154,12 @@ try {
     $clsDir = Join-Path $work "classes"
     $dexDir = Join-Path $work "dex"
     New-Item -ItemType Directory -Force -Path $clsDir, $dexDir | Out-Null
-    $hostJavaDir = Join-Path $repoRoot "runtime\android"
-    if (-not (Test-Path $hostJavaDir)) { throw "Shared CzHost runtime not found: $hostJavaDir" }
+    $hostJavaDir = Join-Path $work "czhost_src"
+    Write-Host "[czdm-apk] Extracting embedded CzHost runtime from cz.exe (0 external Java files!)"
+    & $CzExe emit-android-host -o $hostJavaDir
+    if ($LASTEXITCODE -ne 0) { throw "cz emit-android-host failed" }
     $javaFiles = (Get-ChildItem $hostJavaDir -Recurse -Filter "*.java").FullName
-    Write-Host "[czdm-apk] Compiling $($javaFiles.Count) shared CzHost runtime shims + DEX (0 local Java!)"
+    Write-Host "[czdm-apk] Compiling $($javaFiles.Count) embedded CzHost runtime shims + DEX"
     & $javac --release 11 -cp $androidJar -d $clsDir @javaFiles
     if ($LASTEXITCODE -ne 0) { throw "javac failed" }
     $classFiles = (Get-ChildItem $clsDir -Recurse -Filter "*.class").FullName

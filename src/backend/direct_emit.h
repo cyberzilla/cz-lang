@@ -33,6 +33,7 @@ bool direct_emit_macho_x64(const IrModule *mod, uint32_t opt_level, DirectBin *o
 bool direct_emit_macho_arm64(const IrModule *mod, uint32_t opt_level, DirectBin *out, DiagList *diags);
 bool direct_emit_wasm32(const IrModule *mod, DirectBin *out, DiagList *diags);
 bool direct_emit_wasm32_bindgen(const IrModule *mod, const char *base_name, StrBuf *js_out, StrBuf *dts_out);
+bool direct_emit_wasm32_czi_html(const IrModule *mod, const char *wasm_basename, StrBuf *html_out);
 
 /* Shared library (.dll / .so / .dylib) metadata & export helpers (direct_shared.c) */
 const char *cz_path_basename(const char *path);

@@ -1,0 +1,221 @@
+// examples/cz_player/player_store.cz — Pure-Cz PIN Security (PBKDF2-HMAC-SHA256) & Atomic State Store
+// Replaces Kotlin PinManager.kt + Room CzPlayerDatabase.kt with zero dependencies & FNV-1a checksum.
+use player_plat
+use pbf_core
+use autoskip_ctrl
+use std.crypto
+
+const STORE_MAGIC: u32   = 0x505A4331 // "1CZP"
+const STORE_MAX_HIST: usize = 256
+const STORE_MAX_SIDECAR: usize = 64
+const PIN_PBKDF2_ITERS: usize = 20000 // ~40ms in pure Cz ARM64, strong salted KDF
+
+struct SubStyleCfg {
+    font_idx: i32,         // 0=Droid Sans, 1=Droid Sans Bold, 2=Inter, 3=Inter SemiBold
+    font_size: i32,        // 16..64
+    scale_pct: i32,        // 40..300
+    bold: bool,
+    bottom_pos: i32,       // 10..120
+    color_idx: i32,        // 0=White, 1=Yellow, 2=Cyan, 3=Green
+    border_tenths: i32,    // 0..50 -> 0.0..5.0
+    bg_opaque: bool,
+    ass_force: bool
+}
+
+struct HistEntry {
+    key_hash: u64,
+    last_pos_ms: i64,
+    duration_ms: i64,
+    play_count: i32,
+    decoder_mode: i32
+}
+
+struct PlayerStore {
+    has_pin: bool,
+    pin_salt: [16]u8,
+    pin_hash: [32]u8,
+    autoskip: AutoSkipSettings,
+    sub_style: SubStyleCfg,
+    default_decoder: i32,   // 0=AUTO, 1=HW, 2=HW+, 3=SW
+    charset_idx: i32,       // 0=AUTO..
+    bg_play: bool,
+    hist_count: usize,
+    hist: [256]HistEntry,
+    path: [512]u8
+}
+
+fn store_default_sub_style() -> SubStyleCfg {
+    return SubStyleCfg {
+        font_idx: 0, font_size: 34, scale_pct: 100, bold: false,
+        bottom_pos: 92, color_idx: 0, border_tenths: 22, bg_opaque: false, ass_force: true
+    }
+}
+
+fn store_init(st: *PlayerStore, dir_z: *u8) -> void {
+    p_memset(st as *u8, 0, sizeof(PlayerStore))
+    st.autoskip = as_default_settings()
+    st.sub_style = store_default_sub_style()
+    st.default_decoder = 0
+    st.charset_idx = 0
+    st.bg_play = false
+    p_copy_cstr(&st.path[0], 490, dir_z)
+    p_append_str(&st.path[0], 512, "/czplayer_state.bin")
+    let _ok = store_load(st)
+}
+
+// PBKDF2-HMAC-SHA256 (RFC 2898, dkLen=32 -> 1 block)
+fn pbkdf2_sha256(pwd: *u8, pwd_len: usize, salt: *u8, salt_len: usize, iters: usize, out32: *u8) -> void {
+    var sblock: [128]u8 = [0; 128]
+    var sl = salt_len
+    if sl > 120 { sl = 120 }
+    p_memcpy(&sblock[0], salt, sl)
+    sblock[sl] = 0; sblock[sl + 1] = 0; sblock[sl + 2] = 0; sblock[sl + 3] = 1
+    var u: [32]u8 = [0; 32]
+    var t: [32]u8 = [0; 32]
+    var nxt: [32]u8 = [0; 32]
+    hmac_sha256(pwd, pwd_len, &sblock[0], sl + 4, &u[0])
+    p_memcpy(&t[0], &u[0], 32)
+    var it: usize = 1
+    while it < iters {
+        hmac_sha256(pwd, pwd_len, &u[0], 32, &nxt[0])
+        var b: usize = 0
+        while b < 32 {
+            u[b] = nxt[b]
+            t[b] = (t[b] ^ nxt[b]) as u8
+            b += 1
+        }
+        it += 1
+    }
+    p_memcpy(out32, &t[0], 32)
+}
+
+fn pin_set(st: *PlayerStore, pin_z: *u8) -> bool {
+    let plen = p_cstrlen(pin_z)
+    if plen < 4 { return false }
+    p_rand_bytes(&st.pin_salt[0], 16)
+    pbkdf2_sha256(pin_z, plen, &st.pin_salt[0], 16, PIN_PBKDF2_ITERS, &st.pin_hash[0])
+    st.has_pin = true
+    return store_save(st)
+}
+
+fn pin_verify(st: *PlayerStore, pin_z: *u8) -> bool {
+    if !st.has_pin { return true }
+    let plen = p_cstrlen(pin_z)
+    var actual: [32]u8 = [0; 32]
+    pbkdf2_sha256(pin_z, plen, &st.pin_salt[0], 16, PIN_PBKDF2_ITERS, &actual[0])
+    // Constant-time compare
+    var diff: u8 = 0
+    var i: usize = 0
+    while i < 32 { diff = diff | (actual[i] ^ st.pin_hash[i]); i += 1 }
+    return diff == 0
+}
+
+fn pin_clear(st: *PlayerStore) -> bool {
+    st.has_pin = false
+    p_memset(&st.pin_salt[0], 0, 16)
+    p_memset(&st.pin_hash[0], 0, 32)
+    return store_save(st)
+}
+
+fn store_video_key(name_z: *u8, size_bytes: i64, uri_z: *u8) -> u64 {
+    var key: [512]u8 = [0; 512]
+    var s: usize = 0
+    while p_is_space(name_z[s]) { s += 1 }
+    if name_z[s] != 0 && size_bytes > 0 {
+        var d: usize = 0
+        while name_z[s] != 0 && d + 1 < 480 {
+            key[d] = p_to_lower_b(name_z[s]); d += 1; s += 1
+        }
+        while d > 0 && key[d - 1] == 32 { d -= 1 }
+        key[d] = 0
+        p_append_ch(&key[0], 512, 95)
+        p_append_i64(&key[0], 512, size_bytes)
+        return fnv1a_64(&key[0], p_cstrlen(&key[0]))
+    }
+    return fnv1a_64(uri_z, p_cstrlen(uri_z))
+}
+
+fn store_get_hist(st: *PlayerStore, key_hash: u64) -> *HistEntry {
+    var i: usize = 0
+    while i < st.hist_count {
+        if st.hist[i].key_hash == key_hash { return &st.hist[i] }
+        i += 1
+    }
+    return null as *HistEntry
+}
+
+fn store_put_hist(st: *PlayerStore, key_hash: u64, pos_ms: i64, dur_ms: i64, dec_mode: i32, inc_play: bool) -> void {
+    var e = store_get_hist(st, key_hash)
+    if e == null {
+        if st.hist_count < STORE_MAX_HIST {
+            e = &st.hist[st.hist_count]; st.hist_count += 1
+        } else {
+            // Evict oldest slot 0
+            var k: usize = 1
+            while k < STORE_MAX_HIST { st.hist[k - 1] = st.hist[k]; k += 1 }
+            e = &st.hist[STORE_MAX_HIST - 1]
+        }
+        e.key_hash = key_hash; e.play_count = 0
+    }
+    e.last_pos_ms = pos_ms
+    if dur_ms > 0 { e.duration_ms = dur_ms }
+    e.decoder_mode = dec_mode
+    if inc_play { e.play_count += 1 }
+}
+
+struct StoreDiskHeader { magic: u32, version: u32, payload_len: u32, pad: u32, checksum: u64 }
+
+fn store_save(st: *PlayerStore) -> bool {
+    let plen = sizeof(PlayerStore) - 512 // exclude runtime path tail
+    let total = sizeof(StoreDiskHeader) + plen
+    let buf = p_alloc(total) as *u8
+    if buf == null { return false }
+    let hdr = buf as *StoreDiskHeader
+    hdr.magic = STORE_MAGIC
+    hdr.version = 1
+    hdr.payload_len = plen as u32
+    hdr.pad = 0
+    let dst = ((buf as usize) + sizeof(StoreDiskHeader)) as *u8
+    p_memcpy(dst, st as *u8, plen)
+    hdr.checksum = fnv1a_64(dst, plen)
+    let ok = p_write_all_atomic(&st.path[0], buf, total)
+    p_free(buf as ptr)
+    return ok
+}
+
+fn store_load(st: *PlayerStore) -> bool {
+    var rlen: usize = 0
+    let raw = p_read_all(&st.path[0], &rlen) as *u8
+    if raw == null { return false }
+    let expected_plen = sizeof(PlayerStore) - 512
+    if rlen < sizeof(StoreDiskHeader) + expected_plen { p_free(raw as ptr); return false }
+    let hdr = raw as *StoreDiskHeader
+    let src = ((raw as usize) + sizeof(StoreDiskHeader)) as *u8
+    if hdr.magic != STORE_MAGIC || hdr.version != 1 || (hdr.payload_len as usize) != expected_plen ||
+       hdr.checksum != fnv1a_64(src, expected_plen) {
+        p_free(raw as ptr); return false
+    }
+    var saved_path: [512]u8 = [0; 512]
+    p_copy_cstr(&saved_path[0], 512, &st.path[0])
+    p_memcpy(st as *u8, src, expected_plen)
+    p_copy_cstr(&st.path[0], 512, &saved_path[0])
+    p_free(raw as ptr)
+    return true
+}
+
+// Sidecar .pbf helper (stores raw UTF-16LE .pbf bytes in internal dir keyed by hex key_hash)
+fn store_sidecar_path(dir_z: *u8, key_hash: u64, out: *u8, cap: usize) -> void {
+    p_copy_cstr(out, cap, dir_z)
+    p_append_str(out, cap, "/pbf_")
+    var hex: [17]u8 = [0; 17]
+    let digits = "0123456789abcdef".ptr as *u8
+    var i: usize = 0
+    while i < 16 {
+        let sh = ((15 - i) * 4) as u64
+        hex[i] = digits[((key_hash >> sh) & 0xF) as usize]
+        i += 1
+    }
+    hex[16] = 0
+    p_append_cstr(out, cap, &hex[0])
+    p_append_str(out, cap, ".pbf")
+}

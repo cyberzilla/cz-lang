@@ -1195,7 +1195,19 @@ fn czdm_task_worker_body(arg_p: ptr) -> void {
             cstr_append_i64(&t.err_msg[0], MAX_ERR, (st + 50) as i64)
             let _e2 = cstr_append_str(&t.err_msg[0], MAX_ERR, ")")
         }
-        else if st < 0 {
+        else if st == -1 {
+            let _e = cstr_copy_str(&t.err_msg[0], MAX_ERR, "Invalid URL")
+        } else if st == -2 {
+            let _e = cstr_copy_str(&t.err_msg[0], MAX_ERR, "DNS / TCP connect failed")
+        } else if st == -3 {
+            let _e = cstr_copy_str(&t.err_msg[0], MAX_ERR, "Connection reset / send failed")
+        } else if st == -4 {
+            let _e = cstr_copy_str(&t.err_msg[0], MAX_ERR, "Server closed or read timeout")
+        } else if st == -5 {
+            let _e = cstr_copy_str(&t.err_msg[0], MAX_ERR, "Too many redirects")
+        } else if st == -7 || st == -8 {
+            let _e = cstr_copy_str(&t.err_msg[0], MAX_ERR, "HTTP range / header error")
+        } else if st < 0 {
             let _e = cstr_copy_str(&t.err_msg[0], MAX_ERR, "Network error (")
             cstr_append_i64(&t.err_msg[0], MAX_ERR, st as i64)
             let _e2 = cstr_append_str(&t.err_msg[0], MAX_ERR, ")")

@@ -1317,10 +1317,12 @@ bool sema_analyze_with_ui(Program *program, const CziDoc *ui_doc, StrView source
     }
 
     /* Emit optional warn[CZ104] for buttons lacking an `on` click handler (design-first). */
+    /* Skip buttons declaring `eid:` because they route clicks through a native host event loop. */
     if (ui_doc && diags) {
         for (size_t wi = 0; wi < ui_doc->widget_count; wi++) {
             const CziNode *wn = ui_doc->widgets_by_id[wi];
             if (!str_eq_cstr(wn->kind, "button")) continue;
+            if (czi_find_prop(wn->props, wn->prop_count, "eid") != NULL) continue;
             bool bound = false;
             for (size_t i = 0; i < program->decl_count; i++) {
                 const Decl *d = program->decls[i];

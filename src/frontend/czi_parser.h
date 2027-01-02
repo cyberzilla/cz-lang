@@ -26,7 +26,7 @@ typedef struct CziProp {
     int64_t int_val;
     double float_val;
     bool bool_val;
-    uint32_t color_rgba; /* 0xRRGGBB (low 24 bits used by Win32 GDI) */
+    uint32_t color_rgba; /* 0xAARRGGBB (6-digit #RRGGBB defaults alpha to 0xFF; low 24 bits = 0xRRGGBB) */
 } CziProp;
 
 typedef struct CziNode CziNode;

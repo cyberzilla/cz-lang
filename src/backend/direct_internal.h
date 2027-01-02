@@ -21,6 +21,9 @@ typedef enum FixKind {
     FIX_LEA_FMT_POS,
     FIX_LEA_RT_TRUE,
     FIX_LEA_RT_FALSE,
+    FIX_LEA_RT_EMPTY,
+    FIX_LEA_UI_DIRTY,
+    FIX_LEA_CZI_SPEC,
     FIX_CALL_FMT_BEGIN,
     FIX_CALL_FMT_STR,
     FIX_CALL_FMT_INT,
@@ -175,6 +178,8 @@ bool emit_direct_code(
     LineList *lines, DiagList *diags
 );
 bool build_direct_ui_layout(const IrModule *mod, DirectUiLayout *ul);
+bool build_czi_tree_spec(const IrModule *mod, const DirectUiLayout *ul, StrBuf *out);
+bool build_czi_html_app(const IrModule *mod, const DirectUiLayout *ul, const char *wasm_basename, StrBuf *html_out);
 
 bool is_cz_linux_syscall(StrView sn);
 bool *elf_compute_reachable(const IrModule *mod);

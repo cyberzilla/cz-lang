@@ -1,0 +1,1225 @@
+// examples/cz_player/pbf_core.cz — Pure-Cz PotPlayer .pbf Parser, SkipZoneResolver & Non-Destructive Writer
+// Ported from czPlayer Kotlin (PbfModels.kt, PbfParser.kt, PbfWriter.kt, SkipZoneResolver.kt).
+// Handles UTF-16LE/BE/UTF-8 (with & without BOM), full Unicode surrogate pairs, [PlaySkip], [Bookmark],
+// unknown section preservation (e.g. [PlayInfo]), huge hex thumbnails, sweep-line zone merging (SKIP>BLUR>MUTE).
+use player_plat
+use std.crypto
+
+const PBF_ENC_UTF16LE: i32 = 0
+const PBF_ENC_UTF16BE: i32 = 1
+const PBF_ENC_UTF8: i32    = 2
+
+const SKIP_ACT_SKIP: i32 = 0
+const SKIP_ACT_MUTE: i32 = 1
+const SKIP_ACT_BLUR: i32 = 2
+
+const AS_PROFILE_STRICT: i32      = 0
+const AS_PROFILE_CONVENIENCE: i32 = 1
+const AS_CONV_INSTANT: i32        = 0
+const AS_CONV_PROMPT: i32         = 1
+
+const PBF_MAX_BM: usize    = 512
+const PBF_MAX_PS: usize    = 512
+const PBF_MAX_SEC: usize   = 32
+const PBF_MAX_ZONES: usize = 512
+
+struct PbfBookmark {
+    index: i32,
+    timestamp_ms: i64,
+    title: [256]u8,
+    hex_ptr: ptr,
+    hex_len: usize,
+    is_skip_ctrl: bool
+}
+
+struct PbfPlaySkip {
+    index: i32,
+    enabled: bool,
+    start_ms: i64,
+    duration_ms: i64,
+    title: [128]u8
+}
+
+struct PbfOtherSec {
+    name: [64]u8,
+    raw_ptr: ptr,
+    raw_len: usize
+}
+
+struct PbfDoc {
+    encoding: i32,
+    has_bom: bool,
+    bm_count: usize,
+    ps_count: usize,
+    sec_count: usize,
+    order_count: usize,
+    bookmarks: [512]PbfBookmark,
+    play_skips: [512]PbfPlaySkip,
+    other_secs: [32]PbfOtherSec,
+    sec_order: [32][64]u8
+}
+
+struct SkipZone {
+    id: u64,
+    start_ms: i64,
+    end_ms: i64,
+    action: i32,
+    label: [128]u8,
+    src_idx0: i32,
+    src_idx1: i32
+}
+
+struct AutoSkipSettings {
+    enabled: bool,
+    profile: i32,
+    convenience_behavior: i32,
+    range_mode: bool,
+    blur_also_mutes: bool,
+    lookahead_ms: i64
+}
+
+fn skip_action_priority(act: i32) -> i32 {
+    if act == SKIP_ACT_SKIP { return 3 }
+    if act == SKIP_ACT_BLUR { return 2 }
+    return 1
+}
+
+fn pbf_doc_new() -> *PbfDoc {
+    let d = p_alloc(sizeof(PbfDoc)) as *PbfDoc
+    d.encoding = PBF_ENC_UTF16LE
+    d.has_bom = true
+    return d
+}
+
+fn pbf_doc_free(d: *PbfDoc) -> void {
+    if d == null { return }
+    var i: usize = 0
+    while i < d.bm_count {
+        if d.bookmarks[i].hex_ptr != null { p_free(d.bookmarks[i].hex_ptr); d.bookmarks[i].hex_ptr = null }
+        i += 1
+    }
+    i = 0
+    while i < d.sec_count {
+        if d.other_secs[i].raw_ptr != null { p_free(d.other_secs[i].raw_ptr); d.other_secs[i].raw_ptr = null }
+        i += 1
+    }
+    p_free(d as ptr)
+}
+
+fn pbf_dup_bytes(src: *u8, len: usize) -> ptr {
+    let p = p_alloc(len + 1) as *u8
+    if len > 0 { p_memcpy(p, src, len) }
+    p[len] = 0
+    return p as ptr
+}
+
+// ---------- UTF-16LE / UTF-16BE / UTF-8 <-> UTF-8 helpers ----------
+struct PbfEncInfo { encoding: i32, has_bom: bool, offset: usize }
+
+fn pbf_detect_encoding(bytes: *u8, len: usize) -> PbfEncInfo {
+    var info = PbfEncInfo { encoding: PBF_ENC_UTF8, has_bom: false, offset: 0 }
+    if len >= 2 {
+        let b0 = bytes[0] as i32
+        let b1 = bytes[1] as i32
+        if b0 == 0xFF && b1 == 0xFE {
+            info.encoding = PBF_ENC_UTF16LE; info.has_bom = true; info.offset = 2; return info
+        }
+        if b0 == 0xFE && b1 == 0xFF {
+            info.encoding = PBF_ENC_UTF16BE; info.has_bom = true; info.offset = 2; return info
+        }
+    }
+    if len >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF {
+        info.encoding = PBF_ENC_UTF8; info.has_bom = true; info.offset = 3; return info
+    }
+    var sample = len
+    if sample > 256 { sample = 256 }
+    if sample >= 4 {
+        var even_z: usize = 0
+        var odd_z: usize = 0
+        var i: usize = 0
+        while i < sample {
+            if bytes[i] == 0 {
+                if (i & 1) == 0 { even_z += 1 } else { odd_z += 1 }
+            }
+            i += 1
+        }
+        let thr = sample / 8
+        if odd_z > thr && odd_z > even_z * 2 {
+            info.encoding = PBF_ENC_UTF16LE; info.has_bom = false; info.offset = 0; return info
+        }
+        if even_z > thr && even_z > odd_z * 2 {
+            info.encoding = PBF_ENC_UTF16BE; info.has_bom = false; info.offset = 0; return info
+        }
+    }
+    return info
+}
+
+fn pbf_emit_utf8(out: *u8, pos: *usize, cap: usize, cp: u32) -> void {
+    var p = *pos
+    if cp < 0x80 {
+        if p + 1 < cap { out[p] = cp as u8; p += 1 }
+    } else if cp < 0x800 {
+        if p + 2 < cap {
+            out[p]     = (0xC0 | (cp >> 6)) as u8
+            out[p + 1] = (0x80 | (cp & 0x3F)) as u8
+            p += 2
+        }
+    } else if cp < 0x10000 {
+        if p + 3 < cap {
+            out[p]     = (0xE0 | (cp >> 12)) as u8
+            out[p + 1] = (0x80 | ((cp >> 6) & 0x3F)) as u8
+            out[p + 2] = (0x80 | (cp & 0x3F)) as u8
+            p += 3
+        }
+    } else {
+        if p + 4 < cap {
+            out[p]     = (0xF0 | (cp >> 18)) as u8
+            out[p + 1] = (0x80 | ((cp >> 12) & 0x3F)) as u8
+            out[p + 2] = (0x80 | ((cp >> 6) & 0x3F)) as u8
+            out[p + 3] = (0x80 | (cp & 0x3F)) as u8
+            p += 4
+        }
+    }
+    *pos = p
+}
+
+fn pbf_decode_to_utf8(bytes: *u8, len: usize, info: PbfEncInfo, out_len: *usize) -> ptr {
+    let payload_len = len - info.offset
+    if info.encoding == PBF_ENC_UTF8 {
+        let dst = p_alloc(payload_len + 1) as *u8
+        if payload_len > 0 { p_memcpy(dst, ((bytes as usize) + info.offset) as *u8, payload_len) }
+        dst[payload_len] = 0
+        *out_len = payload_len
+        return dst as ptr
+    }
+    let cap = payload_len * 2 + 8
+    let dst = p_alloc(cap) as *u8
+    var pos: usize = 0
+    var i: usize = info.offset
+    while i + 1 < len {
+        var u: u32 = 0
+        if info.encoding == PBF_ENC_UTF16LE {
+            u = (bytes[i] as u32) | ((bytes[i + 1] as u32) << 8)
+        } else {
+            u = ((bytes[i] as u32) << 8) | (bytes[i + 1] as u32)
+        }
+        i += 2
+        if u >= 0xD800 && u <= 0xDBFF && i + 1 < len {
+            var u2: u32 = 0
+            if info.encoding == PBF_ENC_UTF16LE {
+                u2 = (bytes[i] as u32) | ((bytes[i + 1] as u32) << 8)
+            } else {
+                u2 = ((bytes[i] as u32) << 8) | (bytes[i + 1] as u32)
+            }
+            if u2 >= 0xDC00 && u2 <= 0xDFFF {
+                i += 2
+                u = 0x10000 + (((u - 0xD800) << 10) | (u2 - 0xDC00))
+            }
+        }
+        pbf_emit_utf8(dst, &pos, cap, u)
+    }
+    dst[pos] = 0
+    *out_len = pos
+    return dst as ptr
+}
+
+fn pbf_encode_utf16le_bom(utf8: *u8, ulen: usize, out_len: *usize) -> ptr {
+    let cap = ulen * 4 + 16
+    let dst = p_alloc(cap) as *u8
+    dst[0] = 0xFF; dst[1] = 0xFE
+    var pos: usize = 2
+    var i: usize = 0
+    while i < ulen {
+        let b0 = utf8[i] as u32
+        var cp: u32 = 0
+        if b0 < 0x80 { cp = b0; i += 1 }
+        else if (b0 & 0xE0) == 0xC0 && i + 1 < ulen {
+            cp = ((b0 & 0x1F) << 6) | ((utf8[i + 1] as u32) & 0x3F); i += 2
+        } else if (b0 & 0xF0) == 0xE0 && i + 2 < ulen {
+            cp = ((b0 & 0x0F) << 12) | (((utf8[i + 1] as u32) & 0x3F) << 6) | ((utf8[i + 2] as u32) & 0x3F); i += 3
+        } else if (b0 & 0xF8) == 0xF0 && i + 3 < ulen {
+            cp = ((b0 & 0x07) << 18) | (((utf8[i + 1] as u32) & 0x3F) << 12) | (((utf8[i + 2] as u32) & 0x3F) << 6) | ((utf8[i + 3] as u32) & 0x3F); i += 4
+        } else { cp = 63; i += 1 }
+        if cp < 0x10000 {
+            if pos + 2 < cap {
+                dst[pos] = (cp & 0xFF) as u8; dst[pos + 1] = ((cp >> 8) & 0xFF) as u8; pos += 2
+            }
+        } else {
+            let v = cp - 0x10000
+            let hi = 0xD800 + (v >> 10)
+            let lo = 0xDC00 + (v & 0x3FF)
+            if pos + 4 < cap {
+                dst[pos] = (hi & 0xFF) as u8; dst[pos + 1] = ((hi >> 8) & 0xFF) as u8
+                dst[pos + 2] = (lo & 0xFF) as u8; dst[pos + 3] = ((lo >> 8) & 0xFF) as u8
+                pos += 4
+            }
+        }
+    }
+    *out_len = pos
+    return dst as ptr
+}
+
+// ---------- Keyword / Duration / Label Resolution ----------
+fn pbf_find_substr_ci(text: *u8, pat: *u8) -> isize {
+    let tl = p_cstrlen(text)
+    let pl = p_cstrlen(pat)
+    if pl == 0 { return 0 }
+    if pl > tl { return -1 }
+    var i: usize = 0
+    while i + pl <= tl {
+        if p_eq_n_ci(((text as usize) + i) as *u8, pat, pl) { return i as isize }
+        i += 1
+    }
+    return -1
+}
+
+fn pbf_contains_token_ci(text: *u8, kw: *u8) -> bool {
+    let tl = p_cstrlen(text)
+    let kl = p_cstrlen(kw)
+    if kl == 0 || kl > tl { return false }
+    if kw[0] == 91 { return pbf_find_substr_ci(text, kw) >= 0 }
+    var i: usize = 0
+    while i + kl <= tl {
+        if p_eq_n_ci(((text as usize) + i) as *u8, kw, kl) {
+            let left_ok = i == 0 || !p_is_alnum_ascii(text[i - 1])
+            let right_ok = (i + kl) == tl || !p_is_alnum_ascii(text[i + kl])
+            if left_ok && right_ok { return true }
+        }
+        i += 1
+    }
+    return false
+}
+
+fn pbf_parse_mmss_at(s: *u8, start: usize, end_pos: *usize) -> i64 {
+    var i = start
+    var d1: usize = 0
+    var mins: i64 = 0
+    while s[i] >= 48 && s[i] <= 57 && d1 < 2 {
+        mins = mins * 10 + ((s[i] - 48) as i64)
+        i += 1; d1 += 1
+    }
+    if d1 == 0 || s[i] != 58 { return -1 }
+    i += 1
+    if !(s[i] >= 48 && s[i] <= 57) || !(s[i + 1] >= 48 && s[i + 1] <= 57) { return -1 }
+    if s[i + 2] >= 48 && s[i + 2] <= 57 { return -1 }
+    let secs: i64 = ((s[i] - 48) as i64) * 10 + ((s[i + 1] - 48) as i64)
+    *end_pos = i + 2
+    return (mins * 60 + secs) * 1000
+}
+
+fn pbf_parse_num_unit_at(s: *u8, start: usize, end_pos: *usize) -> i64 {
+    var i = start
+    var ipart: i64 = 0
+    var digits: usize = 0
+    while s[i] >= 48 && s[i] <= 57 {
+        ipart = ipart * 10 + ((s[i] - 48) as i64)
+        i += 1; digits += 1
+    }
+    if digits == 0 { return -1 }
+    var frac: f64 = 0.0
+    var div: f64 = 10.0
+    if s[i] == 46 {
+        var fdig: usize = 0
+        i += 1
+        while s[i] >= 48 && s[i] <= 57 {
+            frac = frac + ((s[i] - 48) as f64) / div
+            div = div * 10.0
+            i += 1; fdig += 1
+        }
+        if fdig == 0 { return -1 }
+    }
+    while s[i] == 32 || s[i] == 9 { i += 1 }
+    let c0 = p_to_lower_b(s[i])
+    let c1 = p_to_lower_b(s[i + 1])
+    var val = (ipart as f64) + frac
+    if c0 == 109 && c1 == 115 { *end_pos = i + 2; return val as i64 }
+    if c0 == 115 { *end_pos = i + 1; return (val * 1000.0) as i64 }
+    if c0 == 109 { *end_pos = i + 1; return (val * 60000.0) as i64 }
+    return -1
+}
+
+// Returns duration in ms (>0) and optionally span [m_start, m_end)
+fn pbf_extract_duration(raw: *u8, m_start: *usize, m_end: *usize) -> i64 {
+    let n = p_cstrlen(raw)
+    var i: usize = 0
+    // 1. [MM:SS] or +MM:SS
+    while i < n {
+        if raw[i] == 91 || raw[i] == 43 {
+            var ep: usize = 0
+            let ms = pbf_parse_mmss_at(raw, i + 1, &ep)
+            if ms > 0 {
+                if raw[i] == 91 && raw[ep] == 93 {
+                    *m_start = i; *m_end = ep + 1; return ms
+                }
+                if raw[i] == 43 && !p_is_alnum_ascii(raw[ep]) {
+                    *m_start = i; *m_end = ep; return ms
+                }
+            }
+        }
+        i += 1
+    }
+    // 2. [num unit] or +num unit
+    i = 0
+    while i < n {
+        if raw[i] == 91 || raw[i] == 43 {
+            var ep: usize = 0
+            let ms = pbf_parse_num_unit_at(raw, i + 1, &ep)
+            if ms > 0 {
+                if raw[i] == 91 && raw[ep] == 93 {
+                    *m_start = i; *m_end = ep + 1; return ms
+                }
+                if raw[i] == 43 && !p_is_alnum_ascii(raw[ep]) {
+                    *m_start = i; *m_end = ep; return ms
+                }
+            }
+        }
+        i += 1
+    }
+    return -1
+}
+
+fn pbf_is_skip_ctrl_title(raw: *u8) -> bool {
+    var i: usize = 0
+    while p_is_space(raw[i]) { i += 1 }
+    if raw[i] == 0 { return false }
+    var ms_s: usize = 0; var ms_e: usize = 0
+    if pbf_extract_duration(raw, &ms_s, &ms_e) > 0 { return true }
+    if pbf_contains_token_ci(raw, "[/skip]".ptr as *u8) || pbf_contains_token_ci(raw, "[/mute]".ptr as *u8) ||
+       pbf_contains_token_ci(raw, "[/blur]".ptr as *u8) || pbf_contains_token_ci(raw, "[/black]".ptr as *u8) ||
+       pbf_contains_token_ci(raw, "[skip]".ptr as *u8)  || pbf_contains_token_ci(raw, "[mute]".ptr as *u8)  ||
+       pbf_contains_token_ci(raw, "[blur]".ptr as *u8)  || pbf_contains_token_ci(raw, "[black]".ptr as *u8) { return true }
+    if pbf_contains_token_ci(raw, "skip end".ptr as *u8) || pbf_contains_token_ci(raw, "mute end".ptr as *u8) ||
+       pbf_contains_token_ci(raw, "blur end".ptr as *u8) || pbf_contains_token_ci(raw, "blackout end".ptr as *u8) ||
+       pbf_contains_token_ci(raw, "sensor end".ptr as *u8) || pbf_contains_token_ci(raw, "skip start".ptr as *u8) ||
+       pbf_contains_token_ci(raw, "mute start".ptr as *u8) || pbf_contains_token_ci(raw, "blur start".ptr as *u8) ||
+       pbf_contains_token_ci(raw, "blackout start".ptr as *u8) || pbf_contains_token_ci(raw, "sensor start".ptr as *u8) { return true }
+    if pbf_contains_token_ci(raw, "end".ptr as *u8) || pbf_contains_token_ci(raw, "stop".ptr as *u8) ||
+       pbf_contains_token_ci(raw, "resume".ptr as *u8) || pbf_contains_token_ci(raw, "sensor".ptr as *u8) ||
+       pbf_contains_token_ci(raw, "skip".ptr as *u8) || pbf_contains_token_ci(raw, "mute".ptr as *u8) ||
+       pbf_contains_token_ci(raw, "blur".ptr as *u8) || pbf_contains_token_ci(raw, "blackout".ptr as *u8) ||
+       pbf_contains_token_ci(raw, "start".ptr as *u8) || pbf_contains_token_ci(raw, "begin".ptr as *u8) ||
+       pbf_contains_token_ci(raw, "opening".ptr as *u8) || pbf_contains_token_ci(raw, "intro".ptr as *u8) ||
+       pbf_contains_token_ci(raw, "op".ptr as *u8) { return true }
+    return false
+}
+
+fn pbf_classify_role(raw: *u8) -> i32 {
+    // 0=NEUTRAL, 1=START, 2=END
+    var s: usize = 0
+    while p_is_space(raw[s]) { s += 1 }
+    if raw[s] == 0 { return 0 }
+    let t = ((raw as usize) + s) as *u8
+    if pbf_find_substr_ci(t, "[/skip]".ptr as *u8) >= 0 || pbf_find_substr_ci(t, "[/mute]".ptr as *u8) >= 0 ||
+       pbf_find_substr_ci(t, "[/blur]".ptr as *u8) >= 0 || pbf_find_substr_ci(t, "[/black]".ptr as *u8) >= 0 { return 2 }
+    // ^[skip|mute|blur|black]\s*start(\s|$)
+    let p_tags: [4]str = ["[skip]", "[mute]", "[blur]", "[black]"]
+    var k: usize = 0
+    while k < 4 {
+        let tg = p_tags[k].ptr as *u8
+        let tl = p_cstrlen(tg)
+        if p_eq_n_ci(t, tg, tl) {
+            var q = tl
+            while p_is_space(t[q]) { q += 1 }
+            if p_eq_n_ci(((t as usize) + q) as *u8, "start".ptr as *u8, 5) &&
+               (t[q + 5] == 0 || p_is_space(t[q + 5])) { return 1 }
+        }
+        k += 1
+    }
+    if pbf_contains_token_ci(t, "skip end".ptr as *u8) || pbf_contains_token_ci(t, "mute end".ptr as *u8) ||
+       pbf_contains_token_ci(t, "blur end".ptr as *u8) || pbf_contains_token_ci(t, "blackout end".ptr as *u8) ||
+       pbf_contains_token_ci(t, "sensor end".ptr as *u8) { return 2 }
+    if pbf_contains_token_ci(t, "skip start".ptr as *u8) || pbf_contains_token_ci(t, "mute start".ptr as *u8) ||
+       pbf_contains_token_ci(t, "blur start".ptr as *u8) || pbf_contains_token_ci(t, "blackout start".ptr as *u8) ||
+       pbf_contains_token_ci(t, "sensor start".ptr as *u8) { return 1 }
+    if pbf_find_substr_ci(t, "[skip]".ptr as *u8) >= 0 || pbf_find_substr_ci(t, "[mute]".ptr as *u8) >= 0 ||
+       pbf_find_substr_ci(t, "[blur]".ptr as *u8) >= 0 || pbf_find_substr_ci(t, "[black]".ptr as *u8) >= 0 { return 1 }
+    if pbf_contains_token_ci(t, "end".ptr as *u8) || pbf_contains_token_ci(t, "stop".ptr as *u8) ||
+       pbf_contains_token_ci(t, "resume".ptr as *u8) { return 2 }
+    if pbf_contains_token_ci(t, "sensor".ptr as *u8) || pbf_contains_token_ci(t, "skip".ptr as *u8) ||
+       pbf_contains_token_ci(t, "mute".ptr as *u8) || pbf_contains_token_ci(t, "blur".ptr as *u8) ||
+       pbf_contains_token_ci(t, "blackout".ptr as *u8) || pbf_contains_token_ci(t, "start".ptr as *u8) ||
+       pbf_contains_token_ci(t, "begin".ptr as *u8) || pbf_contains_token_ci(t, "opening".ptr as *u8) ||
+       pbf_contains_token_ci(t, "intro".ptr as *u8) || pbf_contains_token_ci(t, "op".ptr as *u8) { return 1 }
+    return 0
+}
+
+fn pbf_detect_action(a: *u8, b: *u8) -> i32 {
+    if pbf_find_substr_ci(a, "[mute]".ptr as *u8) >= 0 || pbf_find_substr_ci(a, "[/mute]".ptr as *u8) >= 0 ||
+       pbf_find_substr_ci(b, "[mute]".ptr as *u8) >= 0 || pbf_find_substr_ci(b, "[/mute]".ptr as *u8) >= 0 { return SKIP_ACT_MUTE }
+    if pbf_find_substr_ci(a, "[blur]".ptr as *u8) >= 0 || pbf_find_substr_ci(a, "[/blur]".ptr as *u8) >= 0 ||
+       pbf_find_substr_ci(a, "[black]".ptr as *u8) >= 0 || pbf_find_substr_ci(a, "[/black]".ptr as *u8) >= 0 ||
+       pbf_find_substr_ci(b, "[blur]".ptr as *u8) >= 0 || pbf_find_substr_ci(b, "[/blur]".ptr as *u8) >= 0 ||
+       pbf_find_substr_ci(b, "[black]".ptr as *u8) >= 0 || pbf_find_substr_ci(b, "[/black]".ptr as *u8) >= 0 { return SKIP_ACT_BLUR }
+    if pbf_find_substr_ci(a, "[skip]".ptr as *u8) >= 0 || pbf_find_substr_ci(a, "[/skip]".ptr as *u8) >= 0 ||
+       pbf_find_substr_ci(b, "[skip]".ptr as *u8) >= 0 || pbf_find_substr_ci(b, "[/skip]".ptr as *u8) >= 0 { return SKIP_ACT_SKIP }
+    if pbf_contains_token_ci(a, "mute".ptr as *u8) || pbf_contains_token_ci(b, "mute".ptr as *u8) { return SKIP_ACT_MUTE }
+    if pbf_contains_token_ci(a, "blur".ptr as *u8) || pbf_contains_token_ci(a, "blackout".ptr as *u8) ||
+       pbf_contains_token_ci(b, "blur".ptr as *u8) || pbf_contains_token_ci(b, "blackout".ptr as *u8) { return SKIP_ACT_BLUR }
+    return SKIP_ACT_SKIP
+}
+
+fn pbf_clean_label(raw: *u8, out: *u8, cap: usize) -> void {
+    var tmp: [256]u8 = [0; 256]
+    p_copy_cstr(&tmp[0], 256, raw)
+    // Strip leading [tag] Start / [/tag] End prefix
+    var s: usize = 0
+    while p_is_space(tmp[s]) { s += 1 }
+    let p_st: [4]str = ["[skip]", "[mute]", "[blur]", "[black]"]
+    let p_en: [4]str = ["[/skip]", "[/mute]", "[/blur]", "[/black]"]
+    var k: usize = 0
+    while k < 4 {
+        let tg = p_st[k].ptr as *u8
+        let tl = p_cstrlen(tg)
+        if p_eq_n_ci(((&tmp[0] as usize) + s) as *u8, tg, tl) {
+            var q = s + tl
+            while p_is_space(tmp[q]) { q += 1 }
+            if p_eq_n_ci(((&tmp[0] as usize) + q) as *u8, "start".ptr as *u8, 5) && (tmp[q + 5] == 0 || p_is_space(tmp[q + 5])) {
+                s = q + 5; while p_is_space(tmp[s]) { s += 1 }
+            }
+        }
+        let te = p_en[k].ptr as *u8
+        let el = p_cstrlen(te)
+        if p_eq_n_ci(((&tmp[0] as usize) + s) as *u8, te, el) {
+            var q = s + el
+            while p_is_space(tmp[q]) { q += 1 }
+            if p_eq_n_ci(((&tmp[0] as usize) + q) as *u8, "end".ptr as *u8, 3) && (tmp[q + 3] == 0 || p_is_space(tmp[q + 3])) {
+                s = q + 3; while p_is_space(tmp[s]) { s += 1 }
+            }
+        }
+        k += 1
+    }
+    // Remove bracket tags and duration tokens while collapsing whitespace
+    var src: [256]u8 = [0; 256]
+    p_copy_cstr(&src[0], 256, ((&tmp[0] as usize) + s) as *u8)
+    var i: usize = 0
+    var w: usize = 0
+    var prev_sp = true
+    while src[i] != 0 && w + 1 < cap {
+        let p = ((&src[0] as usize) + i) as *u8
+        var skip_n: usize = 0
+        let all_tags: [8]str = ["[skip]", "[/skip]", "[mute]", "[/mute]", "[blur]", "[/blur]", "[black]", "[/black]"]
+        var ti: usize = 0
+        while ti < 8 {
+            let tg = all_tags[ti].ptr as *u8
+            let tgl = p_cstrlen(tg)
+            if p_eq_n_ci(p, tg, tgl) { skip_n = tgl; break }
+            ti += 1
+        }
+        if skip_n > 0 { i += skip_n; continue }
+        if src[i] == 91 || src[i] == 43 {
+            var ep: usize = 0
+            if pbf_parse_mmss_at(&src[0], i + 1, &ep) > 0 {
+                if src[i] == 91 && src[ep] == 93 { i = ep + 1; continue }
+                if src[i] == 43 && !p_is_alnum_ascii(src[ep]) { i = ep; continue }
+            }
+            if pbf_parse_num_unit_at(&src[0], i + 1, &ep) > 0 {
+                if src[i] == 91 && src[ep] == 93 { i = ep + 1; continue }
+                if src[i] == 43 && !p_is_alnum_ascii(src[ep]) { i = ep; continue }
+            }
+        }
+        if p_is_space(src[i]) {
+            if !prev_sp { out[w] = 32; w += 1; prev_sp = true }
+        } else {
+            out[w] = src[i]; w += 1; prev_sp = false
+        }
+        i += 1
+    }
+    while w > 0 && out[w - 1] == 32 { w -= 1 }
+    out[w] = 0
+}
+
+fn pbf_stable_id(start_ms: i64, end_ms: i64, label: *u8) -> u64 {
+    var key: [192]u8 = [0; 192]
+    p_append_i64(&key[0], 192, start_ms)
+    p_append_ch(&key[0], 192, 58)
+    p_append_i64(&key[0], 192, end_ms)
+    p_append_ch(&key[0], 192, 58)
+    var s: usize = 0
+    while p_is_space(label[s]) { s += 1 }
+    var d = p_cstrlen(&key[0])
+    while label[s] != 0 && d + 1 < 192 {
+        key[d] = p_to_lower_b(label[s])
+        d += 1; s += 1
+    }
+    while d > 0 && key[d - 1] == 32 { d -= 1 }
+    key[d] = 0
+    return fnv1a_64(&key[0], d)
+}
+
+// ---------- Parser ----------
+fn pbf_parse_i64(s: *u8, len: usize, ok: *bool) -> i64 {
+    var a: usize = 0; var b = len
+    while a < b && p_is_space(s[a]) { a += 1 }
+    while b > a && p_is_space(s[b - 1]) { b -= 1 }
+    if a == b { *ok = false; return 0 }
+    var neg = false
+    if s[a] == 45 { neg = true; a += 1 }
+    if a == b { *ok = false; return 0 }
+    var v: i64 = 0
+    while a < b {
+        if s[a] < 48 || s[a] > 57 { *ok = false; return 0 }
+        v = v * 10 + ((s[a] - 48) as i64)
+        a += 1
+    }
+    *ok = true
+    if neg { return 0 - v }
+    return v
+}
+
+fn pbf_sec_order_add(d: *PbfDoc, name: *u8) -> void {
+    var i: usize = 0
+    while i < d.order_count {
+        if p_eq_ci(&d.sec_order[i][0], name) { return }
+        i += 1
+    }
+    if d.order_count < PBF_MAX_SEC {
+        p_copy_cstr(&d.sec_order[d.order_count][0], 64, name)
+        d.order_count += 1
+    }
+}
+
+fn pbf_parse_playskip_line(d: *PbfDoc, line: *u8, len: usize) -> void {
+    if d.ps_count >= PBF_MAX_PS { return }
+    var eq: isize = -1
+    var i: usize = 0
+    while i < len { if line[i] == 61 { eq = i as isize; break }; i += 1 }
+    if eq <= 0 { return }
+    var ok = false
+    let idx = pbf_parse_i64(line, eq as usize, &ok)
+    if !ok { return }
+    var ps = (eq as usize) + 1
+    var pe = len
+    while ps < pe && p_is_space(line[ps]) { ps += 1 }
+    while pe > ps && p_is_space(line[pe - 1]) { pe -= 1 }
+    if ps == pe { return }
+    var stars: [4]usize = [0; 4]
+    var sc: usize = 0
+    i = ps
+    while i < pe && sc < 3 {
+        if line[i] == 42 { stars[sc] = i; sc += 1 }
+        i += 1
+    }
+    let e = &d.play_skips[d.ps_count]
+    e.index = idx as i32
+    e.title[0] = 0
+    if sc >= 2 {
+        let p0 = pbf_parse_i64(((line as usize) + ps) as *u8, stars[0] - ps, &ok)
+        var en = true
+        if ok { en = p0 != 0 }
+        let st = pbf_parse_i64(((line as usize) + stars[0] + 1) as *u8, stars[1] - stars[0] - 1, &ok)
+        if !ok { return }
+        var du_end = pe
+        if sc >= 3 { du_end = stars[2] }
+        let du = pbf_parse_i64(((line as usize) + stars[1] + 1) as *u8, du_end - stars[1] - 1, &ok)
+        if !ok { return }
+        e.enabled = en
+        if st < 0 { e.start_ms = 0 } else { e.start_ms = st }
+        if du < 0 { e.duration_ms = 0 } else { e.duration_ms = du }
+        if sc >= 3 {
+            var ts = stars[2] + 1; var te = pe
+            while ts < te && p_is_space(line[ts]) { ts += 1 }
+            while te > ts && p_is_space(line[te - 1]) { te -= 1 }
+            var tl = te - ts
+            if tl > 127 { tl = 127 }
+            p_memcpy(&e.title[0], ((line as usize) + ts) as *u8, tl)
+            e.title[tl] = 0
+        }
+        d.ps_count += 1
+    } else if sc == 1 {
+        let st = pbf_parse_i64(((line as usize) + ps) as *u8, stars[0] - ps, &ok)
+        if !ok { return }
+        let du = pbf_parse_i64(((line as usize) + stars[0] + 1) as *u8, pe - stars[0] - 1, &ok)
+        if !ok { return }
+        e.enabled = true
+        if st < 0 { e.start_ms = 0 } else { e.start_ms = st }
+        if du < 0 { e.duration_ms = 0 } else { e.duration_ms = du }
+        d.ps_count += 1
+    }
+}
+
+fn pbf_parse_bookmark_line(d: *PbfDoc, line: *u8, len: usize) -> void {
+    if d.bm_count >= PBF_MAX_BM { return }
+    var eq: isize = -1
+    var i: usize = 0
+    while i < len { if line[i] == 61 { eq = i as isize; break }; i += 1 }
+    if eq <= 0 { return }
+    var ok = false
+    let idx = pbf_parse_i64(line, eq as usize, &ok)
+    if !ok { return }
+    let pay_off = (eq as usize) + 1
+    let pay = ((line as usize) + pay_off) as *u8
+    let pay_len = len - pay_off
+    var first_s: isize = -1
+    var last_s: isize = -1
+    i = 0
+    while i < pay_len {
+        if pay[i] == 42 {
+            if first_s < 0 { first_s = i as isize }
+            last_s = i as isize
+        }
+        i += 1
+    }
+    let bm = &d.bookmarks[d.bm_count]
+    bm.index = idx as i32
+    bm.title[0] = 0; bm.hex_ptr = null; bm.hex_len = 0; bm.is_skip_ctrl = false
+    if first_s < 0 {
+        let ts = pbf_parse_i64(pay, pay_len, &ok)
+        if !ok { return }
+        if ts < 0 { bm.timestamp_ms = 0 } else { bm.timestamp_ms = ts }
+        d.bm_count += 1
+        return
+    }
+    let ts = pbf_parse_i64(pay, first_s as usize, &ok)
+    if !ok { return }
+    if ts < 0 { bm.timestamp_ms = 0 } else { bm.timestamp_ms = ts }
+    if last_s == first_s {
+        var tl = pay_len - (first_s as usize) - 1
+        if tl > 255 { tl = 255 }
+        p_memcpy(&bm.title[0], ((pay as usize) + (first_s as usize) + 1) as *u8, tl)
+        bm.title[tl] = 0
+    } else {
+        var hs = (last_s as usize) + 1; var he = pay_len
+        while hs < he && p_is_space(pay[hs]) { hs += 1 }
+        while he > hs && p_is_space(pay[he - 1]) { he -= 1 }
+        var is_hx = true
+        var hi = hs
+        while hi < he { if !p_is_hex(pay[hi]) { is_hx = false; break }; hi += 1 }
+        if is_hx {
+            var tl = (last_s as usize) - (first_s as usize) - 1
+            if tl > 255 { tl = 255 }
+            p_memcpy(&bm.title[0], ((pay as usize) + (first_s as usize) + 1) as *u8, tl)
+            bm.title[tl] = 0
+            if he > hs {
+                bm.hex_len = he - hs
+                bm.hex_ptr = pbf_dup_bytes(((pay as usize) + hs) as *u8, bm.hex_len)
+            }
+        } else {
+            // Title itself contained '*' and had no trailing hex field
+            var tl = pay_len - (first_s as usize) - 1
+            if tl > 255 { tl = 255 }
+            p_memcpy(&bm.title[0], ((pay as usize) + (first_s as usize) + 1) as *u8, tl)
+            bm.title[tl] = 0
+        }
+    }
+    bm.is_skip_ctrl = pbf_is_skip_ctrl_title(&bm.title[0])
+    d.bm_count += 1
+}
+
+fn pbf_parse(bytes: *u8, len: usize) -> *PbfDoc {
+    let d = pbf_doc_new()
+    if len == 0 {
+        pbf_sec_order_add(d, "PlaySkip".ptr as *u8)
+        return d
+    }
+    let info = pbf_detect_encoding(bytes, len)
+    d.encoding = info.encoding
+    d.has_bom = info.has_bom
+    var ulen: usize = 0
+    let ubuf = pbf_decode_to_utf8(bytes, len, info, &ulen) as *u8
+    var cur_sec: [64]u8 = [0; 64]
+    var cur_kind: i32 = 0 // 0=none, 1=PlaySkip, 2=Bookmark, 3=other
+    var other_start: usize = 0
+    var pos: usize = 0
+    while pos <= ulen {
+        var lend = pos
+        while lend < ulen && ubuf[lend] != 10 { lend += 1 }
+        var le = lend
+        if le > pos && ubuf[le - 1] == 13 { le -= 1 }
+        var ts = pos; var te = le
+        while ts < te && p_is_space(ubuf[ts]) { ts += 1 }
+        while te > ts && p_is_space(ubuf[te - 1]) { te -= 1 }
+        let line_ptr = ((ubuf as usize) + pos) as *u8
+        let line_len = le - pos
+        if te >= ts + 2 && ubuf[ts] == 91 && ubuf[te - 1] == 93 {
+            if cur_kind == 3 && d.sec_count < PBF_MAX_SEC {
+                let s = &d.other_secs[d.sec_count]
+                p_copy_cstr(&s.name[0], 64, &cur_sec[0])
+                var raw_end = pos
+                s.raw_len = raw_end - other_start
+                s.raw_ptr = pbf_dup_bytes(((ubuf as usize) + other_start) as *u8, s.raw_len)
+                d.sec_count += 1
+            }
+            var ns = ts + 1; var ne = te - 1
+            while ns < ne && p_is_space(ubuf[ns]) { ns += 1 }
+            while ne > ns && p_is_space(ubuf[ne - 1]) { ne -= 1 }
+            var nl = ne - ns
+            if nl > 63 { nl = 63 }
+            p_memcpy(&cur_sec[0], ((ubuf as usize) + ns) as *u8, nl)
+            cur_sec[nl] = 0
+            pbf_sec_order_add(d, &cur_sec[0])
+            if p_eq_ci(&cur_sec[0], "PlaySkip".ptr as *u8) { cur_kind = 1 }
+            else if p_eq_ci(&cur_sec[0], "Bookmark".ptr as *u8) { cur_kind = 2 }
+            else { cur_kind = 3; other_start = lend + 1 }
+        } else if cur_kind == 1 && te > ts {
+            pbf_parse_playskip_line(d, line_ptr, line_len)
+        } else if cur_kind == 2 && te > ts {
+            pbf_parse_bookmark_line(d, line_ptr, line_len)
+        }
+        if lend >= ulen { break }
+        pos = lend + 1
+    }
+    if cur_kind == 3 && d.sec_count < PBF_MAX_SEC && other_start <= ulen {
+        let s = &d.other_secs[d.sec_count]
+        p_copy_cstr(&s.name[0], 64, &cur_sec[0])
+        s.raw_len = ulen - other_start
+        s.raw_ptr = pbf_dup_bytes(((ubuf as usize) + other_start) as *u8, s.raw_len)
+        d.sec_count += 1
+    }
+    p_free(ubuf as ptr)
+    var has_ps_or_bm = false
+    var k: usize = 0
+    while k < d.order_count {
+        if p_eq_ci(&d.sec_order[k][0], "PlaySkip".ptr as *u8) || p_eq_ci(&d.sec_order[k][0], "Bookmark".ptr as *u8) {
+            has_ps_or_bm = true
+        }
+        k += 1
+    }
+    if !has_ps_or_bm { pbf_sec_order_add(d, "PlaySkip".ptr as *u8) }
+    return d
+}
+
+// ---------- SkipZoneResolver (sweep-line merge, priority SKIP > BLUR > MUTE) ----------
+fn pbf_zone_set(z: *SkipZone, id: u64, st: i64, en: i64, act: i32, lbl: *u8, i0: i32, i1: i32) -> void {
+    z.id = id; z.start_ms = st; z.end_ms = en; z.action = act
+    p_copy_cstr(&z.label[0], 128, lbl)
+    z.src_idx0 = i0; z.src_idx1 = i1
+}
+
+fn pbf_normalize_zones(in_z: *SkipZone, in_n: usize, out_z: *SkipZone, max_out: usize, video_dur_ms: i64) -> usize {
+    if in_n == 0 || max_out == 0 { return 0 }
+    let valid = p_alloc(in_n * sizeof(SkipZone)) as *SkipZone
+    var vn: usize = 0
+    var i: usize = 0
+    while i < in_n {
+        var cs = in_z[i].start_ms
+        if cs < 0 { cs = 0 }
+        var ce = in_z[i].end_ms
+        if video_dur_ms > 0 && video_dur_ms < 0x7FFFFFFFFFFFFFFF && ce > video_dur_ms { ce = video_dur_ms }
+        if ce > cs {
+            valid[vn] = in_z[i]
+            valid[vn].start_ms = cs
+            valid[vn].end_ms = ce
+            vn += 1
+        }
+        i += 1
+    }
+    if vn == 0 { p_free(valid as ptr); return 0 }
+
+    // Collect boundary points & sort unique
+    let pts = p_alloc((vn * 2) * sizeof(i64)) as *i64
+    var pn: usize = 0
+    i = 0
+    while i < vn {
+        pts[pn] = valid[i].start_ms; pn += 1
+        pts[pn] = valid[i].end_ms; pn += 1
+        i += 1
+    }
+    // Insertion sort (N<=1024, tiny & zero recursion)
+    i = 1
+    while i < pn {
+        let key = pts[i]
+        var j = i
+        while j > 0 && pts[j - 1] > key { pts[j] = pts[j - 1]; j -= 1 }
+        pts[j] = key
+        i += 1
+    }
+    var un: usize = 0
+    i = 0
+    while i < pn {
+        if un == 0 || pts[i] != pts[un - 1] { pts[un] = pts[i]; un += 1 }
+        i += 1
+    }
+
+    var out_n: usize = 0
+    var cur_orig_valid = false
+    var cur_orig_s: i64 = 0
+    var cur_orig_e: i64 = 0
+
+    i = 0
+    while i + 1 < un {
+        let seg_s = pts[i]
+        let seg_e = pts[i + 1]
+        if seg_e <= seg_s { i += 1; continue }
+        var win_pri: i32 = -1
+        var win_act: i32 = SKIP_ACT_MUTE
+        var win_lbl: [128]u8 = [0; 128]
+        var win_cnt: usize = 0
+        var win_first: usize = 0
+        var j: usize = 0
+        while j < vn {
+            if valid[j].start_ms <= seg_s && valid[j].end_ms >= seg_e {
+                let pr = skip_action_priority(valid[j].action)
+                if pr > win_pri {
+                    win_pri = pr; win_act = valid[j].action; win_cnt = 1; win_first = j
+                    p_copy_cstr(&win_lbl[0], 128, &valid[j].label[0])
+                } else if pr == win_pri {
+                    win_cnt += 1
+                    if win_lbl[0] == 0 && valid[j].label[0] != 0 {
+                        p_copy_cstr(&win_lbl[0], 128, &valid[j].label[0])
+                    }
+                }
+            }
+            j += 1
+        }
+        if win_pri < 0 { i += 1; continue }
+        let single_orig = win_cnt == 1 && valid[win_first].start_ms == seg_s && valid[win_first].end_ms == seg_e
+        var slice_id: u64 = 0
+        if single_orig { slice_id = valid[win_first].id }
+        else { slice_id = pbf_stable_id(seg_s, seg_e, &win_lbl[0]) }
+
+        if out_n > 0 && seg_s <= out_z[out_n - 1].end_ms && out_z[out_n - 1].action == win_act {
+            let prev = &out_z[out_n - 1]
+            if seg_e > prev.end_ms { prev.end_ms = seg_e }
+            if prev.label[0] == 0 && win_lbl[0] != 0 { p_copy_cstr(&prev.label[0], 128, &win_lbl[0]) }
+            if !(cur_orig_valid && cur_orig_s == prev.start_ms && cur_orig_e == prev.end_ms) {
+                prev.id = pbf_stable_id(prev.start_ms, prev.end_ms, &prev.label[0])
+                cur_orig_valid = false
+            }
+        } else if out_n < max_out {
+            pbf_zone_set(&out_z[out_n], slice_id, seg_s, seg_e, win_act, &win_lbl[0],
+                valid[win_first].src_idx0, valid[win_first].src_idx1)
+            cur_orig_valid = single_orig
+            cur_orig_s = seg_s; cur_orig_e = seg_e
+            out_n += 1
+        }
+        i += 1
+    }
+    p_free(pts as ptr)
+    p_free(valid as ptr)
+    return out_n
+}
+
+fn pbf_resolve_zones(d: *PbfDoc, range_mode: bool, video_dur_ms: i64, out_z: *SkipZone, max_out: usize) -> usize {
+    let raw = p_alloc(PBF_MAX_ZONES * sizeof(SkipZone)) as *SkipZone
+    var rn: usize = 0
+
+    // 1. Native [PlaySkip] rules
+    var i: usize = 0
+    while i < d.ps_count && rn < PBF_MAX_ZONES {
+        let ps = &d.play_skips[i]
+        if ps.enabled && ps.duration_ms > 0 {
+            var st = ps.start_ms
+            if st < 0 { st = 0 }
+            let en = st + ps.duration_ms
+            var lbl: [128]u8 = [0; 128]
+            if ps.title[0] != 0 { p_copy_cstr(&lbl[0], 128, &ps.title[0]) }
+            else { p_copy_str(&lbl[0], 128, "PotPlayer Skip") }
+            pbf_zone_set(&raw[rn], pbf_stable_id(st, en, &lbl[0]), st, en,
+                pbf_detect_action(&ps.title[0], "".ptr as *u8), &lbl[0], ps.index, -1)
+            rn += 1
+        }
+        i += 1
+    }
+
+    // 2. Sort [Bookmark] indices by (timestamp_ms, index)
+    if d.bm_count > 0 {
+        let ord = p_alloc(d.bm_count * sizeof(usize)) as *usize
+        i = 0
+        while i < d.bm_count { ord[i] = i; i += 1 }
+        i = 1
+        while i < d.bm_count {
+            let key = ord[i]
+            var j = i
+            while j > 0 {
+                let a = &d.bookmarks[ord[j - 1]]
+                let b = &d.bookmarks[key]
+                if a.timestamp_ms > b.timestamp_ms || (a.timestamp_ms == b.timestamp_ms && a.index > b.index) {
+                    ord[j] = ord[j - 1]; j -= 1
+                } else { break }
+            }
+            ord[j] = key
+            i += 1
+        }
+
+        let unpaired = p_alloc(d.bm_count * sizeof(usize)) as *usize
+        var unp_n: usize = 0
+        var has_pending = false
+        var pend_idx: usize = 0
+        i = 0
+        while i < d.bm_count {
+            let bi = ord[i]
+            let bm = &d.bookmarks[bi]
+            var ds: usize = 0; var de: usize = 0
+            let dur = pbf_extract_duration(&bm.title[0], &ds, &de)
+            if dur > 0 && rn < PBF_MAX_ZONES {
+                var lbl: [128]u8 = [0; 128]
+                pbf_clean_label(&bm.title[0], &lbl[0], 128)
+                pbf_zone_set(&raw[rn], pbf_stable_id(bm.timestamp_ms, bm.timestamp_ms + dur, &bm.title[0]),
+                    bm.timestamp_ms, bm.timestamp_ms + dur,
+                    pbf_detect_action(&bm.title[0], "".ptr as *u8), &lbl[0], bm.index, -1)
+                rn += 1
+                i += 1; continue
+            }
+            let role = pbf_classify_role(&bm.title[0])
+            if role == 2 {
+                if has_pending {
+                    let sb = &d.bookmarks[pend_idx]
+                    if bm.timestamp_ms > sb.timestamp_ms && rn < PBF_MAX_ZONES {
+                        var lbl: [128]u8 = [0; 128]
+                        pbf_clean_label(&sb.title[0], &lbl[0], 128)
+                        if lbl[0] == 0 { pbf_clean_label(&bm.title[0], &lbl[0], 128) }
+                        pbf_zone_set(&raw[rn], pbf_stable_id(sb.timestamp_ms, bm.timestamp_ms, &sb.title[0]),
+                            sb.timestamp_ms, bm.timestamp_ms,
+                            pbf_detect_action(&sb.title[0], &bm.title[0]), &lbl[0], sb.index, bm.index)
+                        rn += 1
+                        has_pending = false
+                    }
+                }
+            } else if role == 1 {
+                has_pending = true; pend_idx = bi
+            } else if range_mode {
+                unpaired[unp_n] = bi; unp_n += 1
+            }
+            i += 1
+        }
+        if range_mode && unp_n >= 2 {
+            var u: usize = 0
+            while u + 1 < unp_n && rn < PBF_MAX_ZONES {
+                let s = &d.bookmarks[unpaired[u]]
+                let e = &d.bookmarks[unpaired[u + 1]]
+                if e.timestamp_ms > s.timestamp_ms {
+                    var lbl: [128]u8 = [0; 128]
+                    pbf_clean_label(&s.title[0], &lbl[0], 128)
+                    if lbl[0] == 0 {
+                        p_copy_str(&lbl[0], 128, "Segment ")
+                        p_append_u64(&lbl[0], 128, (u / 2 + 1) as u64)
+                    }
+                    pbf_zone_set(&raw[rn], pbf_stable_id(s.timestamp_ms, e.timestamp_ms, &s.title[0]),
+                        s.timestamp_ms, e.timestamp_ms,
+                        pbf_detect_action(&s.title[0], &e.title[0]), &lbl[0], s.index, e.index)
+                    rn += 1
+                }
+                u += 2
+            }
+        }
+        p_free(unpaired as ptr)
+        p_free(ord as ptr)
+    }
+
+    let final_n = pbf_normalize_zones(raw, rn, out_z, max_out, video_dur_ms)
+    p_free(raw as ptr)
+    return final_n
+}
+
+// ---------- Non-Destructive Writer ----------
+fn pbf_shift_zones(in_z: *SkipZone, in_n: usize, offset_ms: i64, video_dur_ms: i64, out_z: *SkipZone, max_out: usize) -> usize {
+    if in_n == 0 { return 0 }
+    let tmp = p_alloc(in_n * sizeof(SkipZone)) as *SkipZone
+    var tn: usize = 0
+    var i: usize = 0
+    while i < in_n {
+        var ns = in_z[i].start_ms + offset_ms
+        if ns < 0 { ns = 0 }
+        var ne = in_z[i].end_ms + offset_ms
+        if ne < 0 { ne = 0 }
+        if ne > ns {
+            tmp[tn] = in_z[i]
+            tmp[tn].start_ms = ns; tmp[tn].end_ms = ne
+            tmp[tn].id = pbf_stable_id(ns, ne, &tmp[tn].label[0])
+            tn += 1
+        }
+        i += 1
+    }
+    let rn = pbf_normalize_zones(tmp, tn, out_z, max_out, video_dur_ms)
+    p_free(tmp as ptr)
+    return rn
+}
+
+fn pbf_build_updated(existing: *PbfDoc, zones: *SkipZone, zcount: usize) -> *PbfDoc {
+    let out = pbf_doc_new()
+    // Copy non-skip bookmarks & disabled play_skips & other sections
+    if existing != null {
+        var i: usize = 0
+        while i < existing.bm_count && out.bm_count < PBF_MAX_BM {
+            if !existing.bookmarks[i].is_skip_ctrl {
+                let dst = &out.bookmarks[out.bm_count]
+                *dst = existing.bookmarks[i]
+                if existing.bookmarks[i].hex_len > 0 && existing.bookmarks[i].hex_ptr != null {
+                    dst.hex_ptr = pbf_dup_bytes(existing.bookmarks[i].hex_ptr as *u8, existing.bookmarks[i].hex_len)
+                } else { dst.hex_ptr = null; dst.hex_len = 0 }
+                out.bm_count += 1
+            }
+            i += 1
+        }
+        i = 0
+        while i < existing.ps_count && out.ps_count < PBF_MAX_PS {
+            if !existing.play_skips[i].enabled {
+                out.play_skips[out.ps_count] = existing.play_skips[i]
+                out.ps_count += 1
+            }
+            i += 1
+        }
+        i = 0
+        while i < existing.sec_count && out.sec_count < PBF_MAX_SEC {
+            p_copy_cstr(&out.other_secs[out.sec_count].name[0], 64, &existing.other_secs[i].name[0])
+            out.other_secs[out.sec_count].raw_len = existing.other_secs[i].raw_len
+            out.other_secs[out.sec_count].raw_ptr = pbf_dup_bytes(existing.other_secs[i].raw_ptr as *u8, existing.other_secs[i].raw_len)
+            out.sec_count += 1
+            i += 1
+        }
+        i = 0
+        while i < existing.order_count {
+            pbf_sec_order_add(out, &existing.sec_order[i][0])
+            i += 1
+        }
+    }
+    var i: usize = 0
+    while i < zcount {
+        let z = &zones[i]
+        var zs = z.start_ms; if zs < 0 { zs = 0 }
+        var du = z.end_ms - zs; if du < 1 { du = 1 }
+        if z.action == SKIP_ACT_SKIP {
+            if out.ps_count < PBF_MAX_PS {
+                let ps = &out.play_skips[out.ps_count]
+                ps.index = 0; ps.enabled = true; ps.start_ms = zs; ps.duration_ms = du; ps.title[0] = 0
+                out.ps_count += 1
+            }
+        } else {
+            var tg: str = "[blur]"
+            var tge: str = "[/blur]"
+            if z.action == SKIP_ACT_MUTE { tg = "[mute]"; tge = "[/mute]" }
+            if out.bm_count + 2 <= PBF_MAX_BM {
+                let b1 = &out.bookmarks[out.bm_count]
+                b1.index = 0; b1.timestamp_ms = zs; b1.hex_ptr = null; b1.hex_len = 0; b1.is_skip_ctrl = true
+                b1.title[0] = 0
+                p_append_str(&b1.title[0], 256, tg)
+                p_append_str(&b1.title[0], 256, " Start")
+                if z.label[0] != 0 { p_append_ch(&b1.title[0], 256, 32); p_append_cstr(&b1.title[0], 256, &z.label[0]) }
+                out.bm_count += 1
+
+                let b2 = &out.bookmarks[out.bm_count]
+                b2.index = 0; b2.timestamp_ms = zs + du; b2.hex_ptr = null; b2.hex_len = 0; b2.is_skip_ctrl = true
+                b2.title[0] = 0
+                p_append_str(&b2.title[0], 256, tge)
+                p_append_str(&b2.title[0], 256, " End")
+                out.bm_count += 1
+            }
+        }
+        i += 1
+    }
+    if out.ps_count > 0 { pbf_sec_order_add(out, "PlaySkip".ptr as *u8) }
+    if out.bm_count > 0 { pbf_sec_order_add(out, "Bookmark".ptr as *u8) }
+    if out.order_count == 0 { pbf_sec_order_add(out, "PlaySkip".ptr as *u8) }
+    return out
+}
+
+struct PbfBuf { data: *u8, len: usize, cap: usize }
+fn pbf_buf_append(b: *PbfBuf, src: *u8, n: usize) -> void {
+    if n == 0 { return }
+    if b.len + n + 16 > b.cap {
+        var ncap = b.cap * 2
+        if ncap < b.len + n + 1024 { ncap = b.len + n + 1024 }
+        let nd = p_alloc(ncap) as *u8
+        if b.len > 0 { p_memcpy(nd, b.data, b.len) }
+        p_free(b.data as ptr)
+        b.data = nd; b.cap = ncap
+    }
+    p_memcpy(((b.data as usize) + b.len) as *u8, src, n)
+    b.len += n
+}
+fn pbf_buf_str(b: *PbfBuf, s: str) -> void { pbf_buf_append(b, s.ptr as *u8, p_cstrlen(s.ptr as *u8)) }
+fn pbf_buf_cstr(b: *PbfBuf, s: *u8) -> void { pbf_buf_append(b, s, p_cstrlen(s)) }
+fn pbf_buf_i64(b: *PbfBuf, v: i64) -> void {
+    var tmp: [32]u8 = [0; 32]
+    p_append_i64(&tmp[0], 32, v)
+    pbf_buf_cstr(b, &tmp[0])
+}
+
+fn pbf_append_playskip_sec(b: *PbfBuf, d: *PbfDoc) -> void {
+    if d.ps_count == 0 && d.bm_count > 0 { return }
+    pbf_buf_str(b, "[PlaySkip]\r\n")
+    // Sort indices by start_ms
+    let ord = p_alloc((d.ps_count + 1) * sizeof(usize)) as *usize
+    var i: usize = 0
+    while i < d.ps_count { ord[i] = i; i += 1 }
+    i = 1
+    while i < d.ps_count {
+        let key = ord[i]
+        var j = i
+        while j > 0 && d.play_skips[ord[j - 1]].start_ms > d.play_skips[key].start_ms {
+            ord[j] = ord[j - 1]; j -= 1
+        }
+        ord[j] = key; i += 1
+    }
+    i = 0
+    while i < d.ps_count {
+        let e = &d.play_skips[ord[i]]
+        pbf_buf_i64(b, i as i64)
+        if e.enabled { pbf_buf_str(b, "=1*") } else { pbf_buf_str(b, "=0*") }
+        pbf_buf_i64(b, e.start_ms); pbf_buf_str(b, "*")
+        pbf_buf_i64(b, e.duration_ms); pbf_buf_str(b, "\r\n")
+        i += 1
+    }
+    pbf_buf_i64(b, d.ps_count as i64); pbf_buf_str(b, "=\r\n")
+    p_free(ord as ptr)
+}
+
+fn pbf_append_bookmark_sec(b: *PbfBuf, d: *PbfDoc) -> void {
+    if d.bm_count == 0 && d.ps_count > 0 { return }
+    pbf_buf_str(b, "[Bookmark]\r\n")
+    let ord = p_alloc((d.bm_count + 1) * sizeof(usize)) as *usize
+    var i: usize = 0
+    while i < d.bm_count { ord[i] = i; i += 1 }
+    i = 1
+    while i < d.bm_count {
+        let key = ord[i]
+        var j = i
+        while j > 0 && d.bookmarks[ord[j - 1]].timestamp_ms > d.bookmarks[key].timestamp_ms {
+            ord[j] = ord[j - 1]; j -= 1
+        }
+        ord[j] = key; i += 1
+    }
+    i = 0
+    while i < d.bm_count {
+        let e = &d.bookmarks[ord[i]]
+        pbf_buf_i64(b, i as i64); pbf_buf_str(b, "=")
+        pbf_buf_i64(b, e.timestamp_ms); pbf_buf_str(b, "*")
+        pbf_buf_cstr(b, &e.title[0]); pbf_buf_str(b, "*")
+        if e.hex_len > 0 && e.hex_ptr != null { pbf_buf_append(b, e.hex_ptr as *u8, e.hex_len) }
+        pbf_buf_str(b, "\r\n")
+        i += 1
+    }
+    p_free(ord as ptr)
+}
+
+fn pbf_serialize_utf16le(d: *PbfDoc, out_len: *usize) -> ptr {
+    var b = PbfBuf { data: p_alloc(4096) as *u8, len: 0, cap: 4096 }
+    var wrote_ps = false
+    var wrote_bm = false
+    var wrote_sec: [32]bool = [false; 32]
+    var i: usize = 0
+    while i < d.order_count {
+        let nm = &d.sec_order[i][0]
+        if p_eq_ci(nm, "PlaySkip".ptr as *u8) { pbf_append_playskip_sec(&b, d); wrote_ps = true }
+        else if p_eq_ci(nm, "Bookmark".ptr as *u8) { pbf_append_bookmark_sec(&b, d); wrote_bm = true }
+        else {
+            var j: usize = 0
+            while j < d.sec_count {
+                if p_eq_ci(&d.other_secs[j].name[0], nm) {
+                    pbf_buf_str(&b, "["); pbf_buf_cstr(&b, &d.other_secs[j].name[0]); pbf_buf_str(&b, "]\r\n")
+                    if d.other_secs[j].raw_len > 0 { pbf_buf_append(&b, d.other_secs[j].raw_ptr as *u8, d.other_secs[j].raw_len) }
+                    // Ensure trailing CRLF if raw block didn't end in newline
+                    if b.len > 0 && b.data[b.len - 1] != 10 { pbf_buf_str(&b, "\r\n") }
+                    wrote_sec[j] = true
+                    break
+                }
+                j += 1
+            }
+        }
+        i += 1
+    }
+    if !wrote_ps && d.ps_count > 0 { pbf_append_playskip_sec(&b, d) }
+    if !wrote_bm && d.bm_count > 0 { pbf_append_bookmark_sec(&b, d) }
+    i = 0
+    while i < d.sec_count {
+        if !wrote_sec[i] {
+            pbf_buf_str(&b, "["); pbf_buf_cstr(&b, &d.other_secs[i].name[0]); pbf_buf_str(&b, "]\r\n")
+            if d.other_secs[i].raw_len > 0 { pbf_buf_append(&b, d.other_secs[i].raw_ptr as *u8, d.other_secs[i].raw_len) }
+            if b.len > 0 && b.data[b.len - 1] != 10 { pbf_buf_str(&b, "\r\n") }
+        }
+        i += 1
+    }
+    let out = pbf_encode_utf16le_bom(b.data, b.len, out_len)
+    p_free(b.data as ptr)
+    return out
+}

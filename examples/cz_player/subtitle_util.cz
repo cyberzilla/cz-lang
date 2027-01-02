@@ -1,0 +1,212 @@
+// examples/cz_player/subtitle_util.cz — Pure-Cz Subtitle Charset Detector & SubtitleSuppressor
+// Ported from SubtitleCharsetDetector.kt + SubtitleSuppressor.kt (SRT / VTT / ASS / SSA).
+use player_plat
+use pbf_core
+use autoskip_ctrl
+
+const SUB_CS_UTF8: i32       = 0
+const SUB_CS_UTF16LE: i32    = 1
+const SUB_CS_UTF16BE: i32    = 2
+const SUB_CS_SHIFT_JIS: i32  = 3
+const SUB_CS_WIN1256: i32    = 4
+const SUB_CS_WIN1251: i32    = 5
+const SUB_CS_GB18030: i32    = 6
+const SUB_CS_EUC_KR: i32     = 7
+const SUB_CS_WIN1252: i32    = 8
+
+const SUB_MAX_CUES: usize = 4096
+struct SubCue { start_ms: i64, end_ms: i64 }
+
+fn sub_is_valid_utf8(bytes: *u8, len: usize) -> bool {
+    var i: usize = 0
+    var saw_hi = false
+    while i < len {
+        let b = bytes[i]
+        if b < 0x80 { i += 1; continue }
+        saw_hi = true
+        if (b & 0xE0) == 0xC0 {
+            if i + 1 >= len || (bytes[i + 1] & 0xC0) != 0x80 { return false }
+            i += 2
+        } else if (b & 0xF0) == 0xE0 {
+            if i + 2 >= len || (bytes[i + 1] & 0xC0) != 0x80 || (bytes[i + 2] & 0xC0) != 0x80 { return false }
+            i += 3
+        } else if (b & 0xF8) == 0xF0 {
+            if i + 3 >= len || (bytes[i + 1] & 0xC0) != 0x80 || (bytes[i + 2] & 0xC0) != 0x80 || (bytes[i + 3] & 0xC0) != 0x80 { return false }
+            i += 4
+        } else { return false }
+    }
+    return true
+}
+
+fn sub_detect_charset(bytes: *u8, len: usize) -> i32 {
+    if len >= 2 {
+        if bytes[0] == 0xFF && bytes[1] == 0xFE { return SUB_CS_UTF16LE }
+        if bytes[0] == 0xFE && bytes[1] == 0xFF { return SUB_CS_UTF16BE }
+    }
+    if len >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF { return SUB_CS_UTF8 }
+    var sl = len; if sl > 32768 { sl = 32768 }
+    if sub_is_valid_utf8(bytes, sl) { return SUB_CS_UTF8 }
+    // Heuristic scoring for Shift-JIS / Cyrillic / Arabic / GB / EUC-KR / Win-1252
+    var sjis_pairs: i32 = 0
+    var cyr_cnt: i32 = 0
+    var ar_cnt: i32 = 0
+    var hi_cnt: i32 = 0
+    var i: usize = 0
+    while i < sl {
+        let b = bytes[i]
+        if b >= 0x80 {
+            hi_cnt += 1
+            if ((b >= 0x81 && b <= 0x9F) || (b >= 0xE0 && b <= 0xFC)) && i + 1 < sl {
+                let t = bytes[i + 1]
+                if (t >= 0x40 && t <= 0x7E) || (t >= 0x80 && t <= 0xFC) {
+                    sjis_pairs += 1; i += 2; continue
+                }
+            }
+            if b >= 0xC0 && b <= 0xFF { cyr_cnt += 1 }
+            if b >= 0xC1 && b <= 0xF2 { ar_cnt += 1 }
+        }
+        i += 1
+    }
+    if sjis_pairs * 3 >= hi_cnt && sjis_pairs >= 4 { return SUB_CS_SHIFT_JIS }
+    if hi_cnt > 0 && ar_cnt * 2 > hi_cnt && ar_cnt >= 6 { return SUB_CS_WIN1256 }
+    if hi_cnt > 0 && cyr_cnt * 2 > hi_cnt && cyr_cnt >= 6 { return SUB_CS_WIN1251 }
+    return SUB_CS_WIN1252
+}
+
+fn sub_charset_codepage(cs: i32) -> str {
+    if cs == SUB_CS_SHIFT_JIS { return "shift_jis" }
+    if cs == SUB_CS_WIN1256 { return "windows-1256" }
+    if cs == SUB_CS_WIN1251 { return "windows-1251" }
+    if cs == SUB_CS_GB18030 { return "gb18030" }
+    if cs == SUB_CS_EUC_KR { return "euc-kr" }
+    if cs == SUB_CS_WIN1252 { return "windows-1252" }
+    if cs == SUB_CS_UTF16LE { return "utf-16le" }
+    if cs == SUB_CS_UTF16BE { return "utf-16be" }
+    return "utf-8"
+}
+
+fn sub_parse_2d(p: *u8, pos: usize) -> i64 {
+    if p[pos] < 48 || p[pos] > 57 || p[pos + 1] < 48 || p[pos + 1] > 57 { return -1 }
+    return ((p[pos] - 48) as i64) * 10 + ((p[pos + 1] - 48) as i64)
+}
+
+fn sub_parse_3d(p: *u8, pos: usize) -> i64 {
+    if p[pos] < 48 || p[pos] > 57 || p[pos + 1] < 48 || p[pos + 1] > 57 || p[pos + 2] < 48 || p[pos + 2] > 57 { return -1 }
+    return ((p[pos] - 48) as i64) * 100 + ((p[pos + 1] - 48) as i64) * 10 + ((p[pos + 2] - 48) as i64)
+}
+
+// Parse SRT/VTT timestamp "HH:MM:SS,mmm" or "HH:MM:SS.mmm" at offset pos
+fn sub_parse_srt_ts(p: *u8, pos: usize) -> i64 {
+    let hh = sub_parse_2d(p, pos)
+    if hh < 0 || p[pos + 2] != 58 { return -1 }
+    let mm = sub_parse_2d(p, pos + 3)
+    if mm < 0 || p[pos + 5] != 58 { return -1 }
+    let ss = sub_parse_2d(p, pos + 6)
+    if ss < 0 || (p[pos + 8] != 44 && p[pos + 8] != 46) { return -1 }
+    let ms = sub_parse_3d(p, pos + 9)
+    if ms < 0 { return -1 }
+    return ((hh * 3600 + mm * 60 + ss) * 1000) + ms
+}
+
+// Parse ASS timestamp "H:MM:SS.cc"
+fn sub_parse_ass_ts(p: *u8, pos: usize, end_pos: *usize) -> i64 {
+    var i = pos
+    var hh: i64 = 0
+    var hd: usize = 0
+    while p[i] >= 48 && p[i] <= 57 && hd < 3 { hh = hh * 10 + ((p[i] - 48) as i64); i += 1; hd += 1 }
+    if hd == 0 || p[i] != 58 { return -1 }
+    let mm = sub_parse_2d(p, i + 1)
+    if mm < 0 || p[i + 3] != 58 { return -1 }
+    let ss = sub_parse_2d(p, i + 4)
+    if ss < 0 || p[i + 6] != 46 { return -1 }
+    let cc = sub_parse_2d(p, i + 7)
+    if cc < 0 { return -1 }
+    *end_pos = i + 9
+    return ((hh * 3600 + mm * 60 + ss) * 1000) + cc * 10
+}
+
+// Parses cues from raw subtitle bytes (handles UTF-16LE/BE BOM automatically; SRT/VTT/ASS/SSA timestamps are ASCII).
+fn sub_parse_cues_bytes(raw: *u8, raw_len: usize, is_ass: bool, out: *SubCue, max_out: usize) -> usize {
+    if raw_len == 0 || max_out == 0 { return 0 }
+    let info = pbf_detect_encoding(raw, raw_len)
+    var text: *u8 = raw
+    var tlen: usize = raw_len
+    var owned = false
+    if info.encoding == PBF_ENC_UTF16LE || info.encoding == PBF_ENC_UTF16BE {
+        text = pbf_decode_to_utf8(raw, raw_len, info, &tlen) as *u8
+        owned = true
+    }
+    var n: usize = 0
+    var pos: usize = 0
+    while pos < tlen && n < max_out {
+        var lend = pos
+        while lend < tlen && text[lend] != 10 { lend += 1 }
+        var le = lend
+        if le > pos && text[le - 1] == 13 { le -= 1 }
+        let lp = ((text as usize) + pos) as *u8
+        let ll = le - pos
+        if is_ass {
+            if ll >= 20 && p_eq_n_ci(lp, "Dialogue:".ptr as *u8, 9) {
+                var c1: isize = -1
+                var k: usize = 9
+                while k < ll { if lp[k] == 44 { c1 = k as isize; break }; k += 1 }
+                if c1 > 0 && (c1 as usize) + 12 < ll {
+                    var ep: usize = 0
+                    let st = sub_parse_ass_ts(lp, (c1 as usize) + 1, &ep)
+                    if st >= 0 && ep < ll && lp[ep] == 44 {
+                        var ep2: usize = 0
+                        let en = sub_parse_ass_ts(lp, ep + 1, &ep2)
+                        if en > st {
+                            out[n] = SubCue { start_ms: st, end_ms: en }
+                            n += 1
+                        }
+                    }
+                }
+            }
+        } else {
+            if ll >= 29 {
+                let arrow = pbf_find_substr_ci(lp, "-->".ptr as *u8)
+                if arrow >= 12 && (arrow as usize) + 15 < ll {
+                    var i: usize = 0
+                    while i + 12 <= (arrow as usize) {
+                        let st = sub_parse_srt_ts(lp, i)
+                        if st >= 0 {
+                            var j = (arrow as usize) + 3
+                            while j < ll && (lp[j] == 32 || lp[j] == 9) { j += 1 }
+                            if j + 12 <= ll {
+                                let en = sub_parse_srt_ts(lp, j)
+                                if en > st {
+                                    out[n] = SubCue { start_ms: st, end_ms: en }
+                                    n += 1
+                                }
+                            }
+                            break
+                        }
+                        i += 1
+                    }
+                }
+            }
+        }
+        pos = lend + 1
+    }
+    if owned { p_free(text as ptr) }
+    return n
+}
+
+fn sub_should_hide_at(pos_ms: i64, delay_ms: i64, cues: *SubCue, cue_n: usize, ctrl: *AsController, zone_muted_or_blurred: bool) -> bool {
+    if zone_muted_or_blurred { return true }
+    if cue_n == 0 { return as_should_suppress_sub(ctrl, pos_ms, pos_ms + 50, 0) }
+    var any_active = false
+    var i: usize = 0
+    while i < cue_n {
+        let es = cues[i].start_ms + delay_ms
+        let ee = cues[i].end_ms + delay_ms
+        if pos_ms >= es && pos_ms <= ee {
+            any_active = true
+            if as_should_suppress_sub(ctrl, cues[i].start_ms, cues[i].end_ms, delay_ms) { return true }
+        }
+        i += 1
+    }
+    if !any_active { return false }
+    return false
+}

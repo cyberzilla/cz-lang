@@ -432,10 +432,30 @@ static uint8_t w_builtin_opcode(const IrExtern *ext) {
     return 0u;
 }
 
+typedef struct WasmRtInfo {
+    bool has_fmt;
+    bool has_czi;
+    uint32_t fmt_pos_addr;
+    uint32_t fmt_buf_addr;
+    uint32_t fmt_tmp_addr;
+    uint32_t rt_true_addr;
+    uint32_t rt_false_addr;
+    uint32_t ui_scratch_addr;
+    uint32_t imp_ui_set_text;
+    uint32_t imp_ui_get_text;
+    uint32_t imp_ui_set_value;
+    uint32_t imp_ui_get_value;
+    uint32_t imp_ui_mark_dirty;
+    uint32_t fn_fmt_begin;
+    uint32_t fn_fmt_str;
+    uint32_t fn_fmt_int;
+} WasmRtInfo;
+
 static bool w_emit_func_body(
     const IrModule *mod, uint32_t fi,
     const uint32_t *str_offs, const uint32_t *glob_offs,
     const uint32_t *ext_to_imp, uint32_t imp_count,
+    const WasmRtInfo *rt,
     DirectBin *code_out, DiagList *diags
 ) {
     (void)diags;
@@ -1214,6 +1234,110 @@ static bool w_emit_func_body(
                     }
                     break;
                 }
+                case IR_FMT_BEGIN:
+                    if (rt && rt->has_fmt && slot_mem[in->dst] != UINT32_MAX) {
+                        w_peep_reset(&ctx);
+                        w_emit_slot_addr(&body, fp_local, slot_mem[in->dst]);
+                        db_u8(&body, 0x10u); w_uleb(&body, rt->fn_fmt_begin);
+                        db_u8(&body, 0x36u); w_uleb(&body, 2); w_uleb(&body, 0);
+                        w_emit_slot_addr(&body, fp_local, slot_mem[in->dst]);
+                        w_i32_const(&body, 0);
+                        db_u8(&body, 0x36u); w_uleb(&body, 2); w_uleb(&body, 4);
+                        w_emit_slot_addr(&body, fp_local, slot_mem[in->dst]);
+                        w_ctx_local_set(&ctx, (uint32_t)in->dst);
+                    }
+                    break;
+                case IR_FMT_APPEND_STR:
+                    if (rt && rt->has_fmt && slot_mem[in->dst] != UINT32_MAX) {
+                        w_peep_reset(&ctx);
+                        w_read_ptr_or_agg(&ctx, (uint32_t)in->a);
+                        w_local_set(&body, tmp_local);
+                        w_local_get(&body, tmp_local); db_u8(&body, 0x28u); w_uleb(&body, 2); w_uleb(&body, 0);
+                        w_local_get(&body, tmp_local); db_u8(&body, 0x28u); w_uleb(&body, 2); w_uleb(&body, 4);
+                        db_u8(&body, 0x10u); w_uleb(&body, rt->fn_fmt_str);
+                        w_local_set(&body, tmp_local);
+                        w_emit_slot_addr(&body, fp_local, slot_mem[in->dst]);
+                        w_emit_slot_addr(&body, fp_local, slot_mem[in->dst]);
+                        db_u8(&body, 0x28u); w_uleb(&body, 2); w_uleb(&body, 4);
+                        w_local_get(&body, tmp_local);
+                        db_u8(&body, 0x6Au);
+                        db_u8(&body, 0x36u); w_uleb(&body, 2); w_uleb(&body, 4);
+                        w_peep_reset(&ctx);
+                    }
+                    break;
+                case IR_FMT_APPEND_INT:
+                    if (rt && rt->has_fmt && slot_mem[in->dst] != UINT32_MAX) {
+                        uint32_t md = (in->src_type && in->src_type->kind == TY_BOOL) ? 2u :
+                                      (in->src_type && in->src_type->is_signed) ? 1u : 0u;
+                        w_peep_reset(&ctx);
+                        w_read_slot(&ctx, (uint32_t)in->a, 0x7Eu);
+                        w_i32_const(&body, (int32_t)md);
+                        db_u8(&body, 0x10u); w_uleb(&body, rt->fn_fmt_int);
+                        w_local_set(&body, tmp_local);
+                        w_emit_slot_addr(&body, fp_local, slot_mem[in->dst]);
+                        w_emit_slot_addr(&body, fp_local, slot_mem[in->dst]);
+                        db_u8(&body, 0x28u); w_uleb(&body, 2); w_uleb(&body, 4);
+                        w_local_get(&body, tmp_local);
+                        db_u8(&body, 0x6Au);
+                        db_u8(&body, 0x36u); w_uleb(&body, 2); w_uleb(&body, 4);
+                        w_peep_reset(&ctx);
+                    }
+                    break;
+                case IR_FMT_FINISH:
+                    break;
+                case IR_UI_SET_TEXT:
+                    if (rt && rt->has_czi) {
+                        w_peep_reset(&ctx);
+                        w_i32_const(&body, (int32_t)in->imm_u64);
+                        w_read_ptr_or_agg(&ctx, (uint32_t)in->a);
+                        w_local_set(&body, tmp_local);
+                        w_local_get(&body, tmp_local); db_u8(&body, 0x28u); w_uleb(&body, 2); w_uleb(&body, 0);
+                        w_local_get(&body, tmp_local); db_u8(&body, 0x28u); w_uleb(&body, 2); w_uleb(&body, 4);
+                        db_u8(&body, 0x10u); w_uleb(&body, rt->imp_ui_set_text);
+                        w_peep_reset(&ctx);
+                    }
+                    break;
+                case IR_UI_GET_TEXT:
+                    if (rt && rt->has_czi && slot_mem[in->dst] != UINT32_MAX) {
+                        w_peep_reset(&ctx);
+                        w_emit_slot_addr(&body, fp_local, slot_mem[in->dst]);
+                        w_i32_const(&body, (int32_t)rt->ui_scratch_addr);
+                        db_u8(&body, 0x36u); w_uleb(&body, 2); w_uleb(&body, 0);
+                        w_emit_slot_addr(&body, fp_local, slot_mem[in->dst]);
+                        w_i32_const(&body, (int32_t)in->imm_u64);
+                        w_i32_const(&body, (int32_t)rt->ui_scratch_addr);
+                        w_i32_const(&body, (int32_t)(CZ_UI_TEXT_CAP - 1u));
+                        db_u8(&body, 0x10u); w_uleb(&body, rt->imp_ui_get_text);
+                        db_u8(&body, 0x36u); w_uleb(&body, 2); w_uleb(&body, 4);
+                        w_emit_slot_addr(&body, fp_local, slot_mem[in->dst]);
+                        w_ctx_local_set(&ctx, (uint32_t)in->dst);
+                    }
+                    break;
+                case IR_UI_SET_VALUE:
+                    if (rt && rt->has_czi) {
+                        w_peep_reset(&ctx);
+                        w_i32_const(&body, (int32_t)in->imm_u64);
+                        w_read_slot(&ctx, (uint32_t)in->a, 0x7Fu);
+                        db_u8(&body, 0x10u); w_uleb(&body, rt->imp_ui_set_value);
+                        w_peep_reset(&ctx);
+                    }
+                    break;
+                case IR_UI_GET_VALUE:
+                    if (rt && rt->has_czi) {
+                        w_peep_reset(&ctx);
+                        w_i32_const(&body, (int32_t)in->imm_u64);
+                        db_u8(&body, 0x10u); w_uleb(&body, rt->imp_ui_get_value);
+                        w_write_slot(&ctx, (uint32_t)in->dst, 0x7Fu);
+                    }
+                    break;
+                case IR_UI_MARK_DIRTY:
+                    if (rt && rt->has_czi) {
+                        w_peep_reset(&ctx);
+                        w_i32_const(&body, (int32_t)in->imm_u64);
+                        db_u8(&body, 0x10u); w_uleb(&body, rt->imp_ui_mark_dirty);
+                        w_peep_reset(&ctx);
+                    }
+                    break;
                 default:
                     break;
             }
@@ -1255,6 +1379,13 @@ bool direct_emit_wasm32(const IrModule *mod, DirectBin *out, DiagList *diags) {
     memset(out, 0, sizeof(*out));
     if (!mod) return false;
 
+    DirectUiLayout ul;
+    memset(&ul, 0, sizeof(ul));
+    WasmRtInfo rt;
+    memset(&rt, 0, sizeof(rt));
+    rt.has_fmt = mod->needs_fmt_rt;
+    rt.has_czi = build_direct_ui_layout(mod, &ul);
+
     DirectBin data_buf; memset(&data_buf, 0, sizeof(data_buf));
     uint32_t data_base = 16u;
     uint32_t *str_offs = (uint32_t *)calloc(mod->string_count ? mod->string_count : 1u, sizeof(uint32_t));
@@ -1265,12 +1396,27 @@ bool direct_emit_wasm32(const IrModule *mod, DirectBin *out, DiagList *diags) {
         if (mod->strings[i].data.len > 0) db_bytes(&data_buf, mod->strings[i].data.data, mod->strings[i].data.len);
         db_u8(&data_buf, 0);
     }
+    if (rt.has_fmt) {
+        rt.rt_true_addr = data_base + (uint32_t)data_buf.len;
+        db_bytes(&data_buf, "true", 4);
+        rt.rt_false_addr = data_base + (uint32_t)data_buf.len;
+        db_bytes(&data_buf, "false", 5);
+    }
     db_pad_to(&data_buf, 8u);
     for (uint32_t i = 0; i < mod->global_count; i++) {
         glob_offs[i] = data_base + (uint32_t)data_buf.len;
         db_u64(&data_buf, mod->globals[i].init_u64);
     }
-    uint32_t sp_init = (uint32_t)align_up(data_base + data_buf.len + 16u, 16u);
+    uint32_t bss_cur = (uint32_t)align_up(data_base + data_buf.len + 16u, 8u);
+    if (rt.has_fmt) {
+        rt.fmt_pos_addr = bss_cur; bss_cur += 8u;
+        rt.fmt_buf_addr = bss_cur; bss_cur += 16384u;
+        rt.fmt_tmp_addr = bss_cur; bss_cur += 32u;
+    }
+    if (rt.has_czi) {
+        rt.ui_scratch_addr = bss_cur; bss_cur += (uint32_t)CZ_UI_TEXT_CAP;
+    }
+    uint32_t sp_init = (uint32_t)align_up(bss_cur + 16u, 16u);
 
     DirectBin sec_type, sec_imp, sec_func, sec_mem, sec_glob, sec_exp, sec_code, sec_data;
     memset(&sec_type, 0, sizeof(sec_type)); memset(&sec_imp, 0, sizeof(sec_imp));
@@ -1291,12 +1437,18 @@ bool direct_emit_wasm32(const IrModule *mod, DirectBin *out, DiagList *diags) {
             }
         }
     }
-    uint32_t imp_count = 0;
+    uint32_t ext_imp_count = 0;
     for (uint32_t ei = 0; ei < mod->extern_count; ei++) {
-        if (ext_to_imp[ei] != UINT32_MAX) ext_to_imp[ei] = imp_count++;
+        if (ext_to_imp[ei] != UINT32_MAX) ext_to_imp[ei] = ext_imp_count++;
     }
+    uint32_t ui_imp_count = rt.has_czi ? 5u : 0u;
+    uint32_t imp_count = ext_imp_count + ui_imp_count;
+    uint32_t fmt_fn_count = rt.has_fmt ? 3u : 0u;
+    uint32_t czi_fn_count = rt.has_czi ? 3u : 0u;
+    uint32_t total_defs = mod->func_count + 2u + fmt_fn_count + czi_fn_count;
+    uint32_t total_types = imp_count + mod->func_count + 2u + (rt.has_fmt ? 3u : 0u) + (rt.has_czi ? 1u : 0u);
 
-    w_uleb(&sec_type, imp_count + mod->func_count + 2u);
+    w_uleb(&sec_type, total_types);
     if (imp_count > 0) w_uleb(&sec_imp, imp_count);
     for (uint32_t ei = 0; ei < mod->extern_count; ei++) {
         if (ext_to_imp[ei] == UINT32_MAX) continue;
@@ -1316,8 +1468,30 @@ bool direct_emit_wasm32(const IrModule *mod, DirectBin *out, DiagList *diags) {
         db_u8(&sec_imp, 0x00u);
         w_uleb(&sec_imp, ext_to_imp[ei]);
     }
+    if (rt.has_czi) {
+        rt.imp_ui_set_text   = ext_imp_count + 0u;
+        rt.imp_ui_get_text   = ext_imp_count + 1u;
+        rt.imp_ui_set_value  = ext_imp_count + 2u;
+        rt.imp_ui_get_value  = ext_imp_count + 3u;
+        rt.imp_ui_mark_dirty = ext_imp_count + 4u;
+        /* set_text(i32,i32,i32)->() */
+        db_u8(&sec_type, 0x60u); w_uleb(&sec_type, 3); db_u8(&sec_type, 0x7Fu); db_u8(&sec_type, 0x7Fu); db_u8(&sec_type, 0x7Fu); w_uleb(&sec_type, 0);
+        w_str(&sec_imp, "cz_ui", 5); w_str(&sec_imp, "set_text", 8); db_u8(&sec_imp, 0x00u); w_uleb(&sec_imp, rt.imp_ui_set_text);
+        /* get_text(i32,i32,i32)->i32 */
+        db_u8(&sec_type, 0x60u); w_uleb(&sec_type, 3); db_u8(&sec_type, 0x7Fu); db_u8(&sec_type, 0x7Fu); db_u8(&sec_type, 0x7Fu); w_uleb(&sec_type, 1); db_u8(&sec_type, 0x7Fu);
+        w_str(&sec_imp, "cz_ui", 5); w_str(&sec_imp, "get_text", 8); db_u8(&sec_imp, 0x00u); w_uleb(&sec_imp, rt.imp_ui_get_text);
+        /* set_value(i32,i32)->() */
+        db_u8(&sec_type, 0x60u); w_uleb(&sec_type, 2); db_u8(&sec_type, 0x7Fu); db_u8(&sec_type, 0x7Fu); w_uleb(&sec_type, 0);
+        w_str(&sec_imp, "cz_ui", 5); w_str(&sec_imp, "set_value", 9); db_u8(&sec_imp, 0x00u); w_uleb(&sec_imp, rt.imp_ui_set_value);
+        /* get_value(i32)->i32 */
+        db_u8(&sec_type, 0x60u); w_uleb(&sec_type, 1); db_u8(&sec_type, 0x7Fu); w_uleb(&sec_type, 1); db_u8(&sec_type, 0x7Fu);
+        w_str(&sec_imp, "cz_ui", 5); w_str(&sec_imp, "get_value", 9); db_u8(&sec_imp, 0x00u); w_uleb(&sec_imp, rt.imp_ui_get_value);
+        /* mark_dirty(i32)->() */
+        db_u8(&sec_type, 0x60u); w_uleb(&sec_type, 1); db_u8(&sec_type, 0x7Fu); w_uleb(&sec_type, 0);
+        w_str(&sec_imp, "cz_ui", 5); w_str(&sec_imp, "mark_dirty", 10); db_u8(&sec_imp, 0x00u); w_uleb(&sec_imp, rt.imp_ui_mark_dirty);
+    }
 
-    w_uleb(&sec_func, mod->func_count + 2u);
+    w_uleb(&sec_func, total_defs);
     for (uint32_t fi = 0; fi < mod->func_count; fi++) {
         const IrFunc *fn = &mod->funcs[fi];
         db_u8(&sec_type, 0x60u);
@@ -1330,11 +1504,41 @@ bool direct_emit_wasm32(const IrModule *mod, DirectBin *out, DiagList *diags) {
         }
         w_uleb(&sec_func, imp_count + fi);
     }
+    uint32_t ty_cursor = imp_count + mod->func_count;
+    uint32_t ty_alloc = ty_cursor++;
     db_u8(&sec_type, 0x60u); w_uleb(&sec_type, 2); db_u8(&sec_type, 0x7Fu); db_u8(&sec_type, 0x7Fu);
     w_uleb(&sec_type, 1); db_u8(&sec_type, 0x7Fu);
-    w_uleb(&sec_func, imp_count + mod->func_count);
+    w_uleb(&sec_func, ty_alloc);
+    uint32_t ty_void = ty_cursor++;
     db_u8(&sec_type, 0x60u); w_uleb(&sec_type, 0); w_uleb(&sec_type, 0);
-    w_uleb(&sec_func, imp_count + mod->func_count + 1u);
+    w_uleb(&sec_func, ty_void);
+
+    uint32_t next_fn_idx = imp_count + mod->func_count + 2u;
+    if (rt.has_fmt) {
+        rt.fn_fmt_begin = next_fn_idx++;
+        rt.fn_fmt_str   = next_fn_idx++;
+        rt.fn_fmt_int   = next_fn_idx++;
+        uint32_t ty_fb = ty_cursor++;
+        db_u8(&sec_type, 0x60u); w_uleb(&sec_type, 0); w_uleb(&sec_type, 1); db_u8(&sec_type, 0x7Fu);
+        w_uleb(&sec_func, ty_fb);
+        uint32_t ty_fs = ty_cursor++;
+        db_u8(&sec_type, 0x60u); w_uleb(&sec_type, 2); db_u8(&sec_type, 0x7Fu); db_u8(&sec_type, 0x7Fu); w_uleb(&sec_type, 1); db_u8(&sec_type, 0x7Fu);
+        w_uleb(&sec_func, ty_fs);
+        uint32_t ty_fi = ty_cursor++;
+        db_u8(&sec_type, 0x60u); w_uleb(&sec_type, 2); db_u8(&sec_type, 0x7Eu); db_u8(&sec_type, 0x7Fu); w_uleb(&sec_type, 1); db_u8(&sec_type, 0x7Fu);
+        w_uleb(&sec_func, ty_fi);
+    }
+    uint32_t fn_czi_load = 0, fn_czi_event = 0, fn_czi_tick = 0;
+    if (rt.has_czi) {
+        fn_czi_load  = next_fn_idx++;
+        fn_czi_event = next_fn_idx++;
+        fn_czi_tick  = next_fn_idx++;
+        uint32_t ty_ev = ty_cursor++;
+        db_u8(&sec_type, 0x60u); w_uleb(&sec_type, 1); db_u8(&sec_type, 0x7Fu); w_uleb(&sec_type, 0);
+        w_uleb(&sec_func, ty_void);
+        w_uleb(&sec_func, ty_ev);
+        w_uleb(&sec_func, ty_void);
+    }
 
     uint32_t min_bytes = sp_init + 262144u + 131072u;
     uint32_t init_pages = (min_bytes + 65535u) / 65536u;
@@ -1349,24 +1553,31 @@ bool direct_emit_wasm32(const IrModule *mod, DirectBin *out, DiagList *diags) {
 
     uint32_t exp_fn_count = 0;
     for (uint32_t fi = 0; fi < mod->func_count; fi++) {
+        if (mod->funcs[fi].is_event) continue;
         if (!mod->export_roots_only || mod->funcs[fi].is_exported) exp_fn_count++;
     }
-    w_uleb(&sec_exp, exp_fn_count + 4u);
+    w_uleb(&sec_exp, exp_fn_count + 4u + (rt.has_czi ? 3u : 0u));
     w_str(&sec_exp, "memory", 6); db_u8(&sec_exp, 0x02u); w_uleb(&sec_exp, 0);
     w_str(&sec_exp, "__heap_base", 11); db_u8(&sec_exp, 0x03u); w_uleb(&sec_exp, 1);
     for (uint32_t fi = 0; fi < mod->func_count; fi++) {
         const IrFunc *fn = &mod->funcs[fi];
+        if (fn->is_event) continue;
         if (mod->export_roots_only && !fn->is_exported) continue;
         w_str(&sec_exp, fn->name.data, fn->name.len);
         db_u8(&sec_exp, 0x00u); w_uleb(&sec_exp, imp_count + fi);
     }
     w_str(&sec_exp, "__cz_alloc", 10); db_u8(&sec_exp, 0x00u); w_uleb(&sec_exp, imp_count + mod->func_count);
     w_str(&sec_exp, "__cz_heap_reset", 15); db_u8(&sec_exp, 0x00u); w_uleb(&sec_exp, imp_count + mod->func_count + 1u);
+    if (rt.has_czi) {
+        w_str(&sec_exp, "cz_czi_load", 11); db_u8(&sec_exp, 0x00u); w_uleb(&sec_exp, fn_czi_load);
+        w_str(&sec_exp, "cz_czi_event", 12); db_u8(&sec_exp, 0x00u); w_uleb(&sec_exp, fn_czi_event);
+        w_str(&sec_exp, "cz_czi_tick", 11); db_u8(&sec_exp, 0x00u); w_uleb(&sec_exp, fn_czi_tick);
+    }
 
     bool ok = true;
-    w_uleb(&sec_code, mod->func_count + 2u);
+    w_uleb(&sec_code, total_defs);
     for (uint32_t fi = 0; fi < mod->func_count; fi++) {
-        if (!w_emit_func_body(mod, fi, str_offs, glob_offs, ext_to_imp, imp_count, &sec_code, diags)) { ok = false; break; }
+        if (!w_emit_func_body(mod, fi, str_offs, glob_offs, ext_to_imp, imp_count, &rt, &sec_code, diags)) { ok = false; break; }
     }
     if (ok) {
         DirectBin ab; memset(&ab, 0, sizeof(ab));
@@ -1413,6 +1624,154 @@ bool direct_emit_wasm32(const IrModule *mod, DirectBin *out, DiagList *diags) {
         w_uleb(&sec_code, rb.len);
         db_bytes(&sec_code, rb.data, rb.len);
         direct_bin_destroy(&rb);
+
+        if (rt.has_fmt) {
+            /* __cz_fmt_begin() -> i32 */
+            DirectBin fb; memset(&fb, 0, sizeof(fb));
+            w_uleb(&fb, 0);
+            w_i32_const(&fb, (int32_t)rt.fmt_pos_addr);
+            db_u8(&fb, 0x28u); w_uleb(&fb, 2); w_uleb(&fb, 0);
+            w_i32_const(&fb, 12288);
+            db_u8(&fb, 0x4Bu); /* i32.gt_u */
+            db_u8(&fb, 0x04u); db_u8(&fb, 0x40u);
+            w_i32_const(&fb, (int32_t)rt.fmt_pos_addr);
+            w_i32_const(&fb, 0);
+            db_u8(&fb, 0x36u); w_uleb(&fb, 2); w_uleb(&fb, 0);
+            db_u8(&fb, 0x0Bu);
+            w_i32_const(&fb, (int32_t)rt.fmt_buf_addr);
+            w_i32_const(&fb, (int32_t)rt.fmt_pos_addr);
+            db_u8(&fb, 0x28u); w_uleb(&fb, 2); w_uleb(&fb, 0);
+            db_u8(&fb, 0x6Au);
+            db_u8(&fb, 0x0Bu);
+            w_uleb(&sec_code, fb.len); db_bytes(&sec_code, fb.data, fb.len);
+            direct_bin_destroy(&fb);
+
+            /* __cz_fmt_str(ptr:i32, len:i32) -> i32 */
+            DirectBin fs; memset(&fs, 0, sizeof(fs));
+            w_uleb(&fs, 1); w_uleb(&fs, 2); db_u8(&fs, 0x7Fu); /* l2=pos, l3=i */
+            w_i32_const(&fs, (int32_t)rt.fmt_pos_addr);
+            db_u8(&fs, 0x28u); w_uleb(&fs, 2); w_uleb(&fs, 0);
+            w_local_set(&fs, 2);
+            w_i32_const(&fs, 0); w_local_set(&fs, 3);
+            db_u8(&fs, 0x02u); db_u8(&fs, 0x40u);
+            db_u8(&fs, 0x03u); db_u8(&fs, 0x40u);
+            w_local_get(&fs, 3); w_local_get(&fs, 1); db_u8(&fs, 0x4Fu); /* i >=u len */
+            db_u8(&fs, 0x0Du); w_uleb(&fs, 1);
+            w_local_get(&fs, 2); w_i32_const(&fs, 16383); db_u8(&fs, 0x4Fu); /* pos >=u 16383 */
+            db_u8(&fs, 0x0Du); w_uleb(&fs, 1);
+            w_i32_const(&fs, (int32_t)rt.fmt_buf_addr); w_local_get(&fs, 2); db_u8(&fs, 0x6Au);
+            w_local_get(&fs, 0); w_local_get(&fs, 3); db_u8(&fs, 0x6Au);
+            db_u8(&fs, 0x2Du); w_uleb(&fs, 0); w_uleb(&fs, 0);
+            db_u8(&fs, 0x3Au); w_uleb(&fs, 0); w_uleb(&fs, 0);
+            w_local_get(&fs, 2); w_i32_const(&fs, 1); db_u8(&fs, 0x6Au); w_local_set(&fs, 2);
+            w_local_get(&fs, 3); w_i32_const(&fs, 1); db_u8(&fs, 0x6Au); w_local_set(&fs, 3);
+            db_u8(&fs, 0x0Cu); w_uleb(&fs, 0);
+            db_u8(&fs, 0x0Bu); db_u8(&fs, 0x0Bu);
+            w_i32_const(&fs, (int32_t)rt.fmt_pos_addr); w_local_get(&fs, 2);
+            db_u8(&fs, 0x36u); w_uleb(&fs, 2); w_uleb(&fs, 0);
+            w_local_get(&fs, 3);
+            db_u8(&fs, 0x0Bu);
+            w_uleb(&sec_code, fs.len); db_bytes(&sec_code, fs.data, fs.len);
+            direct_bin_destroy(&fs);
+
+            /* __cz_fmt_int(val:i64, mode:i32) -> i32 */
+            DirectBin fi_b; memset(&fi_b, 0, sizeof(fi_b));
+            w_uleb(&fi_b, 2);
+            w_uleb(&fi_b, 2); db_u8(&fi_b, 0x7Fu); /* l2=neg, l3=ptr */
+            w_uleb(&fi_b, 1); db_u8(&fi_b, 0x7Eu); /* l4=u */
+            /* mode == 2 (bool) */
+            w_local_get(&fi_b, 1); w_i32_const(&fi_b, 2); db_u8(&fi_b, 0x46u);
+            db_u8(&fi_b, 0x04u); db_u8(&fi_b, 0x40u);
+            w_local_get(&fi_b, 0); db_u8(&fi_b, 0x50u); /* i64.eqz */
+            db_u8(&fi_b, 0x04u); db_u8(&fi_b, 0x40u);
+            w_i32_const(&fi_b, (int32_t)rt.rt_false_addr); w_i32_const(&fi_b, 5);
+            db_u8(&fi_b, 0x10u); w_uleb(&fi_b, rt.fn_fmt_str);
+            db_u8(&fi_b, 0x0Fu);
+            db_u8(&fi_b, 0x0Bu);
+            w_i32_const(&fi_b, (int32_t)rt.rt_true_addr); w_i32_const(&fi_b, 4);
+            db_u8(&fi_b, 0x10u); w_uleb(&fi_b, rt.fn_fmt_str);
+            db_u8(&fi_b, 0x0Fu);
+            db_u8(&fi_b, 0x0Bu);
+            w_local_get(&fi_b, 0); w_local_set(&fi_b, 4);
+            w_local_get(&fi_b, 1); w_i32_const(&fi_b, 1); db_u8(&fi_b, 0x46u);
+            db_u8(&fi_b, 0x04u); db_u8(&fi_b, 0x40u);
+            w_local_get(&fi_b, 0); w_i64_const(&fi_b, 0); db_u8(&fi_b, 0x53u); /* i64.lt_s */
+            db_u8(&fi_b, 0x04u); db_u8(&fi_b, 0x40u);
+            w_i32_const(&fi_b, 1); w_local_set(&fi_b, 2);
+            w_i64_const(&fi_b, 0); w_local_get(&fi_b, 0); db_u8(&fi_b, 0x7Du); w_local_set(&fi_b, 4);
+            db_u8(&fi_b, 0x0Bu); db_u8(&fi_b, 0x0Bu);
+            w_i32_const(&fi_b, (int32_t)(rt.fmt_tmp_addr + 32u)); w_local_set(&fi_b, 3);
+            w_local_get(&fi_b, 4); db_u8(&fi_b, 0x50u);
+            db_u8(&fi_b, 0x04u); db_u8(&fi_b, 0x40u);
+            w_local_get(&fi_b, 3); w_i32_const(&fi_b, 1); db_u8(&fi_b, 0x6Bu); w_local_set(&fi_b, 3);
+            w_local_get(&fi_b, 3); w_i32_const(&fi_b, 48); db_u8(&fi_b, 0x3Au); w_uleb(&fi_b, 0); w_uleb(&fi_b, 0);
+            db_u8(&fi_b, 0x05u); /* else */
+            db_u8(&fi_b, 0x02u); db_u8(&fi_b, 0x40u);
+            db_u8(&fi_b, 0x03u); db_u8(&fi_b, 0x40u);
+            w_local_get(&fi_b, 4); db_u8(&fi_b, 0x50u);
+            db_u8(&fi_b, 0x0Du); w_uleb(&fi_b, 1);
+            w_local_get(&fi_b, 3); w_i32_const(&fi_b, 1); db_u8(&fi_b, 0x6Bu); w_local_set(&fi_b, 3);
+            w_local_get(&fi_b, 3);
+            w_local_get(&fi_b, 4); w_i64_const(&fi_b, 10); db_u8(&fi_b, 0x82u); /* i64.rem_u */
+            db_u8(&fi_b, 0xA7u); /* i32.wrap_i64 */
+            w_i32_const(&fi_b, 48); db_u8(&fi_b, 0x6Au);
+            db_u8(&fi_b, 0x3Au); w_uleb(&fi_b, 0); w_uleb(&fi_b, 0);
+            w_local_get(&fi_b, 4); w_i64_const(&fi_b, 10); db_u8(&fi_b, 0x80u); /* i64.div_u */
+            w_local_set(&fi_b, 4);
+            db_u8(&fi_b, 0x0Cu); w_uleb(&fi_b, 0);
+            db_u8(&fi_b, 0x0Bu); db_u8(&fi_b, 0x0Bu);
+            db_u8(&fi_b, 0x0Bu);
+            w_local_get(&fi_b, 2);
+            db_u8(&fi_b, 0x04u); db_u8(&fi_b, 0x40u);
+            w_local_get(&fi_b, 3); w_i32_const(&fi_b, 1); db_u8(&fi_b, 0x6Bu); w_local_set(&fi_b, 3);
+            w_local_get(&fi_b, 3); w_i32_const(&fi_b, 45); db_u8(&fi_b, 0x3Au); w_uleb(&fi_b, 0); w_uleb(&fi_b, 0);
+            db_u8(&fi_b, 0x0Bu);
+            w_local_get(&fi_b, 3);
+            w_i32_const(&fi_b, (int32_t)(rt.fmt_tmp_addr + 32u)); w_local_get(&fi_b, 3); db_u8(&fi_b, 0x6Bu);
+            db_u8(&fi_b, 0x10u); w_uleb(&fi_b, rt.fn_fmt_str);
+            db_u8(&fi_b, 0x0Bu);
+            w_uleb(&sec_code, fi_b.len); db_bytes(&sec_code, fi_b.data, fi_b.len);
+            direct_bin_destroy(&fi_b);
+        }
+
+        if (rt.has_czi) {
+            /* cz_czi_load() */
+            DirectBin lb; memset(&lb, 0, sizeof(lb));
+            w_uleb(&lb, 0);
+            if (ul.load_fn_idx >= 0) {
+                db_u8(&lb, 0x10u); w_uleb(&lb, imp_count + (uint32_t)ul.load_fn_idx);
+            }
+            db_u8(&lb, 0x0Bu);
+            w_uleb(&sec_code, lb.len); db_bytes(&sec_code, lb.data, lb.len);
+            direct_bin_destroy(&lb);
+
+            /* cz_czi_event(wid:i32) */
+            DirectBin eb; memset(&eb, 0, sizeof(eb));
+            w_uleb(&eb, 0);
+            for (uint32_t i = 0; i < ul.count; i++) {
+                const DirectUiLeaf *lf = &ul.leaves[i];
+                if (lf->event_fn_idx < 0 || lf->widget_id < 0) continue;
+                w_local_get(&eb, 0);
+                w_i32_const(&eb, lf->widget_id);
+                db_u8(&eb, 0x46u); /* i32.eq */
+                db_u8(&eb, 0x04u); db_u8(&eb, 0x40u);
+                db_u8(&eb, 0x10u); w_uleb(&eb, imp_count + (uint32_t)lf->event_fn_idx);
+                db_u8(&eb, 0x0Bu);
+            }
+            db_u8(&eb, 0x0Bu);
+            w_uleb(&sec_code, eb.len); db_bytes(&sec_code, eb.data, eb.len);
+            direct_bin_destroy(&eb);
+
+            /* cz_czi_tick() */
+            DirectBin tb; memset(&tb, 0, sizeof(tb));
+            w_uleb(&tb, 0);
+            if (ul.timer_fn_idx >= 0) {
+                db_u8(&tb, 0x10u); w_uleb(&tb, imp_count + (uint32_t)ul.timer_fn_idx);
+            }
+            db_u8(&tb, 0x0Bu);
+            w_uleb(&sec_code, tb.len); db_bytes(&sec_code, tb.data, tb.len);
+            direct_bin_destroy(&tb);
+        }
     }
 
     if (data_buf.len > 0) {
@@ -1440,6 +1799,7 @@ bool direct_emit_wasm32(const IrModule *mod, DirectBin *out, DiagList *diags) {
     direct_bin_destroy(&sec_glob); direct_bin_destroy(&sec_exp);
     direct_bin_destroy(&sec_code); direct_bin_destroy(&sec_data);
     direct_bin_destroy(&data_buf);
+    free(ul.leaves);
     free(ext_to_imp); free(str_offs); free(glob_offs);
     return ok;
 }

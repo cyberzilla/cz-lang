@@ -6,6 +6,7 @@
 
 #include "tools_extra.h"
 #include "build.h"
+#include "embedded_android_host.h"
 #include "../common/str.h"
 
 #include <ctype.h>
@@ -748,4 +749,72 @@ int driver_bindgen_c(int argc, const char *const *argv) {
     bool ok = te_write_output(out_path, &out);
     strbuf_destroy(&out);
     return ok ? 0 : 1;
+}
+
+static bool te_mkdir_p(const char *path) {
+    char buf[1024];
+    size_t len = strlen(path);
+    if (len == 0 || len >= sizeof(buf)) return false;
+    memcpy(buf, path, len + 1u);
+    for (size_t i = 0; i < len; i++) {
+        if (buf[i] == '/' || buf[i] == '\\') {
+            char saved = buf[i];
+            if (i > 0 && buf[i - 1] != ':') {
+                buf[i] = '\0';
+#ifdef _WIN32
+                CreateDirectoryA(buf, NULL);
+#else
+                mkdir(buf, 0755);
+#endif
+                buf[i] = saved;
+            }
+        }
+    }
+#ifdef _WIN32
+    CreateDirectoryA(buf, NULL);
+#else
+    mkdir(buf, 0755);
+#endif
+    return true;
+}
+
+int driver_emit_android_host(int argc, const char *const *argv) {
+    const char *out_dir = NULL;
+    for (int i = 0; i < argc; i++) {
+        if (strcmp(argv[i], "-o") == 0 && i + 1 < argc) { out_dir = argv[++i]; }
+        else if (strncmp(argv[i], "--out=", 6) == 0) { out_dir = argv[i] + 6; }
+        else if (argv[i][0] != '-') { out_dir = argv[i]; }
+        else {
+            fprintf(stderr, "error[CZ072]: flag emit-android-host tidak dikenal: %s\n", argv[i]);
+            return 1;
+        }
+    }
+    if (!out_dir || !out_dir[0]) {
+        fprintf(stderr, "error[CZ072]: pemakaian: cz emit-android-host -o <dir>\n");
+        return 1;
+    }
+    size_t n = sizeof(CZ_EMBEDDED_ANDROID_HOST) / sizeof(CZ_EMBEDDED_ANDROID_HOST[0]);
+    for (size_t i = 0; i < n; i++) {
+        const EmbeddedHostFile *hf = &CZ_EMBEDDED_ANDROID_HOST[i];
+        char full[1024];
+        int w = snprintf(full, sizeof(full), "%s/%s", out_dir, hf->rel_path);
+        if (w <= 0 || (size_t)w >= sizeof(full)) return 1;
+        char dirbuf[1024];
+        memcpy(dirbuf, full, (size_t)w + 1u);
+        char *sl = strrchr(dirbuf, '/');
+        if (sl) { *sl = '\0'; te_mkdir_p(dirbuf); }
+        FILE *fp = fopen(full, "wb");
+        if (!fp) {
+            fprintf(stderr, "error[CZ074]: gagal menulis '%s'\n", full);
+            return 1;
+        }
+        for (size_t p = 0; p < hf->part_count; p++) {
+            if (hf->part_lens[p] > 0 && fwrite(hf->parts[p], 1, hf->part_lens[p], fp) != hf->part_lens[p]) {
+                fclose(fp);
+                return 1;
+            }
+        }
+        if (fclose(fp) != 0) return 1;
+    }
+    return 0;
 }

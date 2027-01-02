@@ -23,6 +23,7 @@ static void print_usage(void) {
     puts("  cz bench <file.cz> [--iters=N] [--warmup=W] [--opt=0|1|2|3] [--target=<t>]");
     puts("  cz doc [file.cz|dir] [-o <out.md>|--out=<out.md>]");
     puts("  cz bindgen-c <header.h> [--lib=<nama>] [-o <out.cz>|--out=<out.cz>]");
+    puts("  cz emit-android-host -o <dir>");
     puts("  cz --help | --version");
 }
 
@@ -81,6 +82,9 @@ int main(int argc, char **argv) {
     }
     if (strcmp(cmd, "bindgen-c") == 0) {
         return driver_bindgen_c(argc - 2, (const char *const *)(argv + 2));
+    }
+    if (strcmp(cmd, "emit-android-host") == 0) {
+        return driver_emit_android_host(argc - 2, (const char *const *)(argv + 2));
     }
     if (strcmp(cmd, "build") == 0)         opts.cmd = CMD_BUILD;
     else if (strcmp(cmd, "run") == 0)      opts.cmd = CMD_RUN;

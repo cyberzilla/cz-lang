@@ -47,10 +47,34 @@ struct AppUiState {
     sort_mode: i32,
     desktop_ua: bool,
     svc_running: bool,
+    last_fg_ms: i64,
+    last_fg_active: i32,
     del_task_id: i32,
     last_hash: u64,
     last_tab_drawn: i32,
     last_cat_drawn: i32,
+    dp100: i32,
+    // Cached JNI class/method refs for smooth card rendering
+    c_ll: ptr,
+    m_ll_ctor: ptr,
+    m_ll_orient: ptr,
+    m_ll_grav: ptr,
+    m_vg_add_lp: ptr,
+    m_v_bg: ptr,
+    m_v_pad: ptr,
+    c_tv: ptr,
+    m_tv_ctor: ptr,
+    m_tv_text: ptr,
+    m_tv_color: ptr,
+    m_tv_size: ptr,
+    m_tv_typeface: ptr,
+    m_tv_single: ptr,
+    m_tv_ellip: ptr,
+    m_tv_grav: ptr,
+    e_trunc_mid: ptr,
+    c_lp: ptr,
+    m_lp_ctor: ptr,
+    m_lp_margins: ptr,
     // Palette ARGB
     c_bg: u32,
     c_card: u32,
@@ -209,6 +233,69 @@ fn ui_replace_gref(slot: *ptr, local_obj: ptr) -> void {
     }
 }
 
+fn ui_bind_czi(slot: *ptr, id: str) -> void {
+    let v = au_czi_view(&ui_p().au, id)
+    ui_replace_gref(slot, v)
+    if v != null { jni_del_local(ui_p().au.env, v) }
+}
+
+fn ui_init_cache() -> void {
+    let env = ui_p().au.env
+    ui_p().dp100 = au_dp(&ui_p().au, 100)
+    if ui_p().dp100 <= 0 { ui_p().dp100 = 275 }
+    let ll = jni_find_class(env, "android/widget/LinearLayout".ptr as *u8)
+    ui_p().c_ll = jni_global_ref(env, ll); jni_del_local(env, ll)
+    ui_p().m_ll_ctor = jni_method(env, ui_p().c_ll, "<init>".ptr as *u8, "(Landroid/content/Context;)V".ptr as *u8)
+    ui_p().m_ll_orient = jni_method(env, ui_p().c_ll, "setOrientation".ptr as *u8, "(I)V".ptr as *u8)
+    ui_p().m_ll_grav = jni_method(env, ui_p().c_ll, "setGravity".ptr as *u8, "(I)V".ptr as *u8)
+    ui_p().m_vg_add_lp = jni_method(env, ui_p().c_ll, "addView".ptr as *u8, "(Landroid/view/View;Landroid/view/ViewGroup$LayoutParams;)V".ptr as *u8)
+    ui_p().m_v_bg = jni_method(env, ui_p().c_ll, "setBackground".ptr as *u8, "(Landroid/graphics/drawable/Drawable;)V".ptr as *u8)
+    ui_p().m_v_pad = jni_method(env, ui_p().c_ll, "setPadding".ptr as *u8, "(IIII)V".ptr as *u8)
+
+    let tv = jni_find_class(env, "android/widget/TextView".ptr as *u8)
+    ui_p().c_tv = jni_global_ref(env, tv); jni_del_local(env, tv)
+    ui_p().m_tv_ctor = jni_method(env, ui_p().c_tv, "<init>".ptr as *u8, "(Landroid/content/Context;)V".ptr as *u8)
+    ui_p().m_tv_text = jni_method(env, ui_p().c_tv, "setText".ptr as *u8, "(Ljava/lang/CharSequence;)V".ptr as *u8)
+    ui_p().m_tv_color = jni_method(env, ui_p().c_tv, "setTextColor".ptr as *u8, "(I)V".ptr as *u8)
+    ui_p().m_tv_size = jni_method(env, ui_p().c_tv, "setTextSize".ptr as *u8, "(F)V".ptr as *u8)
+    ui_p().m_tv_typeface = jni_method(env, ui_p().c_tv, "setTypeface".ptr as *u8, "(Landroid/graphics/Typeface;I)V".ptr as *u8)
+    ui_p().m_tv_single = jni_method(env, ui_p().c_tv, "setSingleLine".ptr as *u8, "(Z)V".ptr as *u8)
+    ui_p().m_tv_ellip = jni_method(env, ui_p().c_tv, "setEllipsize".ptr as *u8, "(Landroid/text/TextUtils$TruncateAt;)V".ptr as *u8)
+    ui_p().m_tv_grav = jni_method(env, ui_p().c_tv, "setGravity".ptr as *u8, "(I)V".ptr as *u8)
+
+    let tc = jni_find_class(env, "android/text/TextUtils$TruncateAt".ptr as *u8)
+    let tm = jni_static_method(env, tc, "valueOf".ptr as *u8, "(Ljava/lang/String;)Landroid/text/TextUtils$TruncateAt;".ptr as *u8)
+    let js = jni_new_str(env, "MIDDLE")
+    var ta: [1]u64 = [jval_obj(js)]
+    let ev = jni_call_static_obj(env, tc, tm, &ta[0])
+    ui_p().e_trunc_mid = jni_global_ref(env, ev)
+    jni_del_local(env, ev); jni_del_local(env, js); jni_del_local(env, tc)
+
+    let lp = jni_find_class(env, "android/widget/LinearLayout$LayoutParams".ptr as *u8)
+    ui_p().c_lp = jni_global_ref(env, lp); jni_del_local(env, lp)
+    ui_p().m_lp_ctor = jni_method(env, ui_p().c_lp, "<init>".ptr as *u8, "(IIF)V".ptr as *u8)
+    ui_p().m_lp_margins = jni_method(env, ui_p().c_lp, "setMargins".ptr as *u8, "(IIII)V".ptr as *u8)
+    if jni_exc_check(env) { jni_exc_clear(env) }
+}
+
+fn ui_dp_fast(dp: i32) -> i32 {
+    if dp == 0 { return 0 }
+    return (dp * ui_p().dp100 + 50) / 100
+}
+
+fn ui_add_ll_fast(parent: ptr, child: ptr, w: i32, h: i32, weight: f32, ml_dp: i32, mt_dp: i32, mr_dp: i32, mb_dp: i32) -> void {
+    let env = ui_p().au.env
+    var args: [3]u64 = [jval_i32(w), jval_i32(h), jval_f32(weight)]
+    let lp = jni_new_obj(env, ui_p().c_lp, ui_p().m_lp_ctor, &args[0])
+    if lp != null && (ml_dp != 0 || mt_dp != 0 || mr_dp != 0 || mb_dp != 0) {
+        var ma: [4]u64 = [jval_i32(ui_dp_fast(ml_dp)), jval_i32(ui_dp_fast(mt_dp)), jval_i32(ui_dp_fast(mr_dp)), jval_i32(ui_dp_fast(mb_dp))]
+        jni_call_void(env, lp, ui_p().m_lp_margins, &ma[0])
+    }
+    var aa: [2]u64 = [jval_obj(child), jval_obj(lp)]
+    jni_call_void(env, parent, ui_p().m_vg_add_lp, &aa[0])
+    jni_del_local(env, lp)
+}
+
 fn ui_apply_palette() -> void {
     if ui_p().dark {
         ui_p().c_bg = 0xFF09090B; ui_p().c_card = 0xFF18181B; ui_p().c_text = 0xFFF4F4F5
@@ -272,9 +359,9 @@ fn ui_update_tabs() -> void {
         i += 1
     }
     let show_list = ui_p().active_tab != 2
-    if ui_p().chip_scroll != null { au_set_visible(&ui_p().au, ui_p().chip_scroll, show_list) }
-    if ui_p().list_scroll != null { au_set_visible(&ui_p().au, ui_p().list_scroll, show_list) }
-    if ui_p().browser_pane != null { au_set_visible(&ui_p().au, ui_p().browser_pane, !show_list) }
+    if ui_p().chip_scroll != null { au_set_vis_cached(&ui_p().au, ui_p().chip_scroll, show_list) }
+    if ui_p().list_scroll != null { au_set_vis_cached(&ui_p().au, ui_p().list_scroll, show_list) }
+    if ui_p().browser_pane != null { au_set_vis_cached(&ui_p().au, ui_p().browser_pane, !show_list) }
 }
 
 fn ui_rebuild_chips() -> void {
@@ -305,118 +392,45 @@ fn ui_rebuild_chips() -> void {
 
 fn ui_build_root() -> void {
     ui_apply_palette()
-    if jni_push_frame(ui_p().au.env, 128) != 0 { return }
-    let root = au_linear(&ui_p().au, AU_VERTICAL)
-    au_set_bg_color(&ui_p().au, root, ui_p().c_bg)
-
-    // Header bar
-    let hdr = au_linear(&ui_p().au, AU_HORIZONTAL)
-    au_set_gravity(&ui_p().au, hdr, AU_GRAV_CENTER_VERT)
-    au_set_pad_dp(&ui_p().au, hdr, 14, 12, 12, 10)
-    au_set_bg_color(&ui_p().au, hdr, ui_p().c_card)
-
-    let title = au_text(&ui_p().au, "CzDM".ptr as *u8)
-    au_set_text_color(&ui_p().au, title, ui_p().c_text)
-    au_set_text_size(&ui_p().au, title, 20.0)
-    au_set_bold(&ui_p().au, title)
-    au_add(&ui_p().au, hdr, title)
-
-    let sb = au_text(&ui_p().au, "↓ 0 B/s".ptr as *u8)
-    au_set_text_color(&ui_p().au, sb, ui_p().c_accent)
-    au_set_text_size(&ui_p().au, sb, 12.0)
-    au_set_pad_dp(&ui_p().au, sb, 10, 4, 10, 4)
-    au_set_round_bg(&ui_p().au, sb, ui_p().c_btn, 0, 12)
-    au_add_ll(&ui_p().au, hdr, sb, AU_WRAP, AU_WRAP, 0.0, 10, 0, 0, 0)
-    ui_replace_gref(&ui_p().speed_badge, sb)
-
-    let spacer = au_view(&ui_p().au)
-    au_add_ll(&ui_p().au, hdr, spacer, 0, 1, 1.0, 0, 0, 0, 0)
-
-    let b_sort = ui_icon_btn("Sort".ptr as *u8, ID_BTN_SORT)
-    let b_cfg  = ui_icon_btn("Cfg".ptr as *u8, ID_BTN_CFG)
-    let b_add  = ui_accent_btn("+".ptr as *u8, ID_BTN_ADD, 16.0)
-    let h_dp = au_dp(&ui_p().au, 36)
-    au_add_ll(&ui_p().au, hdr, b_sort, AU_WRAP, h_dp, 0.0, 6, 0, 0, 0)
-    au_add_ll(&ui_p().au, hdr, b_cfg, AU_WRAP, h_dp, 0.0, 6, 0, 0, 0)
-    au_add_ll(&ui_p().au, hdr, b_add, au_dp(&ui_p().au, 40), h_dp, 0.0, 6, 0, 0, 0)
-    au_add(&ui_p().au, root, hdr)
-
-    // Tabs row: Queue | Done | Browser
-    let tabs = au_linear(&ui_p().au, AU_HORIZONTAL)
-    au_set_bg_color(&ui_p().au, tabs, ui_p().c_card)
-    au_set_pad_dp(&ui_p().au, tabs, 8, 0, 8, 6)
-    let t0 = ui_make_tab("Queue", ID_TAB_QUEUE)
-    let t1 = ui_make_tab("Done", ID_TAB_DONE)
-    let t2 = ui_make_tab("Browser", ID_TAB_BROWSER)
-    let th_dp = au_dp(&ui_p().au, 38)
-    au_add_ll(&ui_p().au, tabs, t0, 0, th_dp, 1.0, 0, 0, 0, 0)
-    au_add_ll(&ui_p().au, tabs, t1, 0, th_dp, 1.0, 0, 0, 0, 0)
-    au_add_ll(&ui_p().au, tabs, t2, 0, th_dp, 1.0, 0, 0, 0, 0)
-    ui_replace_gref(&ui_p().tab_queue, t0)
-    ui_replace_gref(&ui_p().tab_done, t1)
-    ui_replace_gref(&ui_p().tab_browser, t2)
-    au_add(&ui_p().au, root, tabs)
-
-    // Category chips
-    let cs = au_hscroll(&ui_p().au)
-    au_set_hbar_off(&ui_p().au, cs)
-    let cr = au_linear(&ui_p().au, AU_HORIZONTAL)
-    au_set_pad_dp(&ui_p().au, cr, 10, 8, 10, 6)
-    au_add(&ui_p().au, cs, cr)
-    au_add(&ui_p().au, root, cs)
-    ui_replace_gref(&ui_p().chip_scroll, cs)
-    ui_replace_gref(&ui_p().chip_row, cr)
-
-    // Download list scroll
-    let ls = au_scroll(&ui_p().au)
-    let lb = au_linear(&ui_p().au, AU_VERTICAL)
-    au_set_pad_dp(&ui_p().au, lb, 10, 4, 10, 24)
-    au_add(&ui_p().au, ls, lb)
-    au_add_ll(&ui_p().au, root, ls, AU_MATCH, 0, 1.0, 0, 0, 0, 0)
-    ui_replace_gref(&ui_p().list_scroll, ls)
-    ui_replace_gref(&ui_p().list_box, lb)
-
-    // Built-in Browser Pane (WebView)
-    let bp = au_linear(&ui_p().au, AU_VERTICAL)
-    let nav = au_linear(&ui_p().au, AU_HORIZONTAL)
-    au_set_gravity(&ui_p().au, nav, AU_GRAV_CENTER_VERT)
-    au_set_pad_dp(&ui_p().au, nav, 6, 6, 6, 6)
-    au_set_bg_color(&ui_p().au, nav, ui_p().c_card)
-
-    let b_bk = ui_icon_btn("<".ptr as *u8, ID_WEB_BACK)
-    let b_fw = ui_icon_btn(">".ptr as *u8, ID_WEB_FWD)
-    let ab = au_edit(&ui_p().au, "https://...".ptr as *u8)
-    au_set_single_line(&ui_p().au, ab, true)
-    au_set_text_size(&ui_p().au, ab, 13.0)
-    au_set_text_color(&ui_p().au, ab, ui_p().c_text)
-    au_set_hint_color(&ui_p().au, ab, ui_p().c_sub)
-    au_set_round_bg(&ui_p().au, ab, ui_p().c_btn, 0, 8)
-    au_set_pad_dp(&ui_p().au, ab, 10, 6, 10, 6)
-    au_set_text(&ui_p().au, ab, "https://github.com/cyberzilla/cz-lang")
-    let b_go = ui_accent_btn("Go".ptr as *u8, ID_WEB_GO, 13.0)
-    var ua_lbl = "Mob"
-    if ui_p().desktop_ua { ua_lbl = "Desk" }
-    let b_ua = ui_icon_btn(ua_lbl.ptr as *u8, ID_WEB_UA)
-
-    au_add_ll(&ui_p().au, nav, b_bk, au_dp(&ui_p().au, 36), h_dp, 0.0, 0, 0, 0, 0)
-    au_add_ll(&ui_p().au, nav, b_fw, au_dp(&ui_p().au, 36), h_dp, 0.0, 4, 0, 0, 0)
-    au_add_ll(&ui_p().au, nav, ab, 0, h_dp, 1.0, 4, 0, 4, 0)
-    au_add_ll(&ui_p().au, nav, b_go, au_dp(&ui_p().au, 44), h_dp, 0.0, 0, 0, 0, 0)
-    au_add_ll(&ui_p().au, nav, b_ua, AU_WRAP, h_dp, 0.0, 4, 0, 0, 0)
-    au_add(&ui_p().au, bp, nav)
-
+    let env = ui_p().au.env
+    if jni_push_frame(env, 64) != 0 { return }
+    let root = au_czi_load(&ui_p().au)
+    ui_bind_czi(&ui_p().speed_badge, "speedBadge")
+    ui_bind_czi(&ui_p().tab_queue, "tabQueue")
+    ui_bind_czi(&ui_p().tab_done, "tabDone")
+    ui_bind_czi(&ui_p().tab_browser, "tabBrowser")
+    ui_bind_czi(&ui_p().chip_scroll, "chipScroll")
+    ui_bind_czi(&ui_p().chip_row, "chipRow")
+    ui_bind_czi(&ui_p().list_scroll, "listScroll")
+    ui_bind_czi(&ui_p().list_box, "listBox")
+    ui_bind_czi(&ui_p().browser_pane, "browserPane")
+    ui_bind_czi(&ui_p().addr_bar, "addrBar")
+    ui_bind_czi(&ui_p().web_view, "webView")
+    ui_bind_czi(&ui_p().ua_btn, "webUa")
+    if root != null { au_set_bg_color(&ui_p().au, root, ui_p().c_bg) }
+    let hdr = au_czi_view(&ui_p().au, "headerBar")
+    if hdr != null { au_set_bg_color(&ui_p().au, hdr, ui_p().c_card); jni_del_local(env, hdr) }
+    let tb = au_czi_view(&ui_p().au, "tabBar")
+    if tb != null { au_set_bg_color(&ui_p().au, tb, ui_p().c_card); jni_del_local(env, tb) }
+    let nb = au_czi_view(&ui_p().au, "navBar")
+    if nb != null { au_set_bg_color(&ui_p().au, nb, ui_p().c_card); jni_del_local(env, nb) }
+    let ttl = au_czi_view(&ui_p().au, "appTitle")
+    if ttl != null { au_set_text_color(&ui_p().au, ttl, ui_p().c_text); jni_del_local(env, ttl) }
+    let bs = au_czi_view(&ui_p().au, "btnSort")
+    if bs != null { au_set_text_color(&ui_p().au, bs, ui_p().c_text); au_set_round_bg(&ui_p().au, bs, ui_p().c_btn, 0, 8); jni_del_local(env, bs) }
+    let bc = au_czi_view(&ui_p().au, "btnCfg")
+    if bc != null { au_set_text_color(&ui_p().au, bc, ui_p().c_text); au_set_round_bg(&ui_p().au, bc, ui_p().c_btn, 0, 8); jni_del_local(env, bc) }
+    let wb = au_czi_view(&ui_p().au, "webBack")
+    if wb != null { au_set_text_color(&ui_p().au, wb, ui_p().c_text); au_set_round_bg(&ui_p().au, wb, ui_p().c_btn, 0, 8); jni_del_local(env, wb) }
+    let wf = au_czi_view(&ui_p().au, "webFwd")
+    if wf != null { au_set_text_color(&ui_p().au, wf, ui_p().c_text); au_set_round_bg(&ui_p().au, wf, ui_p().c_btn, 0, 8); jni_del_local(env, wf) }
+    if ui_p().ua_btn != null { au_set_text_color(&ui_p().au, ui_p().ua_btn, ui_p().c_text); au_set_round_bg(&ui_p().au, ui_p().ua_btn, ui_p().c_btn, 0, 8) }
+    if ui_p().speed_badge != null { au_set_text_color(&ui_p().au, ui_p().speed_badge, ui_p().c_accent); au_set_round_bg(&ui_p().au, ui_p().speed_badge, ui_p().c_btn, 0, 12) }
+    if ui_p().addr_bar != null { au_set_text_color(&ui_p().au, ui_p().addr_bar, ui_p().c_text); au_set_hint_color(&ui_p().au, ui_p().addr_bar, ui_p().c_sub); au_set_round_bg(&ui_p().au, ui_p().addr_bar, ui_p().c_btn, 0, 8) }
     var init_ua = "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 Chrome/126.0 Mobile Safari/537.36 CzDM/2.0"
     if ui_p().desktop_ua { init_ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/126.0 Safari/537.36 CzDM/2.0" }
-    let wv = au_webview(&ui_p().au, ID_WEB_VIEW, init_ua.ptr as *u8)
-    au_add_ll(&ui_p().au, bp, wv, AU_MATCH, 0, 1.0, 0, 0, 0, 0)
-    au_add_ll(&ui_p().au, root, bp, AU_MATCH, 0, 1.0, 0, 0, 0, 0)
-    ui_replace_gref(&ui_p().addr_bar, ab)
-    ui_replace_gref(&ui_p().web_view, wv)
-    ui_replace_gref(&ui_p().ua_btn, b_ua)
-    ui_replace_gref(&ui_p().browser_pane, bp)
-
-    au_set_content_view(&ui_p().au, root)
-    let _p = jni_pop_frame(ui_p().au.env, null)
+    if ui_p().web_view != null { au_web_set_ua(&ui_p().au, ui_p().web_view, init_ua.ptr as *u8) }
+    let _p = jni_pop_frame(env, null)
 
     ui_rebuild_chips()
     ui_update_tabs()
@@ -541,7 +555,9 @@ fn ui_sort_before(a: *DlTask, b: *DlTask, mode: i32) -> bool {
 }
 
 fn ui_sync_fg_service(active: i32, speed: i64) -> void {
+    let mono = plat_mono_ms()
     if active > 0 {
+        if ui_p().svc_running && active == ui_p().last_fg_active && mono - ui_p().last_fg_ms < 1000 { return }
         var txt: [96]u8 = [0; 96]
         var sb: [32]u8 = [0; 32]
         ui_append_i32(&txt[0], 96, active)
@@ -549,11 +565,18 @@ fn ui_sync_fg_service(active: i32, speed: i64) -> void {
         ui_fmt_bytes(&sb[0], 32, speed)
         let _r2 = cstr_append(&txt[0], 96, &sb[0])
         let _r3 = cstr_append_str(&txt[0], 96, "/s")
-        au_fg_start(&ui_p().au, "czdm_downloads".ptr as *u8, "CzDM Download Manager".ptr as *u8, &txt[0], 1001)
-        ui_p().svc_running = true
+        if !ui_p().svc_running {
+            au_fg_start(&ui_p().au, "czdm_downloads".ptr as *u8, "CzDM Download Manager".ptr as *u8, &txt[0], 1001)
+            ui_p().svc_running = true
+        } else {
+            au_fg_update(&ui_p().au, "czdm_downloads".ptr as *u8, "CzDM Download Manager".ptr as *u8, &txt[0], 1001)
+        }
+        ui_p().last_fg_ms = mono
+        ui_p().last_fg_active = active
     } else if ui_p().svc_running {
         au_fg_stop(&ui_p().au)
         ui_p().svc_running = false
+        ui_p().last_fg_active = 0
     }
 }
 
@@ -628,24 +651,48 @@ fn ui_refresh(force: bool) -> void {
         au_set_pad_dp(&ui_p().au, empty, 24, 48, 24, 24)
         au_add(&ui_p().au, ui_p().list_box, empty)
     } else {
+        let env = ui_p().au.env
+        var ca_ctx: [1]u64 = [jval_obj(ui_p().au.act)]
+        var ca_vert: [1]u64 = [jval_i32(AU_VERTICAL)]
+        var ca_horiz: [1]u64 = [jval_i32(AU_HORIZONTAL)]
+        var ca_grav_cv: [1]u64 = [jval_i32(AU_GRAV_CENTER_VERT)]
+        var ca_true: [1]u64 = [jval_bool(true)]
+        var ca_bold: [2]u64 = [jval_obj(null), jval_i32(1)]
+        var ca_ellip: [1]u64 = [jval_obj(ui_p().e_trunc_mid)]
+        var ca_ts14: [1]u64 = [jval_f32(14.0)]
+        var ca_ts11: [1]u64 = [jval_f32(11.0)]
+        var ca_ts10: [1]u64 = [jval_f32(10.0)]
+        var ca_tc: [1]u64 = [jval_i32(ui_p().c_text as i32)]
+        var ca_ac: [1]u64 = [jval_i32(ui_p().c_accent as i32)]
+        var ca_card_bg: [3]u64 = [jval_i32(ui_p().c_card as i32), jval_i32(ui_p().c_border as i32), jval_i32(12)]
+        var ca_bd_bg: [3]u64 = [jval_i32(ui_p().c_btn as i32), jval_i32(0), jval_i32(6)]
+        var ca_cpad: [4]u64 = [jval_i32(ui_dp_fast(12)), jval_i32(ui_dp_fast(10)), jval_i32(ui_dp_fast(12)), jval_i32(ui_dp_fast(10))]
+        var ca_bpad: [4]u64 = [jval_i32(ui_dp_fast(6)), jval_i32(ui_dp_fast(2)), jval_i32(ui_dp_fast(6)), jval_i32(ui_dp_fast(2))]
+        var ca_apad: [4]u64 = [jval_i32(0), jval_i32(ui_dp_fast(8)), jval_i32(0), jval_i32(0)]
         var k: i32 = 0
         while k < n_show {
-            if jni_push_frame(ui_p().au.env, 96) != 0 { break }
+            if jni_push_frame(env, 96) != 0 { break }
             let t = &eng.tasks[idxs[k as usize] as usize]
-            let card = au_linear(&ui_p().au, AU_VERTICAL)
-            au_set_round_bg(&ui_p().au, card, ui_p().c_card, ui_p().c_border, 12)
-            au_set_pad_dp(&ui_p().au, card, 12, 10, 12, 10)
+            let card = jni_new_obj(env, ui_p().c_ll, ui_p().m_ll_ctor, &ca_ctx[0])
+            jni_call_void(env, card, ui_p().m_ll_orient, &ca_vert[0])
+            let gd = jni_call_obj(env, ui_p().au.act, ui_p().au.m_round_bg, &ca_card_bg[0])
+            var bga: [1]u64 = [jval_obj(gd)]
+            jni_call_void(env, card, ui_p().m_v_bg, &bga[0])
+            jni_call_void(env, card, ui_p().m_v_pad, &ca_cpad[0])
 
-            // Top row: filename + category/thread badge
-            let top = au_linear(&ui_p().au, AU_HORIZONTAL)
-            au_set_gravity(&ui_p().au, top, AU_GRAV_CENTER_VERT)
-            let tv_nm = au_text(&ui_p().au, &t.name[0])
-            au_set_text_color(&ui_p().au, tv_nm, ui_p().c_text)
-            au_set_text_size(&ui_p().au, tv_nm, 14.0)
-            au_set_bold(&ui_p().au, tv_nm)
-            au_set_single_line(&ui_p().au, tv_nm, true)
-            au_set_ellipsize_mid(&ui_p().au, tv_nm)
-            au_add_ll(&ui_p().au, top, tv_nm, 0, AU_WRAP, 1.0, 0, 0, 0, 0)
+            let top = jni_new_obj(env, ui_p().c_ll, ui_p().m_ll_ctor, &ca_ctx[0])
+            jni_call_void(env, top, ui_p().m_ll_orient, &ca_horiz[0])
+            jni_call_void(env, top, ui_p().m_ll_grav, &ca_grav_cv[0])
+            let tv_nm = jni_new_obj(env, ui_p().c_tv, ui_p().m_tv_ctor, &ca_ctx[0])
+            let jnm = jni_new_str_z(env, &t.name[0])
+            var nma: [1]u64 = [jval_obj(jnm)]
+            jni_call_void(env, tv_nm, ui_p().m_tv_text, &nma[0])
+            jni_call_void(env, tv_nm, ui_p().m_tv_color, &ca_tc[0])
+            jni_call_void(env, tv_nm, ui_p().m_tv_size, &ca_ts14[0])
+            jni_call_void(env, tv_nm, ui_p().m_tv_typeface, &ca_bold[0])
+            jni_call_void(env, tv_nm, ui_p().m_tv_single, &ca_true[0])
+            jni_call_void(env, tv_nm, ui_p().m_tv_ellip, &ca_ellip[0])
+            ui_add_ll_fast(top, tv_nm, 0, AU_WRAP, 1.0, 0, 0, 0, 0)
 
             var bd: [48]u8 = [0; 48]
             let _b0 = cstr_copy_str(&bd[0], 48, ui_cat_name(t.category))
@@ -653,19 +700,22 @@ fn ui_refresh(force: bool) -> void {
             ui_append_i32(&bd[0], 48, t.threads)
             let _b2 = cstr_append_str(&bd[0], 48, "T")
             if t.accept_ranges == 0 { let _b3 = cstr_append_str(&bd[0], 48, " (1x)") }
-            let badge = au_text(&ui_p().au, &bd[0])
-            au_set_text_color(&ui_p().au, badge, ui_p().c_accent)
-            au_set_text_size(&ui_p().au, badge, 10.0)
-            au_set_pad_dp(&ui_p().au, badge, 6, 2, 6, 2)
-            au_set_round_bg(&ui_p().au, badge, ui_p().c_btn, 0, 6)
-            au_add(&ui_p().au, top, badge)
-            au_add(&ui_p().au, card, top)
+            let badge = jni_new_obj(env, ui_p().c_tv, ui_p().m_tv_ctor, &ca_ctx[0])
+            let jbd = jni_new_str_z(env, &bd[0])
+            var bda: [1]u64 = [jval_obj(jbd)]
+            jni_call_void(env, badge, ui_p().m_tv_text, &bda[0])
+            jni_call_void(env, badge, ui_p().m_tv_color, &ca_ac[0])
+            jni_call_void(env, badge, ui_p().m_tv_size, &ca_ts10[0])
+            jni_call_void(env, badge, ui_p().m_v_pad, &ca_bpad[0])
+            let bgd = jni_call_obj(env, ui_p().au.act, ui_p().au.m_round_bg, &ca_bd_bg[0])
+            var bbga: [1]u64 = [jval_obj(bgd)]
+            jni_call_void(env, badge, ui_p().m_v_bg, &bbga[0])
+            ui_add_ll_fast(top, badge, AU_WRAP, AU_WRAP, 0.0, 0, 0, 0, 0)
+            ui_add_ll_fast(card, top, AU_MATCH, AU_WRAP, 0.0, 0, 0, 0, 0)
 
-            // Multi-thread segment progress bar (CzCanvasView)
             let bar = ui_build_seg_bar(t)
-            au_add_ll(&ui_p().au, card, bar, AU_MATCH, au_dp(&ui_p().au, 8), 0.0, 0, 8, 0, 6)
+            ui_add_ll_fast(card, bar, AU_MATCH, ui_dp_fast(8), 0.0, 0, 8, 0, 6)
 
-            // Metrics row
             var meta: [256]u8 = [0; 256]
             var tmp: [32]u8 = [0; 32]
             ui_fmt_bytes(&tmp[0], 32, t.downloaded)
@@ -695,30 +745,35 @@ fn ui_refresh(force: bool) -> void {
                 let _m9 = cstr_append_str(&meta[0], 256, "  •  ")
                 let _ma = cstr_append(&meta[0], 256, &t.err_msg[0])
             }
-            let tv_meta = au_text(&ui_p().au, &meta[0])
-            if t.state == DL_FAILED { au_set_text_color(&ui_p().au, tv_meta, 0xFFEF4444) }
-            else { au_set_text_color(&ui_p().au, tv_meta, ui_p().c_sub) }
-            au_set_text_size(&ui_p().au, tv_meta, 11.0)
-            au_add(&ui_p().au, card, tv_meta)
+            let tv_meta = jni_new_obj(env, ui_p().c_tv, ui_p().m_tv_ctor, &ca_ctx[0])
+            let jm = jni_new_str_z(env, &meta[0])
+            var mta: [1]u64 = [jval_obj(jm)]
+            var mc = ui_p().c_sub
+            if t.state == DL_FAILED { mc = 0xFFEF4444 }
+            var mca: [1]u64 = [jval_i32(mc as i32)]
+            jni_call_void(env, tv_meta, ui_p().m_tv_text, &mta[0])
+            jni_call_void(env, tv_meta, ui_p().m_tv_color, &mca[0])
+            jni_call_void(env, tv_meta, ui_p().m_tv_size, &ca_ts11[0])
+            ui_add_ll_fast(card, tv_meta, AU_MATCH, AU_WRAP, 0.0, 0, 0, 0, 0)
 
-            // Action buttons
-            let acts = au_linear(&ui_p().au, AU_HORIZONTAL)
-            au_set_pad_dp(&ui_p().au, acts, 0, 8, 0, 0)
-            let bh = au_dp(&ui_p().au, 32)
+            let acts = jni_new_obj(env, ui_p().c_ll, ui_p().m_ll_ctor, &ca_ctx[0])
+            jni_call_void(env, acts, ui_p().m_ll_orient, &ca_horiz[0])
+            jni_call_void(env, acts, ui_p().m_v_pad, &ca_apad[0])
+            let bh = ui_dp_fast(32)
             if t.state == DL_DOWNLOADING || t.state == DL_PROBING || t.state == DL_PENDING || t.state == DL_SCHEDULED {
-                au_add_ll(&ui_p().au, acts, ui_icon_btn("Pause".ptr as *u8, ID_PAUSE_BASE + t.id), AU_WRAP, bh, 0.0, 0, 0, 6, 0)
+                ui_add_ll_fast(acts, ui_icon_btn("Pause".ptr as *u8, ID_PAUSE_BASE + t.id), AU_WRAP, bh, 0.0, 0, 0, 6, 0)
             } else if t.state == DL_PAUSED || t.state == DL_FAILED {
                 var rlbl = "Resume"
                 if t.state == DL_FAILED { rlbl = "Retry" }
-                au_add_ll(&ui_p().au, acts, ui_icon_btn(rlbl.ptr as *u8, ID_RESUME_BASE + t.id), AU_WRAP, bh, 0.0, 0, 0, 6, 0)
+                ui_add_ll_fast(acts, ui_icon_btn(rlbl.ptr as *u8, ID_RESUME_BASE + t.id), AU_WRAP, bh, 0.0, 0, 0, 6, 0)
             } else if t.state == DL_COMPLETED {
-                au_add_ll(&ui_p().au, acts, ui_icon_btn("Path".ptr as *u8, ID_PATH_BASE + t.id), AU_WRAP, bh, 0.0, 0, 0, 6, 0)
+                ui_add_ll_fast(acts, ui_icon_btn("Path".ptr as *u8, ID_PATH_BASE + t.id), AU_WRAP, bh, 0.0, 0, 0, 6, 0)
             }
-            au_add_ll(&ui_p().au, acts, ui_icon_btn("Delete".ptr as *u8, ID_DEL_BASE + t.id), AU_WRAP, bh, 0.0, 0, 0, 6, 0)
-            au_add(&ui_p().au, card, acts)
+            ui_add_ll_fast(acts, ui_icon_btn("Delete".ptr as *u8, ID_DEL_BASE + t.id), AU_WRAP, bh, 0.0, 0, 0, 6, 0)
+            ui_add_ll_fast(card, acts, AU_MATCH, AU_WRAP, 0.0, 0, 0, 0, 0)
 
-            au_add_ll(&ui_p().au, ui_p().list_box, card, AU_MATCH, AU_WRAP, 0.0, 0, 0, 0, 8)
-            let _pk = jni_pop_frame(ui_p().au.env, null)
+            ui_add_ll_fast(ui_p().list_box, card, AU_MATCH, AU_WRAP, 0.0, 0, 0, 0, 8)
+            let _pk = jni_pop_frame(env, null)
             k += 1
         }
     }
@@ -877,13 +932,34 @@ fn app_on_create(env: ptr, act: ptr, jdir: ptr, jintent_url: ptr) -> void {
         czdm_set_network(ui_p().eng, nf & 1, (nf >> 1) & 1)
     }
 
+    ui_init_cache()
     ui_build_root()
     ui_refresh(true)
 
     var iu: [2048]u8 = [0; 2048]
     let il = jni_copy_str(env, jintent_url, &iu[0], 2048)
     if il > 0 { ui_show_add_dialog(&iu[0]) }
+    au_enable_back_cb(&ui_p().au, true)
     au_timer_start(&ui_p().au, 450)
+}
+
+fn app_on_back(env: ptr) -> bool {
+    ui_p().au.env = env
+    if ui_p().active_tab == 2 && ui_p().web_view != null {
+        let cls = jni_obj_class(env, ui_p().web_view)
+        let mc = jni_method(env, cls, "canGoBack".ptr as *u8, "()Z".ptr as *u8)
+        let can = jni_call_bool(env, ui_p().web_view, mc, null as *u64)
+        jni_del_local(env, cls)
+        if can {
+            au_web_back(&ui_p().au, ui_p().web_view)
+            return true
+        }
+        ui_p().active_tab = 0
+        ui_update_tabs()
+        ui_refresh(true)
+        return true
+    }
+    return false
 }
 
 fn app_on_intent(env: ptr, jurl: ptr) -> void {
@@ -921,8 +997,8 @@ fn app_on_event(env: ptr, kind: i32, id: i32, arg1: i32, jtext: ptr) -> void {
             ui_p().active_tab = id - ID_TAB_QUEUE
             ui_update_tabs()
             if ui_p().active_tab == 2 && !au_web_has_url(&ui_p().au, ui_p().web_view) {
-                var u: [512]u8 = [0; 512]
-                let _un = au_get_text(&ui_p().au, ui_p().addr_bar, &u[0], 512)
+                var u: [2048]u8 = [0; 2048]
+                let _un = au_get_text(&ui_p().au, ui_p().addr_bar, &u[0], 2048)
                 ui_load_web_url(&u[0])
             }
             ui_refresh(true)
@@ -935,8 +1011,8 @@ fn app_on_event(env: ptr, kind: i32, id: i32, arg1: i32, jtext: ptr) -> void {
         } else if id == ID_WEB_FWD {
             au_web_fwd(&ui_p().au, ui_p().web_view)
         } else if id == ID_WEB_GO {
-            var u: [512]u8 = [0; 512]
-            let _un = au_get_text(&ui_p().au, ui_p().addr_bar, &u[0], 512)
+            var u: [2048]u8 = [0; 2048]
+            let _un = au_get_text(&ui_p().au, ui_p().addr_bar, &u[0], 2048)
             ui_load_web_url(&u[0])
         } else if id == ID_WEB_UA {
             ui_p().desktop_ua = !ui_p().desktop_ua
@@ -1022,7 +1098,8 @@ fn app_on_event(env: ptr, kind: i32, id: i32, arg1: i32, jtext: ptr) -> void {
             if nd != ui_p().dark {
                 ui_p().dark = nd
                 au_pref_set_bool(&ui_p().au, "dark", nd)
-                ui_build_root()
+                ui_init_cache()
+    ui_build_root()
             }
             ui_refresh(true)
         } else if id == DLG_DELETE {
@@ -1042,12 +1119,23 @@ fn app_on_event(env: ptr, kind: i32, id: i32, arg1: i32, jtext: ptr) -> void {
     }
 }
 
+fn ui_free_gref(slot: *ptr) -> void {
+    if *slot != null { jni_del_global(ui_p().au.env, *slot); *slot = null }
+}
+
 fn app_on_destroy(env: ptr) -> void {
     ui_p().au.env = env
     if !ui_p().svc_running && (ui_p().eng as usize) != 0 {
         czdm_shutdown(ui_p().eng)
         ui_p().eng = null as *CzdmEngine
     }
+    ui_free_gref(&ui_p().c_ll); ui_free_gref(&ui_p().c_tv); ui_free_gref(&ui_p().c_lp); ui_free_gref(&ui_p().e_trunc_mid)
+    ui_free_gref(&ui_p().speed_badge); ui_free_gref(&ui_p().tab_queue); ui_free_gref(&ui_p().tab_done); ui_free_gref(&ui_p().tab_browser)
+    ui_free_gref(&ui_p().chip_scroll); ui_free_gref(&ui_p().chip_row); ui_free_gref(&ui_p().list_scroll); ui_free_gref(&ui_p().list_box)
+    ui_free_gref(&ui_p().browser_pane); ui_free_gref(&ui_p().addr_bar); ui_free_gref(&ui_p().web_view); ui_free_gref(&ui_p().ua_btn)
+    ui_free_gref(&ui_p().d_url); ui_free_gref(&ui_p().d_name); ui_free_gref(&ui_p().d_th_lbl); ui_free_gref(&ui_p().d_th_seek)
+    ui_free_gref(&ui_p().d_sched_sp); ui_free_gref(&ui_p().d_mc_lbl); ui_free_gref(&ui_p().d_mc_seek); ui_free_gref(&ui_p().d_dt_lbl)
+    ui_free_gref(&ui_p().d_dt_seek); ui_free_gref(&ui_p().d_spd_sp); ui_free_gref(&ui_p().d_wifi_cb); ui_free_gref(&ui_p().d_auto_cb); ui_free_gref(&ui_p().d_dark_cb)
     au_destroy(&ui_p().au, env)
 }
 

@@ -1,0 +1,347 @@
+// examples/cz_player/autoskip_ctrl.cz — Pure-Cz AutoSkipController (STRICT vs CONVENIENCE)
+// Exact port of AutoSkipController.kt: lookahead, blackout curtain, rewind guard, 3s undo, bypass, A-B repeat sanitize.
+use player_plat
+use pbf_core
+
+const AS_CMD_NONE: i32          = 0
+const AS_CMD_SEEK_TO: i32       = 1
+const AS_CMD_COMPLETE: i32      = 2
+const AS_CMD_SHOW_PROMPT: i32   = 3
+
+struct AsCommand {
+    kind: i32,
+    zone_idx: i32,
+    target_ms: i64,
+    show_curtain: bool,
+    show_undo: bool
+}
+
+struct AsOverlayState {
+    is_zone_muted: bool,
+    is_zone_blurred: bool,
+    is_curtain_active: bool,
+    prompt_zone_idx: i32,
+    undo_active: bool,
+    undo_return_ms: i64,
+    active_label: [128]u8
+}
+
+struct AsController {
+    lock: i32,
+    zone_count: usize,
+    zones: [512]SkipZone,
+    settings: AutoSkipSettings,
+    bypass_count: usize,
+    bypass_ids: [256]u64,
+    last_seek_valid: bool,
+    last_seek_id: u64,
+    last_seek_wall_ms: i64,
+    last_seek_target_ms: i64,
+    undo_active: bool,
+    undo_zone_id: u64,
+    undo_return_ms: i64,
+    undo_expires_ms: i64,
+    curtain_active: bool
+}
+
+fn as_default_settings() -> AutoSkipSettings {
+    return AutoSkipSettings {
+        enabled: true,
+        profile: AS_PROFILE_STRICT,
+        convenience_behavior: AS_CONV_INSTANT,
+        range_mode: false,
+        blur_also_mutes: true,
+        lookahead_ms: 120
+    }
+}
+
+fn as_is_bypassed(c: *AsController, zid: u64) -> bool {
+    var i: usize = 0
+    while i < c.bypass_count { if c.bypass_ids[i] == zid { return true }; i += 1 }
+    return false
+}
+
+fn as_add_bypass(c: *AsController, zid: u64) -> void {
+    if as_is_bypassed(c, zid) { return }
+    if c.bypass_count < 256 { c.bypass_ids[c.bypass_count] = zid; c.bypass_count += 1 }
+}
+
+fn as_zone_contains(z: *SkipZone, pos_ms: i64) -> bool {
+    return pos_ms >= z.start_ms && pos_ms < z.end_ms
+}
+
+fn as_configure(c: *AsController, zones: *SkipZone, count: usize, st: AutoSkipSettings) -> void {
+    p_spin_lock(&c.lock)
+    c.settings = st
+    var n = count
+    if n > PBF_MAX_ZONES { n = PBF_MAX_ZONES }
+    c.zone_count = n
+    var i: usize = 0
+    while i < n { c.zones[i] = zones[i]; i += 1 }
+    // Insertion sort by start_ms
+    i = 1
+    while i < n {
+        let key = c.zones[i]
+        var j = i
+        while j > 0 && c.zones[j - 1].start_ms > key.start_ms { c.zones[j] = c.zones[j - 1]; j -= 1 }
+        c.zones[j] = key; i += 1
+    }
+    if st.profile == AS_PROFILE_STRICT {
+        c.bypass_count = 0
+        c.undo_active = false
+    }
+    p_spin_unlock(&c.lock)
+}
+
+fn as_clear_bypasses(c: *AsController) -> void {
+    p_spin_lock(&c.lock)
+    c.bypass_count = 0
+    c.undo_active = false
+    c.curtain_active = false
+    c.last_seek_valid = false
+    p_spin_unlock(&c.lock)
+}
+
+fn as_show_seekbar_markers(c: *AsController) -> bool {
+    return c.settings.enabled && c.settings.profile == AS_PROFILE_CONVENIENCE
+}
+
+fn as_disable_scrub_at(c: *AsController, pos_ms: i64) -> bool {
+    if !c.settings.enabled || c.settings.profile != AS_PROFILE_STRICT { return false }
+    var i: usize = 0
+    while i < c.zone_count {
+        if as_zone_contains(&c.zones[i], pos_ms) { return true }
+        i += 1
+    }
+    return false
+}
+
+fn as_build_skip_cmd(z_idx: i32, z: *SkipZone, dur_ms: i64, allow_undo: bool) -> AsCommand {
+    if dur_ms > 0 && z.end_ms >= dur_ms - 250 {
+        return AsCommand { kind: AS_CMD_COMPLETE, zone_idx: z_idx, target_ms: dur_ms, show_curtain: true, show_undo: false }
+    }
+    return AsCommand { kind: AS_CMD_SEEK_TO, zone_idx: z_idx, target_ms: z.end_ms, show_curtain: true, show_undo: allow_undo }
+}
+
+fn as_on_initial_load(c: *AsController, dur_ms: i64, now_ms: i64) -> AsCommand {
+    p_spin_lock(&c.lock)
+    var cmd = AsCommand { kind: AS_CMD_NONE, zone_idx: -1, target_ms: 0, show_curtain: false, show_undo: false }
+    if c.settings.enabled {
+        var i: usize = 0
+        while i < c.zone_count {
+            if c.zones[i].action == SKIP_ACT_SKIP && c.zones[i].start_ms <= 150 {
+                if c.settings.profile == AS_PROFILE_CONVENIENCE && c.settings.convenience_behavior == AS_CONV_PROMPT {
+                    cmd.kind = AS_CMD_SHOW_PROMPT; cmd.zone_idx = i as i32
+                } else {
+                    c.last_seek_valid = true
+                    c.last_seek_id = c.zones[i].id
+                    c.last_seek_wall_ms = now_ms
+                    c.last_seek_target_ms = c.zones[i].end_ms
+                    c.curtain_active = true
+                    cmd = as_build_skip_cmd(i as i32, &c.zones[i], dur_ms, false)
+                }
+                break
+            }
+            i += 1
+        }
+    }
+    p_spin_unlock(&c.lock)
+    return cmd
+}
+
+fn as_on_position(c: *AsController, pos_ms: i64, dur_ms: i64, speed: f64, now_ms: i64, out_ov: *AsOverlayState) -> AsCommand {
+    p_spin_lock(&c.lock)
+    if c.undo_active && now_ms > c.undo_expires_ms { c.undo_active = false }
+    var cmd = AsCommand { kind: AS_CMD_NONE, zone_idx: -1, target_ms: 0, show_curtain: false, show_undo: false }
+    out_ov.is_zone_muted = c.curtain_active
+    out_ov.is_zone_blurred = false
+    out_ov.is_curtain_active = c.curtain_active
+    out_ov.prompt_zone_idx = -1
+    out_ov.undo_active = c.undo_active
+    out_ov.undo_return_ms = c.undo_return_ms
+    out_ov.active_label[0] = 0
+
+    if !c.settings.enabled || c.zone_count == 0 {
+        p_spin_unlock(&c.lock)
+        return cmd
+    }
+    var sp = speed
+    if sp < 0.25 { sp = 0.25 }
+    if sp > 4.0 { sp = 4.0 }
+    var lookahead = ((c.settings.lookahead_ms as f64) * sp) as i64
+    if lookahead < 50 { lookahead = 50 }
+    if lookahead > 450 { lookahead = 450 }
+
+    var skip_i: i32 = -1
+    var blur_i: i32 = -1
+    var mute_i: i32 = -1
+    var i: usize = 0
+    while i < c.zone_count {
+        let z = &c.zones[i]
+        if skip_i < 0 && z.action == SKIP_ACT_SKIP && !as_is_bypassed(c, z.id) {
+            var win_s = z.start_ms - lookahead
+            if win_s < 0 { win_s = 0 }
+            if pos_ms >= win_s && pos_ms < z.end_ms { skip_i = i as i32 }
+        }
+        if blur_i < 0 && z.action == SKIP_ACT_BLUR && as_zone_contains(z, pos_ms) { blur_i = i as i32 }
+        if mute_i < 0 && z.action == SKIP_ACT_MUTE && as_zone_contains(z, pos_ms) { mute_i = i as i32 }
+        i += 1
+    }
+
+    if skip_i >= 0 {
+        let sz = &c.zones[skip_i as usize]
+        let same_recent = c.last_seek_valid && c.last_seek_id == sz.id && (now_ms - c.last_seek_wall_ms) < 1200
+        let cooldown = same_recent && (c.curtain_active || (pos_ms >= c.last_seek_target_ms - 1500 && pos_ms < sz.end_ms))
+        if !cooldown {
+            if c.settings.profile == AS_PROFILE_CONVENIENCE && c.settings.convenience_behavior == AS_CONV_PROMPT {
+                out_ov.prompt_zone_idx = skip_i
+                cmd.kind = AS_CMD_SHOW_PROMPT; cmd.zone_idx = skip_i
+            } else {
+                c.last_seek_valid = true
+                c.last_seek_id = sz.id
+                c.last_seek_wall_ms = now_ms
+                c.last_seek_target_ms = sz.end_ms
+                c.curtain_active = true
+                let allow_u = c.settings.profile == AS_PROFILE_CONVENIENCE
+                cmd = as_build_skip_cmd(skip_i, sz, dur_ms, allow_u)
+                if cmd.kind == AS_CMD_SEEK_TO && cmd.show_undo {
+                    c.undo_active = true
+                    c.undo_zone_id = sz.id
+                    c.undo_return_ms = sz.start_ms
+                    c.undo_expires_ms = now_ms + 3000
+                }
+            }
+        }
+    }
+
+    out_ov.is_zone_blurred = blur_i >= 0
+    out_ov.is_curtain_active = c.curtain_active
+    out_ov.is_zone_muted = (mute_i >= 0) || (blur_i >= 0 && c.settings.blur_also_mutes) || c.curtain_active
+    out_ov.undo_active = c.undo_active
+    out_ov.undo_return_ms = c.undo_return_ms
+    if blur_i >= 0 { p_copy_cstr(&out_ov.active_label[0], 128, &c.zones[blur_i as usize].label[0]) }
+    else if mute_i >= 0 { p_copy_cstr(&out_ov.active_label[0], 128, &c.zones[mute_i as usize].label[0]) }
+    else if skip_i >= 0 { p_copy_cstr(&out_ov.active_label[0], 128, &c.zones[skip_i as usize].label[0]) }
+
+    p_spin_unlock(&c.lock)
+    return cmd
+}
+
+fn as_on_seek_completed(c: *AsController) -> void {
+    p_spin_lock(&c.lock); c.curtain_active = false; p_spin_unlock(&c.lock)
+}
+
+fn as_on_user_seek(c: *AsController, from_ms: i64, raw_target_ms: i64, dur_ms: i64) -> i64 {
+    p_spin_lock(&c.lock)
+    var tgt = raw_target_ms
+    if tgt < 0 { tgt = 0 }
+    if dur_ms > 0 && tgt > dur_ms { tgt = dur_ms }
+    if !c.settings.enabled || c.zone_count == 0 {
+        p_spin_unlock(&c.lock); return tgt
+    }
+    let is_back = tgt < from_ms
+    var hit: i32 = -1
+    var i: usize = 0
+    while i < c.zone_count {
+        if c.zones[i].action == SKIP_ACT_SKIP && as_zone_contains(&c.zones[i], tgt) { hit = i as i32; break }
+        i += 1
+    }
+    if hit < 0 { p_spin_unlock(&c.lock); return tgt }
+    if is_back {
+        var safe = c.zones[hit as usize].start_ms - 5000
+        if safe < 0 { safe = 0 }
+        var guard: i32 = 0
+        while guard < 64 {
+            var ov: i32 = -1
+            i = 0
+            while i < c.zone_count {
+                if c.zones[i].action == SKIP_ACT_SKIP && as_zone_contains(&c.zones[i], safe) { ov = i as i32; break }
+                i += 1
+            }
+            if ov < 0 { break }
+            if c.zones[ov as usize].start_ms <= 0 { safe = c.zones[ov as usize].end_ms; break }
+            safe = c.zones[ov as usize].start_ms - 5000
+            if safe < 0 { safe = 0 }
+            guard += 1
+        }
+        p_spin_unlock(&c.lock); return safe
+    }
+    if c.settings.profile == AS_PROFILE_STRICT {
+        var res = c.zones[hit as usize].end_ms
+        if dur_ms > 0 && res >= dur_ms - 250 { res = dur_ms }
+        p_spin_unlock(&c.lock); return res
+    }
+    as_add_bypass(c, c.zones[hit as usize].id)
+    p_spin_unlock(&c.lock)
+    return tgt
+}
+
+fn as_confirm_prompt(c: *AsController, z_idx: i32, dur_ms: i64, now_ms: i64) -> AsCommand {
+    p_spin_lock(&c.lock)
+    var cmd = AsCommand { kind: AS_CMD_NONE, zone_idx: -1, target_ms: 0, show_curtain: false, show_undo: false }
+    if z_idx >= 0 && (z_idx as usize) < c.zone_count {
+        let z = &c.zones[z_idx as usize]
+        c.last_seek_valid = true
+        c.last_seek_id = z.id
+        c.last_seek_wall_ms = now_ms
+        c.last_seek_target_ms = z.end_ms
+        c.curtain_active = true
+        cmd = as_build_skip_cmd(z_idx, z, dur_ms, true)
+        if cmd.kind == AS_CMD_SEEK_TO && cmd.show_undo {
+            c.undo_active = true
+            c.undo_zone_id = z.id
+            c.undo_return_ms = z.start_ms
+            c.undo_expires_ms = now_ms + 3000
+        }
+    }
+    p_spin_unlock(&c.lock)
+    return cmd
+}
+
+fn as_undo_last_skip(c: *AsController) -> i64 {
+    p_spin_lock(&c.lock)
+    var ret: i64 = -1
+    if c.settings.profile != AS_PROFILE_STRICT && c.undo_active {
+        c.undo_active = false
+        as_add_bypass(c, c.undo_zone_id)
+        ret = c.undo_return_ms
+    }
+    p_spin_unlock(&c.lock)
+    return ret
+}
+
+fn as_is_in_skip_zone(c: *AsController, pos_ms: i64) -> bool {
+    if !c.settings.enabled { return false }
+    var i: usize = 0
+    while i < c.zone_count {
+        if c.zones[i].action == SKIP_ACT_SKIP && as_zone_contains(&c.zones[i], pos_ms) { return true }
+        i += 1
+    }
+    return false
+}
+
+fn as_sanitize_ab_point(c: *AsController, pt_ms: i64, is_b: bool) -> i64 {
+    if !c.settings.enabled { return pt_ms }
+    var i: usize = 0
+    while i < c.zone_count {
+        if c.zones[i].action == SKIP_ACT_SKIP && as_zone_contains(&c.zones[i], pt_ms) {
+            if is_b { return c.zones[i].start_ms }
+            return c.zones[i].end_ms
+        }
+        i += 1
+    }
+    return pt_ms
+}
+
+fn as_should_suppress_sub(c: *AsController, sub_s: i64, sub_e: i64, delay_ms: i64) -> bool {
+    if !c.settings.enabled || c.zone_count == 0 { return false }
+    let es = sub_s + delay_ms
+    let ee = sub_e + delay_ms
+    var i: usize = 0
+    while i < c.zone_count {
+        let z = &c.zones[i]
+        if !as_is_bypassed(c, z.id) && ee > z.start_ms && es < z.end_ms { return true }
+        i += 1
+    }
+    return false
+}

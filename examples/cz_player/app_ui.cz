@@ -1,0 +1,2019 @@
+// examples/cz_player/app_ui.cz — Pure-Cz Native Android UI & MX Gesture Engine for czPlayer
+// ZERO local Java files! Uses std.android_ui + std.jni over CzHost (embedded in cz.exe).
+// Features: MediaStore browser, search, SAF picker, libmpv SurfaceView, MX gestures (brightness/volume+boost/
+// seek/zoom/double-tap), Lock & 4-corner Kid Lock with ripples, Blackout/Blur/Mute overlays, SkipMarkerSeekBar
+// (CzCanvasView), Undo 3s & Prompt Skip, Side Drawers (Sub/Audio/Decoder/Speed/More), 10-band EQ, A-B Repeat,
+// Sleep Timer, PiP, Subtitle Style/Charset, PIN Guard (PBKDF2), and live .pbf Zone Editor!
+use player_plat
+use pbf_core
+use autoskip_ctrl
+use subtitle_util
+use player_store
+use mpv_engine
+use std.jni
+use std.android_ui
+
+#if target.os == "android"
+
+// Colors matching czPlayer colors.xml
+const C_BG: u32       = 0xFF000000
+const C_SURF: u32     = 0xFF101318
+const C_ELEV: u32     = 0xFF191D24
+const C_PRIMARY: u32  = 0xFF3B9EFF
+const C_ACCENT: u32   = 0xFFF59E0B
+const C_DANGER: u32   = 0xFFEF4444
+const C_TEXT: u32     = 0xFFF8FAFC
+const C_SUB: u32      = 0xFF94A3B8
+const C_SCRIM: u32    = 0xAA000000
+const C_M_SKIP: u32   = 0xFFFACC15
+const C_M_MUTE: u32   = 0xFFFB923C
+const C_M_BLUR: u32   = 0xFFA78BFA
+
+// View / Event IDs
+const ID_SURF_VIDEO: i32    = 1
+const ID_TOUCH_GESTURE: i32 = 2
+const ID_BTN_OPEN_SAF: i32  = 10
+const ID_BTN_REFRESH: i32   = 11
+const ID_BTN_SETTINGS: i32  = 12
+const ID_BTN_GRANT: i32     = 13
+const ID_BTN_SEARCH: i32    = 14
+const ID_CHIP_BASE: i32     = 100   // +folder_idx (0=All)
+const ID_VIDEO_BASE: i32    = 1000  // +video_idx
+
+const ID_PL_BACK: i32       = 200
+const ID_PL_PLAY: i32       = 201
+const ID_PL_REW: i32        = 202
+const ID_PL_FWD: i32        = 203
+const ID_PL_PREV: i32       = 204
+const ID_PL_NEXT: i32       = 205
+const ID_PL_LOCK: i32       = 206
+const ID_PL_KIDLOCK: i32    = 207
+const ID_PL_PIP: i32        = 208
+const ID_PL_ROTATE: i32     = 209
+const ID_PL_SEEK: i32       = 210
+const ID_PL_UNDO: i32       = 211
+const ID_PL_PROMPT: i32     = 212
+const ID_PL_DRAWER_CLOSE: i32 = 213
+
+const ID_TAB_SUB: i32       = 220
+const ID_TAB_AUDIO: i32     = 221
+const ID_TAB_DEC: i32       = 222
+const ID_TAB_SPEED: i32     = 223
+const ID_TAB_MORE: i32      = 224
+const ID_TAB_PBF: i32       = 225
+
+const ID_TRK_SUB_BASE: i32  = 300   // 300=off, 301..
+const ID_TRK_AUD_BASE: i32  = 360   // 360=off, 361..
+const ID_DEC_BASE: i32      = 420   // +0..3
+const ID_SPD_BASE: i32      = 430   // +0..8
+const ID_SUB_LOAD_EXT: i32  = 440
+const ID_SUB_STYLE: i32     = 441
+const ID_SUB_DEL_M: i32     = 442
+const ID_SUB_DEL_0: i32     = 443
+const ID_SUB_DEL_P: i32     = 444
+const ID_SUB_CHARSET: i32   = 445
+const ID_SUB_VIS: i32       = 446
+const ID_AUD_EQ: i32        = 450
+const ID_AUD_RST_BOOST: i32 = 451
+const ID_MORE_ASPECT: i32   = 460
+const ID_MORE_ABA: i32      = 461
+const ID_MORE_ABB: i32      = 462
+const ID_MORE_ABCLR: i32    = 463
+const ID_MORE_SLEEP: i32    = 464
+const ID_MORE_AUTOSKIP: i32 = 465
+const ID_MORE_PBF_LOAD: i32 = 466
+const ID_MORE_PBF_SAVE: i32 = 467
+const ID_MORE_PIN: i32      = 468
+const ID_MORE_ZOOM_RST: i32 = 469
+
+const ID_PBF_MARK_S: i32    = 480
+const ID_PBF_ADD_SKIP: i32  = 481
+const ID_PBF_ADD_MUTE: i32  = 482
+const ID_PBF_ADD_BLUR: i32  = 483
+const ID_PBF_DEL_BASE: i32  = 500   // +zone_idx
+const ID_PBF_SHIFT_M: i32   = 484
+const ID_PBF_SHIFT_P: i32   = 485
+const ID_PBF_SAVE: i32      = 486
+const ID_PBF_IMPORT: i32    = 487
+
+const REQ_PICK_VIDEO: i32   = 101
+const REQ_PICK_PBF: i32     = 102
+const REQ_PICK_SUB: i32     = 103
+const REQ_PERM_MEDIA: i32   = 99
+
+const DLG_SETTINGS: i32     = 1
+const DLG_CHARSET: i32      = 2
+const DLG_SUB_STYLE: i32    = 3
+const DLG_EQ: i32           = 4
+const DLG_SLEEP: i32        = 5
+const DLG_PIN_VERIFY: i32   = 6
+const DLG_PIN_SET: i32      = 7
+
+const MAX_VIDEOS: usize     = 256
+const MAX_FOLDERS: usize    = 48
+
+struct VideoItem {
+    uri: [384]u8,
+    path: [512]u8,
+    name: [192]u8,
+    folder: [64]u8,
+    pbf_path: [512]u8,
+    size_bytes: i64,
+    duration_ms: i64,
+    width: i32,
+    height: i32,
+    has_pbf: bool,
+    has_sub: bool,
+    last_pos_ms: i64
+}
+
+struct AppState {
+    au: AuCtx,
+    vm: ptr,
+    app_ctx: ptr,
+    base_dir: [512]u8,
+    internal_dir: [512]u8,
+    store: *PlayerStore,
+    autoskip: *AsController,
+    mpv: *MpvEngine,
+    cur_doc: *PbfDoc,
+    zones: [512]SkipZone,
+    zone_count: usize,
+    mark_start_ms: i64,
+    has_mark_start: bool,
+
+    // Library
+    video_count: usize,
+    videos: [256]VideoItem,
+    folder_count: usize,
+    folders: [48][64]u8,
+    sel_folder: i32,        // -1 = All
+    search_buf: [128]u8,
+    cur_video_idx: i32,
+    cur_video_key: u64,
+    cur_uri: [512]u8,
+    cur_path: [512]u8,
+    cur_name: [192]u8,
+    cur_size: i64,
+    need_initial_scan: bool,
+    render_pending: bool,
+    render_vi: usize,
+    render_shown: i32,
+    render_has_perm: bool,
+    aux_gen: i32,
+    aux_busy: i32,
+    aux_rescan: i32,
+    aux_found_any: i32,
+    dp100: i32,
+    // Dirty-flag caches to eliminate JNI spam in app_on_tick
+    last_curt_vis: i32,
+    last_blur_on: i32,
+    last_veil_vis: i32,
+    last_prompt_vis: i32,
+    last_undo_vis: i32,
+    last_play_paused: i32,
+    last_seek_p: i32,
+    last_pos_s: i64,
+    last_dur_s: i64,
+
+    // Cached JNI class/method refs for smooth 60fps card rendering
+    c_ll: ptr,
+    m_ll_ctor: ptr,
+    m_ll_orient: ptr,
+    c_tv: ptr,
+    m_tv_ctor: ptr,
+    m_tv_text: ptr,
+    m_tv_color: ptr,
+    m_tv_size: ptr,
+    m_tv_typeface: ptr,
+    m_tv_single: ptr,
+    m_tv_ellip: ptr,
+    e_trunc_mid: ptr,
+    c_lp: ptr,
+    m_lp_ctor: ptr,
+    m_lp_margins: ptr,
+    m_vg_add_lp: ptr,
+    m_v_bg: ptr,
+    m_v_pad: ptr,
+
+    // Player UI & modes
+    in_player: bool,
+    hud_visible: bool,
+    hud_hide_at_ms: i64,
+    lock_mode: i32,         // 0=NONE, 1=STANDARD, 2=KID_LOCK
+    kid_step: i32,
+    orient_mode: i32,       // 0=AUTO, 1=LAND, 2=PORT
+    drawer_tab: i32,        // 0=closed, 1=Sub, 2=Audio, 3=Dec, 4=Speed, 5=More, 6=PBF
+    sleep_end_ms: i64,
+    pin_pending_action: i32, // 1=open settings, 2=toggle strict
+    last_save_ms: i64,
+    last_dirty_seen: i32,
+    last_seek_sync_ms: i64,
+    blur_hw_supported: bool,
+    surf_gref: ptr,
+
+    // Touch gesture tracking
+    t_down_x: f32,
+    t_down_y: f32,
+    t_last_x: f32,
+    t_last_y: f32,
+    t_drag_mode: i32,       // 0=none, 1=bright, 2=vol, 3=seek, 4=pan
+    t_seek_orig_x: f32,
+    t_seek_orig_pos_ms: i64,
+    t_seek_delta_ms: i64,
+    t_last_tap_ms: i64,
+    t_last_tap_x: f32,
+    t_pinch_dist: f32,
+    t_multi: bool,
+    t_osd_hide_ms: i64,
+    t_moved: bool,
+    t_bright_pm: i32,
+
+    // Persistent GlobalRef views (Browser)
+    root_frame: ptr,
+    browser_pane: ptr,
+    perm_banner: ptr,
+    search_edit: ptr,
+    chip_row: ptr,
+    video_list: ptr,
+
+    // Persistent GlobalRef views (Player)
+    player_pane: ptr,
+    surf_view: ptr,
+    veil_view: ptr,
+    touch_frame: ptr,
+    osd_tv: ptr,
+    curtain_lbl: ptr,
+    prompt_btn: ptr,
+    undo_btn: ptr,
+    hud_top: ptr,
+    hud_bottom: ptr,
+    pl_title_tv: ptr,
+    pl_dec_tv: ptr,
+    pl_play_btn: ptr,
+    pl_pos_tv: ptr,
+    pl_dur_tv: ptr,
+    pl_seek: ptr,
+    pl_canvas: ptr,
+    drawer_pane: ptr,
+    drawer_title: ptr,
+    drawer_body: ptr,
+
+    // Dialog refs
+    d_cb_en: ptr,
+    d_cb_strict: ptr,
+    d_cb_prompt: ptr,
+    d_cb_range: ptr,
+    d_cb_bmute: ptr,
+    d_sub_sz: ptr,
+    d_sub_sc: ptr,
+    d_sub_pos: ptr,
+    d_sub_bold: ptr,
+    d_sub_bg: ptr,
+    d_sub_col: ptr,
+    d_eq_en: ptr,
+    d_eq_sk: [10]ptr,
+    d_pin_et: ptr
+}
+
+state g_app_ptr: ptr = null
+fn app_p() -> *AppState { return g_app_ptr as *AppState }
+
+fn ui_rep(s: *AppState, slot: *ptr, local_v: ptr) -> void {
+    if *slot != null { jni_del_global(s.au.env, *slot); *slot = null }
+    if local_v != null { *slot = jni_global_ref(s.au.env, local_v) }
+}
+
+fn ui_bind_czi(s: *AppState, slot: *ptr, id: str) -> void {
+    let v = au_czi_view(&s.au, id)
+    ui_rep(s, slot, v)
+    if v != null { jni_del_local(s.au.env, v) }
+}
+
+fn ui_fmt_time(out: *u8, cap: usize, ms: i64) -> void {
+    out[0] = 0
+    var t = ms; if t < 0 { t = 0 }
+    let sec = t / 1000
+    let hh = sec / 3600
+    let mm = (sec % 3600) / 60
+    let ss = sec % 60
+    if hh > 0 { p_append_i64(out, cap, hh); p_append_ch(out, cap, 58) }
+    if mm < 10 { p_append_ch(out, cap, 48) }
+    p_append_i64(out, cap, mm); p_append_ch(out, cap, 58)
+    if ss < 10 { p_append_ch(out, cap, 48) }
+    p_append_i64(out, cap, ss)
+}
+
+fn ui_fmt_size(out: *u8, cap: usize, b: i64) -> void {
+    out[0] = 0
+    if b < 1048576 { p_append_i64(out, cap, b / 1024); p_append_str(out, cap, " KB"); return }
+    if b < 1073741824 { p_append_i64(out, cap, b / 1048576); p_append_str(out, cap, " MB"); return }
+    let g10 = (b * 10) / 1073741824
+    p_append_i64(out, cap, g10 / 10); p_append_ch(out, cap, 46); p_append_i64(out, cap, g10 % 10)
+    p_append_str(out, cap, " GB")
+}
+
+fn ui_dec_name(m: i32) -> str {
+    if m == DEC_HW { return "HW" }
+    if m == DEC_HW_PLUS { return "HW+" }
+    if m == DEC_SW { return "SW" }
+    return "AUTO"
+}
+
+fn ui_asp_name(m: i32) -> str {
+    if m == ASP_STRETCH { return "Stretch" }
+    if m == ASP_CROP { return "Crop" }
+    if m == ASP_ORIG { return "100%" }
+    return "Fit"
+}
+
+fn ui_set_min_zero(ctx: *AuCtx, v: ptr) -> void {
+    jni_void_1(ctx.env, v, "setMinWidth".ptr as *u8, "(I)V".ptr as *u8, jval_i32(0))
+    jni_void_1(ctx.env, v, "setMinimumWidth".ptr as *u8, "(I)V".ptr as *u8, jval_i32(0))
+    jni_void_1(ctx.env, v, "setMinHeight".ptr as *u8, "(I)V".ptr as *u8, jval_i32(0))
+    jni_void_1(ctx.env, v, "setMinimumHeight".ptr as *u8, "(I)V".ptr as *u8, jval_i32(0))
+}
+
+fn ui_mk_btn(ctx: *AuCtx, lbl: *u8, bg: u32, fg: u32, id: i32) -> ptr {
+    let b = au_button(ctx, lbl, id)
+    ui_set_min_zero(ctx, b)
+    au_set_text_color(ctx, b, fg)
+    au_set_text_size(ctx, b, 12.0)
+    au_set_round_bg(ctx, b, bg, 0, 8)
+    au_set_pad_dp(ctx, b, 10, 5, 10, 5)
+    return b
+}
+
+// ---------- Path & Auxiliary (.pbf / .srt) Discovery ----------
+fn path_parent_and_base(path_z: *u8, parent: *u8, pcap: usize, base: *u8, bcap: usize) -> bool {
+    let n = p_cstrlen(path_z)
+    var slash: isize = -1
+    var i: usize = 0
+    while i < n { if path_z[i] == 47 { slash = i as isize }; i += 1 }
+    if slash <= 0 { parent[0] = 0; p_copy_cstr(base, bcap, path_z); return false }
+    var pl = slash as usize
+    if pl >= pcap { pl = pcap - 1 }
+    p_memcpy(parent, path_z, pl); parent[pl] = 0
+    let fname = ((path_z as usize) + (slash as usize) + 1) as *u8
+    p_copy_cstr(base, bcap, fname)
+    // strip last extension from base
+    let fl = p_cstrlen(base)
+    var dot: isize = -1
+    i = 0
+    while i < fl { if base[i] == 46 { dot = i as isize }; i += 1 }
+    if dot > 0 { base[dot as usize] = 0 }
+    return true
+}
+
+fn ui_is_sub_ext(nm: *u8) -> bool {
+    let n = p_cstrlen(nm)
+    if n < 5 { return false }
+    let e3 = ((nm as usize) + n - 4) as *u8
+    if p_eq_ci(e3, ".srt".ptr as *u8) || p_eq_ci(e3, ".ass".ptr as *u8) ||
+       p_eq_ci(e3, ".ssa".ptr as *u8) || p_eq_ci(e3, ".vtt".ptr as *u8) { return true }
+    return false
+}
+
+fn ui_init_cache(s: *AppState) -> void {
+    let env = s.au.env
+    let ctx = &s.au
+    s.dp100 = au_dp(ctx, 100)
+    if s.dp100 <= 0 { s.dp100 = 275 }
+    let ll = jni_find_class(env, "android/widget/LinearLayout".ptr as *u8)
+    s.c_ll = jni_global_ref(env, ll); jni_del_local(env, ll)
+    s.m_ll_ctor = jni_method(env, s.c_ll, "<init>".ptr as *u8, "(Landroid/content/Context;)V".ptr as *u8)
+    s.m_ll_orient = jni_method(env, s.c_ll, "setOrientation".ptr as *u8, "(I)V".ptr as *u8)
+    s.m_vg_add_lp = jni_method(env, s.c_ll, "addView".ptr as *u8, "(Landroid/view/View;Landroid/view/ViewGroup$LayoutParams;)V".ptr as *u8)
+    s.m_v_bg = jni_method(env, s.c_ll, "setBackground".ptr as *u8, "(Landroid/graphics/drawable/Drawable;)V".ptr as *u8)
+    s.m_v_pad = jni_method(env, s.c_ll, "setPadding".ptr as *u8, "(IIII)V".ptr as *u8)
+
+    let tv = jni_find_class(env, "android/widget/TextView".ptr as *u8)
+    s.c_tv = jni_global_ref(env, tv); jni_del_local(env, tv)
+    s.m_tv_ctor = jni_method(env, s.c_tv, "<init>".ptr as *u8, "(Landroid/content/Context;)V".ptr as *u8)
+    s.m_tv_text = jni_method(env, s.c_tv, "setText".ptr as *u8, "(Ljava/lang/CharSequence;)V".ptr as *u8)
+    s.m_tv_color = jni_method(env, s.c_tv, "setTextColor".ptr as *u8, "(I)V".ptr as *u8)
+    s.m_tv_size = jni_method(env, s.c_tv, "setTextSize".ptr as *u8, "(F)V".ptr as *u8)
+    s.m_tv_typeface = jni_method(env, s.c_tv, "setTypeface".ptr as *u8, "(Landroid/graphics/Typeface;I)V".ptr as *u8)
+    s.m_tv_single = jni_method(env, s.c_tv, "setSingleLine".ptr as *u8, "(Z)V".ptr as *u8)
+    s.m_tv_ellip = jni_method(env, s.c_tv, "setEllipsize".ptr as *u8, "(Landroid/text/TextUtils$TruncateAt;)V".ptr as *u8)
+
+    let tc = jni_find_class(env, "android/text/TextUtils$TruncateAt".ptr as *u8)
+    let tm = jni_static_method(env, tc, "valueOf".ptr as *u8, "(Ljava/lang/String;)Landroid/text/TextUtils$TruncateAt;".ptr as *u8)
+    let js = jni_new_str(env, "MIDDLE")
+    var ta: [1]u64 = [jval_obj(js)]
+    let ev = jni_call_static_obj(env, tc, tm, &ta[0])
+    s.e_trunc_mid = jni_global_ref(env, ev)
+    jni_del_local(env, ev); jni_del_local(env, js); jni_del_local(env, tc)
+
+    let lp = jni_find_class(env, "android/widget/LinearLayout$LayoutParams".ptr as *u8)
+    s.c_lp = jni_global_ref(env, lp); jni_del_local(env, lp)
+    s.m_lp_ctor = jni_method(env, s.c_lp, "<init>".ptr as *u8, "(IIF)V".ptr as *u8)
+    s.m_lp_margins = jni_method(env, s.c_lp, "setMargins".ptr as *u8, "(IIII)V".ptr as *u8)
+    if jni_exc_check(env) { jni_exc_clear(env) }
+}
+
+fn ui_dp_fast(s: *AppState, dp: i32) -> i32 {
+    if dp == 0 { return 0 }
+    return (dp * s.dp100 + 50) / 100
+}
+
+fn ui_add_ll_fast(s: *AppState, parent: ptr, child: ptr, w: i32, h: i32, mb_dp: i32) -> void {
+    let env = s.au.env
+    var args: [3]u64 = [jval_i32(w), jval_i32(h), jval_f32(0.0)]
+    let lp = jni_new_obj(env, s.c_lp, s.m_lp_ctor, &args[0])
+    if lp != null && mb_dp != 0 {
+        var ma: [4]u64 = [jval_i32(0), jval_i32(0), jval_i32(0), jval_i32(ui_dp_fast(s, mb_dp))]
+        jni_call_void(env, lp, s.m_lp_margins, &ma[0])
+    }
+    var aa: [2]u64 = [jval_obj(child), jval_obj(lp)]
+    jni_call_void(env, parent, s.m_vg_add_lp, &aa[0])
+    jni_del_local(env, lp)
+}
+
+fn ui_try_sibling_ext(par: *u8, base: *u8, ext: str, out: *u8, cap: usize) -> bool {
+    p_copy_cstr(out, cap, par)
+    p_append_ch(out, cap, 47)
+    p_append_cstr(out, cap, base)
+    p_append_str(out, cap, ext)
+    return p_file_readable(out)
+}
+
+fn aux_worker_main(arg: ptr) -> ptr {
+    let s = arg as *AppState
+    while true {
+        atomic_store_i32(&s.aux_rescan, 0)
+        let my_gen = atomic_load_i32(&s.aux_gen)
+        let cnt = s.video_count
+        var found: i32 = 0
+        var vi: usize = 0
+        while vi < cnt {
+            if atomic_load_i32(&s.aux_gen) != my_gen { break }
+            let v = &s.videos[vi]
+            var hp = false
+            var hs = false
+            var sc: [512]u8 = [0; 512]
+            let kh = store_video_key(&v.name[0], v.size_bytes, &v.uri[0])
+            store_sidecar_path(&s.internal_dir[0], kh, &sc[0], 512)
+            if p_file_readable(&sc[0]) {
+                hp = true
+                p_copy_cstr(&v.pbf_path[0], 512, &sc[0])
+            }
+            if v.path[0] != 0 {
+                var par: [512]u8 = [0; 512]
+                var base: [192]u8 = [0; 192]
+                if path_parent_and_base(&v.path[0], &par[0], 512, &base[0], 192) {
+                    var cand: [512]u8 = [0; 512]
+                    if ui_try_sibling_ext(&par[0], &base[0], ".pbf", &cand[0], 512) {
+                        hp = true
+                        p_copy_cstr(&v.pbf_path[0], 512, &cand[0])
+                    }
+                    if ui_try_sibling_ext(&par[0], &base[0], ".srt", &cand[0], 512) ||
+                       ui_try_sibling_ext(&par[0], &base[0], ".ass", &cand[0], 512) {
+                        hs = true
+                    }
+                }
+            }
+            if hp != v.has_pbf || hs != v.has_sub {
+                v.has_pbf = hp
+                v.has_sub = hs
+                found = 1
+            }
+            vi += 1
+        }
+        if found != 0 && atomic_load_i32(&s.aux_gen) == my_gen {
+            atomic_store_i32(&s.aux_found_any, 1)
+        }
+        if atomic_load_i32(&s.aux_rescan) == 0 { break }
+    }
+    atomic_store_i32(&s.aux_busy, 0)
+    return null
+}
+
+fn ui_start_aux_worker(s: *AppState) -> void {
+    atomic_store_i32(&s.aux_gen, atomic_load_i32(&s.aux_gen) + 1)
+    atomic_store_i32(&s.aux_found_any, 0)
+    if s.video_count == 0 { return }
+    atomic_store_i32(&s.aux_rescan, 1)
+    if atomic_cas_i32(&s.aux_busy, 0, 1) == 0 {
+        if !p_spawn(fn_addr(aux_worker_main), s as ptr) {
+            atomic_store_i32(&s.aux_busy, 0)
+        }
+    }
+}
+
+fn ui_load_siblings_to_mpv(s: *AppState, vpath: *u8) -> void {
+    s.mpv.ext_sub_count = 0
+    s.mpv.cue_count = 0
+    if vpath[0] == 0 { return }
+    var par: [512]u8 = [0; 512]
+    var base: [192]u8 = [0; 192]
+    if !path_parent_and_base(vpath, &par[0], 512, &base[0], 192) { return }
+    let dlist = p_alloc(16384) as *u8
+    let dn = p_list_dir_names(&par[0], dlist, 16384)
+    if dn == 0 { p_free(dlist as ptr); return }
+    let blen = p_cstrlen(&base[0])
+    var pos: usize = 0
+    while pos < dn && s.mpv.ext_sub_count < 8 {
+        var end = pos
+        while end < dn && dlist[end] != 10 { end += 1 }
+        dlist[end] = 0
+        let nm = ((dlist as usize) + pos) as *u8
+        if ui_is_sub_ext(nm) && p_eq_n_ci(nm, &base[0], blen) && nm[blen] == 46 {
+            let full = &s.mpv.ext_subs[s.mpv.ext_sub_count][0]
+            p_copy_cstr(full, 512, &par[0])
+            p_append_ch(full, 512, 47)
+            p_append_cstr(full, 512, nm)
+            if s.mpv.ext_sub_count == 0 {
+                // Parse first sibling subtitle for AutoSkip subtitle suppression
+                var rlen: usize = 0
+                let raw = p_read_all(full, &rlen) as *u8
+                if raw != null && rlen > 0 {
+                    let nl = p_cstrlen(nm)
+                    let is_ass = nl >= 4 && (p_eq_ci(((nm as usize) + nl - 4) as *u8, ".ass".ptr as *u8) ||
+                                             p_eq_ci(((nm as usize) + nl - 4) as *u8, ".ssa".ptr as *u8))
+                    s.mpv.cue_count = sub_parse_cues_bytes(raw, rlen, is_ass, &s.mpv.cues[0], SUB_MAX_CUES)
+                    let cs = sub_detect_charset(raw, rlen)
+                    if s.store.charset_idx == 0 {
+                        mpv_set_s(s.mpv, "sub-codepage", sub_charset_codepage(cs))
+                    }
+                    p_free(raw as ptr)
+                }
+            }
+            s.mpv.ext_sub_count += 1
+        }
+        pos = end + 1
+    }
+    p_free(dlist as ptr)
+}
+
+// ---------- MediaStore Scan ----------
+fn ui_add_folder(s: *AppState, name: *u8) -> void {
+    var i: usize = 0
+    while i < s.folder_count {
+        if p_eq_ci(&s.folders[i][0], name) { return }
+        i += 1
+    }
+    if s.folder_count < MAX_FOLDERS {
+        p_copy_cstr(&s.folders[s.folder_count][0], 64, name)
+        s.folder_count += 1
+    }
+}
+
+fn ui_parse_tab_field(src: *u8, start: usize, limit: usize, out: *u8, cap: usize) -> usize {
+    var p = start
+    var w: usize = 0
+    while p < limit && src[p] != 9 && src[p] != 10 {
+        if w + 1 < cap { out[w] = src[p]; w += 1 }
+        p += 1
+    }
+    out[w] = 0
+    if p < limit && src[p] == 9 { return p + 1 }
+    return p
+}
+
+fn ui_parse_i64_field(src: *u8, start: usize, limit: usize, out_next: *usize) -> i64 {
+    var tmp: [32]u8 = [0; 32]
+    *out_next = ui_parse_tab_field(src, start, limit, &tmp[0], 32)
+    var ok = false
+    return pbf_parse_i64(&tmp[0], p_cstrlen(&tmp[0]), &ok)
+}
+
+fn ui_scan_library(s: *AppState) -> void {
+    atomic_store_i32(&s.aux_gen, atomic_load_i32(&s.aux_gen) + 1)
+    s.video_count = 0
+    s.folder_count = 0
+    app_stage(s.au.env, s.au.act, "scan:query")
+    let jstr = au_query_videos_jstr(&s.au)
+    if jstr == null { return }
+    app_stage(s.au.env, s.au.act, "scan:getstr")
+    let cs = jni_get_str(s.au.env, jstr)
+    if (cs as usize) == 0 { jni_del_local(s.au.env, jstr); return }
+    let total = p_cstrlen(cs)
+    var pos: usize = 0
+    app_stage(s.au.env, s.au.act, "scan:parse")
+    while pos < total && s.video_count < MAX_VIDEOS {
+        var lend = pos
+        while lend < total && cs[lend] != 10 { lend += 1 }
+        if lend > pos {
+            let v = &s.videos[s.video_count]
+            p_memset(v as *u8, 0, sizeof(VideoItem))
+            var p = pos
+            p = ui_parse_tab_field(cs, p, lend, &v.uri[0], 384)
+            p = ui_parse_tab_field(cs, p, lend, &v.path[0], 512)
+            p = ui_parse_tab_field(cs, p, lend, &v.name[0], 192)
+            v.size_bytes = ui_parse_i64_field(cs, p, lend, &p)
+            v.duration_ms = ui_parse_i64_field(cs, p, lend, &p)
+            v.width = ui_parse_i64_field(cs, p, lend, &p) as i32
+            v.height = ui_parse_i64_field(cs, p, lend, &p) as i32
+            let _md = ui_parse_i64_field(cs, p, lend, &p)
+            let _ep = ui_parse_tab_field(cs, p, lend, &v.folder[0], 64)
+            if v.folder[0] == 0 { p_copy_str(&v.folder[0], 64, "Storage") }
+            if v.name[0] != 0 && v.size_bytes > 0 {
+                ui_add_folder(s, &v.folder[0])
+                let kh = store_video_key(&v.name[0], v.size_bytes, &v.uri[0])
+                let h = store_get_hist(s.store, kh)
+                if h != null { v.last_pos_ms = h.last_pos_ms }
+                s.video_count += 1
+            }
+        }
+        pos = lend + 1
+    }
+    jni_rel_str(s.au.env, jstr, cs)
+    jni_del_local(s.au.env, jstr)
+    ui_start_aux_worker(s)
+}
+
+// ---------- Browser Rendering (Cached JNI + Batched Incremental) ----------
+fn ui_render_video_batch(s: *AppState, max_cards: i32) -> void {
+    let ctx = &s.au
+    let env = ctx.env
+    var added: i32 = 0
+    var ca_ctx: [1]u64 = [jval_obj(ctx.act)]
+    var ca_vert: [1]u64 = [jval_i32(AU_VERTICAL)]
+    var ca_true: [1]u64 = [jval_bool(true)]
+    var ca_ts14: [1]u64 = [jval_f32(14.0)]
+    var ca_ts115: [1]u64 = [jval_f32(11.5)]
+    var ca_tcol: [1]u64 = [jval_i32(C_TEXT as i32)]
+    var ca_bold: [2]u64 = [jval_obj(null), jval_i32(1)]
+    var ca_ellip: [1]u64 = [jval_obj(s.e_trunc_mid)]
+    var ca_pad: [4]u64 = [jval_i32(ui_dp_fast(s, 12)), jval_i32(ui_dp_fast(s, 10)), jval_i32(ui_dp_fast(s, 12)), jval_i32(ui_dp_fast(s, 10))]
+    var ca_rbg: [3]u64 = [jval_i32(C_SURF as i32), jval_i32(0xFF262D38 as i32), jval_i32(10)]
+
+    while s.render_vi < s.video_count && added < max_cards {
+        let vi = s.render_vi
+        s.render_vi += 1
+        let v = &s.videos[vi]
+        if s.sel_folder >= 0 && !p_eq_ci(&v.folder[0], &s.folders[s.sel_folder as usize][0]) { continue }
+        if s.search_buf[0] != 0 && pbf_find_substr_ci(&v.name[0], &s.search_buf[0]) < 0 { continue }
+
+        let _pf = jni_push_frame(env, 32)
+        let card = jni_new_obj(env, s.c_ll, s.m_ll_ctor, &ca_ctx[0])
+        jni_call_void(env, card, s.m_ll_orient, &ca_vert[0])
+        let gd = jni_call_obj(env, ctx.act, ctx.m_round_bg, &ca_rbg[0])
+        var bga: [1]u64 = [jval_obj(gd)]
+        jni_call_void(env, card, s.m_v_bg, &bga[0])
+        jni_call_void(env, card, s.m_v_pad, &ca_pad[0])
+        au_on_click(ctx, card, ID_VIDEO_BASE + (vi as i32))
+
+        let title = jni_new_obj(env, s.c_tv, s.m_tv_ctor, &ca_ctx[0])
+        let jnm = jni_new_str_z(env, &v.name[0])
+        var txa: [1]u64 = [jval_obj(jnm)]
+        jni_call_void(env, title, s.m_tv_text, &txa[0])
+        jni_call_void(env, title, s.m_tv_color, &ca_tcol[0])
+        jni_call_void(env, title, s.m_tv_size, &ca_ts14[0])
+        jni_call_void(env, title, s.m_tv_typeface, &ca_bold[0])
+        jni_call_void(env, title, s.m_tv_single, &ca_true[0])
+        jni_call_void(env, title, s.m_tv_ellip, &ca_ellip[0])
+        ui_add_ll_fast(s, card, title, AU_MATCH, AU_WRAP, 4)
+
+        var meta: [256]u8 = [0; 256]
+        var tbuf: [24]u8 = [0; 24]
+        var sbuf: [24]u8 = [0; 24]
+        ui_fmt_time(&tbuf[0], 24, v.duration_ms)
+        ui_fmt_size(&sbuf[0], 24, v.size_bytes)
+        p_copy_cstr(&meta[0], 256, &tbuf[0])
+        p_append_str(&meta[0], 256, "  •  ")
+        p_append_cstr(&meta[0], 256, &sbuf[0])
+        p_append_str(&meta[0], 256, "  •  ")
+        p_append_cstr(&meta[0], 256, &v.folder[0])
+        if v.has_pbf { p_append_str(&meta[0], 256, "  [PBF]") }
+        if v.has_sub { p_append_str(&meta[0], 256, "  [SUB]") }
+        if v.last_pos_ms > 2000 && v.duration_ms > 0 {
+            var rbuf: [24]u8 = [0; 24]
+            ui_fmt_time(&rbuf[0], 24, v.last_pos_ms)
+            p_append_str(&meta[0], 256, "  ▶ ")
+            p_append_cstr(&meta[0], 256, &rbuf[0])
+        }
+        let mtv = jni_new_obj(env, s.c_tv, s.m_tv_ctor, &ca_ctx[0])
+        let jm = jni_new_str_z(env, &meta[0])
+        var mta: [1]u64 = [jval_obj(jm)]
+        var mc = C_SUB; if v.has_pbf { mc = C_ACCENT }
+        var mca: [1]u64 = [jval_i32(mc as i32)]
+        jni_call_void(env, mtv, s.m_tv_text, &mta[0])
+        jni_call_void(env, mtv, s.m_tv_color, &mca[0])
+        jni_call_void(env, mtv, s.m_tv_size, &ca_ts115[0])
+        ui_add_ll_fast(s, card, mtv, AU_MATCH, AU_WRAP, 0)
+
+        ui_add_ll_fast(s, s.video_list, card, AU_MATCH, AU_WRAP, 8)
+        let _pp = jni_pop_frame(env, null)
+        s.render_shown += 1
+        added += 1
+    }
+    if s.render_vi >= s.video_count {
+        s.render_pending = false
+        if s.render_shown == 0 {
+            let _pf = jni_push_frame(env, 16)
+            var em_s: str = "Grant video permission above to browse local media."
+            if s.render_has_perm { em_s = "No videos found. Tap Open to pick a video file." }
+            let em = au_text(ctx, em_s.ptr as *u8)
+            au_set_text_color(ctx, em, C_SUB)
+            au_set_text_size(ctx, em, 13.0)
+            au_set_gravity(ctx, em, AU_GRAV_CENTER)
+            au_set_pad_dp(ctx, em, 16, 40, 16, 40)
+            au_add_ll(ctx, s.video_list, em, AU_MATCH, AU_WRAP, 0.0, 0, 0, 0, 0)
+            let _pp = jni_pop_frame(env, null)
+        }
+    } else {
+        s.render_pending = true
+    }
+}
+
+fn ui_render_browser(s: *AppState) -> void {
+    let ctx = &s.au
+    let has_perm = au_has_media_perm(ctx) || au_has_all_files(ctx)
+    s.render_has_perm = has_perm
+    au_set_visible(ctx, s.perm_banner, !has_perm)
+
+    let _pf = jni_push_frame(ctx.env, 128)
+    au_clear(ctx, s.chip_row)
+    var all_bg = C_ELEV
+    if s.sel_folder < 0 { all_bg = C_PRIMARY }
+    let b_all = ui_mk_btn(ctx, "All".ptr as *u8, all_bg, C_TEXT, ID_CHIP_BASE)
+    au_add_ll(ctx, s.chip_row, b_all, AU_WRAP, AU_WRAP, 0.0, 0, 0, 6, 0)
+    var fi: usize = 0
+    while fi < s.folder_count {
+        var cbg = C_ELEV
+        if s.sel_folder == (fi as i32) { cbg = C_PRIMARY }
+        let cb = ui_mk_btn(ctx, &s.folders[fi][0], cbg, C_TEXT, ID_CHIP_BASE + (fi as i32) + 1)
+        au_add_ll(ctx, s.chip_row, cb, AU_WRAP, AU_WRAP, 0.0, 0, 0, 6, 0)
+        fi += 1
+    }
+    let _pp = jni_pop_frame(ctx.env, null)
+
+    au_clear(ctx, s.video_list)
+    s.render_vi = 0
+    s.render_shown = 0
+    ui_render_video_batch(s, 24)
+}
+
+// ---------- .pbf Load / Save ----------
+fn ui_pbf_load_for_current(s: *AppState) -> void {
+    if s.cur_doc != null { pbf_doc_free(s.cur_doc); s.cur_doc = null }
+    s.zone_count = 0
+    var pbf_path: [512]u8 = [0; 512]
+    if s.cur_video_idx >= 0 && (s.cur_video_idx as usize) < s.video_count {
+        p_copy_cstr(&pbf_path[0], 512, &s.videos[s.cur_video_idx as usize].pbf_path[0])
+    }
+    if pbf_path[0] == 0 {
+        store_sidecar_path(&s.internal_dir[0], s.cur_video_key, &pbf_path[0], 512)
+    }
+    var rlen: usize = 0
+    let raw = p_read_all(&pbf_path[0], &rlen) as *u8
+    if raw != null && rlen > 0 {
+        s.cur_doc = pbf_parse(raw, rlen)
+        p_free(raw as ptr)
+        s.zone_count = pbf_resolve_zones(s.cur_doc, s.store.autoskip.range_mode, 0x7FFFFFFFFFFFFFFF, &s.zones[0], PBF_MAX_ZONES)
+    } else {
+        s.cur_doc = pbf_doc_new()
+    }
+    as_configure(s.autoskip, &s.zones[0], s.zone_count, s.store.autoskip)
+}
+
+fn ui_pbf_save_current(s: *AppState) -> bool {
+    let upd = pbf_build_updated(s.cur_doc, &s.zones[0], s.zone_count)
+    var olen: usize = 0
+    let outb = pbf_serialize_utf16le(upd, &olen) as *u8
+    var wrote = false
+    if s.cur_path[0] != 0 {
+        var par: [512]u8 = [0; 512]
+        var base: [192]u8 = [0; 192]
+        if path_parent_and_base(&s.cur_path[0], &par[0], 512, &base[0], 192) {
+            var dst: [512]u8 = [0; 512]
+            p_copy_cstr(&dst[0], 512, &par[0]); p_append_ch(&dst[0], 512, 47)
+            p_append_cstr(&dst[0], 512, &base[0]); p_append_str(&dst[0], 512, ".pbf")
+            wrote = p_write_all_atomic(&dst[0], outb, olen)
+        }
+    }
+    if !wrote {
+        var sc: [512]u8 = [0; 512]
+        store_sidecar_path(&s.internal_dir[0], s.cur_video_key, &sc[0], 512)
+        wrote = p_write_all_atomic(&sc[0], outb, olen)
+    }
+    p_free(outb as ptr)
+    if s.cur_doc != null { pbf_doc_free(s.cur_doc) }
+    s.cur_doc = upd
+    as_configure(s.autoskip, &s.zones[0], s.zone_count, s.store.autoskip)
+    return wrote
+}
+
+// ---------- SeekBar Marker Canvas ----------
+fn ui_draw_skip_canvas(s: *AppState) -> void {
+    let dur = s.mpv.dur_ms
+    let show = as_show_seekbar_markers(s.autoskip)
+    var rects: [320]f32 = [0.0; 320] // up to 64 rects * 5 floats
+    var cols: [64]i32 = [0; 64]
+    var n: i32 = 0
+    // Background bar
+    rects[0] = 0.0; rects[1] = 0.3; rects[2] = 1.0; rects[3] = 0.4; rects[4] = 4.0
+    cols[0] = 0x4DFFFFFF
+    n = 1
+    if dur > 0 && show {
+        var i: usize = 0
+        while i < s.zone_count && n < 61 {
+            let z = &s.zones[i]
+            var sf = (z.start_ms as f32) / (dur as f32)
+            var ef = (z.end_ms as f32) / (dur as f32)
+            if sf < 0.0 { sf = 0.0 }
+            if ef > 1.0 { ef = 1.0 }
+            if ef > sf {
+                var wf = ef - sf
+                if wf < 0.008 { wf = 0.008 }
+                let o = n * 5
+                rects[o] = sf; rects[o + 1] = 0.1; rects[o + 2] = wf; rects[o + 3] = 0.8; rects[o + 4] = 3.0
+                var col = C_M_SKIP
+                if z.action == SKIP_ACT_MUTE { col = C_M_MUTE }
+                else if z.action == SKIP_ACT_BLUR { col = C_M_BLUR }
+                cols[n] = col as i32
+                n += 1
+            }
+            i += 1
+        }
+    }
+    if dur > 0 && s.mpv.ab_set_a && n < 63 {
+        let o = n * 5
+        rects[o] = (s.mpv.ab_a_ms as f32) / (dur as f32); rects[o + 1] = 0.0; rects[o + 2] = 0.01; rects[o + 3] = 1.0; rects[o + 4] = 2.0
+        cols[n] = C_PRIMARY as i32; n += 1
+    }
+    if dur > 0 && s.mpv.ab_set_b && n < 64 {
+        let o = n * 5
+        rects[o] = (s.mpv.ab_b_ms as f32) / (dur as f32); rects[o + 1] = 0.0; rects[o + 2] = 0.01; rects[o + 3] = 1.0; rects[o + 4] = 2.0
+        cols[n] = C_PRIMARY as i32; n += 1
+    }
+    au_canvas_set_rects(&s.au, s.pl_canvas, &rects[0], &cols[0], n)
+}
+
+// ---------- Player Control & Drawers ----------
+fn ui_show_osd(s: *AppState, msg_z: *u8) -> void {
+    au_set_text_z(&s.au, s.osd_tv, msg_z)
+    au_set_visible(&s.au, s.osd_tv, true)
+    s.t_osd_hide_ms = p_mono_ms() + 1400
+}
+
+fn ui_set_hud(s: *AppState, vis: bool) -> void {
+    s.hud_visible = vis
+    let show_full = vis && s.lock_mode == 0
+    if vis {
+        au_set_insets_pad(&s.au, s.hud_top, 10, 12, 10, 22, true, true, true, false)
+        au_set_insets_pad(&s.au, s.hud_bottom, 12, 24, 12, 14, true, false, true, true)
+    }
+    au_set_vis_cached(&s.au, s.hud_top, vis && s.lock_mode != 2)
+    au_set_vis_cached(&s.au, s.hud_bottom, show_full)
+    if vis { s.hud_hide_at_ms = p_mono_ms() + 4000 }
+}
+
+fn ui_drawer_add_row(s: *AppState, lbl: *u8, active: bool, id: i32) -> void {
+    let ctx = &s.au
+    var bg = C_ELEV; if active { bg = C_PRIMARY }
+    let b = ui_mk_btn(ctx, lbl, bg, C_TEXT, id)
+    au_set_gravity(ctx, b, AU_GRAV_CENTER_VERT)
+    au_add_ll(ctx, s.drawer_body, b, AU_MATCH, AU_WRAP, 0.0, 0, 0, 0, 6)
+}
+
+fn ui_render_drawer(s: *AppState) -> void {
+    let ctx = &s.au
+    if s.drawer_tab == 0 { au_set_visible(ctx, s.drawer_pane, false); return }
+    let _pf = jni_push_frame(ctx.env, 128)
+    au_set_visible(ctx, s.drawer_pane, true)
+    au_clear(ctx, s.drawer_body)
+
+    if s.drawer_tab == 1 {
+        au_set_text(ctx, s.drawer_title, "Subtitle")
+        var any_sel = false
+        var i: usize = 0
+        while i < s.mpv.track_count {
+            if s.mpv.tracks[i].kind == TRK_SUB && s.mpv.tracks[i].selected { any_sel = true }
+            i += 1
+        }
+        ui_drawer_add_row(s, "Off / Disabled".ptr as *u8, !any_sel, ID_TRK_SUB_BASE)
+        i = 0
+        while i < s.mpv.track_count {
+            let t = &s.mpv.tracks[i]
+            if t.kind == TRK_SUB {
+                var lb: [160]u8 = [0; 160]
+                if t.title[0] != 0 { p_copy_cstr(&lb[0], 160, &t.title[0]) }
+                else { p_copy_str(&lb[0], 160, "Track #"); p_append_i64(&lb[0], 160, t.id as i64) }
+                if t.lang[0] != 0 { p_append_str(&lb[0], 160, " ["); p_append_cstr(&lb[0], 160, &t.lang[0]); p_append_ch(&lb[0], 160, 93) }
+                ui_drawer_add_row(s, &lb[0], t.selected, ID_TRK_SUB_BASE + t.id)
+            }
+            i += 1
+        }
+        ui_drawer_add_row(s, "Load External Subtitle...".ptr as *u8, false, ID_SUB_LOAD_EXT)
+        ui_drawer_add_row(s, "Subtitle Style / Size / Pos".ptr as *u8, false, ID_SUB_STYLE)
+        var drow = au_linear(ctx, AU_HORIZONTAL)
+        let bm = ui_mk_btn(ctx, "-0.1s".ptr as *u8, C_ELEV, C_TEXT, ID_SUB_DEL_M)
+        let b0 = ui_mk_btn(ctx, "0s".ptr as *u8, C_ELEV, C_TEXT, ID_SUB_DEL_0)
+        let bp = ui_mk_btn(ctx, "+0.1s".ptr as *u8, C_ELEV, C_TEXT, ID_SUB_DEL_P)
+        au_add_ll(ctx, drow, bm, 0, AU_WRAP, 1.0, 0, 0, 4, 0)
+        au_add_ll(ctx, drow, b0, 0, AU_WRAP, 1.0, 0, 0, 4, 0)
+        au_add_ll(ctx, drow, bp, 0, AU_WRAP, 1.0, 0, 0, 0, 0)
+        au_add_ll(ctx, s.drawer_body, drow, AU_MATCH, AU_WRAP, 0.0, 0, 2, 0, 6)
+        ui_drawer_add_row(s, "Character Encoding...".ptr as *u8, false, ID_SUB_CHARSET)
+        var sv_lbl: str = "Subtitle Visible: OFF"
+        if s.mpv.sub_visible { sv_lbl = "Subtitle Visible: ON" }
+        ui_drawer_add_row(s, sv_lbl.ptr as *u8, s.mpv.sub_visible, ID_SUB_VIS)
+    } else if s.drawer_tab == 2 {
+        au_set_text(ctx, s.drawer_title, "Audio")
+        var any_sel = false
+        var i: usize = 0
+        while i < s.mpv.track_count {
+            if s.mpv.tracks[i].kind == TRK_AUDIO && s.mpv.tracks[i].selected { any_sel = true }
+            i += 1
+        }
+        ui_drawer_add_row(s, "Off / Mute".ptr as *u8, !any_sel, ID_TRK_AUD_BASE)
+        i = 0
+        while i < s.mpv.track_count {
+            let t = &s.mpv.tracks[i]
+            if t.kind == TRK_AUDIO {
+                var lb: [160]u8 = [0; 160]
+                if t.title[0] != 0 { p_copy_cstr(&lb[0], 160, &t.title[0]) }
+                else { p_copy_str(&lb[0], 160, "Audio #"); p_append_i64(&lb[0], 160, t.id as i64) }
+                if t.lang[0] != 0 { p_append_str(&lb[0], 160, " ["); p_append_cstr(&lb[0], 160, &t.lang[0]); p_append_ch(&lb[0], 160, 93) }
+                if t.codec[0] != 0 { p_append_str(&lb[0], 160, " "); p_append_cstr(&lb[0], 160, &t.codec[0]) }
+                ui_drawer_add_row(s, &lb[0], t.selected, ID_TRK_AUD_BASE + t.id)
+            }
+            i += 1
+        }
+        var eq_lbl: str = "10-Band Equalizer (OFF)"
+        if s.mpv.eq_enabled { eq_lbl = "10-Band Equalizer (ON)" }
+        ui_drawer_add_row(s, eq_lbl.ptr as *u8, s.mpv.eq_enabled, ID_AUD_EQ)
+        if s.mpv.boost_pct > 100 {
+            var bb: [48]u8 = [0; 48]
+            p_copy_str(&bb[0], 48, "Reset Boost (")
+            p_append_i64(&bb[0], 48, s.mpv.boost_pct as i64)
+            p_append_str(&bb[0], 48, "%)")
+            ui_drawer_add_row(s, &bb[0], true, ID_AUD_RST_BOOST)
+        }
+    } else if s.drawer_tab == 3 {
+        au_set_text(ctx, s.drawer_title, "Decoder")
+        ui_drawer_add_row(s, "AUTO (HW -> HW+ -> SW)".ptr as *u8, s.mpv.decoder_mode == DEC_AUTO, ID_DEC_BASE)
+        ui_drawer_add_row(s, "HW (MediaCodec Zero-Copy)".ptr as *u8, s.mpv.decoder_mode == DEC_HW, ID_DEC_BASE + 1)
+        ui_drawer_add_row(s, "HW+ (MediaCodec Copy)".ptr as *u8, s.mpv.decoder_mode == DEC_HW_PLUS, ID_DEC_BASE + 2)
+        ui_drawer_add_row(s, "SW (FFmpeg CPU)".ptr as *u8, s.mpv.decoder_mode == DEC_SW, ID_DEC_BASE + 3)
+        if s.mpv.active_hwdec[0] != 0 {
+            var hi: [64]u8 = [0; 64]
+            p_copy_str(&hi[0], 64, "Active: "); p_append_cstr(&hi[0], 64, &s.mpv.active_hwdec[0])
+            let tv = au_text(ctx, &hi[0]); au_set_text_color(ctx, tv, C_SUB); au_set_text_size(ctx, tv, 11.5)
+            au_add_ll(ctx, s.drawer_body, tv, AU_MATCH, AU_WRAP, 0.0, 0, 8, 0, 0)
+        }
+    } else if s.drawer_tab == 4 {
+        au_set_text(ctx, s.drawer_title, "Speed")
+        let spds: [9]i32 = [25, 50, 75, 100, 125, 150, 200, 300, 400]
+        let lbls: [9]str = ["0.25x", "0.50x", "0.75x", "1.0x (Normal)", "1.25x", "1.50x", "2.0x", "3.0x", "4.0x"]
+        var i: usize = 0
+        while i < 9 {
+            ui_drawer_add_row(s, lbls[i].ptr as *u8, s.mpv.speed_pct == spds[i], ID_SPD_BASE + (i as i32))
+            i += 1
+        }
+    } else if s.drawer_tab == 5 {
+        au_set_text(ctx, s.drawer_title, "Tools & Security")
+        var albl: [48]u8 = [0; 48]
+        p_copy_str(&albl[0], 48, "Aspect: "); p_append_str(&albl[0], 48, ui_asp_name(s.mpv.aspect_mode))
+        ui_drawer_add_row(s, &albl[0], false, ID_MORE_ASPECT)
+        var ab_a_l: str = "Set A-B Point A"; if s.mpv.ab_set_a { ab_a_l = "Set A-B Point A (SET)" }
+        var ab_b_l: str = "Set A-B Point B"; if s.mpv.ab_set_b { ab_b_l = "Set A-B Point B (SET)" }
+        var slp_l: str = "Sleep Timer..."; if s.sleep_end_ms > 0 { slp_l = "Sleep Timer (Active)" }
+        var pin_l: str = "Set PIN Guard..."; if s.store.has_pin { pin_l = "PIN Guard (Enabled)..." }
+        ui_drawer_add_row(s, ab_a_l.ptr as *u8, s.mpv.ab_set_a, ID_MORE_ABA)
+        ui_drawer_add_row(s, ab_b_l.ptr as *u8, s.mpv.ab_set_b, ID_MORE_ABB)
+        if s.mpv.ab_set_a || s.mpv.ab_set_b { ui_drawer_add_row(s, "Clear A-B Repeat".ptr as *u8, false, ID_MORE_ABCLR) }
+        ui_drawer_add_row(s, "Reset Zoom / Pan".ptr as *u8, false, ID_MORE_ZOOM_RST)
+        ui_drawer_add_row(s, slp_l.ptr as *u8, s.sleep_end_ms > 0, ID_MORE_SLEEP)
+        ui_drawer_add_row(s, "AutoSkip Settings...".ptr as *u8, s.store.autoskip.enabled, ID_MORE_AUTOSKIP)
+        ui_drawer_add_row(s, "Import .pbf File...".ptr as *u8, false, ID_MORE_PBF_LOAD)
+        ui_drawer_add_row(s, "Save .pbf Now".ptr as *u8, false, ID_MORE_PBF_SAVE)
+        ui_drawer_add_row(s, pin_l.ptr as *u8, s.store.has_pin, ID_MORE_PIN)
+    } else if s.drawer_tab == 6 {
+        au_set_text(ctx, s.drawer_title, ".pbf Zone Editor")
+        var mk_l: str = "Mark Start @ Current"; if s.has_mark_start { mk_l = "Mark Start (SET - tap to update)" }
+        ui_drawer_add_row(s, mk_l.ptr as *u8, s.has_mark_start, ID_PBF_MARK_S)
+        var r = au_linear(ctx, AU_HORIZONTAL)
+        let bs = ui_mk_btn(ctx, "+SKIP".ptr as *u8, C_M_SKIP, 0xFF000000, ID_PBF_ADD_SKIP)
+        let bm = ui_mk_btn(ctx, "+MUTE".ptr as *u8, C_M_MUTE, 0xFF000000, ID_PBF_ADD_MUTE)
+        let bb = ui_mk_btn(ctx, "+BLUR".ptr as *u8, C_M_BLUR, 0xFF000000, ID_PBF_ADD_BLUR)
+        au_add_ll(ctx, r, bs, 0, AU_WRAP, 1.0, 0, 0, 4, 0)
+        au_add_ll(ctx, r, bm, 0, AU_WRAP, 1.0, 0, 0, 4, 0)
+        au_add_ll(ctx, r, bb, 0, AU_WRAP, 1.0, 0, 0, 0, 0)
+        au_add_ll(ctx, s.drawer_body, r, AU_MATCH, AU_WRAP, 0.0, 0, 0, 0, 6)
+        var sr = au_linear(ctx, AU_HORIZONTAL)
+        let sm = ui_mk_btn(ctx, "Shift -1s".ptr as *u8, C_ELEV, C_TEXT, ID_PBF_SHIFT_M)
+        let sp = ui_mk_btn(ctx, "Shift +1s".ptr as *u8, C_ELEV, C_TEXT, ID_PBF_SHIFT_P)
+        au_add_ll(ctx, sr, sm, 0, AU_WRAP, 1.0, 0, 0, 4, 0)
+        au_add_ll(ctx, sr, sp, 0, AU_WRAP, 1.0, 0, 0, 0, 0)
+        au_add_ll(ctx, s.drawer_body, sr, AU_MATCH, AU_WRAP, 0.0, 0, 0, 0, 6)
+        ui_drawer_add_row(s, "Save UTF-16LE .pbf".ptr as *u8, true, ID_PBF_SAVE)
+        ui_drawer_add_row(s, "Import .pbf...".ptr as *u8, false, ID_PBF_IMPORT)
+        var i: usize = 0
+        while i < s.zone_count && i < 40 {
+            let z = &s.zones[i]
+            var zl: [96]u8 = [0; 96]
+            var t1: [16]u8 = [0; 16]; var t2: [16]u8 = [0; 16]
+            ui_fmt_time(&t1[0], 16, z.start_ms); ui_fmt_time(&t2[0], 16, z.end_ms)
+            if z.action == SKIP_ACT_SKIP { p_copy_str(&zl[0], 96, "[SKIP] ") }
+            else if z.action == SKIP_ACT_MUTE { p_copy_str(&zl[0], 96, "[MUTE] ") }
+            else { p_copy_str(&zl[0], 96, "[BLUR] ") }
+            p_append_cstr(&zl[0], 96, &t1[0]); p_append_str(&zl[0], 96, " - "); p_append_cstr(&zl[0], 96, &t2[0])
+            p_append_str(&zl[0], 96, "  (x)")
+            ui_drawer_add_row(s, &zl[0], false, ID_PBF_DEL_BASE + (i as i32))
+            i += 1
+        }
+    }
+    let _pp = jni_pop_frame(ctx.env, null)
+}
+
+// ---------- Open / Close Video ----------
+fn ui_save_cur_progress(s: *AppState) -> void {
+    if !s.in_player || s.cur_video_key == 0 { return }
+    store_put_hist(s.store, s.cur_video_key, s.mpv.pos_ms, s.mpv.dur_ms, s.mpv.decoder_mode, false)
+    let _ok = store_save(s.store)
+}
+
+fn ui_open_media(s: *AppState, idx: i32, uri_z: *u8, path_z: *u8, name_z: *u8, sz: i64) -> void {
+    s.cur_video_idx = idx
+    p_copy_cstr(&s.cur_uri[0], 512, uri_z)
+    p_copy_cstr(&s.cur_path[0], 512, path_z)
+    p_copy_cstr(&s.cur_name[0], 192, name_z)
+    s.cur_size = sz
+    s.cur_video_key = store_video_key(name_z, sz, uri_z)
+    let h = store_get_hist(s.store, s.cur_video_key)
+    var resume_ms: i64 = 0
+    var dec_mode = s.store.default_decoder
+    if h != null {
+        if h.last_pos_ms > 2000 && (h.duration_ms == 0 || h.last_pos_ms < h.duration_ms - 5000) {
+            resume_ms = h.last_pos_ms
+        }
+        dec_mode = h.decoder_mode
+    }
+    store_put_hist(s.store, s.cur_video_key, resume_ms, 0, dec_mode, true)
+    let _sv = store_save(s.store)
+
+    ui_pbf_load_for_current(s)
+    as_clear_bypasses(s.autoskip)
+    ui_load_siblings_to_mpv(s, path_z)
+
+    p_spin_lock(&s.mpv.lock)
+    if s.mpv.active_fd >= 0 { s.mpv.active_fd = -1 }
+    p_copy_cstr(&s.mpv.active_uri[0], 1024, uri_z)
+    p_copy_cstr(&s.mpv.active_path[0], 1024, path_z)
+    p_copy_cstr(&s.mpv.active_title[0], 256, name_z)
+    if path_z[0] == 0 || !p_file_readable(path_z) {
+        s.mpv.active_fd = au_open_content_fd(&s.au, uri_z, "r")
+    }
+    s.mpv.decoder_mode = dec_mode
+    s.mpv.sub_style = s.store.sub_style
+    s.mpv.pending_resume_ms = resume_ms
+    s.mpv.pending_resume_is_reload = false
+    s.mpv.load_gen += 1
+    s.mpv.pending_load = true
+    s.mpv.ab_set_a = false; s.mpv.ab_set_b = false
+    p_spin_unlock(&s.mpv.lock)
+
+    s.in_player = true
+    s.lock_mode = 0
+    s.drawer_tab = 0
+    s.has_mark_start = false
+    s.last_pos_s = -1
+    s.last_dur_s = -1
+    s.last_play_paused = -1
+    s.last_seek_p = -1
+    s.last_seek_sync_ms = 0
+    s.last_save_ms = p_mono_ms()
+    au_set_visible(&s.au, s.browser_pane, false)
+    au_set_visible(&s.au, s.player_pane, true)
+    au_set_visible(&s.au, s.drawer_pane, false)
+    au_set_immersive(&s.au, true)
+    au_keep_screen_on(&s.au, true)
+    au_enable_back_cb(&s.au, true)
+    au_set_text_z(&s.au, s.pl_title_tv, name_z)
+    au_set_text(&s.au, s.pl_dec_tv, ui_dec_name(dec_mode))
+    ui_set_hud(s, true)
+    ui_draw_skip_canvas(s)
+    mpv_ensure_started(s.mpv)
+}
+
+fn ui_close_player(s: *AppState) -> void {
+    ui_save_cur_progress(s)
+    p_spin_lock(&s.mpv.lock)
+    s.mpv.pending_load = false
+    s.mpv.loaded = false
+    s.mpv.playing = false
+    s.mpv.paused = true
+    if s.mpv.ctx != null {
+        mpv_set_flag(s.mpv, "pause", true)
+        mpv_cmd3(s.mpv, "stop".ptr as *u8, null as *u8, null as *u8)
+    }
+    p_spin_unlock(&s.mpv.lock)
+    s.in_player = false
+    s.lock_mode = 0
+    s.drawer_tab = 0
+    au_set_blur(&s.au, s.surf_view, 0.0)
+    au_set_visible(&s.au, s.veil_view, false)
+    au_set_visible(&s.au, s.player_pane, false)
+    au_set_visible(&s.au, s.browser_pane, true)
+    au_set_immersive(&s.au, false)
+    au_keep_screen_on(&s.au, false)
+    au_set_orientation(&s.au, AU_ORIENT_AUTO)
+    au_enable_back_cb(&s.au, false)
+    ui_render_browser(s)
+}
+
+// ---------- Dialog Builders ----------
+fn ui_open_autoskip_dialog(s: *AppState) -> void {
+    let ctx = &s.au
+    let box = au_linear(ctx, AU_VERTICAL)
+    au_set_pad_dp(ctx, box, 16, 12, 16, 8)
+    let st = s.store.autoskip
+    ui_rep(s, &s.d_cb_en, au_check(ctx, "Enable AutoSkip".ptr as *u8, st.enabled, 0))
+    ui_rep(s, &s.d_cb_strict, au_check(ctx, "STRICT Mode (no bypass, no undo, hide markers)".ptr as *u8, st.profile == AS_PROFILE_STRICT, 0))
+    ui_rep(s, &s.d_cb_prompt, au_check(ctx, "Prompt button (Convenience mode)".ptr as *u8, st.convenience_behavior == AS_CONV_PROMPT, 0))
+    ui_rep(s, &s.d_cb_range, au_check(ctx, "Range Mode (pair neutral bookmarks)".ptr as *u8, st.range_mode, 0))
+    ui_rep(s, &s.d_cb_bmute, au_check(ctx, "Blur zone also mutes audio".ptr as *u8, st.blur_also_mutes, 0))
+    au_add_ll(ctx, box, s.d_cb_en, AU_MATCH, AU_WRAP, 0.0, 0, 0, 0, 4)
+    au_add_ll(ctx, box, s.d_cb_strict, AU_MATCH, AU_WRAP, 0.0, 0, 0, 0, 4)
+    au_add_ll(ctx, box, s.d_cb_prompt, AU_MATCH, AU_WRAP, 0.0, 0, 0, 0, 4)
+    au_add_ll(ctx, box, s.d_cb_range, AU_MATCH, AU_WRAP, 0.0, 0, 0, 0, 4)
+    au_add_ll(ctx, box, s.d_cb_bmute, AU_MATCH, AU_WRAP, 0.0, 0, 0, 0, 4)
+    au_alert(ctx, DLG_SETTINGS, "AutoSkip Settings".ptr as *u8, "".ptr as *u8, box, "Save".ptr as *u8, "".ptr as *u8, "Cancel".ptr as *u8)
+}
+
+fn ui_open_sub_style_dialog(s: *AppState) -> void {
+    let ctx = &s.au
+    let box = au_linear(ctx, AU_VERTICAL)
+    au_set_pad_dp(ctx, box, 16, 8, 16, 8)
+    let st = s.store.sub_style
+    au_add_ll(ctx, box, au_text(ctx, "Font Size (16..64)".ptr as *u8), AU_MATCH, AU_WRAP, 0.0, 0, 4, 0, 2)
+    ui_rep(s, &s.d_sub_sz, au_seek(ctx, 48, st.font_size - 16, 0))
+    au_add_ll(ctx, box, s.d_sub_sz, AU_MATCH, AU_WRAP, 0.0, 0, 0, 0, 6)
+    au_add_ll(ctx, box, au_text(ctx, "Scale % (50..200)".ptr as *u8), AU_MATCH, AU_WRAP, 0.0, 0, 2, 0, 2)
+    ui_rep(s, &s.d_sub_sc, au_seek(ctx, 150, st.scale_pct - 50, 0))
+    au_add_ll(ctx, box, s.d_sub_sc, AU_MATCH, AU_WRAP, 0.0, 0, 0, 0, 6)
+    au_add_ll(ctx, box, au_text(ctx, "Vertical Pos (10..110)".ptr as *u8), AU_MATCH, AU_WRAP, 0.0, 0, 2, 0, 2)
+    ui_rep(s, &s.d_sub_pos, au_seek(ctx, 100, st.bottom_pos - 10, 0))
+    au_add_ll(ctx, box, s.d_sub_pos, AU_MATCH, AU_WRAP, 0.0, 0, 0, 0, 6)
+    ui_rep(s, &s.d_sub_bold, au_check(ctx, "Bold".ptr as *u8, st.bold, 0))
+    ui_rep(s, &s.d_sub_bg, au_check(ctx, "Dark background box".ptr as *u8, st.bg_opaque, 0))
+    ui_rep(s, &s.d_sub_col, au_spinner(ctx, "White\nYellow\nCyan\nGreen".ptr as *u8, st.color_idx))
+    au_add_ll(ctx, box, s.d_sub_bold, AU_MATCH, AU_WRAP, 0.0, 0, 0, 0, 2)
+    au_add_ll(ctx, box, s.d_sub_bg, AU_MATCH, AU_WRAP, 0.0, 0, 0, 0, 4)
+    au_add_ll(ctx, box, s.d_sub_col, AU_MATCH, AU_WRAP, 0.0, 0, 0, 0, 4)
+    au_alert(ctx, DLG_SUB_STYLE, "Subtitle Style".ptr as *u8, "".ptr as *u8, box, "Apply".ptr as *u8, "".ptr as *u8, "Cancel".ptr as *u8)
+}
+
+fn ui_open_eq_dialog(s: *AppState) -> void {
+    let ctx = &s.au
+    let sv = au_scroll(ctx)
+    let box = au_linear(ctx, AU_VERTICAL)
+    au_set_pad_dp(ctx, box, 16, 8, 16, 8)
+    ui_rep(s, &s.d_eq_en, au_check(ctx, "Enable 10-Band Equalizer".ptr as *u8, s.mpv.eq_enabled, 0))
+    au_add_ll(ctx, box, s.d_eq_en, AU_MATCH, AU_WRAP, 0.0, 0, 0, 0, 6)
+    let flbls: [10]str = ["31 Hz", "62 Hz", "125 Hz", "250 Hz", "500 Hz", "1 kHz", "2 kHz", "4 kHz", "8 kHz", "16 kHz"]
+    var i: usize = 0
+    while i < 10 {
+        let lbl = au_text(ctx, flbls[i].ptr as *u8)
+        au_set_text_size(ctx, lbl, 11.5)
+        au_add_ll(ctx, box, lbl, AU_MATCH, AU_WRAP, 0.0, 0, 2, 0, 0)
+        ui_rep(s, &s.d_eq_sk[i], au_seek(ctx, 24, s.mpv.eq_bands[i] + 12, 0))
+        au_add_ll(ctx, box, s.d_eq_sk[i], AU_MATCH, AU_WRAP, 0.0, 0, 0, 0, 2)
+        i += 1
+    }
+    au_add(ctx, sv, box)
+    au_alert(ctx, DLG_EQ, "Equalizer 10-Band (-12..+12 dB)".ptr as *u8, "".ptr as *u8, sv, "Apply".ptr as *u8, "Reset".ptr as *u8, "Cancel".ptr as *u8)
+}
+
+fn ui_open_pin_dialog(s: *AppState, dlg_id: i32, title_z: *u8) -> void {
+    let ctx = &s.au
+    let box = au_linear(ctx, AU_VERTICAL)
+    au_set_pad_dp(ctx, box, 16, 12, 16, 8)
+    let et = au_edit(ctx, "PIN (min 4 digits)".ptr as *u8)
+    au_set_input_type(ctx, et, AU_INPUT_NUM_PASS)
+    ui_rep(s, &s.d_pin_et, et)
+    au_add_ll(ctx, box, et, AU_MATCH, AU_WRAP, 0.0, 0, 0, 0, 4)
+    var neu: str = ""
+    if dlg_id == DLG_PIN_SET && s.store.has_pin { neu = "Clear PIN" }
+    au_alert(ctx, dlg_id, title_z, "".ptr as *u8, box, "OK".ptr as *u8, neu.ptr as *u8, "Cancel".ptr as *u8)
+}
+
+// ---------- Build Main View Tree (Declarative main.czi v2!) ----------
+fn ui_build_root(s: *AppState) -> void {
+    let ctx = &s.au
+    let root = au_czi_load(ctx)
+    ui_rep(s, &s.root_frame, root)
+    if root != null { jni_del_local(ctx.env, root) }
+
+    ui_bind_czi(s, &s.browser_pane, "browserPane")
+    ui_bind_czi(s, &s.perm_banner, "permBanner")
+    ui_bind_czi(s, &s.search_edit, "searchEdit")
+    ui_bind_czi(s, &s.chip_row, "chipRow")
+    ui_bind_czi(s, &s.video_list, "videoList")
+
+    ui_bind_czi(s, &s.player_pane, "playerPane")
+    ui_bind_czi(s, &s.surf_view, "surfView")
+    ui_bind_czi(s, &s.veil_view, "veilView")
+    ui_bind_czi(s, &s.touch_frame, "touchFrame")
+    ui_bind_czi(s, &s.curtain_lbl, "curtainLbl")
+    ui_bind_czi(s, &s.osd_tv, "osdTv")
+    ui_bind_czi(s, &s.prompt_btn, "promptBtn")
+    ui_bind_czi(s, &s.undo_btn, "undoBtn")
+    ui_bind_czi(s, &s.hud_top, "hudTop")
+    ui_bind_czi(s, &s.hud_bottom, "hudBottom")
+    ui_bind_czi(s, &s.pl_title_tv, "plTitleTv")
+    ui_bind_czi(s, &s.pl_dec_tv, "plDecTv")
+    ui_bind_czi(s, &s.pl_canvas, "plCanvas")
+    ui_bind_czi(s, &s.pl_seek, "plSeek")
+    ui_bind_czi(s, &s.pl_pos_tv, "plPosTv")
+    ui_bind_czi(s, &s.pl_dur_tv, "plDurTv")
+    ui_bind_czi(s, &s.pl_play_btn, "plPlayBtn")
+    ui_bind_czi(s, &s.drawer_pane, "drawerPane")
+    ui_bind_czi(s, &s.drawer_title, "drawerTitle")
+    ui_bind_czi(s, &s.drawer_body, "drawerBody")
+    s.last_curt_vis = -1
+    s.last_blur_on = -1
+    s.last_veil_vis = -1
+    s.last_prompt_vis = -1
+    s.last_undo_vis = -1
+    s.last_play_paused = -1
+    s.last_seek_p = -1
+    s.last_pos_s = -1
+    s.last_dur_s = -1
+}
+
+fn app_stage(env: ptr, act: ptr, msg: str) -> void {
+    let cls = jni_obj_class(env, act)
+    if cls == null { if jni_exc_check(env) { jni_exc_clear(env) }; return }
+    let mid = jni_method(env, cls, "markStage".ptr as *u8, "(Ljava/lang/String;)V".ptr as *u8)
+    if mid != null {
+        let js = jni_new_str(env, msg)
+        var args: [1]u64 = [jval_obj(js)]
+        jni_call_void(env, act, mid, &args[0])
+        jni_del_local(env, js)
+    }
+    jni_del_local(env, cls)
+    if jni_exc_check(env) { jni_exc_clear(env) }
+}
+
+// ---------- Lifecycle Entrypoints ----------
+fn app_on_create(env: ptr, act: ptr, vm: ptr, jdir: ptr, jintent_url: ptr) -> void {
+    app_stage(env, act, "cz:alloc_state")
+    g_app_ptr = p_alloc(sizeof(AppState))
+    let s = app_p()
+    app_stage(env, act, "cz:au_init")
+    if !au_init(&s.au, env, act) {
+        app_stage(env, act, "cz:au_init_failed")
+        return
+    }
+    s.vm = vm
+    app_stage(env, act, "cz:mpv_bind_jvm")
+    let actx = au_get_app_ctx(&s.au)
+    s.app_ctx = jni_global_ref(env, actx)
+    jni_del_local(env, actx)
+    mpv_bind_jvm(s.vm, s.app_ctx)
+
+    app_stage(env, act, "cz:dirs_fonts")
+    let _d1 = jni_copy_str(env, jdir, &s.base_dir[0], 512)
+    let _d2 = au_internal_dir(&s.au, &s.internal_dir[0], 512)
+    if s.internal_dir[0] == 0 { p_copy_cstr(&s.internal_dir[0], 512, &s.base_dir[0]) }
+
+    // Extract bundled fonts for libass subtitle rendering
+    var fdir: [512]u8 = [0; 512]
+    p_copy_cstr(&fdir[0], 490, &s.internal_dir[0]); p_append_str(&fdir[0], 512, "/fonts")
+    p_mkdir(&fdir[0])
+    let fnames: [4]str = ["DroidSans.ttf", "DroidSans-Bold.ttf", "Inter-Regular.otf", "Inter-SemiBold.otf"]
+    var fi: usize = 0
+    while fi < 4 {
+        var an: [64]u8 = [0; 64]; var dp: [512]u8 = [0; 512]
+        p_copy_str(&an[0], 64, "fonts/"); p_append_str(&an[0], 64, fnames[fi])
+        p_copy_cstr(&dp[0], 512, &fdir[0]); p_append_ch(&dp[0], 512, 47); p_append_str(&dp[0], 512, fnames[fi])
+        let _ex = au_extract_asset(&s.au, &an[0], &dp[0])
+        fi += 1
+    }
+
+    app_stage(env, act, "cz:store_init")
+    s.store = p_alloc(sizeof(PlayerStore)) as *PlayerStore
+    store_init(s.store, &s.internal_dir[0])
+    s.autoskip = p_alloc(sizeof(AsController)) as *AsController
+    as_configure(s.autoskip, &s.zones[0], 0, s.store.autoskip)
+    s.mpv = p_alloc(sizeof(MpvEngine)) as *MpvEngine
+    s.mpv.autoskip = s.autoskip
+    s.mpv.active_fd = -1
+    s.mpv.sub_visible = true
+    s.mpv.speed_pct = 100
+    s.mpv.boost_pct = 100
+    s.mpv.zoom_scale = 1.0
+    s.mpv.last_sent_mute = -1
+    s.mpv.last_sent_sub_vis = -1
+    s.mpv.sub_style = s.store.sub_style
+    p_copy_cstr(&s.mpv.fonts_dir[0], 512, &fdir[0])
+    p_copy_cstr(&s.mpv.config_dir[0], 512, &s.internal_dir[0])
+    s.cur_doc = pbf_doc_new()
+    s.sel_folder = -1
+    s.cur_video_idx = -1
+    s.t_bright_pm = au_get_brightness(&s.au)
+    s.blur_hw_supported = true
+
+    app_stage(env, act, "cz:ui_build_root")
+    ui_init_cache(s)
+    ui_build_root(s)
+    app_stage(env, act, "cz:ui_render_browser")
+    ui_render_browser(s)
+    s.need_initial_scan = true
+
+    if jintent_url != null {
+        var iu: [512]u8 = [0; 512]
+        let n = jni_copy_str(env, jintent_url, &iu[0], 512)
+        if n > 0 {
+            s.need_initial_scan = false
+            ui_open_media(s, -1, &iu[0], "".ptr as *u8, "Video".ptr as *u8, 0)
+        }
+    }
+    app_stage(env, act, "cz:timer_start")
+    au_enable_lifecycle_cb(&s.au, true)
+    au_timer_start(&s.au, 120)
+}
+
+fn app_on_pause(env: ptr) -> void {
+    let s = app_p(); if s == null { return }
+    s.au.env = env
+    if s.in_player {
+        ui_save_cur_progress(s)
+        if !s.mpv.paused { mpv_set_play_paused(s.mpv, true) }
+    }
+}
+
+fn app_on_resume(env: ptr) -> void {
+    let s = app_p(); if s == null { return }
+    s.au.env = env
+}
+
+fn app_on_intent(env: ptr, jurl: ptr) -> void {
+    let s = app_p(); if s == null || jurl == null { return }
+    s.au.env = env
+    var iu: [512]u8 = [0; 512]
+    if jni_copy_str(env, jurl, &iu[0], 512) > 0 {
+        ui_open_media(s, -1, &iu[0], "".ptr as *u8, "Video".ptr as *u8, 0)
+    }
+}
+
+fn app_on_surface(env: ptr, _id: i32, kind: i32, surf: ptr, w: i32, h: i32) -> void {
+    let s = app_p(); if s == null { return }
+    s.au.env = env
+    p_spin_lock(&s.mpv.lock)
+    if kind == AU_SURF_CREATED || kind == AU_SURF_CHANGED {
+        if surf != null && kind == AU_SURF_CREATED {
+            if s.surf_gref != null { jni_del_global(env, s.surf_gref) }
+            s.surf_gref = jni_global_ref(env, surf)
+            s.mpv.wid_val = (s.surf_gref as usize) as i64
+        }
+        if w > 0 && h > 0 { s.mpv.surf_w = w; s.mpv.surf_h = h }
+        s.mpv.pending_reattach = true
+    } else if kind == AU_SURF_DESTROYED {
+        s.mpv.wid_val = 0
+        s.mpv.pending_reattach = true
+        if s.surf_gref != null { jni_del_global(env, s.surf_gref); s.surf_gref = null }
+    }
+    p_spin_unlock(&s.mpv.lock)
+}
+
+fn app_on_back(env: ptr) -> bool {
+    let s = app_p(); if s == null { return false }
+    s.au.env = env
+    if !s.in_player { return false }
+    if s.lock_mode != 0 {
+        var lm_s: str = "Screen locked"
+        if s.lock_mode == 2 { lm_s = "Kid Lock active: tap 4 corners clockwise" }
+        au_toast(&s.au, lm_s)
+        return true
+    }
+    if s.drawer_tab != 0 { s.drawer_tab = 0; au_set_visible(&s.au, s.drawer_pane, false); return true }
+    ui_close_player(s)
+    return true
+}
+
+fn ui_add_zone_at_now(s: *AppState, act: i32) -> void {
+    var st = s.mpv.pos_ms
+    var en = st + 15000
+    if s.has_mark_start {
+        st = s.mark_start_ms
+        en = s.mpv.pos_ms
+        if en <= st { let t = st; st = en; en = t + 5000 }
+        s.has_mark_start = false
+    }
+    if s.mpv.dur_ms > 0 && en > s.mpv.dur_ms { en = s.mpv.dur_ms }
+    if s.zone_count < PBF_MAX_ZONES {
+        pbf_zone_set(&s.zones[s.zone_count], pbf_stable_id(st, en, "".ptr as *u8), st, en, act, "".ptr as *u8, -1, -1)
+        s.zone_count += 1
+        let nb = p_alloc(PBF_MAX_ZONES * sizeof(SkipZone)) as *SkipZone
+        s.zone_count = pbf_normalize_zones(&s.zones[0], s.zone_count, nb, PBF_MAX_ZONES, 0x7FFFFFFFFFFFFFFF)
+        p_memcpy(&s.zones[0] as *u8, nb as *u8, s.zone_count * sizeof(SkipZone))
+        p_free(nb as ptr)
+        as_configure(s.autoskip, &s.zones[0], s.zone_count, s.store.autoskip)
+        ui_draw_skip_canvas(s)
+        ui_render_drawer(s)
+    }
+}
+
+fn app_on_event(env: ptr, kind: i32, id: i32, arg1: i32, _jtext: ptr) -> void {
+    let s = app_p(); if s == null { return }
+    s.au.env = env
+    let ctx = &s.au
+
+    if kind == AU_EVT_CLICK {
+        if id == ID_BTN_OPEN_SAF { au_pick_doc(ctx, REQ_PICK_VIDEO, "video/*") }
+        else if id == ID_BTN_REFRESH { ui_scan_library(s); ui_render_browser(s) }
+        else if id == ID_BTN_GRANT { au_req_media_perm(ctx); au_open_all_files(ctx) }
+        else if id == ID_BTN_SEARCH {
+            let _n = au_get_text(ctx, s.search_edit, &s.search_buf[0], 128)
+            ui_render_browser(s)
+        } else if id == ID_BTN_SETTINGS {
+            if s.store.has_pin { s.pin_pending_action = 1; ui_open_pin_dialog(s, DLG_PIN_VERIFY, "Enter PIN".ptr as *u8) }
+            else { ui_open_autoskip_dialog(s) }
+        } else if id >= ID_CHIP_BASE && id < ID_CHIP_BASE + (MAX_FOLDERS as i32) + 1 {
+            s.sel_folder = id - ID_CHIP_BASE - 1
+            ui_render_browser(s)
+        } else if id >= ID_VIDEO_BASE && id < ID_VIDEO_BASE + (MAX_VIDEOS as i32) {
+            let vi = id - ID_VIDEO_BASE
+            if vi >= 0 && (vi as usize) < s.video_count {
+                let v = &s.videos[vi as usize]
+                ui_open_media(s, vi, &v.uri[0], &v.path[0], &v.name[0], v.size_bytes)
+            }
+        } else if id == ID_PL_BACK { ui_close_player(s) }
+        else if id == ID_PL_PLAY { mpv_set_play_paused(s.mpv, !s.mpv.paused); s.hud_hide_at_ms = p_mono_ms() + 4000 }
+        else if id == ID_PL_REW { mpv_seek_to(s.mpv, s.mpv.pos_ms - 10000, true, false); ui_show_osd(s, "-10s".ptr as *u8) }
+        else if id == ID_PL_FWD { mpv_seek_to(s.mpv, s.mpv.pos_ms + 10000, true, false); ui_show_osd(s, "+10s".ptr as *u8) }
+        else if id == ID_PL_PREV && s.cur_video_idx > 0 {
+            let v = &s.videos[(s.cur_video_idx - 1) as usize]
+            ui_save_cur_progress(s)
+            ui_open_media(s, s.cur_video_idx - 1, &v.uri[0], &v.path[0], &v.name[0], v.size_bytes)
+        } else if id == ID_PL_NEXT && s.cur_video_idx >= 0 && ((s.cur_video_idx + 1) as usize) < s.video_count {
+            let v = &s.videos[(s.cur_video_idx + 1) as usize]
+            ui_save_cur_progress(s)
+            ui_open_media(s, s.cur_video_idx + 1, &v.uri[0], &v.path[0], &v.name[0], v.size_bytes)
+        } else if id == ID_PL_LOCK {
+            if s.lock_mode == 1 { s.lock_mode = 0; ui_set_hud(s, true); au_toast(ctx, "Unlocked") }
+            else { s.lock_mode = 1; s.drawer_tab = 0; au_set_visible(ctx, s.drawer_pane, false); ui_set_hud(s, false); au_toast(ctx, "Locked") }
+        } else if id == ID_PL_KIDLOCK {
+            s.lock_mode = 2; s.kid_step = 0; s.drawer_tab = 0
+            au_set_visible(ctx, s.drawer_pane, false); ui_set_hud(s, false)
+            au_toast(ctx, "Kid Lock: tap TL -> TR -> BR -> BL")
+        } else if id == ID_PL_PIP {
+            let _p = au_enter_pip(ctx, s.mpv.vid_w, s.mpv.vid_h)
+        } else if id == ID_PL_ROTATE {
+            s.orient_mode = (s.orient_mode + 1) % 3
+            au_set_orientation(ctx, s.orient_mode)
+        } else if id == ID_PL_UNDO {
+            let ret = as_undo_last_skip(s.autoskip)
+            if ret >= 0 { mpv_seek_to(s.mpv, ret, false, true); au_set_visible(ctx, s.undo_btn, false) }
+        } else if id == ID_PL_PROMPT {
+            let cmd = as_confirm_prompt(s.autoskip, s.mpv.overlay.prompt_zone_idx, s.mpv.dur_ms, p_mono_ms())
+            mpv_exec_skip_cmd(s.mpv, cmd, p_mono_ms())
+            au_set_visible(ctx, s.prompt_btn, false)
+        } else if id == ID_PL_DRAWER_CLOSE { s.drawer_tab = 0; au_set_visible(ctx, s.drawer_pane, false) }
+        else if id >= ID_TAB_SUB && id <= ID_TAB_PBF {
+            let tab = id - ID_TAB_SUB + 1
+            if s.drawer_tab == tab { s.drawer_tab = 0 } else { s.drawer_tab = tab }
+            ui_render_drawer(s)
+        } else if id >= ID_TRK_SUB_BASE && id < ID_TRK_AUD_BASE {
+            var tid = id - ID_TRK_SUB_BASE; if tid == 0 { tid = -1 }
+            mpv_select_track(s.mpv, TRK_SUB, tid); ui_render_drawer(s)
+        } else if id >= ID_TRK_AUD_BASE && id < ID_DEC_BASE {
+            var tid = id - ID_TRK_AUD_BASE; if tid == 0 { tid = -1 }
+            mpv_select_track(s.mpv, TRK_AUDIO, tid); ui_render_drawer(s)
+        } else if id >= ID_DEC_BASE && id < ID_DEC_BASE + 4 {
+            let m = id - ID_DEC_BASE
+            p_spin_lock(&s.mpv.lock)
+            s.mpv.decoder_mode = m; s.mpv.pending_resume_ms = s.mpv.pos_ms
+            s.mpv.pending_resume_is_reload = true; s.mpv.load_gen += 1; s.mpv.pending_load = true
+            p_spin_unlock(&s.mpv.lock)
+            au_set_text(ctx, s.pl_dec_tv, ui_dec_name(m)); ui_render_drawer(s)
+        } else if id >= ID_SPD_BASE && id < ID_SPD_BASE + 9 {
+            let spds: [9]i32 = [25, 50, 75, 100, 125, 150, 200, 300, 400]
+            mpv_set_speed_pct(s.mpv, spds[(id - ID_SPD_BASE) as usize]); ui_render_drawer(s)
+        } else if id == ID_SUB_LOAD_EXT { au_pick_doc(ctx, REQ_PICK_SUB, "*/*") }
+        else if id == ID_SUB_STYLE { ui_open_sub_style_dialog(s) }
+        else if id == ID_SUB_DEL_M {
+            s.mpv.sub_delay_ms -= 100
+            mpv_set_f64(s.mpv, "sub-delay", (s.mpv.sub_delay_ms as f64) / 1000.0)
+            ui_show_osd(s, "Sub -0.1s".ptr as *u8)
+        } else if id == ID_SUB_DEL_0 {
+            s.mpv.sub_delay_ms = 0; mpv_set_f64(s.mpv, "sub-delay", 0.0)
+            ui_show_osd(s, "Sub 0.0s".ptr as *u8)
+        } else if id == ID_SUB_DEL_P {
+            s.mpv.sub_delay_ms += 100
+            mpv_set_f64(s.mpv, "sub-delay", (s.mpv.sub_delay_ms as f64) / 1000.0)
+            ui_show_osd(s, "Sub +0.1s".ptr as *u8)
+        } else if id == ID_SUB_CHARSET {
+            au_single_choice(ctx, DLG_CHARSET, "Subtitle Charset".ptr as *u8,
+                "AUTO\nUTF-8\nWindows-1252\nShift-JIS\nWindows-1256\nGB18030\nEUC-KR\nWindows-1251".ptr as *u8, s.store.charset_idx)
+        } else if id == ID_SUB_VIS {
+            s.mpv.sub_visible = !s.mpv.sub_visible
+            mpv_set_flag(s.mpv, "sub-visibility", s.mpv.sub_visible); ui_render_drawer(s)
+        } else if id == ID_AUD_EQ { ui_open_eq_dialog(s) }
+        else if id == ID_AUD_RST_BOOST { mpv_set_boost(s.mpv, 100); ui_render_drawer(s) }
+        else if id == ID_MORE_ASPECT {
+            s.mpv.aspect_mode = (s.mpv.aspect_mode + 1) % 4
+            mpv_apply_aspect(s.mpv)
+            au_toast(ctx, ui_asp_name(s.mpv.aspect_mode)); ui_render_drawer(s)
+        } else if id == ID_MORE_ABA {
+            s.mpv.ab_a_ms = as_sanitize_ab_point(s.autoskip, s.mpv.pos_ms, false)
+            s.mpv.ab_set_a = true; ui_draw_skip_canvas(s); ui_render_drawer(s)
+        } else if id == ID_MORE_ABB {
+            s.mpv.ab_b_ms = as_sanitize_ab_point(s.autoskip, s.mpv.pos_ms, true)
+            s.mpv.ab_set_b = true; ui_draw_skip_canvas(s); ui_render_drawer(s)
+        } else if id == ID_MORE_ABCLR {
+            s.mpv.ab_set_a = false; s.mpv.ab_set_b = false; ui_draw_skip_canvas(s); ui_render_drawer(s)
+        } else if id == ID_MORE_ZOOM_RST { mpv_set_zoom_pan(s.mpv, 1.0, 0.0, 0.0); ui_show_osd(s, "Zoom 100%".ptr as *u8) }
+        else if id == ID_MORE_SLEEP {
+            au_single_choice(ctx, DLG_SLEEP, "Sleep Timer".ptr as *u8, "Off\n15 min\n30 min\n45 min\n60 min".ptr as *u8, 0)
+        } else if id == ID_MORE_AUTOSKIP {
+            if s.store.has_pin { s.pin_pending_action = 1; ui_open_pin_dialog(s, DLG_PIN_VERIFY, "Enter PIN".ptr as *u8) }
+            else { ui_open_autoskip_dialog(s) }
+        } else if id == ID_MORE_PBF_LOAD || id == ID_PBF_IMPORT { au_pick_doc(ctx, REQ_PICK_PBF, "*/*") }
+        else if id == ID_MORE_PBF_SAVE || id == ID_PBF_SAVE {
+            if ui_pbf_save_current(s) { au_toast(ctx, ".pbf saved (UTF-16LE BOM)") }
+            else { au_toast(ctx, "Failed to save .pbf") }
+        } else if id == ID_MORE_PIN {
+            if s.store.has_pin { s.pin_pending_action = 2; ui_open_pin_dialog(s, DLG_PIN_VERIFY, "Verify Current PIN".ptr as *u8) }
+            else { ui_open_pin_dialog(s, DLG_PIN_SET, "Set New PIN".ptr as *u8) }
+        } else if id == ID_PBF_MARK_S {
+            s.has_mark_start = true; s.mark_start_ms = s.mpv.pos_ms; ui_render_drawer(s)
+        } else if id == ID_PBF_ADD_SKIP { ui_add_zone_at_now(s, SKIP_ACT_SKIP) }
+        else if id == ID_PBF_ADD_MUTE { ui_add_zone_at_now(s, SKIP_ACT_MUTE) }
+        else if id == ID_PBF_ADD_BLUR { ui_add_zone_at_now(s, SKIP_ACT_BLUR) }
+        else if id == ID_PBF_SHIFT_M || id == ID_PBF_SHIFT_P {
+            var off: i64 = 1000; if id == ID_PBF_SHIFT_M { off = -1000 }
+            let nb = p_alloc(PBF_MAX_ZONES * sizeof(SkipZone)) as *SkipZone
+            s.zone_count = pbf_shift_zones(&s.zones[0], s.zone_count, off, 0x7FFFFFFFFFFFFFFF, nb, PBF_MAX_ZONES)
+            p_memcpy(&s.zones[0] as *u8, nb as *u8, s.zone_count * sizeof(SkipZone))
+            p_free(nb as ptr)
+            as_configure(s.autoskip, &s.zones[0], s.zone_count, s.store.autoskip)
+            ui_draw_skip_canvas(s); ui_render_drawer(s)
+        } else if id >= ID_PBF_DEL_BASE && id < ID_PBF_DEL_BASE + 64 {
+            let zi = (id - ID_PBF_DEL_BASE) as usize
+            if zi < s.zone_count {
+                var k = zi + 1
+                while k < s.zone_count { s.zones[k - 1] = s.zones[k]; k += 1 }
+                s.zone_count -= 1
+                as_configure(s.autoskip, &s.zones[0], s.zone_count, s.store.autoskip)
+                ui_draw_skip_canvas(s); ui_render_drawer(s)
+            }
+        }
+    } else if kind == AU_EVT_SEEK && id == ID_PL_SEEK {
+        if s.mpv.dur_ms > 0 {
+            let tgt = (s.mpv.dur_ms * (arg1 as i64)) / 1000
+            mpv_seek_to(s.mpv, tgt, true, false)
+            s.hud_hide_at_ms = p_mono_ms() + 4000
+        }
+    } else if kind == AU_EVT_DIALOG_POS {
+        if id == DLG_SETTINGS {
+            s.store.autoskip.enabled = au_is_checked(ctx, s.d_cb_en)
+            s.store.autoskip.profile = AS_PROFILE_CONVENIENCE
+            if au_is_checked(ctx, s.d_cb_strict) { s.store.autoskip.profile = AS_PROFILE_STRICT }
+            s.store.autoskip.convenience_behavior = AS_CONV_INSTANT
+            if au_is_checked(ctx, s.d_cb_prompt) { s.store.autoskip.convenience_behavior = AS_CONV_PROMPT }
+            s.store.autoskip.range_mode = au_is_checked(ctx, s.d_cb_range)
+            s.store.autoskip.blur_also_mutes = au_is_checked(ctx, s.d_cb_bmute)
+            let _sv = store_save(s.store)
+            if s.cur_doc != null {
+                s.zone_count = pbf_resolve_zones(s.cur_doc, s.store.autoskip.range_mode, 0x7FFFFFFFFFFFFFFF, &s.zones[0], PBF_MAX_ZONES)
+            }
+            as_configure(s.autoskip, &s.zones[0], s.zone_count, s.store.autoskip)
+            ui_draw_skip_canvas(s)
+            au_toast(ctx, "AutoSkip settings saved")
+        } else if id == DLG_SUB_STYLE {
+            s.store.sub_style.font_size = au_seek_get(ctx, s.d_sub_sz) + 16
+            s.store.sub_style.scale_pct = au_seek_get(ctx, s.d_sub_sc) + 50
+            s.store.sub_style.bottom_pos = au_seek_get(ctx, s.d_sub_pos) + 10
+            s.store.sub_style.bold = au_is_checked(ctx, s.d_sub_bold)
+            s.store.sub_style.bg_opaque = au_is_checked(ctx, s.d_sub_bg)
+            s.store.sub_style.color_idx = au_spinner_get(ctx, s.d_sub_col)
+            let _sv = store_save(s.store)
+            p_spin_lock(&s.mpv.lock); s.mpv.sub_style = s.store.sub_style; mpv_apply_sub_style(s.mpv); p_spin_unlock(&s.mpv.lock)
+        } else if id == DLG_EQ {
+            p_spin_lock(&s.mpv.lock)
+            s.mpv.eq_enabled = au_is_checked(ctx, s.d_eq_en)
+            var i: usize = 0
+            while i < 10 { s.mpv.eq_bands[i] = au_seek_get(ctx, s.d_eq_sk[i]) - 12; i += 1 }
+            mpv_apply_af(s.mpv)
+            p_spin_unlock(&s.mpv.lock)
+        } else if id == DLG_PIN_VERIFY {
+            var pin: [32]u8 = [0; 32]
+            let _n = au_get_text(ctx, s.d_pin_et, &pin[0], 32)
+            if pin_verify(s.store, &pin[0]) {
+                if s.pin_pending_action == 1 { ui_open_autoskip_dialog(s) }
+                else if s.pin_pending_action == 2 { ui_open_pin_dialog(s, DLG_PIN_SET, "Change or Clear PIN".ptr as *u8) }
+            } else { au_toast(ctx, "Wrong PIN") }
+        } else if id == DLG_PIN_SET {
+            var pin: [32]u8 = [0; 32]
+            let _n = au_get_text(ctx, s.d_pin_et, &pin[0], 32)
+            if pin_set(s.store, &pin[0]) { au_toast(ctx, "PIN saved") }
+            else { au_toast(ctx, "PIN must be at least 4 digits") }
+        }
+    } else if kind == AU_EVT_DIALOG_NEU {
+        if id == DLG_EQ {
+            p_spin_lock(&s.mpv.lock)
+            var i: usize = 0
+            while i < 10 { s.mpv.eq_bands[i] = 0; i += 1 }
+            s.mpv.eq_enabled = false; mpv_apply_af(s.mpv)
+            p_spin_unlock(&s.mpv.lock)
+            au_toast(ctx, "EQ reset")
+        } else if id == DLG_PIN_SET {
+            let _c = pin_clear(s.store); au_toast(ctx, "PIN cleared")
+        }
+    } else if kind == AU_EVT_SINGLE_ITEM {
+        if id == DLG_CHARSET {
+            s.store.charset_idx = arg1; let _sv = store_save(s.store)
+            let cps: [8]str = ["auto", "utf-8", "windows-1252", "shift_jis", "windows-1256", "gb18030", "euc-kr", "windows-1251"]
+            if arg1 >= 0 && arg1 < 8 { mpv_set_s(s.mpv, "sub-codepage", cps[arg1 as usize]) }
+        } else if id == DLG_SLEEP {
+            if arg1 == 0 { s.sleep_end_ms = 0; au_toast(ctx, "Sleep timer off") }
+            else { s.sleep_end_ms = p_mono_ms() + (arg1 as i64) * 15 * 60000; au_toast(ctx, "Sleep timer armed") }
+        }
+    }
+}
+
+fn app_on_result(env: ptr, req: i32, ok: bool, juri: ptr, jname: ptr, sz: i64) -> void {
+    let s = app_p(); if s == null { return }
+    s.au.env = env
+    if req == REQ_PERM_MEDIA {
+        if ok { ui_scan_library(s) }
+        ui_render_browser(s); return
+    }
+    if !ok || juri == null { return }
+    var u: [512]u8 = [0; 512]; var nm: [192]u8 = [0; 192]
+    let _u = jni_copy_str(env, juri, &u[0], 512)
+    let _n = jni_copy_str(env, jname, &nm[0], 192)
+    if req == REQ_PICK_VIDEO {
+        ui_open_media(s, -1, &u[0], "".ptr as *u8, &nm[0], sz)
+    } else if req == REQ_PICK_PBF {
+        let fd = au_open_content_fd(&s.au, &u[0], "r")
+        var rlen: usize = 0
+        let raw = p_read_fd_all(fd, &rlen) as *u8
+        if raw != null && rlen > 0 {
+            if s.cur_doc != null { pbf_doc_free(s.cur_doc) }
+            s.cur_doc = pbf_parse(raw, rlen)
+            p_free(raw as ptr)
+            s.zone_count = pbf_resolve_zones(s.cur_doc, s.store.autoskip.range_mode, 0x7FFFFFFFFFFFFFFF, &s.zones[0], PBF_MAX_ZONES)
+            as_configure(s.autoskip, &s.zones[0], s.zone_count, s.store.autoskip)
+            let _sv = ui_pbf_save_current(s)
+            ui_draw_skip_canvas(s); ui_render_drawer(s)
+            au_toast(&s.au, ".pbf imported!")
+        }
+    } else if req == REQ_PICK_SUB {
+        let fd = au_open_content_fd(&s.au, &u[0], "r")
+        var rlen: usize = 0
+        let raw = p_read_fd_all(fd, &rlen) as *u8
+        if raw != null && rlen > 0 {
+            var dst: [512]u8 = [0; 512]
+            p_copy_cstr(&dst[0], 450, &s.internal_dir[0]); p_append_str(&dst[0], 512, "/ext_sub.")
+            if nm[0] != 0 { p_append_cstr(&dst[0], 512, &nm[0]) } else { p_append_str(&dst[0], 512, "srt") }
+            if p_write_all(&dst[0], raw, rlen) {
+                mpv_add_ext_sub(s.mpv, &dst[0])
+                let is_ass = pbf_find_substr_ci(&dst[0], ".ass".ptr as *u8) >= 0 || pbf_find_substr_ci(&dst[0], ".ssa".ptr as *u8) >= 0
+                s.mpv.cue_count = sub_parse_cues_bytes(raw, rlen, is_ass, &s.mpv.cues[0], SUB_MAX_CUES)
+                au_toast(&s.au, "Subtitle loaded")
+            }
+            p_free(raw as ptr)
+        }
+    }
+}
+
+// ---------- MX Touch Gestures + 4-Corner Kid Lock ----------
+fn g_abs(x: f32) -> f32 { if x < 0.0 { return 0.0 - x }; return x }
+
+fn app_on_touch(env: ptr, _id: i32, action: i32, x0: f32, y0: f32, x1: f32, y1: f32, cnt: i32, vw: i32, vh: i32) -> void {
+    let s = app_p(); if s == null || !s.in_player { return }
+    s.au.env = env
+    let act = action & 0xFF
+    var w: f32 = 1.0; if vw > 0 { w = vw as f32 }
+    var h: f32 = 1.0; if vh > 0 { h = vh as f32 }
+
+    // Kid Lock: clockwise 4-corner ripple unlock
+    if s.lock_mode == 2 {
+        if act != 0 { return }
+        let cols: [4]u32 = [0xFF38BDF8, 0xFFFACC15, 0xFFF472B6, 0xFF34D399]
+        au_touch_ripple(&s.au, s.touch_frame, x0, y0, cols[(s.kid_step as usize) % 4])
+        let cx = w * 0.22; let cy = h * 0.25
+        var corner: i32 = -1
+        if x0 <= cx && y0 <= cy { corner = 0 }
+        else if x0 >= w - cx && y0 <= cy { corner = 1 }
+        else if x0 >= w - cx && y0 >= h - cy { corner = 2 }
+        else if x0 <= cx && y0 >= h - cy { corner = 3 }
+        if corner == s.kid_step {
+            s.kid_step += 1
+            if s.kid_step >= 4 {
+                s.kid_step = 0; s.lock_mode = 0
+                au_touch_clear_ripples(&s.au, s.touch_frame)
+                ui_set_hud(s, true); au_toast(&s.au, "Kid Lock unlocked!")
+            }
+        } else if corner == 0 { s.kid_step = 1 }
+        else { s.kid_step = 0 }
+        return
+    }
+
+    if s.lock_mode == 1 {
+        if act == 1 { ui_set_hud(s, !s.hud_visible) }
+        return
+    }
+
+    if act == 0 { // DOWN
+        s.t_down_x = x0; s.t_down_y = y0; s.t_last_x = x0; s.t_last_y = y0
+        s.t_drag_mode = 0; s.t_moved = false; s.t_multi = false; s.t_seek_delta_ms = 0
+        s.t_bright_pm = au_get_brightness(&s.au)
+    } else if act == 5 && cnt >= 2 { // POINTER_DOWN
+        s.t_multi = true; s.t_drag_mode = 4
+        let dx = x1 - x0; let dy = y1 - y0
+        s.t_pinch_dist = dx * dx + dy * dy
+    } else if act == 2 { // MOVE
+        if cnt >= 2 && s.t_multi {
+            let dx = x1 - x0; let dy = y1 - y0
+            let d2 = dx * dx + dy * dy
+            if s.t_pinch_dist > 100.0 && d2 > 100.0 {
+                var ratio: f32 = 1.0
+                if d2 > s.t_pinch_dist * 1.04 { ratio = 1.04 }
+                else if d2 < s.t_pinch_dist * 0.96 { ratio = 0.96 }
+                if ratio != 1.0 {
+                    s.t_pinch_dist = d2
+                    var ns = s.mpv.zoom_scale * ratio
+                    if ns < 1.0 { ns = 1.0 }; if ns > 4.0 { ns = 4.0 }
+                    mpv_set_zoom_pan(s.mpv, ns, s.mpv.pan_x, s.mpv.pan_y)
+                    var zb: [32]u8 = [0; 32]
+                    p_copy_str(&zb[0], 32, "Zoom "); p_append_i64(&zb[0], 32, (ns * 100.0) as i64); p_append_ch(&zb[0], 32, 37)
+                    ui_show_osd(s, &zb[0])
+                }
+            }
+            return
+        }
+        let dx = x0 - s.t_last_x; let dy = y0 - s.t_last_y
+        let tdx = x0 - s.t_down_x; let tdy = y0 - s.t_down_y
+        if s.t_drag_mode == 0 && (g_abs(tdx) > 28.0 || g_abs(tdy) > 28.0) {
+            s.t_moved = true
+            if s.mpv.zoom_scale > 1.05 { s.t_drag_mode = 4 }
+            else if g_abs(tdx) > g_abs(tdy) * 1.2 {
+                s.t_drag_mode = 3; s.t_seek_orig_x = x0; s.t_seek_orig_pos_ms = s.mpv.pos_ms; s.mpv.scrubbing = true
+            } else if s.t_down_x < w * 0.5 { s.t_drag_mode = 1 }
+            else { s.t_drag_mode = 2 }
+        }
+        if s.t_drag_mode == 1 {
+            let delta = ((0.0 - dy) / (h * 0.65)) * 1000.0
+            var nb = s.t_bright_pm + (delta as i32)
+            if nb < 10 { nb = 10 }; if nb > 1000 { nb = 1000 }
+            s.t_bright_pm = nb
+            au_set_brightness(&s.au, nb)
+            var bb: [32]u8 = [0; 32]
+            p_copy_str(&bb[0], 32, "Brightness "); p_append_i64(&bb[0], 32, (nb / 10) as i64); p_append_ch(&bb[0], 32, 37)
+            ui_show_osd(s, &bb[0])
+        } else if s.t_drag_mode == 2 {
+            let delta = (0.0 - dy) / (h * 0.65)
+            let mx = au_get_media_max_vol(&s.au)
+            let cv = au_get_media_vol(&s.au)
+            if delta > 0.0 && cv >= mx {
+                var bp = s.mpv.boost_pct + ((delta * 100.0) as i32)
+                if bp > 200 { bp = 200 }
+                mpv_set_boost(s.mpv, bp)
+                var vb: [32]u8 = [0; 32]
+                p_copy_str(&vb[0], 32, "Boost "); p_append_i64(&vb[0], 32, bp as i64); p_append_ch(&vb[0], 32, 37)
+                ui_show_osd(s, &vb[0])
+            } else if delta < 0.0 && s.mpv.boost_pct > 100 {
+                var bp = s.mpv.boost_pct + ((delta * 100.0) as i32)
+                if bp < 100 { bp = 100 }
+                mpv_set_boost(s.mpv, bp)
+                var vb: [32]u8 = [0; 32]
+                p_copy_str(&vb[0], 32, "Boost "); p_append_i64(&vb[0], 32, bp as i64); p_append_ch(&vb[0], 32, 37)
+                ui_show_osd(s, &vb[0])
+            } else {
+                let step = (delta * (mx as f32) * 1.5) as i32
+                if step != 0 {
+                    var nv = cv + step; if nv < 0 { nv = 0 }; if nv > mx { nv = mx }
+                    au_set_media_vol(&s.au, nv)
+                    var vb: [32]u8 = [0; 32]
+                    p_copy_str(&vb[0], 32, "Volume "); p_append_i64(&vb[0], 32, ((nv * 100) / mx) as i64); p_append_ch(&vb[0], 32, 37)
+                    ui_show_osd(s, &vb[0])
+                }
+            }
+        } else if s.t_drag_mode == 3 {
+            let dms = (((x0 - s.t_seek_orig_x) / w) * 60000.0) as i64
+            s.t_seek_delta_ms = dms
+            mpv_scrub_preview(s.mpv, s.t_seek_orig_pos_ms + dms)
+            var sb: [48]u8 = [0; 48]
+            if dms >= 0 { p_copy_str(&sb[0], 48, "+") } else { p_copy_str(&sb[0], 48, "") }
+            p_append_i64(&sb[0], 48, dms / 1000); p_append_str(&sb[0], 48, "s")
+            ui_show_osd(s, &sb[0])
+        } else if s.t_drag_mode == 4 && s.mpv.zoom_scale > 1.05 && !s.t_multi {
+            let nx = s.mpv.pan_x - dx / w
+            let ny = s.mpv.pan_y - dy / h
+            mpv_set_zoom_pan(s.mpv, s.mpv.zoom_scale, nx, ny)
+        }
+        s.t_last_x = x0; s.t_last_y = y0
+    } else if act == 1 || act == 3 { // UP / CANCEL
+        if s.t_drag_mode == 3 {
+            s.mpv.scrubbing = false
+            mpv_seek_to(s.mpv, s.mpv.pos_ms, true, false)
+        } else if !s.t_moved && !s.t_multi {
+            let now = p_mono_ms()
+            if now - s.t_last_tap_ms < 280 && g_abs(x0 - s.t_last_tap_x) < w * 0.25 {
+                s.t_last_tap_ms = 0
+                if x0 < w * 0.33 { mpv_seek_to(s.mpv, s.mpv.pos_ms - 10000, true, false); ui_show_osd(s, "-10s".ptr as *u8) }
+                else if x0 > w * 0.66 { mpv_seek_to(s.mpv, s.mpv.pos_ms + 10000, true, false); ui_show_osd(s, "+10s".ptr as *u8) }
+                else {
+                    mpv_set_play_paused(s.mpv, !s.mpv.paused)
+                    var ps_s: str = "Playing"; if s.mpv.paused { ps_s = "Paused" }
+                    ui_show_osd(s, ps_s.ptr as *u8)
+                }
+            } else {
+                s.t_last_tap_ms = now; s.t_last_tap_x = x0
+                if s.drawer_tab != 0 { s.drawer_tab = 0; au_set_visible(&s.au, s.drawer_pane, false) }
+                else { ui_set_hud(s, !s.hud_visible) }
+            }
+        }
+        s.t_drag_mode = 0; s.t_multi = false
+    }
+}
+
+// ---------- Periodic Timer ----------
+fn app_on_tick(env: ptr, _epoch_ms: i64) -> void {
+    let s = app_p(); if s == null { return }
+    s.au.env = env
+    let now_ms = p_mono_ms()
+    if s.need_initial_scan {
+        s.need_initial_scan = false
+        app_stage(env, s.au.act, "scan:perm_check")
+        let hp = au_has_media_perm(&s.au)
+        app_stage(env, s.au.act, "scan:allfiles_check")
+        let ha = au_has_all_files(&s.au)
+        if hp || ha {
+            ui_scan_library(s)
+            app_stage(env, s.au.act, "scan:render")
+            ui_render_browser(s)
+        } else {
+            app_stage(env, s.au.act, "scan:perm_req")
+            au_req_media_perm(&s.au)
+        }
+        app_stage(env, s.au.act, "ok")
+        return
+    }
+    if !s.in_player {
+        if s.render_pending {
+            ui_render_video_batch(s, 16)
+        } else if atomic_load_i32(&s.aux_found_any) != 0 {
+            atomic_store_i32(&s.aux_found_any, 0)
+            ui_render_browser(s)
+        }
+        return
+    }
+    let ctx = &s.au
+
+    if s.t_osd_hide_ms > 0 && now_ms >= s.t_osd_hide_ms {
+        s.t_osd_hide_ms = 0; au_set_visible(ctx, s.osd_tv, false)
+    }
+    if s.hud_visible && s.drawer_tab == 0 && s.mpv.playing && now_ms >= s.hud_hide_at_ms {
+        ui_set_hud(s, false)
+    }
+    if s.sleep_end_ms > 0 && now_ms >= s.sleep_end_ms {
+        s.sleep_end_ms = 0; mpv_set_play_paused(s.mpv, true); au_toast(ctx, "Sleep timer: paused")
+    }
+
+    // Apply blackout curtain / blur overlay (dirty-checked to avoid JNI churn)
+    let curt = s.mpv.overlay.is_curtain_active
+    let blur = s.mpv.overlay.is_zone_blurred
+    var want_curt: i32 = 0
+    var want_blur: i32 = 0
+    var want_veil: i32 = 0
+    if curt {
+        want_curt = 1; want_veil = 1
+        if s.last_veil_vis != 1 {
+            au_set_vis_cached(ctx, s.veil_view, true)
+            au_set_alpha(ctx, s.veil_view, 1.0)
+            s.last_veil_vis = 1
+        }
+        if s.last_curt_vis != 1 {
+            au_set_vis_cached(ctx, s.curtain_lbl, true)
+            au_set_text(ctx, s.curtain_lbl, "Skipping...")
+            s.last_curt_vis = 1
+        }
+    } else if blur {
+        want_blur = 1; want_curt = 2
+        if s.last_blur_on != 1 {
+            if s.blur_hw_supported { s.blur_hw_supported = au_set_blur(ctx, s.surf_view, 42.0) }
+            s.last_blur_on = 1
+        }
+        if !s.blur_hw_supported { want_veil = 1 }
+        if s.last_veil_vis != want_veil {
+            au_set_vis_cached(ctx, s.veil_view, want_veil != 0)
+            if want_veil != 0 { au_set_alpha(ctx, s.veil_view, 0.94) }
+            s.last_veil_vis = want_veil
+        }
+        if s.last_curt_vis != 2 {
+            au_set_vis_cached(ctx, s.curtain_lbl, true)
+            au_set_text(ctx, s.curtain_lbl, "Blurred Segment")
+            s.last_curt_vis = 2
+        }
+    } else {
+        if s.last_blur_on != 0 {
+            if s.blur_hw_supported { let _r = au_set_blur(ctx, s.surf_view, 0.0) }
+            s.last_blur_on = 0
+        }
+        if s.last_veil_vis != 0 {
+            au_set_vis_cached(ctx, s.veil_view, false)
+            s.last_veil_vis = 0
+        }
+        if s.last_curt_vis != 0 {
+            au_set_vis_cached(ctx, s.curtain_lbl, false)
+            s.last_curt_vis = 0
+        }
+    }
+
+    var wp: i32 = 0; if s.mpv.overlay.prompt_zone_idx >= 0 { wp = 1 }
+    if s.last_prompt_vis != wp { au_set_vis_cached(ctx, s.prompt_btn, wp != 0); s.last_prompt_vis = wp }
+    var wu: i32 = 0; if s.mpv.overlay.undo_active { wu = 1 }
+    if s.last_undo_vis != wu { au_set_vis_cached(ctx, s.undo_btn, wu != 0); s.last_undo_vis = wu }
+
+    // Sync seekbar & timestamps every 200ms when HUD visible (dirty-checked)
+    if s.hud_visible && now_ms - s.last_seek_sync_ms >= 200 {
+        s.last_seek_sync_ms = now_ms
+        let pos_s = s.mpv.pos_ms / 1000
+        let dur_s = s.mpv.dur_ms / 1000
+        if pos_s != s.last_pos_s {
+            s.last_pos_s = pos_s
+            var tb: [24]u8 = [0; 24]
+            ui_fmt_time(&tb[0], 24, s.mpv.pos_ms)
+            au_set_text_z(ctx, s.pl_pos_tv, &tb[0])
+        }
+        if dur_s != s.last_dur_s {
+            s.last_dur_s = dur_s
+            var db: [24]u8 = [0; 24]
+            ui_fmt_time(&db[0], 24, s.mpv.dur_ms)
+            au_set_text_z(ctx, s.pl_dur_tv, &db[0])
+        }
+        var pz: i32 = 0; if s.mpv.paused { pz = 1 }
+        if pz != s.last_play_paused {
+            s.last_play_paused = pz
+            var pl_lbl: str = "⏸"; if pz != 0 { pl_lbl = "▶" }
+            au_set_text(ctx, s.pl_play_btn, pl_lbl)
+        }
+        if s.mpv.dur_ms > 0 && !s.mpv.scrubbing {
+            let p = ((s.mpv.pos_ms * 1000) / s.mpv.dur_ms) as i32
+            if p != s.last_seek_p {
+                s.last_seek_p = p
+                au_set_seek(ctx, s.pl_seek, p)
+            }
+        }
+    }
+
+    let dg = atomic_load_i32(&s.mpv.dirty_gen)
+    if dg != s.last_dirty_seen {
+        s.last_dirty_seen = dg
+        au_set_text(ctx, s.pl_dec_tv, ui_dec_name(s.mpv.decoder_mode))
+        if s.drawer_tab != 0 { ui_render_drawer(s) }
+        if s.mpv.evt_fallback {
+            s.mpv.evt_fallback = false
+            au_toast(ctx, "Decoder fallback triggered")
+        }
+        if s.mpv.evt_skip_complete {
+            s.mpv.evt_skip_complete = false
+            au_toast(ctx, "Playback finished by AutoSkip")
+        }
+        if s.mpv.evt_eof {
+            s.mpv.evt_eof = false
+            au_toast(ctx, "End of video")
+        }
+        if s.mpv.has_error {
+            au_toast_z(ctx, &s.mpv.error_msg[0])
+        }
+    }
+
+    if now_ms - s.last_save_ms >= 5000 && s.mpv.loaded {
+        s.last_save_ms = now_ms
+        ui_save_cur_progress(s)
+    }
+}
+
+fn ui_del_g(env: ptr, slot: *ptr) -> void {
+    if *slot != null { jni_del_global(env, *slot); *slot = null }
+}
+
+fn app_on_destroy(env: ptr) -> void {
+    let s = app_p(); if s == null { return }
+    s.au.env = env
+    au_timer_stop(&s.au)
+    ui_save_cur_progress(s)
+    mpv_stop(s.mpv)
+    atomic_store_i32(&s.aux_gen, atomic_load_i32(&s.aux_gen) + 1)
+    ui_del_g(env, &s.c_ll); ui_del_g(env, &s.c_tv); ui_del_g(env, &s.c_lp); ui_del_g(env, &s.e_trunc_mid)
+    ui_del_g(env, &s.root_frame); ui_del_g(env, &s.browser_pane); ui_del_g(env, &s.perm_banner)
+    ui_del_g(env, &s.search_edit); ui_del_g(env, &s.chip_row); ui_del_g(env, &s.video_list)
+    ui_del_g(env, &s.player_pane); ui_del_g(env, &s.surf_view); ui_del_g(env, &s.veil_view)
+    ui_del_g(env, &s.touch_frame); ui_del_g(env, &s.osd_tv); ui_del_g(env, &s.curtain_lbl)
+    ui_del_g(env, &s.prompt_btn); ui_del_g(env, &s.undo_btn); ui_del_g(env, &s.hud_top); ui_del_g(env, &s.hud_bottom)
+    ui_del_g(env, &s.pl_title_tv); ui_del_g(env, &s.pl_dec_tv); ui_del_g(env, &s.pl_play_btn)
+    ui_del_g(env, &s.pl_pos_tv); ui_del_g(env, &s.pl_dur_tv); ui_del_g(env, &s.pl_seek); ui_del_g(env, &s.pl_canvas)
+    ui_del_g(env, &s.drawer_pane); ui_del_g(env, &s.drawer_title); ui_del_g(env, &s.drawer_body)
+    ui_del_g(env, &s.d_cb_en); ui_del_g(env, &s.d_cb_strict); ui_del_g(env, &s.d_cb_prompt)
+    ui_del_g(env, &s.d_cb_range); ui_del_g(env, &s.d_cb_bmute); ui_del_g(env, &s.d_sub_sz)
+    ui_del_g(env, &s.d_sub_sc); ui_del_g(env, &s.d_sub_pos); ui_del_g(env, &s.d_sub_bold)
+    ui_del_g(env, &s.d_sub_bg); ui_del_g(env, &s.d_sub_col); ui_del_g(env, &s.d_eq_en)
+    var ei: usize = 0
+    while ei < 10 { ui_del_g(env, &s.d_eq_sk[ei]); ei += 1 }
+    ui_del_g(env, &s.d_pin_et)
+    ui_del_g(env, &s.surf_gref); ui_del_g(env, &s.app_ctx)
+    au_destroy(&s.au, env)
+}
+
+#endif

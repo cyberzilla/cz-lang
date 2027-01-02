@@ -1,0 +1,36 @@
+// examples/android_adm/main.czi — Universal .czi v2 declarative UI for CzDM
+// Used directly on Android (CzActivity + CzCziRenderer), Web (WASM32), and Desktop preview.
+
+window CzDM(title: "CzDM", width: 420, height: 780, theme: dark, bg: #FF09090B) {
+    column(id: rootCol, w: match, h: match, bg: #FF09090B, gap: 0) {
+        row(id: headerBar, w: match, h: wrap, bg: #FF18181B, pad_l: 14, pad_t: 12, pad_r: 12, pad_b: 10, gap: 0, gravity: center_v) {
+            label(id: appTitle, text: "CzDM", size: 20, bold: true, color: #F4F4F5, w: wrap, h: wrap)
+            label(id: speedBadge, text: "↓ 0 B/s", size: 12, color: #06B6D4, bg: #FF27272A, radius: 12, pad_l: 10, pad_t: 4, pad_r: 10, pad_b: 4, m_l: 10, w: wrap, h: wrap)
+            spacer(flex: 1, h: 1)
+            button(id: btnSort, eid: 10, text: "Sort", size: 12, color: #F4F4F5, bg: #FF27272A, bw: 0, radius: 8, pad_l: 12, pad_r: 12, w: wrap, h: 36, m_l: 6)
+            button(id: btnCfg, eid: 11, text: "Cfg", size: 12, color: #F4F4F5, bg: #FF27272A, bw: 0, radius: 8, pad_l: 12, pad_r: 12, w: wrap, h: 36, m_l: 6)
+            button(id: btnAdd, eid: 12, text: "+", size: 16, bold: true, color: #FFFFFF, bg: #FF06B6D4, bw: 0, radius: 8, pad_l: 10, pad_r: 10, w: 40, h: 36, m_l: 6)
+        }
+        row(id: tabBar, w: match, h: wrap, bg: #FF18181B, pad_l: 8, pad_t: 0, pad_r: 8, pad_b: 6, gap: 0) {
+            label(id: tabQueue, eid: 20, text: "Queue", size: 13, bold: true, color: #06B6D4, text_align: center, clickable: true, flex: 1, h: 38)
+            label(id: tabDone, eid: 21, text: "Done", size: 13, bold: true, color: #A1A1AA, text_align: center, clickable: true, flex: 1, h: 38)
+            label(id: tabBrowser, eid: 22, text: "Browser", size: 13, bold: true, color: #A1A1AA, text_align: center, clickable: true, flex: 1, h: 38)
+        }
+        hscroll(id: chipScroll, w: match, h: wrap, scrollbar: false) {
+            row(id: chipRow, w: wrap, h: wrap, pad_l: 10, pad_t: 8, pad_r: 10, pad_b: 6, gap: 0) {}
+        }
+        scroll(id: listScroll, w: match, flex: 1) {
+            column(id: listBox, w: match, h: wrap, pad_l: 10, pad_t: 4, pad_r: 10, pad_b: 24, gap: 0) {}
+        }
+        column(id: browserPane, w: match, flex: 1, gap: 0, visible: false) {
+            row(id: navBar, w: match, h: wrap, bg: #FF18181B, pad_l: 6, pad_t: 6, pad_r: 6, pad_b: 6, gap: 0, gravity: center_v) {
+                button(id: webBack, eid: 500, text: "‹", size: 15, bold: true, color: #F4F4F5, bg: #FF27272A, bw: 0, radius: 8, w: 36, h: 36)
+                button(id: webFwd, eid: 501, text: "›", size: 15, bold: true, color: #F4F4F5, bg: #FF27272A, bw: 0, radius: 8, w: 36, h: 36, m_l: 4)
+                input(id: addrBar, text: "https://github.com/cyberzilla/cz-lang", hint: "https://...", size: 13, color: #F4F4F5, bg: #FF27272A, bw: 0, radius: 8, pad_l: 10, pad_t: 6, pad_r: 10, pad_b: 6, input_type: uri, flex: 1, h: 36, m_l: 4, m_r: 4)
+                button(id: webGo, eid: 502, text: "Go", size: 13, bold: true, color: #FFFFFF, bg: #FF06B6D4, bw: 0, radius: 8, w: 44, h: 36)
+                button(id: webUa, eid: 503, text: "Mob", size: 12, color: #F4F4F5, bg: #FF27272A, bw: 0, radius: 8, pad_l: 10, pad_r: 10, w: wrap, h: 36, m_l: 4)
+            }
+            webview(id: webView, eid: 504, w: match, flex: 1)
+        }
+    }
+}

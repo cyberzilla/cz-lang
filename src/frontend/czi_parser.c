@@ -82,12 +82,26 @@ static int hex_val(char c) {
 }
 
 static uint32_t parse_color_hex(StrView lex) {
+    /* Supports #RGB, #RRGGBB (-> 0xFFRRGGBB), and #AARRGGBB (-> 0xAARRGGBB). */
+    size_t digits = (lex.len > 1u) ? (lex.len - 1u) : 0u;
+    if (digits == 3u) {
+        uint32_t r = (uint32_t)hex_val(lex.data[1]);
+        uint32_t g = (uint32_t)hex_val(lex.data[2]);
+        uint32_t b = (uint32_t)hex_val(lex.data[3]);
+        return 0xFF000000u | (r << 20) | (r << 16) | (g << 12) | (g << 8) | (b << 4) | b;
+    }
+    if (digits == 8u) {
+        uint32_t argb = 0;
+        for (size_t i = 1u; i <= 8u; i++) {
+            argb = (argb << 4u) | (uint32_t)hex_val(lex.data[i]);
+        }
+        return argb;
+    }
     uint32_t rgb = 0;
-    /* #RRGGBB or #RRGGBBAA -> take RRGGBB in high bits (0x00RRGGBB). */
     for (size_t i = 1u; i < lex.len && i <= 6u; i++) {
         rgb = (rgb << 4u) | (uint32_t)hex_val(lex.data[i]);
     }
-    return rgb;
+    return 0xFF000000u | rgb;
 }
 
 static StrView decode_czi_str(Arena *arena, StrView lex) {
@@ -151,12 +165,16 @@ static bool parse_props(CziParser *p, CziProp **out_props, size_t *out_count) {
             pr.span = pname->span;
 
             const Token *vt = cur(p);
-            if (is_imperative_kw(vt->kind)) {
+            if (vt->kind == TOK_KW_MATCH &&
+                (str_eq_cstr(pr.name, "w") || str_eq_cstr(pr.name, "h"))) {
+                advance(p);
+                pr.kind = CZI_VAL_IDENT;
+                pr.str_val = vt->lexeme;
+            } else if (is_imperative_kw(vt->kind)) {
                 err_at(p, 13, vt->span, "ekspresi atau keyword imperatif dilarang di dalam *.czi");
                 free(tmp);
                 return false;
-            }
-            if (vt->kind == TOK_STRING) {
+            } else if (vt->kind == TOK_STRING) {
                 advance(p);
                 pr.kind = CZI_VAL_STRING;
                 pr.str_val = decode_czi_str(p->arena, vt->lexeme);

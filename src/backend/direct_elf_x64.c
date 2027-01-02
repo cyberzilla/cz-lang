@@ -709,6 +709,218 @@ bool direct_emit_elf64_x64(const IrModule *mod, uint32_t opt_level, DirectBin *o
     return direct_emit_elf64_x64_ui(mod, opt_level, 0u, out, diags);
 }
 
+typedef struct X64CziJniOffs {
+    size_t offs[8];
+    size_t sizes[8];
+} X64CziJniOffs;
+
+static void emit_x64_czi_so_stubs(
+    DirectBin *c, FixList *fixes, const DirectUiLayout *ul,
+    UiStubOffs *ui_out, X64CziJniOffs *jni_out
+) {
+    memset(ui_out, 0, sizeof(*ui_out));
+    memset(jni_out, 0, sizeof(*jni_out));
+
+    /* cz_ui_set_text(ecx=wid, rdx=ptr, r8=len) */
+    ui_out->set_text_off = c->len;
+    db_bytes(c, "\x4C\x8D\x0D", 3); fix_push(fixes, FIX_LEA_UI_NODES, c->len, c->len + 4u, 0, 0); db_u32(c, 0);
+    db_bytes(c, "\x4C\x8D\x15", 3); fix_push(fixes, FIX_LEA_UI_TEXTS, c->len, c->len + 4u, 0, 0); db_u32(c, 0);
+    db_bytes(c, "\x31\xC0", 2);
+    size_t stl = c->len;
+    db_u8(c, 0x3D); db_u32(c, ul->count);
+    size_t st_done = db_jcc_rel32(c, 0x83);
+    db_bytes(c, "\x41\x39\x49\x04", 4);
+    size_t st_hit = db_jcc_rel32(c, 0x84);
+    db_bytes(c, "\x49\x83\xC1\x20\x49\x81\xC2\x00\x02\x00\x00\xFF\xC0", 13);
+    db_jmp_to(c, stl);
+    db_patch_here(c, st_hit);
+    db_bytes(c, "\x49\x81\xF8\xFF\x01\x00\x00", 7);
+    size_t st_lok = db_jcc_rel32(c, 0x86);
+    db_bytes(c, "\x41\xB8\xFF\x01\x00\x00", 6);
+    db_patch_here(c, st_lok);
+    db_bytes(c, "\x31\xC0", 2);
+    size_t st_cp = c->len;
+    db_bytes(c, "\x4C\x39\xC0", 3);
+    size_t st_ce = db_jcc_rel32(c, 0x83);
+    db_bytes(c, "\x8A\x0C\x02\x41\x88\x0C\x02\x48\xFF\xC0", 10);
+    db_jmp_to(c, st_cp);
+    db_patch_here(c, st_ce);
+    db_bytes(c, "\x41\xC6\x04\x02\x00", 5);
+    db_patch_here(c, st_done);
+    db_u8(c, 0xC3);
+
+    /* cz_ui_get_text(ecx=wid) -> rax=ptr, rdx=len */
+    ui_out->get_text_off = c->len;
+    db_bytes(c, "\x4C\x8D\x0D", 3); fix_push(fixes, FIX_LEA_UI_NODES, c->len, c->len + 4u, 0, 0); db_u32(c, 0);
+    db_bytes(c, "\x4C\x8D\x15", 3); fix_push(fixes, FIX_LEA_UI_TEXTS, c->len, c->len + 4u, 0, 0); db_u32(c, 0);
+    db_bytes(c, "\x31\xC0", 2);
+    size_t gtl = c->len;
+    db_u8(c, 0x3D); db_u32(c, ul->count);
+    size_t gt_miss = db_jcc_rel32(c, 0x83);
+    db_bytes(c, "\x41\x39\x49\x04", 4);
+    size_t gt_hit = db_jcc_rel32(c, 0x84);
+    db_bytes(c, "\x49\x83\xC1\x20\x49\x81\xC2\x00\x02\x00\x00\xFF\xC0", 13);
+    db_jmp_to(c, gtl);
+    db_patch_here(c, gt_hit);
+    db_bytes(c, "\x4C\x89\xD0\x31\xD2", 5);
+    size_t gt_ll = c->len;
+    db_bytes(c, "\x80\x3C\x10\x00", 4);
+    size_t gt_le = db_jcc_rel32(c, 0x84);
+    db_bytes(c, "\x48\xFF\xC2\x48\x81\xFA\xFF\x01\x00\x00", 10);
+    size_t gt_lc = db_jcc_rel32(c, 0x83);
+    db_jmp_to(c, gt_ll);
+    db_patch_here(c, gt_le); db_patch_here(c, gt_lc);
+    db_u8(c, 0xC3);
+    db_patch_here(c, gt_miss);
+    db_bytes(c, "\x48\x8D\x05", 3); fix_push(fixes, FIX_LEA_RT_EMPTY, c->len, c->len + 4u, 0, 0); db_u32(c, 0);
+    db_bytes(c, "\x31\xD2\xC3", 3);
+
+    /* cz_ui_set_value(ecx=wid, rdx=val) */
+    ui_out->set_value_off = c->len;
+    db_bytes(c, "\x4C\x8D\x0D", 3); fix_push(fixes, FIX_LEA_UI_NODES, c->len, c->len + 4u, 0, 0); db_u32(c, 0);
+    db_bytes(c, "\x31\xC0", 2);
+    size_t svl = c->len;
+    db_u8(c, 0x3D); db_u32(c, ul->count);
+    size_t svd = db_jcc_rel32(c, 0x83);
+    db_bytes(c, "\x41\x39\x49\x04", 4);
+    size_t svf = db_jcc_rel32(c, 0x84);
+    db_bytes(c, "\x49\x83\xC1\x20\xFF\xC0", 6);
+    db_jmp_to(c, svl);
+    db_patch_here(c, svf);
+    db_bytes(c, "\x41\x89\x51\x1C", 4);
+    db_patch_here(c, svd);
+    db_u8(c, 0xC3);
+
+    /* cz_ui_get_value(ecx=wid) -> rax */
+    ui_out->get_value_off = c->len;
+    db_bytes(c, "\x4C\x8D\x0D", 3); fix_push(fixes, FIX_LEA_UI_NODES, c->len, c->len + 4u, 0, 0); db_u32(c, 0);
+    db_bytes(c, "\x45\x31\xD2", 3);
+    size_t gvl = c->len;
+    db_bytes(c, "\x41\x81\xFA", 3); db_u32(c, ul->count);
+    size_t gvd = db_jcc_rel32(c, 0x83);
+    db_bytes(c, "\x41\x39\x49\x04", 4);
+    size_t gvf = db_jcc_rel32(c, 0x84);
+    db_bytes(c, "\x49\x83\xC1\x20\x41\xFF\xC2", 7);
+    db_jmp_to(c, gvl);
+    db_patch_here(c, gvf);
+    db_bytes(c, "\x49\x63\x41\x1C\xC3", 5);
+    db_patch_here(c, gvd);
+    db_bytes(c, "\x31\xC0\xC3", 3);
+
+    /* cz_ui_mark_dirty(ecx=wid) */
+    ui_out->mark_dirty_off = c->len;
+    db_bytes(c, "\x4C\x8D\x0D", 3); fix_push(fixes, FIX_LEA_UI_DIRTY, c->len, c->len + 4u, 0, 0); db_u32(c, 0);
+    db_bytes(c, "\x41\xC7\x01\x01\x00\x00\x00\xC3", 8);
+
+    /* [0] JNI_OnLoad -> 0x00010006 */
+    jni_out->offs[0] = c->len;
+    db_bytes(c, "\xB8\x06\x00\x01\x00\xC3", 6);
+    jni_out->sizes[0] = c->len - jni_out->offs[0];
+
+    /* [1] czCziSpec(rdi=env, rsi=thiz) */
+    jni_out->offs[1] = c->len;
+    db_bytes(c, "\x48\x8B\x07", 3);
+    db_bytes(c, "\x48\x8D\x35", 3); fix_push(fixes, FIX_LEA_CZI_SPEC, c->len, c->len + 4u, 0, 0); db_u32(c, 0);
+    db_bytes(c, "\xFF\xA0\x38\x05\x00\x00", 6);
+    jni_out->sizes[1] = c->len - jni_out->offs[1];
+
+    /* [2] czCziLoad */
+    jni_out->offs[2] = c->len;
+    if (ul->load_fn_idx >= 0) {
+        db_u8(c, 0xE9); fix_push(fixes, FIX_CALL_FN, c->len, c->len + 4u, 0, (uint32_t)ul->load_fn_idx); db_u32(c, 0);
+    } else {
+        db_u8(c, 0xC3);
+    }
+    jni_out->sizes[2] = c->len - jni_out->offs[2];
+
+    /* [3] czCziEvent(rdi=env, rsi=thiz, edx=wid, ecx=val, r8=jtext) */
+    jni_out->offs[3] = c->len;
+    db_bytes(c, "\x53\x41\x54\x41\x55\x41\x56\x41\x57", 9); /* 5 pushes -> 16B aligned */
+    db_bytes(c, "\x48\x89\xFB\x41\x89\xD4\x41\x89\xCD\x4D\x89\xC6", 12);
+    db_bytes(c, "\x4C\x8D\x0D", 3); fix_push(fixes, FIX_LEA_UI_NODES, c->len, c->len + 4u, 0, 0); db_u32(c, 0);
+    db_bytes(c, "\x4C\x8D\x3D", 3); fix_push(fixes, FIX_LEA_UI_TEXTS, c->len, c->len + 4u, 0, 0); db_u32(c, 0);
+    db_bytes(c, "\x31\xC0", 2);
+    size_t ev_fl = c->len;
+    db_u8(c, 0x3D); db_u32(c, ul->count);
+    size_t ev_miss = db_jcc_rel32(c, 0x83);
+    db_bytes(c, "\x45\x39\x61\x04", 4);
+    size_t ev_hit = db_jcc_rel32(c, 0x84);
+    db_bytes(c, "\x49\x83\xC1\x20\x49\x81\xC7\x00\x02\x00\x00\xFF\xC0", 13);
+    db_jmp_to(c, ev_fl);
+    db_patch_here(c, ev_hit);
+    db_bytes(c, "\x45\x89\x69\x1C", 4);
+    db_bytes(c, "\x4D\x85\xF6", 3);
+    size_t ev_ns1 = db_jcc_rel32(c, 0x84);
+    db_bytes(c, "\x48\x89\xDF\x4C\x89\xF6\x31\xD2\x48\x8B\x07\xFF\x90\x48\x05\x00\x00", 17);
+    db_bytes(c, "\x48\x85\xC0", 3);
+    size_t ev_ns2 = db_jcc_rel32(c, 0x84);
+    db_bytes(c, "\x49\x89\xC5\x31\xC9", 5);
+    size_t ev_cp = c->len;
+    db_bytes(c, "\x48\x81\xF9\xFF\x01\x00\x00", 7);
+    size_t ev_ce1 = db_jcc_rel32(c, 0x83);
+    db_bytes(c, "\x45\x8A\x54\x0D\x00", 5); /* mov r10b, [r13 + rcx + 0] */
+    db_bytes(c, "\x45\x84\xD2", 3);
+    size_t ev_ce2 = db_jcc_rel32(c, 0x84);
+    db_bytes(c, "\x45\x88\x14\x0F\x48\xFF\xC1", 7);
+    db_jmp_to(c, ev_cp);
+    db_patch_here(c, ev_ce1); db_patch_here(c, ev_ce2);
+    db_bytes(c, "\x41\xC6\x04\x0F\x00", 5);
+    db_bytes(c, "\x48\x89\xDF\x4C\x89\xF6\x4C\x89\xEA\x48\x8B\x07\xFF\x90\x50\x05\x00\x00", 18);
+    db_patch_here(c, ev_ns1); db_patch_here(c, ev_ns2); db_patch_here(c, ev_miss);
+    for (uint32_t i = 0; i < ul->count; i++) {
+        const DirectUiLeaf *lf = &ul->leaves[i];
+        if (lf->event_fn_idx < 0 || lf->widget_id < 0) continue;
+        db_bytes(c, "\x41\x81\xFC", 3); db_u32(c, (uint32_t)lf->widget_id);
+        size_t skip = db_jcc_rel32(c, 0x85);
+        db_u8(c, 0xE8); fix_push(fixes, FIX_CALL_FN, c->len, c->len + 4u, 0, (uint32_t)lf->event_fn_idx); db_u32(c, 0);
+        db_patch_here(c, skip);
+    }
+    db_bytes(c, "\x41\x5F\x41\x5E\x41\x5D\x41\x5C\x5B\xC3", 10);
+    jni_out->sizes[3] = c->len - jni_out->offs[3];
+
+    /* [4] czCziTick */
+    jni_out->offs[4] = c->len;
+    if (ul->timer_fn_idx >= 0) {
+        db_u8(c, 0xE9); fix_push(fixes, FIX_CALL_FN, c->len, c->len + 4u, 0, (uint32_t)ul->timer_fn_idx); db_u32(c, 0);
+    } else {
+        db_u8(c, 0xC3);
+    }
+    jni_out->sizes[4] = c->len - jni_out->offs[4];
+
+    /* [5] czCziGetText(rdi=env, rsi=thiz, edx=wid) */
+    jni_out->offs[5] = c->len;
+    db_bytes(c, "\x4C\x8D\x0D", 3); fix_push(fixes, FIX_LEA_UI_NODES, c->len, c->len + 4u, 0, 0); db_u32(c, 0);
+    db_bytes(c, "\x4C\x8D\x15", 3); fix_push(fixes, FIX_LEA_UI_TEXTS, c->len, c->len + 4u, 0, 0); db_u32(c, 0);
+    db_bytes(c, "\x31\xC0", 2);
+    size_t jgtl = c->len;
+    db_u8(c, 0x3D); db_u32(c, ul->count);
+    size_t jgt_miss = db_jcc_rel32(c, 0x83);
+    db_bytes(c, "\x41\x39\x51\x04", 4);
+    size_t jgt_hit = db_jcc_rel32(c, 0x84);
+    db_bytes(c, "\x49\x83\xC1\x20\x49\x81\xC2\x00\x02\x00\x00\xFF\xC0", 13);
+    db_jmp_to(c, jgtl);
+    db_patch_here(c, jgt_hit);
+    db_bytes(c, "\x4C\x89\xD6", 3);
+    size_t jgt_go = db_jmp_rel32(c);
+    db_patch_here(c, jgt_miss);
+    db_bytes(c, "\x48\x8D\x35", 3); fix_push(fixes, FIX_LEA_RT_EMPTY, c->len, c->len + 4u, 0, 0); db_u32(c, 0);
+    db_patch_here(c, jgt_go);
+    db_bytes(c, "\x48\x8B\x07\xFF\xA0\x38\x05\x00\x00", 9);
+    jni_out->sizes[5] = c->len - jni_out->offs[5];
+
+    /* [6] czCziGetVal(rdi=env, rsi=thiz, edx=wid) */
+    jni_out->offs[6] = c->len;
+    db_bytes(c, "\x89\xD1", 2);
+    db_jmp_to(c, ui_out->get_value_off);
+    jni_out->sizes[6] = c->len - jni_out->offs[6];
+
+    /* [7] czCziTakeDirty */
+    jni_out->offs[7] = c->len;
+    db_bytes(c, "\x48\x8D\x0D", 3); fix_push(fixes, FIX_LEA_UI_DIRTY, c->len, c->len + 4u, 0, 0); db_u32(c, 0);
+    db_bytes(c, "\x31\xC0\x87\x01\xC3", 5);
+    jni_out->sizes[7] = c->len - jni_out->offs[7];
+}
+
 bool direct_emit_elf64_x64_ui(const IrModule *mod, uint32_t opt_level, uint32_t ui_mode, DirectBin *out, DiagList *diags) {
     memset(out, 0, sizeof(*out));
     bool is_so = (mod && mod->is_shared_lib);
@@ -721,9 +933,11 @@ bool direct_emit_elf64_x64_ui(const IrModule *mod, uint32_t opt_level, uint32_t 
     DirectUiLayout ui_layout;
     memset(&ui_layout, 0, sizeof(ui_layout));
     bool has_ui = !is_so && build_direct_ui_layout(mod, &ui_layout);
+    bool has_czi_so = is_so && build_direct_ui_layout(mod, &ui_layout);
     bool use_cairo = has_ui && (ui_mode == 1u || ui_mode == 2u);
     FmtStubOffs fmt_offs; memset(&fmt_offs, 0, sizeof(fmt_offs));
     UiStubOffs ui_offs; memset(&ui_offs, 0, sizeof(ui_offs));
+    X64CziJniOffs czi_jni; memset(&czi_jni, 0, sizeof(czi_jni));
     size_t lx_paint_off = 0;
     DirectBin ca_ro; memset(&ca_ro, 0, sizeof(ca_ro));
     CairoRoLayout ca_lay; memset(&ca_lay, 0, sizeof(ca_lay));
@@ -795,6 +1009,9 @@ bool direct_emit_elf64_x64_ui(const IrModule *mod, uint32_t opt_level, uint32_t 
     db_u8(&code, 0xB8); db_u32(&code, 60u); db_u8(&code, 0x0F); db_u8(&code, 0x05); db_u8(&code, 0x0F); db_u8(&code, 0x0B);
 
     if (mod->needs_fmt_rt) emit_fmt_stubs(&code, &fixes, &fmt_offs);
+    if (has_czi_so) {
+        emit_x64_czi_so_stubs(&code, &fixes, &ui_layout, &ui_offs, &czi_jni);
+    }
     if (has_ui) {
         emit_direct_lx_ui_stubs(&code, &fixes, &ui_layout, &ui_offs, &lx_paint_off);
         if (use_cairo) {
@@ -886,6 +1103,17 @@ bool direct_emit_elf64_x64_ui(const IrModule *mod, uint32_t opt_level, uint32_t 
     db_bytes(&ro, "true", 4);
     uint64_t rt_false_va = ro_va + ro.len;
     db_bytes(&ro, "false", 5);
+    uint64_t rt_empty_va = ro_va + ro.len;
+    db_u8(&ro, 0);
+    uint64_t czi_spec_va = 0;
+    if (has_czi_so) {
+        StrBuf czi_spec;
+        (void)build_czi_tree_spec(mod, &ui_layout, &czi_spec);
+        czi_spec_va = ro_va + ro.len;
+        if (czi_spec.len > 0) db_bytes(&ro, czi_spec.data, czi_spec.len);
+        db_u8(&ro, 0);
+        strbuf_destroy(&czi_spec);
+    }
     uint64_t ui_init_strs_va = 0;
     if (has_ui) {
         ui_init_strs_va = ro_va + ro.len;
@@ -937,7 +1165,30 @@ bool direct_emit_elf64_x64_ui(const IrModule *mod, uint32_t opt_level, uint32_t 
             dt.lib_str_offs[li] = (uint32_t)(ro.len - dynstr_off);
             db_bytes(&ro, dt.libs[li], strlen(dt.libs[li]) + 1u);
         }
-        uint32_t total_syms = dt.dyn_cnt + exp_cnt;
+        static const char *const CZI_JNI_NAMES[9] = {
+            "JNI_OnLoad",
+            "Java_com_czlang_host_CzCziActivity_czCziSpec",
+            "Java_com_czlang_host_CzCziActivity_czCziLoad",
+            "Java_com_czlang_host_CzCziActivity_czCziEvent",
+            "Java_com_czlang_host_CzCziActivity_czCziTick",
+            "Java_com_czlang_host_CzCziActivity_czCziGetText",
+            "Java_com_czlang_host_CzCziActivity_czCziGetVal",
+            "Java_com_czlang_host_CzCziActivity_czCziTakeDirty",
+            "Java_com_czlang_host_CzActivity_czCziSpec"
+        };
+        static const uint8_t CZI_JNI_SLOT[9] = { 0, 1, 2, 3, 4, 5, 6, 7, 1 };
+        uint32_t czi_map[9];
+        uint32_t czi_exp_cnt = 0u;
+        if (has_czi_so) {
+            for (uint32_t c = 0; c < 9u; c++) {
+                bool dup = false;
+                for (uint32_t e = 0; e < exp_cnt; e++) {
+                    if (str_eq_cstr(mod->funcs[exp_idx[e]].name, CZI_JNI_NAMES[c])) { dup = true; break; }
+                }
+                if (!dup) czi_map[czi_exp_cnt++] = c;
+            }
+        }
+        uint32_t total_syms = dt.dyn_cnt + exp_cnt + czi_exp_cnt;
         uint32_t *all_name_offs = (uint32_t *)calloc(total_syms ? total_syms : 1u, sizeof(uint32_t));
         for (uint32_t k = 0; k < dt.dyn_cnt; k++) {
             if (dt.dyn_raw_names[k]) {
@@ -957,6 +1208,12 @@ bool direct_emit_elf64_x64_ui(const IrModule *mod, uint32_t opt_level, uint32_t 
             db_bytes(&ro, fn_name.data, fn_name.len);
             db_u8(&ro, 0);
             if (all_name_offs) all_name_offs[dt.dyn_cnt + e] = noff;
+        }
+        for (uint32_t c = 0; c < czi_exp_cnt; c++) {
+            uint32_t ci = czi_map[c];
+            uint32_t noff = (uint32_t)(ro.len - dynstr_off);
+            db_bytes(&ro, CZI_JNI_NAMES[ci], strlen(CZI_JNI_NAMES[ci]) + 1u);
+            if (all_name_offs) all_name_offs[dt.dyn_cnt + exp_cnt + c] = noff;
         }
         dynstr_sz = ro.len - dynstr_off;
         db_pad_to(&ro, 8u);
@@ -981,6 +1238,15 @@ bool direct_emit_elf64_x64_ui(const IrModule *mod, uint32_t opt_level, uint32_t 
             db_u64(&ro, text_va + fn_offs[fi]);
             db_u64(&ro, fsz);
         }
+        for (uint32_t c = 0; c < czi_exp_cnt; c++) {
+            uint32_t slot = CZI_JNI_SLOT[czi_map[c]];
+            db_u32(&ro, all_name_offs ? all_name_offs[dt.dyn_cnt + exp_cnt + c] : 0u);
+            db_u8(&ro, 0x12u);
+            db_u8(&ro, 0u);
+            db_u16(&ro, 1u);
+            db_u64(&ro, text_va + czi_jni.offs[slot]);
+            db_u64(&ro, (uint64_t)czi_jni.sizes[slot]);
+        }
         dynsym_sz = ro.len - dynsym_off;
         db_pad_to(&ro, 4u);
         hash_off = ro.len;
@@ -1002,8 +1268,8 @@ bool direct_emit_elf64_x64_ui(const IrModule *mod, uint32_t opt_level, uint32_t 
         glob_vas[i] = rw_va + rw.len;
         db_u64(&rw, mod->globals[i].init_u64);
     }
-    uint64_t ui_nodes_va = 0;
-    if (has_ui) {
+    uint64_t ui_nodes_va = 0, ui_dirty_va = 0, czi_texts_va = 0;
+    if (has_ui || has_czi_so) {
         db_pad_to(&rw, 8u);
         ui_nodes_va = rw_va + rw.len;
         for (uint32_t i = 0; i < ui_layout.count; i++) {
@@ -1016,6 +1282,19 @@ bool direct_emit_elf64_x64_ui(const IrModule *mod, uint32_t opt_level, uint32_t 
             db_u32(&rw, (uint32_t)lf->h);
             db_u32(&rw, lf->rgb);
             db_u32(&rw, (uint32_t)lf->flags);
+        }
+    }
+    if (has_czi_so) {
+        db_pad_to(&rw, 8u);
+        ui_dirty_va = rw_va + rw.len;
+        db_u64(&rw, 0ULL);
+        czi_texts_va = rw_va + rw.len;
+        for (uint32_t i = 0; i < ui_layout.count; i++) {
+            const char *tx = ui_layout.leaves[i].text;
+            size_t tlen = 0;
+            while (tlen < CZ_UI_TEXT_CAP - 1u && tx[tlen] != '\0') tlen++;
+            if (tlen > 0) db_bytes(&rw, tx, tlen);
+            db_zeros(&rw, CZ_UI_TEXT_CAP - tlen);
         }
     }
     size_t got_off = 0, dyn_off = 0, dyn_sz = 0;
@@ -1063,7 +1342,7 @@ bool direct_emit_elf64_x64_ui(const IrModule *mod, uint32_t opt_level, uint32_t 
     uint64_t ca_state_va = lx_state_va + 32u;
     uint64_t ca_ptrs_va  = ca_state_va + (use_cairo ? 64u : 0u);
     uint64_t lx_setup_va = ca_ptrs_va + (use_cairo ? 512u : 0u);
-    uint64_t ui_texts_va = lx_setup_va + (has_ui ? 16384u : 0u);
+    uint64_t ui_texts_va = has_czi_so ? czi_texts_va : (lx_setup_va + (has_ui ? 16384u : 0u));
     size_t ui_texts_sz = has_ui ? ((size_t)ui_layout.count * CZ_UI_TEXT_CAP) : 0u;
     size_t rw_memsz = align_up(rw.len, 8u) + 8u + 16384u + 32u + (use_cairo ? 576u : 0u) + (has_ui ? 16384u : 0u) + ui_texts_sz;
 
@@ -1079,6 +1358,9 @@ bool direct_emit_elf64_x64_ui(const IrModule *mod, uint32_t opt_level, uint32_t 
         else if (fx->kind == FIX_LEA_FMT_BUF)  target_va = (int64_t)fmt_buf_va;
         else if (fx->kind == FIX_LEA_RT_TRUE)  target_va = (int64_t)rt_true_va;
         else if (fx->kind == FIX_LEA_RT_FALSE) target_va = (int64_t)rt_false_va;
+        else if (fx->kind == FIX_LEA_RT_EMPTY) target_va = (int64_t)rt_empty_va;
+        else if (fx->kind == FIX_LEA_UI_DIRTY) target_va = (int64_t)ui_dirty_va;
+        else if (fx->kind == FIX_LEA_CZI_SPEC) target_va = (int64_t)czi_spec_va;
         else if (fx->kind == FIX_CALL_FMT_BEGIN)  target_va = (int64_t)(text_va + fmt_offs.begin_off);
         else if (fx->kind == FIX_CALL_FMT_STR)    target_va = (int64_t)(text_va + fmt_offs.str_off);
         else if (fx->kind == FIX_CALL_FMT_INT)    target_va = (int64_t)(text_va + fmt_offs.int_off);

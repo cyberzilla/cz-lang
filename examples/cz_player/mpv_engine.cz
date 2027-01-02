@@ -1,0 +1,839 @@
+// examples/cz_player/mpv_engine.cz — Direct C-FFI binding to libmpv.so (mpv v0.41.0, client API 2.x)
+// ZERO libplayer.so / ZERO MPVLib Kotlin wrapper! Calls mpv_* via extern "libmpv.so" (exact AAPCS64 ABI for f64 d0!)
+// and av_jni_set_java_vm / av_jni_set_android_app_ctx via extern "libavcodec.so".
+use player_plat
+use pbf_core
+use autoskip_ctrl
+use subtitle_util
+use player_store
+
+#if target.os == "android"
+
+extern "libavcodec.so" fn av_jni_set_java_vm(vm: ptr, log_ctx: ptr) -> i32
+extern "libavcodec.so" fn av_jni_set_android_app_ctx(app_ctx: ptr, log_ctx: ptr) -> i32
+
+extern "libmpv.so" fn mpv_create() -> ptr
+extern "libmpv.so" fn mpv_initialize(ctx: ptr) -> i32
+extern "libmpv.so" fn mpv_terminate_destroy(ctx: ptr) -> void
+extern "libmpv.so" fn mpv_set_option_string(ctx: ptr, name: ptr, data: ptr) -> i32
+extern "libmpv.so" fn mpv_set_property_string(ctx: ptr, name: ptr, data: ptr) -> i32
+extern "libmpv.so" fn mpv_set_property(ctx: ptr, name: ptr, fmt: i32, data: ptr) -> i32
+extern "libmpv.so" fn mpv_get_property_string(ctx: ptr, name: ptr) -> ptr
+extern "libmpv.so" fn mpv_get_property(ctx: ptr, name: ptr, fmt: i32, data: ptr) -> i32
+extern "libmpv.so" fn mpv_command(ctx: ptr, args: ptr) -> i32
+extern "libmpv.so" fn mpv_observe_property(ctx: ptr, reply_ud: u64, name: ptr, fmt: i32) -> i32
+extern "libmpv.so" fn mpv_wait_event(ctx: ptr, timeout: f64) -> ptr
+extern "libmpv.so" fn mpv_wakeup(ctx: ptr) -> void
+extern "libmpv.so" fn mpv_free(data: ptr) -> void
+extern "libmpv.so" fn mpv_request_log_messages(ctx: ptr, min_level: ptr) -> i32
+
+const MPV_FMT_NONE: i32       = 0
+const MPV_FMT_STRING: i32     = 1
+const MPV_FMT_FLAG: i32       = 3
+const MPV_FMT_INT64: i32      = 4
+const MPV_FMT_DOUBLE: i32     = 5
+
+const MPV_EVT_NONE: i32           = 0
+const MPV_EVT_SHUTDOWN: i32       = 1
+const MPV_EVT_START_FILE: i32     = 6
+const MPV_EVT_END_FILE: i32       = 7
+const MPV_EVT_FILE_LOADED: i32    = 8
+const MPV_EVT_VIDEO_RECONFIG: i32 = 17
+const MPV_EVT_PLAYBACK_RST: i32   = 21
+const MPV_EVT_PROP_CHANGE: i32    = 22
+
+const MPV_PROP_TIME_POS: u64    = 1
+const MPV_PROP_DURATION: u64    = 2
+const MPV_PROP_PAUSE: u64       = 3
+const MPV_PROP_EOF: u64         = 4
+const MPV_PROP_CACHE: u64       = 5
+const MPV_PROP_TRACK_CNT: u64   = 6
+const MPV_PROP_VID_W: u64       = 7
+const MPV_PROP_VID_H: u64       = 8
+const MPV_PROP_VID_ASPECT: u64  = 9
+const MPV_PROP_HWDEC: u64       = 10
+
+const MPV_MAX_TRACKS: usize = 48
+
+const DEC_AUTO: i32    = 0
+const DEC_HW: i32      = 1
+const DEC_HW_PLUS: i32 = 2
+const DEC_SW: i32      = 3
+
+const ASP_FIT: i32     = 0
+const ASP_STRETCH: i32 = 1
+const ASP_CROP: i32    = 2
+const ASP_ORIG: i32    = 3
+
+const TRK_VIDEO: i32 = 1
+const TRK_AUDIO: i32 = 2
+const TRK_SUB: i32   = 3
+
+struct MpvEvent {
+    event_id: i32,
+    error: i32,
+    reply_userdata: u64,
+    data: ptr
+}
+
+struct MpvEventProp {
+    name: *u8,
+    format: i32,
+    pad: i32,
+    data: ptr
+}
+
+struct MediaTrack {
+    id: i32,
+    kind: i32,
+    selected: bool,
+    is_default: bool,
+    title: [96]u8,
+    lang: [16]u8,
+    codec: [24]u8
+}
+
+struct MpvEngine {
+    lock: i32,
+    ctx: ptr,
+    thread_started: bool,
+    quit_req: i32,
+    wid_val: i64,
+    surf_w: i32,
+    surf_h: i32,
+    pending_reattach: bool,
+
+    loaded: bool,
+    playing: bool,
+    paused: bool,
+    buffering: bool,
+    ended: bool,
+    has_error: bool,
+    error_msg: [256]u8,
+    decoder_mode: i32,
+    active_hwdec: [32]u8,
+    aspect_mode: i32,
+    pos_ms: i64,
+    dur_ms: i64,
+    speed_pct: i32,
+    boost_pct: i32,
+    eq_enabled: bool,
+    eq_bands: [10]i32,
+    vid_w: i32,
+    vid_h: i32,
+    vid_aspect: f64,
+    zoom_scale: f32,
+    pan_x: f32,
+    pan_y: f32,
+    user_muted: bool,
+    last_sent_mute: i32,
+    sub_visible: bool,
+    last_sent_sub_vis: i32,
+    sub_delay_ms: i64,
+    sub_style: SubStyleCfg,
+    ab_set_a: bool,
+    ab_a_ms: i64,
+    ab_set_b: bool,
+    ab_b_ms: i64,
+    scrubbing: bool,
+    seek_guard_target: i64,
+    seek_guard_until: i64,
+    pending_resume_ms: i64,
+    pending_resume_is_reload: bool,
+    pending_load: bool,
+    load_gen: i64,
+    started_gen: i64,
+    active_uri: [1024]u8,
+    active_path: [1024]u8,
+    active_title: [256]u8,
+    fonts_dir: [512]u8,
+    config_dir: [512]u8,
+    ext_sub_count: usize,
+    ext_subs: [8][512]u8,
+    active_fd: i32,
+
+    track_count: usize,
+    tracks: [48]MediaTrack,
+
+    autoskip: *AsController,
+    overlay: AsOverlayState,
+    cue_count: usize,
+    cues: [4096]SubCue,
+    curtain_timeout_ms: i64,
+
+    evt_eof: bool,
+    evt_skip_complete: bool,
+    evt_undo_banner: bool,
+    evt_fallback: bool,
+    evt_fallback_to: i32,
+    dirty_gen: i32
+}
+
+fn mpv_bind_jvm(vm: ptr, app_ctx_gref: ptr) -> void {
+    if vm != null { let _r1 = av_jni_set_java_vm(vm, null) }
+    if app_ctx_gref != null { let _r2 = av_jni_set_android_app_ctx(app_ctx_gref, null) }
+}
+
+fn mpv_opt(e: *MpvEngine, k: str, v_z: *u8) -> void {
+    if e.ctx != null { let _r = mpv_set_option_string(e.ctx, k.ptr as ptr, v_z as ptr) }
+}
+fn mpv_opt_s(e: *MpvEngine, k: str, v: str) -> void { mpv_opt(e, k, v.ptr as *u8) }
+
+fn mpv_set_str(e: *MpvEngine, k_z: *u8, v_z: *u8) -> void {
+    if e.ctx != null { let _r = mpv_set_property_string(e.ctx, k_z as ptr, v_z as ptr) }
+}
+fn mpv_set_s(e: *MpvEngine, k: str, v: str) -> void { mpv_set_str(e, k.ptr as *u8, v.ptr as *u8) }
+
+fn mpv_set_flag(e: *MpvEngine, k: str, val: bool) -> void {
+    if e.ctx == null { return }
+    var v: i32 = 0; if val { v = 1 }
+    let _r = mpv_set_property(e.ctx, k.ptr as ptr, MPV_FMT_FLAG, &v as ptr)
+}
+fn mpv_set_i64(e: *MpvEngine, k: str, val: i64) -> void {
+    if e.ctx == null { return }
+    var v = val
+    let _r = mpv_set_property(e.ctx, k.ptr as ptr, MPV_FMT_INT64, &v as ptr)
+}
+fn mpv_set_f64(e: *MpvEngine, k: str, val: f64) -> void {
+    if e.ctx == null { return }
+    var v = val
+    let _r = mpv_set_property(e.ctx, k.ptr as ptr, MPV_FMT_DOUBLE, &v as ptr)
+}
+
+fn mpv_get_f64(e: *MpvEngine, k: str, out: *f64) -> bool {
+    if e.ctx == null { return false }
+    var v: f64 = 0.0
+    if mpv_get_property(e.ctx, k.ptr as ptr, MPV_FMT_DOUBLE, &v as ptr) < 0 { return false }
+    *out = v; return true
+}
+fn mpv_get_i64(e: *MpvEngine, k_z: *u8, out: *i64) -> bool {
+    if e.ctx == null { return false }
+    var v: i64 = 0
+    if mpv_get_property(e.ctx, k_z as ptr, MPV_FMT_INT64, &v as ptr) < 0 { return false }
+    *out = v; return true
+}
+fn mpv_get_flag(e: *MpvEngine, k_z: *u8, out: *bool) -> bool {
+    if e.ctx == null { return false }
+    var v: i32 = 0
+    if mpv_get_property(e.ctx, k_z as ptr, MPV_FMT_FLAG, &v as ptr) < 0 { return false }
+    *out = v != 0; return true
+}
+fn mpv_get_str(e: *MpvEngine, k_z: *u8, out: *u8, cap: usize) -> bool {
+    if cap == 0 { return false }
+    out[0] = 0
+    if e.ctx == null { return false }
+    let p = mpv_get_property_string(e.ctx, k_z as ptr) as *u8
+    if (p as usize) == 0 { return false }
+    let _n = p_copy_cstr(out, cap, p)
+    mpv_free(p as ptr)
+    return true
+}
+
+fn mpv_cmd3(e: *MpvEngine, a0: *u8, a1: *u8, a2: *u8) -> void {
+    if e.ctx == null { return }
+    var argv: [4]ptr = [a0 as ptr, a1 as ptr, a2 as ptr, null]
+    let _r = mpv_command(e.ctx, &argv[0] as ptr)
+}
+
+fn mpv_fmt_sec(out: *u8, cap: usize, ms: i64) -> void {
+    out[0] = 0
+    var m = ms; if m < 0 { m = 0 }
+    p_append_i64(out, cap, m / 1000)
+    p_append_ch(out, cap, 46)
+    let rem = m % 1000
+    if rem < 100 { p_append_ch(out, cap, 48) }
+    if rem < 10 { p_append_ch(out, cap, 48) }
+    p_append_i64(out, cap, rem)
+}
+
+fn mpv_hwdec_val(mode: i32) -> str {
+    if mode == DEC_HW { return "mediacodec" }
+    if mode == DEC_HW_PLUS { return "mediacodec-copy" }
+    if mode == DEC_SW { return "no" }
+    return "mediacodec,mediacodec-copy"
+}
+
+fn mpv_sub_font_name(idx: i32) -> str {
+    if idx == 2 || idx == 3 { return "Inter" }
+    return "Droid Sans"
+}
+
+fn mpv_sub_color_hex(idx: i32) -> str {
+    if idx == 1 { return "#FFFACC15" }
+    if idx == 2 { return "#FF38BDF8" }
+    if idx == 3 { return "#FF4ADE80" }
+    return "#FFFFFFFF"
+}
+
+fn mpv_apply_sub_style(e: *MpvEngine) -> void {
+    if e.ctx == null { return }
+    let st = e.sub_style
+    if e.fonts_dir[0] != 0 { mpv_set_str(e, "sub-fonts-dir".ptr as *u8, &e.fonts_dir[0]) }
+    mpv_set_s(e, "sub-font", mpv_sub_font_name(st.font_idx))
+    var fsz = st.font_size; if fsz < 16 { fsz = 16 }; if fsz > 64 { fsz = 64 }
+    mpv_set_i64(e, "sub-font-size", fsz as i64)
+    var sp = st.scale_pct; if sp < 40 { sp = 40 }; if sp > 300 { sp = 300 }
+    mpv_set_f64(e, "sub-scale", (sp as f64) / 100.0)
+    mpv_set_flag(e, "sub-bold", st.bold || st.font_idx == 1 || st.font_idx == 3)
+    var bp = st.bottom_pos; if bp < 10 { bp = 10 }; if bp > 120 { bp = 120 }
+    mpv_set_i64(e, "sub-pos", bp as i64)
+    mpv_set_s(e, "sub-color", mpv_sub_color_hex(st.color_idx))
+    mpv_set_s(e, "sub-border-color", "#FF000000")
+    mpv_set_f64(e, "sub-border-size", (st.border_tenths as f64) / 10.0)
+    mpv_set_f64(e, "sub-shadow-offset", 1.0)
+    mpv_set_s(e, "sub-shadow-color", "#99000000")
+    mpv_set_f64(e, "sub-blur", 0.35)
+    mpv_set_f64(e, "sub-spacing", 0.3)
+    if st.bg_opaque { mpv_set_s(e, "sub-back-color", "#B3000000") }
+    else { mpv_set_s(e, "sub-back-color", "#00000000") }
+    if st.ass_force { mpv_set_s(e, "sub-ass-override", "force") }
+    else { mpv_set_s(e, "sub-ass-override", "no") }
+}
+
+fn mpv_apply_af(e: *MpvEngine) -> void {
+    if e.ctx == null { return }
+    let freqs: [10]i32 = [31, 62, 125, 250, 500, 1000, 2000, 4000, 8000, 16000]
+    var buf: [1024]u8 = [0; 1024]
+    var needs_lim = e.boost_pct > 100
+    if e.eq_enabled {
+        var i: usize = 0
+        while i < 10 {
+            let g = e.eq_bands[i]
+            if g > 1 { needs_lim = true }
+            if g != 0 {
+                if buf[0] != 0 { p_append_ch(&buf[0], 1024, 44) }
+                p_append_str(&buf[0], 1024, "lavfi=[equalizer=f=")
+                p_append_i64(&buf[0], 1024, freqs[i] as i64)
+                p_append_str(&buf[0], 1024, ":width_type=o:width=1.0:g=")
+                p_append_i64(&buf[0], 1024, g as i64)
+                p_append_ch(&buf[0], 1024, 93)
+            }
+            i += 1
+        }
+    }
+    if needs_lim {
+        if buf[0] != 0 { p_append_ch(&buf[0], 1024, 44) }
+        p_append_str(&buf[0], 1024, "lavfi=[alimiter=limit=0.95:attack=5:release=50]")
+    }
+    mpv_set_str(e, "af".ptr as *u8, &buf[0])
+}
+
+fn mpv_apply_aspect(e: *MpvEngine) -> void {
+    if e.ctx == null { return }
+    if e.aspect_mode == ASP_STRETCH {
+        mpv_set_s(e, "keepaspect", "no"); mpv_set_f64(e, "panscan", 0.0); mpv_set_s(e, "video-unscaled", "no")
+    } else if e.aspect_mode == ASP_CROP {
+        mpv_set_s(e, "keepaspect", "yes"); mpv_set_f64(e, "panscan", 1.0); mpv_set_s(e, "video-unscaled", "no")
+    } else if e.aspect_mode == ASP_ORIG {
+        mpv_set_s(e, "keepaspect", "yes"); mpv_set_f64(e, "panscan", 0.0); mpv_set_s(e, "video-unscaled", "yes")
+    } else {
+        mpv_set_s(e, "keepaspect", "yes"); mpv_set_f64(e, "panscan", 0.0); mpv_set_s(e, "video-unscaled", "no")
+    }
+}
+
+fn mpv_refresh_tracks(e: *MpvEngine) -> void {
+    var cnt: i64 = 0
+    if !mpv_get_i64(e, "track-list/count".ptr as *u8, &cnt) { return }
+    if cnt < 0 { cnt = 0 }
+    if cnt > (MPV_MAX_TRACKS as i64) { cnt = MPV_MAX_TRACKS as i64 }
+    var out_n: usize = 0
+    var i: i64 = 0
+    while i < cnt {
+        var key: [64]u8 = [0; 64]
+        var tv: [32]u8 = [0; 32]
+        p_copy_str(&key[0], 64, "track-list/"); p_append_i64(&key[0], 64, i); p_append_str(&key[0], 64, "/type")
+        if !mpv_get_str(e, &key[0], &tv[0], 32) { i += 1; continue }
+        var kind: i32 = 0
+        if p_eq_ci(&tv[0], "video".ptr as *u8) { kind = TRK_VIDEO }
+        else if p_eq_ci(&tv[0], "audio".ptr as *u8) { kind = TRK_AUDIO }
+        else if p_eq_ci(&tv[0], "sub".ptr as *u8) { kind = TRK_SUB }
+        else { i += 1; continue }
+        let t = &e.tracks[out_n]
+        p_memset(t as *u8, 0, sizeof(MediaTrack))
+        t.kind = kind
+        var idv: i64 = 0
+        p_copy_str(&key[0], 64, "track-list/"); p_append_i64(&key[0], 64, i); p_append_str(&key[0], 64, "/id")
+        if !mpv_get_i64(e, &key[0], &idv) { i += 1; continue }
+        t.id = idv as i32
+        p_copy_str(&key[0], 64, "track-list/"); p_append_i64(&key[0], 64, i); p_append_str(&key[0], 64, "/title")
+        let _t1 = mpv_get_str(e, &key[0], &t.title[0], 96)
+        p_copy_str(&key[0], 64, "track-list/"); p_append_i64(&key[0], 64, i); p_append_str(&key[0], 64, "/lang")
+        let _t2 = mpv_get_str(e, &key[0], &t.lang[0], 16)
+        p_copy_str(&key[0], 64, "track-list/"); p_append_i64(&key[0], 64, i); p_append_str(&key[0], 64, "/codec")
+        let _t3 = mpv_get_str(e, &key[0], &t.codec[0], 24)
+        p_copy_str(&key[0], 64, "track-list/"); p_append_i64(&key[0], 64, i); p_append_str(&key[0], 64, "/selected")
+        let _t4 = mpv_get_flag(e, &key[0], &t.selected)
+        p_copy_str(&key[0], 64, "track-list/"); p_append_i64(&key[0], 64, i); p_append_str(&key[0], 64, "/default")
+        let _t5 = mpv_get_flag(e, &key[0], &t.is_default)
+        out_n += 1
+        i += 1
+    }
+    e.track_count = out_n
+    atomic_store_i32(&e.dirty_gen, atomic_load_i32(&e.dirty_gen) + 1)
+}
+
+fn mpv_sync_mute_sub(e: *MpvEngine, pos_ms: i64, now_ms: i64) -> void {
+    let eff_mute = e.user_muted || e.overlay.is_zone_muted
+    var mi: i32 = 0; if eff_mute { mi = 1 }
+    if e.last_sent_mute != mi {
+        mpv_set_flag(e, "mute", eff_mute)
+        e.last_sent_mute = mi
+    }
+    if e.sub_visible {
+        let hide = sub_should_hide_at(pos_ms, e.sub_delay_ms, &e.cues[0], e.cue_count, e.autoskip,
+            e.overlay.is_zone_muted || e.overlay.is_zone_blurred || e.overlay.is_curtain_active)
+        var sv: i32 = 1; if hide { sv = 0 }
+        if e.last_sent_sub_vis != sv {
+            mpv_set_flag(e, "sub-visibility", !hide)
+            e.last_sent_sub_vis = sv
+        }
+    }
+    if e.curtain_timeout_ms > 0 && now_ms >= e.curtain_timeout_ms {
+        e.curtain_timeout_ms = 0
+        as_on_seek_completed(e.autoskip)
+        e.overlay.is_curtain_active = false
+        e.overlay.is_zone_muted = false
+        atomic_store_i32(&e.dirty_gen, atomic_load_i32(&e.dirty_gen) + 1)
+    }
+}
+
+fn mpv_exec_skip_cmd(e: *MpvEngine, cmd: AsCommand, now_ms: i64) -> void {
+    if cmd.kind == AS_CMD_SEEK_TO {
+        e.overlay.is_curtain_active = true
+        e.curtain_timeout_ms = now_ms + 700
+        mpv_set_flag(e, "mute", true); e.last_sent_mute = 1
+        var sec: [32]u8 = [0; 32]
+        mpv_fmt_sec(&sec[0], 32, cmd.target_ms)
+        mpv_cmd3(e, "seek".ptr as *u8, &sec[0], "absolute+exact".ptr as *u8)
+        e.seek_guard_target = cmd.target_ms
+        e.seek_guard_until = now_ms + 700
+        if cmd.show_undo { e.evt_undo_banner = true }
+        atomic_store_i32(&e.dirty_gen, atomic_load_i32(&e.dirty_gen) + 1)
+    } else if cmd.kind == AS_CMD_COMPLETE {
+        e.ended = true; e.playing = false; e.paused = true
+        e.overlay.is_curtain_active = true
+        mpv_set_flag(e, "mute", true); e.last_sent_mute = 1
+        mpv_set_flag(e, "pause", true)
+        e.evt_skip_complete = true
+        atomic_store_i32(&e.dirty_gen, atomic_load_i32(&e.dirty_gen) + 1)
+    }
+}
+
+fn mpv_eval_tick(e: *MpvEngine, pos_ms: i64, now_ms: i64) -> void {
+    if e.scrubbing || !e.loaded { return }
+    if e.seek_guard_target >= 0 && now_ms < e.seek_guard_until {
+        var diff = pos_ms - e.seek_guard_target
+        if diff < 0 { diff = 0 - diff }
+        if diff <= 1200 { e.seek_guard_target = -1; e.seek_guard_until = 0 }
+        else { return }
+    }
+    if e.ab_set_a && e.ab_set_b && e.ab_b_ms > e.ab_a_ms && pos_ms >= e.ab_b_ms {
+        var sec: [32]u8 = [0; 32]
+        mpv_fmt_sec(&sec[0], 32, e.ab_a_ms)
+        mpv_cmd3(e, "seek".ptr as *u8, &sec[0], "absolute+exact".ptr as *u8)
+        return
+    }
+    let sp = (e.speed_pct as f64) / 100.0
+    let cmd = as_on_position(e.autoskip, pos_ms, e.dur_ms, sp, now_ms, &e.overlay)
+    mpv_sync_mute_sub(e, pos_ms, now_ms)
+    mpv_exec_skip_cmd(e, cmd, now_ms)
+}
+
+fn mpv_create_instance(e: *MpvEngine) -> bool {
+    if e.ctx != null { return true }
+    let ctx = mpv_create()
+    if ctx == null {
+        p_copy_str(&e.error_msg[0], 256, "mpv_create() returned null")
+        e.has_error = true
+        return false
+    }
+    let _o0 = mpv_set_option_string(ctx, "config".ptr as ptr, "yes".ptr as ptr)
+    if e.config_dir[0] != 0 { let _oc = mpv_set_option_string(ctx, "config-dir".ptr as ptr, &e.config_dir[0] as ptr) }
+    let _ov = mpv_set_option_string(ctx, "vo".ptr as ptr, "null".ptr as ptr)
+    let _og = mpv_set_option_string(ctx, "gpu-context".ptr as ptr, "android".ptr as ptr)
+    let _oe = mpv_set_option_string(ctx, "opengl-es".ptr as ptr, "yes".ptr as ptr)
+    let _oh = mpv_set_option_string(ctx, "hwdec".ptr as ptr, mpv_hwdec_val(e.decoder_mode).ptr as ptr)
+    let _ohc = mpv_set_option_string(ctx, "hwdec-codecs".ptr as ptr, "all".ptr as ptr)
+    let _ok1 = mpv_set_option_string(ctx, "keepaspect".ptr as ptr, "yes".ptr as ptr)
+    let _ok2 = mpv_set_option_string(ctx, "keepaspect-window".ptr as ptr, "no".ptr as ptr)
+    let _or = mpv_set_option_string(ctx, "video-rotate".ptr as ptr, "auto".ptr as ptr)
+    let _oa = mpv_set_option_string(ctx, "ao".ptr as ptr, "audiotrack,opensles".ptr as ptr)
+    let _ohs = mpv_set_option_string(ctx, "hr-seek".ptr as ptr, "yes".ptr as ptr)
+    let _ohf = mpv_set_option_string(ctx, "hr-seek-framedrop".ptr as ptr, "yes".ptr as ptr)
+    let _opc = mpv_set_option_string(ctx, "audio-pitch-correction".ptr as ptr, "yes".ptr as ptr)
+    let _ovm = mpv_set_option_string(ctx, "volume-max".ptr as ptr, "200".ptr as ptr)
+    let _oko = mpv_set_option_string(ctx, "keep-open".ptr as ptr, "yes".ptr as ptr)
+    let _oef = mpv_set_option_string(ctx, "embeddedfonts".ptr as ptr, "yes".ptr as ptr)
+    let _osa = mpv_set_option_string(ctx, "sub-ass".ptr as ptr, "yes".ptr as ptr)
+    if e.fonts_dir[0] != 0 { let _ofd = mpv_set_option_string(ctx, "sub-fonts-dir".ptr as ptr, &e.fonts_dir[0] as ptr) }
+    let _osc = mpv_set_option_string(ctx, "sub-codepage".ptr as ptr, "auto".ptr as ptr)
+    let _osau = mpv_set_option_string(ctx, "sub-auto".ptr as ptr, "no".ptr as ptr)
+    let _odm = mpv_set_option_string(ctx, "demuxer-max-bytes".ptr as ptr, "32MiB".ptr as ptr)
+    let _odb = mpv_set_option_string(ctx, "demuxer-max-back-bytes".ptr as ptr, "16MiB".ptr as ptr)
+    let _rl = mpv_request_log_messages(ctx, "error".ptr as ptr)
+    if mpv_initialize(ctx) < 0 {
+        p_copy_str(&e.error_msg[0], 256, "mpv_initialize() failed")
+        e.has_error = true
+        mpv_terminate_destroy(ctx)
+        return false
+    }
+    let _o1 = mpv_observe_property(ctx, MPV_PROP_TIME_POS, "time-pos".ptr as ptr, MPV_FMT_DOUBLE)
+    let _o2 = mpv_observe_property(ctx, MPV_PROP_DURATION, "duration".ptr as ptr, MPV_FMT_DOUBLE)
+    let _o3 = mpv_observe_property(ctx, MPV_PROP_PAUSE, "pause".ptr as ptr, MPV_FMT_FLAG)
+    let _o4 = mpv_observe_property(ctx, MPV_PROP_EOF, "eof-reached".ptr as ptr, MPV_FMT_FLAG)
+    let _o5 = mpv_observe_property(ctx, MPV_PROP_CACHE, "paused-for-cache".ptr as ptr, MPV_FMT_FLAG)
+    let _o6 = mpv_observe_property(ctx, MPV_PROP_TRACK_CNT, "track-list/count".ptr as ptr, MPV_FMT_INT64)
+    let _o7 = mpv_observe_property(ctx, MPV_PROP_VID_W, "video-params/w".ptr as ptr, MPV_FMT_INT64)
+    let _o8 = mpv_observe_property(ctx, MPV_PROP_VID_H, "video-params/h".ptr as ptr, MPV_FMT_INT64)
+    let _o9 = mpv_observe_property(ctx, MPV_PROP_VID_ASPECT, "video-params/aspect".ptr as ptr, MPV_FMT_DOUBLE)
+    let _o10 = mpv_observe_property(ctx, MPV_PROP_HWDEC, "hwdec-current".ptr as ptr, MPV_FMT_STRING)
+    p_spin_lock(&e.lock)
+    e.ctx = ctx
+    mpv_apply_sub_style(e)
+    p_spin_unlock(&e.lock)
+    return true
+}
+
+fn mpv_sync_surface(e: *MpvEngine) -> void {
+    if e.ctx == null { return }
+    if e.surf_w > 0 && e.surf_h > 0 {
+        var sz: [32]u8 = [0; 32]
+        p_append_i64(&sz[0], 32, e.surf_w as i64)
+        p_append_ch(&sz[0], 32, 120)
+        p_append_i64(&sz[0], 32, e.surf_h as i64)
+        mpv_set_str(e, "android-surface-size".ptr as *u8, &sz[0])
+    }
+    if e.wid_val != 0 {
+        mpv_set_i64(e, "wid", e.wid_val)
+        mpv_set_s(e, "vo", "gpu")
+        mpv_set_s(e, "vid", "auto")
+    } else {
+        mpv_set_s(e, "vo", "null")
+        mpv_set_i64(e, "wid", 0)
+    }
+}
+
+fn mpv_do_load_now(e: *MpvEngine) -> void {
+    if e.ctx == null || e.wid_val == 0 { return }
+    if e.active_path[0] == 0 && e.active_uri[0] == 0 { return }
+    e.pending_load = false
+    e.loaded = false; e.ended = false; e.has_error = false
+    e.last_sent_mute = -1; e.last_sent_sub_vis = -1
+    mpv_set_s(e, "hwdec", mpv_hwdec_val(e.decoder_mode))
+    if !e.pending_resume_is_reload {
+        mpv_set_f64(e, "speed", 1.0); e.speed_pct = 100
+        mpv_set_f64(e, "sub-delay", 0.0); e.sub_delay_ms = 0
+        mpv_set_flag(e, "sub-visibility", true); e.sub_visible = true
+        mpv_set_f64(e, "video-zoom", 0.0); e.zoom_scale = 1.0
+        mpv_set_f64(e, "video-pan-x", 0.0); e.pan_x = 0.0
+        mpv_set_f64(e, "video-pan-y", 0.0); e.pan_y = 0.0
+        mpv_set_flag(e, "mute", e.user_muted)
+        if e.user_muted { e.last_sent_mute = 1 } else { e.last_sent_mute = 0 }
+    }
+    var target: [1024]u8 = [0; 1024]
+    if e.active_path[0] != 0 && p_file_readable(&e.active_path[0]) {
+        p_copy_cstr(&target[0], 1024, &e.active_path[0])
+    } else if e.active_fd >= 0 {
+        p_copy_str(&target[0], 1024, "fd://")
+        p_append_i64(&target[0], 1024, e.active_fd as i64)
+    } else {
+        p_copy_cstr(&target[0], 1024, &e.active_uri[0])
+    }
+    mpv_cmd3(e, "loadfile".ptr as *u8, &target[0], "replace".ptr as *u8)
+}
+
+fn mpv_handle_event(e: *MpvEngine, ev: *MpvEvent, now_ms: i64) -> void {
+    let eid = ev.event_id
+    if eid == MPV_EVT_START_FILE {
+        e.started_gen = e.load_gen
+        e.loaded = false
+    } else if eid == MPV_EVT_FILE_LOADED {
+        e.loaded = true; e.ended = false
+        var d: f64 = 0.0
+        if mpv_get_f64(e, "duration", &d) && d > 0.0 { e.dur_ms = (d * 1000.0) as i64 }
+        let _h = mpv_get_str(e, "hwdec-current".ptr as *u8, &e.active_hwdec[0], 32)
+        var si: usize = 0
+        while si < e.ext_sub_count {
+            if p_file_readable(&e.ext_subs[si][0]) {
+                var mode_s: str = "auto"; if si == 0 { mode_s = "select" }
+                mpv_cmd3(e, "sub-add".ptr as *u8, &e.ext_subs[si][0], mode_s.ptr as *u8)
+            }
+            si += 1
+        }
+        mpv_refresh_tracks(e)
+        if e.pending_resume_ms > 0 {
+            let r_ms = e.pending_resume_ms
+            let is_rl = e.pending_resume_is_reload
+            e.pending_resume_ms = 0; e.pending_resume_is_reload = false
+            var target = r_ms
+            if !is_rl { target = as_on_user_seek(e.autoskip, 0, r_ms, e.dur_ms) }
+            var sec: [32]u8 = [0; 32]
+            mpv_fmt_sec(&sec[0], 32, target)
+            mpv_cmd3(e, "seek".ptr as *u8, &sec[0], "absolute+exact".ptr as *u8)
+            e.pos_ms = target
+        } else {
+            let ini = as_on_initial_load(e.autoskip, e.dur_ms, now_ms)
+            if ini.kind != AS_CMD_NONE {
+                mpv_exec_skip_cmd(e, ini, now_ms)
+                if ini.kind == AS_CMD_COMPLETE { return }
+            }
+        }
+        mpv_set_flag(e, "pause", false)
+        atomic_store_i32(&e.dirty_gen, atomic_load_i32(&e.dirty_gen) + 1)
+    } else if eid == MPV_EVT_PLAYBACK_RST {
+        e.curtain_timeout_ms = 0
+        var tpos: f64 = -1.0
+        if mpv_get_f64(e, "time-pos", &tpos) && tpos >= 0.0 {
+            let pms = (tpos * 1000.0) as i64
+            if e.seek_guard_target >= 0 {
+                var diff = pms - e.seek_guard_target; if diff < 0 { diff = 0 - diff }
+                if diff <= 1500 { e.seek_guard_target = -1; e.seek_guard_until = 0 }
+            }
+        }
+        as_on_seek_completed(e.autoskip)
+        e.buffering = false
+        e.overlay.is_curtain_active = false
+        mpv_sync_mute_sub(e, e.pos_ms, now_ms)
+        atomic_store_i32(&e.dirty_gen, atomic_load_i32(&e.dirty_gen) + 1)
+    } else if eid == MPV_EVT_VIDEO_RECONFIG {
+        if e.surf_w > 0 && e.surf_h > 0 { mpv_sync_surface(e) }
+        var v64: i64 = 0
+        if mpv_get_i64(e, "video-params/w".ptr as *u8, &v64) && v64 > 0 { e.vid_w = v64 as i32 }
+        if mpv_get_i64(e, "video-params/h".ptr as *u8, &v64) && v64 > 0 { e.vid_h = v64 as i32 }
+        var da: f64 = 0.0
+        if mpv_get_f64(e, "video-params/aspect", &da) && da > 0.0 { e.vid_aspect = da }
+        atomic_store_i32(&e.dirty_gen, atomic_load_i32(&e.dirty_gen) + 1)
+    } else if eid == MPV_EVT_END_FILE {
+        if e.started_gen != e.load_gen { return }
+        var eof = false
+        let _ef = mpv_get_flag(e, "eof-reached".ptr as *u8, &eof)
+        if !e.loaded && !eof {
+            var nxt: i32 = -1
+            if e.decoder_mode == DEC_AUTO { nxt = DEC_SW }
+            else if e.decoder_mode == DEC_HW { nxt = DEC_HW_PLUS }
+            else if e.decoder_mode == DEC_HW_PLUS { nxt = DEC_SW }
+            if nxt >= 0 {
+                e.decoder_mode = nxt
+                e.evt_fallback = true; e.evt_fallback_to = nxt
+                e.pending_resume_ms = e.pos_ms
+                e.pending_resume_is_reload = true
+                e.load_gen += 1
+                mpv_do_load_now(e)
+            } else {
+                p_copy_str(&e.error_msg[0], 256, "Gagal memutar video pada semua mode dekoder")
+                e.has_error = true; e.playing = false
+                atomic_store_i32(&e.dirty_gen, atomic_load_i32(&e.dirty_gen) + 1)
+            }
+        } else if eof {
+            e.ended = true; e.playing = false; e.paused = true
+            e.evt_eof = true
+            atomic_store_i32(&e.dirty_gen, atomic_load_i32(&e.dirty_gen) + 1)
+        }
+    } else if eid == MPV_EVT_PROP_CHANGE && ev.data != null {
+        let prop = ev.data as *MpvEventProp
+        let rid = ev.reply_userdata
+        if rid == MPV_PROP_TIME_POS && prop.format == MPV_FMT_DOUBLE && prop.data != null {
+            let v = *(prop.data as *f64)
+            if v >= 0.0 {
+                let pms = (v * 1000.0) as i64
+                if e.seek_guard_target < 0 || now_ms >= e.seek_guard_until {
+                    e.pos_ms = pms
+                    mpv_eval_tick(e, pms, now_ms)
+                }
+            }
+        } else if rid == MPV_PROP_DURATION && prop.format == MPV_FMT_DOUBLE && prop.data != null {
+            let v = *(prop.data as *f64)
+            if v >= 0.0 { e.dur_ms = (v * 1000.0) as i64 }
+        } else if rid == MPV_PROP_PAUSE && prop.format == MPV_FMT_FLAG && prop.data != null {
+            let pz = (*(prop.data as *i32)) != 0
+            e.paused = pz; e.playing = !pz
+            atomic_store_i32(&e.dirty_gen, atomic_load_i32(&e.dirty_gen) + 1)
+        } else if rid == MPV_PROP_CACHE && prop.format == MPV_FMT_FLAG && prop.data != null {
+            e.buffering = (*(prop.data as *i32)) != 0
+            atomic_store_i32(&e.dirty_gen, atomic_load_i32(&e.dirty_gen) + 1)
+        } else if rid == MPV_PROP_EOF && prop.format == MPV_FMT_FLAG && prop.data != null {
+            if (*(prop.data as *i32)) != 0 { e.ended = true; e.playing = false; e.evt_eof = true }
+        } else if rid == MPV_PROP_TRACK_CNT {
+            mpv_refresh_tracks(e)
+        } else if rid == MPV_PROP_VID_W && prop.format == MPV_FMT_INT64 && prop.data != null {
+            e.vid_w = (*(prop.data as *i64)) as i32
+        } else if rid == MPV_PROP_VID_H && prop.format == MPV_FMT_INT64 && prop.data != null {
+            e.vid_h = (*(prop.data as *i64)) as i32
+        } else if rid == MPV_PROP_VID_ASPECT && prop.format == MPV_FMT_DOUBLE && prop.data != null {
+            let a = *(prop.data as *f64); if a > 0.0 { e.vid_aspect = a }
+        } else if rid == MPV_PROP_HWDEC && prop.format == MPV_FMT_STRING && prop.data != null {
+            let sp = *(prop.data as *ptr) as *u8
+            if (sp as usize) != 0 { p_copy_cstr(&e.active_hwdec[0], 32, sp) }
+        }
+    }
+}
+
+fn mpv_thread_main(arg: ptr) -> ptr {
+    let e = arg as *MpvEngine
+    var last_poll: i64 = 0
+    while atomic_load_i32(&e.quit_req) == 0 {
+        if e.ctx == null {
+            // Create & initialize libmpv outside the spinlock so UI thread never stalls
+            let _ok = mpv_create_instance(e)
+            if e.ctx == null { p_sleep_ms(50); continue }
+        }
+        p_spin_lock(&e.lock)
+        if e.pending_reattach && e.ctx != null {
+            e.pending_reattach = false
+            mpv_sync_surface(e)
+        }
+        if e.pending_load && e.ctx != null && e.wid_val != 0 {
+            mpv_do_load_now(e)
+        }
+        let c = e.ctx
+        p_spin_unlock(&e.lock)
+        if c == null { p_sleep_ms(50); continue }
+
+        let ev_p = mpv_wait_event(c, 0.04) as *MpvEvent
+        let now = p_mono_ms()
+        if ev_p != null && ev_p.event_id != MPV_EVT_NONE {
+            p_spin_lock(&e.lock)
+            mpv_handle_event(e, ev_p, now)
+            p_spin_unlock(&e.lock)
+        }
+        if now - last_poll >= 40 {
+            last_poll = now
+            p_spin_lock(&e.lock)
+            if e.loaded && e.playing && !e.scrubbing {
+                var tp: f64 = 0.0
+                if mpv_get_f64(e, "time-pos", &tp) && tp >= 0.0 {
+                    let pms = (tp * 1000.0) as i64
+                    e.pos_ms = pms
+                    mpv_eval_tick(e, pms, now)
+                }
+            } else if e.curtain_timeout_ms > 0 && now >= e.curtain_timeout_ms {
+                mpv_sync_mute_sub(e, e.pos_ms, now)
+            }
+            p_spin_unlock(&e.lock)
+        }
+    }
+    p_spin_lock(&e.lock)
+    if e.ctx != null {
+        mpv_terminate_destroy(e.ctx)
+        e.ctx = null
+    }
+    p_spin_unlock(&e.lock)
+    return null
+}
+
+fn mpv_ensure_started(e: *MpvEngine) -> void {
+    if e.thread_started { return }
+    e.thread_started = true
+    atomic_store_i32(&e.quit_req, 0)
+    let _ok = p_spawn(fn_addr(mpv_thread_main), e as ptr)
+}
+
+fn mpv_stop(e: *MpvEngine) -> void {
+    atomic_store_i32(&e.quit_req, 1)
+    if e.ctx != null { mpv_wakeup(e.ctx) }
+}
+
+fn mpv_seek_to(e: *MpvEngine, raw_ms: i64, user_gesture: bool, exact: bool) -> void {
+    p_spin_lock(&e.lock)
+    var tgt = raw_ms
+    if user_gesture { tgt = as_on_user_seek(e.autoskip, e.pos_ms, raw_ms, e.dur_ms) }
+    else {
+        if tgt < 0 { tgt = 0 }
+        if e.dur_ms > 0 && tgt > e.dur_ms { tgt = e.dur_ms }
+    }
+    if user_gesture && e.overlay.is_curtain_active && !as_is_in_skip_zone(e.autoskip, tgt) {
+        as_on_seek_completed(e.autoskip)
+        e.overlay.is_curtain_active = false
+    }
+    var sec: [32]u8 = [0; 32]
+    mpv_fmt_sec(&sec[0], 32, tgt)
+    var md: str = "absolute"; if exact { md = "absolute+exact" }
+    let now = p_mono_ms()
+    e.seek_guard_target = tgt; e.seek_guard_until = now + 700
+    e.pos_ms = tgt; e.ended = false
+    mpv_cmd3(e, "seek".ptr as *u8, &sec[0], md.ptr as *u8)
+    p_spin_unlock(&e.lock)
+}
+
+fn mpv_scrub_preview(e: *MpvEngine, raw_ms: i64) -> void {
+    p_spin_lock(&e.lock)
+    var tgt = raw_ms
+    if tgt < 0 { tgt = 0 }
+    if e.dur_ms > 0 && tgt > e.dur_ms { tgt = e.dur_ms }
+    if as_disable_scrub_at(e.autoskip, tgt) { p_spin_unlock(&e.lock); return }
+    let now = p_mono_ms()
+    e.seek_guard_target = tgt; e.seek_guard_until = now + 500
+    e.pos_ms = tgt
+    var sec: [32]u8 = [0; 32]
+    mpv_fmt_sec(&sec[0], 32, tgt)
+    mpv_cmd3(e, "seek".ptr as *u8, &sec[0], "absolute+keyframes".ptr as *u8)
+    p_spin_unlock(&e.lock)
+}
+
+fn mpv_set_play_paused(e: *MpvEngine, paused: bool) -> void {
+    p_spin_lock(&e.lock)
+    mpv_set_flag(e, "pause", paused)
+    e.paused = paused; e.playing = !paused
+    p_spin_unlock(&e.lock)
+}
+
+fn mpv_set_speed_pct(e: *MpvEngine, pct: i32) -> void {
+    var p = pct; if p < 25 { p = 25 }; if p > 400 { p = 400 }
+    p_spin_lock(&e.lock)
+    e.speed_pct = p
+    mpv_set_f64(e, "speed", (p as f64) / 100.0)
+    p_spin_unlock(&e.lock)
+}
+
+fn mpv_set_boost(e: *MpvEngine, pct: i32) -> void {
+    var p = pct; if p < 100 { p = 100 }; if p > 200 { p = 200 }
+    p_spin_lock(&e.lock)
+    e.boost_pct = p
+    mpv_set_f64(e, "volume", p as f64)
+    mpv_apply_af(e)
+    p_spin_unlock(&e.lock)
+}
+
+fn mpv_set_zoom_pan(e: *MpvEngine, scale: f32, px: f32, py: f32) -> void {
+    var s = scale; if s < 1.0 { s = 1.0 }; if s > 4.0 { s = 4.0 }
+    var x = px; if x < -1.0 { x = -1.0 }; if x > 1.0 { x = 1.0 }
+    var y = py; if y < -1.0 { y = -1.0 }; if y > 1.0 { y = 1.0 }
+    var lz: f64 = 0.0
+    var t = s as f64
+    while t >= 2.0 { lz = lz + 1.0; t = t * 0.5 }
+    lz = lz + (t - 1.0) * (1.442695 - 0.442695 * (t - 1.0))
+    p_spin_lock(&e.lock)
+    e.zoom_scale = s; e.pan_x = x; e.pan_y = y
+    mpv_set_f64(e, "video-zoom", lz)
+    mpv_set_f64(e, "video-pan-x", x as f64)
+    mpv_set_f64(e, "video-pan-y", y as f64)
+    p_spin_unlock(&e.lock)
+}
+
+fn mpv_select_track(e: *MpvEngine, kind: i32, track_id: i32) -> void {
+    p_spin_lock(&e.lock)
+    var prop: str = "sid"
+    if kind == TRK_VIDEO { prop = "vid" }
+    else if kind == TRK_AUDIO { prop = "aid" }
+    var vbuf: [16]u8 = [0; 16]
+    if track_id < 0 { p_copy_str(&vbuf[0], 16, "no") }
+    else { p_append_i64(&vbuf[0], 16, track_id as i64) }
+    mpv_set_str(e, prop.ptr as *u8, &vbuf[0])
+    mpv_refresh_tracks(e)
+    p_spin_unlock(&e.lock)
+}
+
+fn mpv_add_ext_sub(e: *MpvEngine, path_z: *u8) -> void {
+    p_spin_lock(&e.lock)
+    if e.ext_sub_count < 8 {
+        p_copy_cstr(&e.ext_subs[e.ext_sub_count][0], 512, path_z)
+        e.ext_sub_count += 1
+    }
+    if e.loaded && e.ctx != null {
+        mpv_cmd3(e, "sub-add".ptr as *u8, path_z, "select".ptr as *u8)
+        mpv_refresh_tracks(e)
+    }
+    p_spin_unlock(&e.lock)
+}
+
+#endif

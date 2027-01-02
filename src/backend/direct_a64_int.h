@@ -34,6 +34,9 @@ enum A64SymId {
     A64S_UI_NODES,
     A64S_UI_TEXTS,
     A64S_UI_INIT_STRS,
+    A64S_UI_DIRTY,
+    A64S_CZI_SPEC,
+    A64S_RT_EMPTY,
     A64S_CA_STATE,
     A64S_CA_PTRS,
     A64S_CA_RO,
@@ -86,6 +89,14 @@ void a64_emit_fmt_stubs(DirectBin *c, A64FixList *fl, A64FmtOffs *out);
 void a64_emit_lx_ui_stubs(
     DirectBin *c, A64FixList *fl, const DirectUiLayout *ul,
     UiStubOffs *out, size_t *paint_off_out
+);
+typedef struct CziJniOffs {
+    size_t offs[8];
+    size_t sizes[8];
+} CziJniOffs;
+void a64_emit_czi_so_stubs(
+    DirectBin *c, A64FixList *fl, const DirectUiLayout *ul,
+    UiStubOffs *ui_out, CziJniOffs *jni_out
 );
 void a64_emit_lx_cairo_ui_stubs(
     DirectBin *c, A64FixList *fl, const DirectUiLayout *ul,

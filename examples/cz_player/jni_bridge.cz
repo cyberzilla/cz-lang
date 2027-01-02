@@ -1,0 +1,71 @@
+// examples/cz_player/jni_bridge.cz — Generic CzHost JNI entrypoints for libczplayer.so (ARM64)
+// ZERO local Java files, ZERO Gradle, ZERO NDK, ZERO libplayer.so!
+// Calls libmpv.so & libavcodec.so directly from pure Cz-lang over reusable CzHost (embedded in cz.exe).
+use player_plat
+use pbf_core
+use autoskip_ctrl
+use subtitle_util
+use player_store
+use mpv_engine
+use std.jni
+use app_ui
+use ui "main.czi"
+
+#if target.os == "android"
+
+state g_jvm_ptr: ptr = null
+
+fn JNI_OnLoad(vm: ptr, _reserved: ptr) -> i32 {
+    g_jvm_ptr = vm
+    return JNI_VERSION_1_6
+}
+
+fn Java_com_czlang_host_CzActivity_czOnCreate(env: ptr, _thiz: ptr, act: ptr, jdir: ptr, jintent_url: ptr) -> void {
+    app_on_create(env, act, g_jvm_ptr, jdir, jintent_url)
+}
+
+fn Java_com_czlang_host_CzActivity_czOnIntent(env: ptr, _thiz: ptr, jurl: ptr) -> void {
+    app_on_intent(env, jurl)
+}
+
+fn Java_com_czlang_host_CzActivity_czOnEvent(env: ptr, _thiz: ptr, kind: i32, id: i32, arg1: i32, jtext: ptr) -> void {
+    app_on_event(env, kind, id, arg1, jtext)
+}
+
+fn Java_com_czlang_host_CzActivity_czOnTick(env: ptr, _thiz: ptr, now_ms: i64, _online: i32, _wifi: i32) -> void {
+    app_on_tick(env, now_ms)
+}
+
+fn Java_com_czlang_host_CzActivity_czOnDestroy(env: ptr, _thiz: ptr) -> void {
+    app_on_destroy(env)
+}
+
+fn Java_com_czlang_host_CzActivity_czOnSurface(env: ptr, _thiz: ptr, id: i32, kind: i32, surf: ptr, w: i32, h: i32) -> void {
+    app_on_surface(env, id, kind, surf, w, h)
+}
+
+fn Java_com_czlang_host_CzActivity_czOnTouch(env: ptr, _thiz: ptr, id: i32, action: i32, x0: f32, y0: f32, x1: f32, y1: f32, cnt: i32, vw: i32, vh: i32) -> void {
+    app_on_touch(env, id, action, x0, y0, x1, y1, cnt, vw, vh)
+}
+
+fn Java_com_czlang_host_CzActivity_czOnActivityResult(env: ptr, _thiz: ptr, req: i32, ok: i32, juri: ptr, jname: ptr, sz: i64) -> void {
+    app_on_result(env, req, ok != 0, juri, jname, sz)
+}
+
+fn Java_com_czlang_host_CzActivity_czOnBack(env: ptr, _thiz: ptr) -> bool {
+    return app_on_back(env)
+}
+
+fn Java_com_czlang_host_CzActivity_czOnPause(env: ptr, _thiz: ptr) -> void {
+    app_on_pause(env)
+}
+
+fn Java_com_czlang_host_CzActivity_czOnResume(env: ptr, _thiz: ptr) -> void {
+    app_on_resume(env)
+}
+
+#else
+fn main() -> i32 {
+    return 0
+}
+#endif

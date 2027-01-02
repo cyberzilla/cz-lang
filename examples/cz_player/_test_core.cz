@@ -1,0 +1,387 @@
+// examples/cz_player/_test_core.cz — Windows unit test suite for czPlayer pure-Cz core
+// Ports all 16 tests from PbfAndAutoSkipTest.kt & EdgeCaseAndSubtitleTest.kt + PBKDF2 PIN + PlayerStore.
+use player_plat
+use pbf_core
+use autoskip_ctrl
+use subtitle_util
+use player_store
+
+state g_pass: i32 = 0
+state g_fail: i32 = 0
+
+fn chk(ok: bool, name: str) -> void {
+    if ok {
+        g_pass += 1
+        p_print_z("PASS: ".ptr as *u8)
+    } else {
+        g_fail += 1
+        p_print_z("FAIL: ".ptr as *u8)
+    }
+    p_print_z(name.ptr as *u8)
+    p_print_z("\n".ptr as *u8)
+}
+
+fn make_u16le(utf8: str, with_bom: bool, out_len: *usize) -> ptr {
+    let raw = pbf_encode_utf16le_bom(utf8.ptr as *u8, p_cstrlen(utf8.ptr as *u8), out_len) as *u8
+    if with_bom { return raw as ptr }
+    let n = *out_len - 2
+    let nb = p_alloc(n + 2) as *u8
+    p_memcpy(nb, ((raw as usize) + 2) as *u8, n)
+    p_free(raw as ptr)
+    *out_len = n
+    return nb as ptr
+}
+
+fn test_1_utf16le_playinfo_star_hex() -> void {
+    let txt = "[PlayInfo]\r\nLastPlayTime=42000\r\n[Bookmark]\r\n1=30000*Adegan *1 [skip]*DEADBEEF00112233\r\n0=5000*Bookmark Favorit*AABB\r\n2=45000*[/skip] End*\r\n"
+    var blen: usize = 0
+    let bytes = make_u16le(txt, true, &blen) as *u8
+    let doc = pbf_parse(bytes, blen)
+    p_free(bytes as ptr)
+    var ok = doc.encoding == PBF_ENC_UTF16LE && doc.has_bom && doc.sec_count == 1 &&
+             p_eq_ci(&doc.other_secs[0].name[0], "PlayInfo".ptr as *u8) &&
+             pbf_find_substr_ci(doc.other_secs[0].raw_ptr as *u8, "LastPlayTime=42000".ptr as *u8) >= 0 &&
+             doc.bm_count == 3
+    if ok {
+        let bm1 = &doc.bookmarks[0] // index 1
+        let bm0 = &doc.bookmarks[1] // index 0
+        ok = ok && p_eq_ci(&bm1.title[0], "Adegan *1 [skip]".ptr as *u8) &&
+             bm1.hex_len == 16 && p_eq_ci(bm1.hex_ptr as *u8, "DEADBEEF00112233".ptr as *u8) &&
+             bm1.is_skip_ctrl && !bm0.is_skip_ctrl
+    }
+    let zones = p_alloc(16 * sizeof(SkipZone)) as *SkipZone
+    let zn = pbf_resolve_zones(doc, false, 0x7FFFFFFFFFFFFFFF, zones, 16)
+    ok = ok && zn == 1 && zones[0].start_ms == 30000 && zones[0].end_ms == 45000 && zones[0].action == SKIP_ACT_SKIP
+    p_free(zones as ptr)
+    pbf_doc_free(doc)
+    chk(ok, "1. UTF-16LE BOM + PlayInfo + star title + hex")
+}
+
+fn test_2_bomless_unicode() -> void {
+    // Japanese opening +15s and Arabic scene [mute] +10s
+    let txt = "[Bookmark]\r\n0=10000*\xe3\x82\xaa\xe3\x83\xbc\xe3\x83\x97\xe3\x83\x8b\xe3\x83\xb3\xe3\x82\xb0 +15s*\r\n1=60000*\xd9\x85\xd8\xb4\xd9\x87\xd8\xaf [mute] +10s*\r\n"
+    var blen: usize = 0
+    let bytes = make_u16le(txt, false, &blen) as *u8
+    let doc = pbf_parse(bytes, blen)
+    p_free(bytes as ptr)
+    let zones = p_alloc(16 * sizeof(SkipZone)) as *SkipZone
+    let zn = pbf_resolve_zones(doc, false, 0x7FFFFFFFFFFFFFFF, zones, 16)
+    let ok = doc.encoding == PBF_ENC_UTF16LE && !doc.has_bom && zn == 2 &&
+             zones[0].action == SKIP_ACT_SKIP && (zones[0].end_ms - zones[0].start_ms) == 15000 &&
+             zones[1].action == SKIP_ACT_MUTE && (zones[1].end_ms - zones[1].start_ms) == 10000
+    p_free(zones as ptr)
+    pbf_doc_free(doc)
+    chk(ok, "2. BOM-less UTF-16LE + Japanese/Arabic + duration")
+}
+
+fn test_3_writer_nondestructive() -> void {
+    let txt = "[PlayInfo]\r\nPlayCount=3\r\n[Bookmark]\r\n0=12000*Catatan Penting*CAFE\r\n"
+    var blen: usize = 0
+    let bytes = make_u16le(txt, true, &blen) as *u8
+    let orig = pbf_parse(bytes, blen)
+    p_free(bytes as ptr)
+    var z: [1]SkipZone = [SkipZone{}]
+    pbf_zone_set(&z[0], 1, 50000, 65000, SKIP_ACT_BLUR, "Segmen Blur".ptr as *u8, -1, -1)
+    let upd = pbf_build_updated(orig, &z[0], 1)
+    var olen: usize = 0
+    let outb = pbf_serialize_utf16le(upd, &olen) as *u8
+    var ok = olen >= 2 && outb[0] == 0xFF && outb[1] == 0xFE
+    let rep = pbf_parse(outb, olen)
+    p_free(outb as ptr)
+    ok = ok && rep.sec_count == 1 && p_eq_ci(&rep.other_secs[0].name[0], "PlayInfo".ptr as *u8) &&
+         pbf_find_substr_ci(rep.other_secs[0].raw_ptr as *u8, "PlayCount=3".ptr as *u8) >= 0
+    var has_bm = false
+    var i: usize = 0
+    while i < rep.bm_count {
+        if p_eq_ci(&rep.bookmarks[i].title[0], "Catatan Penting".ptr as *u8) &&
+           rep.bookmarks[i].hex_ptr != null && p_eq_ci(rep.bookmarks[i].hex_ptr as *u8, "CAFE".ptr as *u8) {
+            has_bm = true
+        }
+        i += 1
+    }
+    let zones = p_alloc(16 * sizeof(SkipZone)) as *SkipZone
+    let zn = pbf_resolve_zones(rep, false, 0x7FFFFFFFFFFFFFFF, zones, 16)
+    ok = ok && has_bm && zn == 1 && zones[0].action == SKIP_ACT_BLUR &&
+         zones[0].start_ms == 50000 && zones[0].end_ms == 65000
+    p_free(zones as ptr); pbf_doc_free(rep); pbf_doc_free(upd); pbf_doc_free(orig)
+    chk(ok, "3. Non-destructive PbfWriter UTF-16LE BOM roundtrip")
+}
+
+fn test_4_merge_skip_over_mute() -> void {
+    var inz: [2]SkipZone = [SkipZone{}; 2]
+    pbf_zone_set(&inz[0], 1, 10000, 25000, SKIP_ACT_MUTE, "M".ptr as *u8, 0, -1)
+    pbf_zone_set(&inz[1], 2, 15000, 20000, SKIP_ACT_SKIP, "S".ptr as *u8, 1, -1)
+    var outz: [8]SkipZone = [SkipZone{}; 8]
+    let n = pbf_normalize_zones(&inz[0], 2, &outz[0], 8, 0x7FFFFFFFFFFFFFFF)
+    let ok = n == 3 &&
+             outz[0].start_ms == 10000 && outz[0].end_ms == 15000 && outz[0].action == SKIP_ACT_MUTE &&
+             outz[1].start_ms == 15000 && outz[1].end_ms == 20000 && outz[1].action == SKIP_ACT_SKIP &&
+             outz[2].start_ms == 20000 && outz[2].end_ms == 25000 && outz[2].action == SKIP_ACT_MUTE
+    chk(ok, "4. Merge overlapping zones (SKIP > MUTE)")
+}
+
+fn test_5_strict_controller() -> void {
+    let c = p_alloc(sizeof(AsController)) as *AsController
+    var zs: [2]SkipZone = [SkipZone{}; 2]
+    pbf_zone_set(&zs[0], 10, 60000, 90000, SKIP_ACT_SKIP, "Adegan 1".ptr as *u8, 0, -1)
+    pbf_zone_set(&zs[1], 20, 120000, 130000, SKIP_ACT_BLUR, "Blur 1".ptr as *u8, 1, -1)
+    var st = as_default_settings(); st.lookahead_ms = 150
+    as_configure(c, &zs[0], 2, st)
+    var ov = AsOverlayState{}
+    let cmd = as_on_position(c, 59880, 300000, 1.0, 1000, &ov)
+    var ok = !as_show_seekbar_markers(c) && as_disable_scrub_at(c, 75000) &&
+             cmd.kind == AS_CMD_SEEK_TO && cmd.target_ms == 90000 && cmd.show_curtain && !cmd.show_undo &&
+             ov.is_curtain_active && ov.is_zone_muted && as_undo_last_skip(c) < 0
+    as_on_seek_completed(c)
+    let cmd2 = as_on_position(c, 125000, 300000, 1.0, 2000, &ov)
+    ok = ok && cmd2.kind == AS_CMD_NONE && ov.is_zone_blurred && ov.is_zone_muted
+    ok = ok && as_on_user_seek(c, 92000, 82000, 300000) == 55000
+    ok = ok && as_on_user_seek(c, 10000, 70000, 300000) == 90000
+    p_free(c as ptr)
+    chk(ok, "5. AutoSkip STRICT lookahead, blur+mute, rewind, no undo")
+}
+
+fn test_6_convenience_undo() -> void {
+    let c = p_alloc(sizeof(AsController)) as *AsController
+    var z: [1]SkipZone = [SkipZone{}]
+    pbf_zone_set(&z[0], 77, 20000, 50000, SKIP_ACT_SKIP, "Intro".ptr as *u8, 0, -1)
+    var st = as_default_settings(); st.profile = AS_PROFILE_CONVENIENCE
+    as_configure(c, &z[0], 1, st)
+    var ov = AsOverlayState{}
+    let cmd = as_on_position(c, 20000, 300000, 1.0, 1000, &ov)
+    var ok = as_show_seekbar_markers(c) && cmd.kind == AS_CMD_SEEK_TO && cmd.show_undo && ov.undo_active
+    let ret = as_undo_last_skip(c)
+    let cmd2 = as_on_position(c, 25000, 300000, 1.0, 2000, &ov)
+    ok = ok && ret == 20000 && cmd2.kind == AS_CMD_NONE
+    p_free(c as ptr)
+    chk(ok, "6. AutoSkip CONVENIENCE bypass + 3s undo")
+}
+
+fn test_7_zero_end_sub() -> void {
+    let c = p_alloc(sizeof(AsController)) as *AsController
+    var zs: [2]SkipZone = [SkipZone{}; 2]
+    pbf_zone_set(&zs[0], 1, 0, 10000, SKIP_ACT_SKIP, "".ptr as *u8, 0, -1)
+    pbf_zone_set(&zs[1], 2, 95000, 100000, SKIP_ACT_SKIP, "".ptr as *u8, 1, -1)
+    as_configure(c, &zs[0], 2, as_default_settings())
+    let ini = as_on_initial_load(c, 100000, 1000)
+    var ov = AsOverlayState{}
+    let ec = as_on_position(c, 94900, 100000, 1.0, 3000, &ov)
+    let ok = ini.kind == AS_CMD_SEEK_TO && ini.target_ms == 10000 &&
+             ec.kind == AS_CMD_COMPLETE &&
+             as_should_suppress_sub(c, 93000, 96000, 3000) &&
+             !as_should_suppress_sub(c, 20000, 22000, 0)
+    p_free(c as ptr)
+    chk(ok, "7. 0ms start, end completion, subtitle delay suppress")
+}
+
+fn test_8_playskip_roundtrip() -> void {
+    let txt = "[PlaySkip]\r\n0=1*6912843*4670\r\n1=0*1200000*8000\r\n2=\r\n"
+    var blen: usize = 0
+    let bytes = make_u16le(txt, true, &blen) as *u8
+    let doc = pbf_parse(bytes, blen)
+    p_free(bytes as ptr)
+    var ok = doc.ps_count == 2 && doc.play_skips[0].enabled && doc.play_skips[0].start_ms == 6912843 &&
+             doc.play_skips[0].duration_ms == 4670 && !doc.play_skips[1].enabled
+    let zones = p_alloc(8 * sizeof(SkipZone)) as *SkipZone
+    let zn = pbf_resolve_zones(doc, false, 7581000, zones, 8)
+    ok = ok && zn == 1 && zones[0].start_ms == 6912843 && zones[0].end_ms == 6917513
+    let upd = pbf_build_updated(doc, zones, zn)
+    var olen: usize = 0
+    let outb = pbf_serialize_utf16le(upd, &olen) as *u8
+    let rep = pbf_parse(outb, olen)
+    p_free(outb as ptr)
+    ok = ok && rep.ps_count == 2 && rep.bm_count == 0
+    let c = p_alloc(sizeof(AsController)) as *AsController
+    as_configure(c, zones, zn, as_default_settings())
+    var ov = AsOverlayState{}
+    let cmd = as_on_position(c, 6912750, 7581000, 1.0, 5000, &ov)
+    ok = ok && cmd.kind == AS_CMD_SEEK_TO && cmd.target_ms == 6917513
+    p_free(c as ptr); p_free(zones as ptr); pbf_doc_free(rep); pbf_doc_free(upd); pbf_doc_free(doc)
+    chk(ok, "8. Native PotPlayer [PlaySkip] UTF-16LE roundtrip")
+}
+
+fn test_9_threeway_overlap() -> void {
+    var inz: [3]SkipZone = [SkipZone{}; 3]
+    pbf_zone_set(&inz[0], 1, 10000, 30000, SKIP_ACT_MUTE, "M".ptr as *u8, 0, -1)
+    pbf_zone_set(&inz[1], 2, 12000, 18000, SKIP_ACT_SKIP, "S".ptr as *u8, 1, -1)
+    pbf_zone_set(&inz[2], 3, 14000, 20000, SKIP_ACT_BLUR, "B".ptr as *u8, 2, -1)
+    var outz: [8]SkipZone = [SkipZone{}; 8]
+    let n = pbf_normalize_zones(&inz[0], 3, &outz[0], 8, 0x7FFFFFFFFFFFFFFF)
+    let ok = n == 4 &&
+             outz[0].start_ms == 10000 && outz[0].end_ms == 12000 && outz[0].action == SKIP_ACT_MUTE &&
+             outz[1].start_ms == 12000 && outz[1].end_ms == 18000 && outz[1].action == SKIP_ACT_SKIP &&
+             outz[2].start_ms == 18000 && outz[2].end_ms == 20000 && outz[2].action == SKIP_ACT_BLUR &&
+             outz[3].start_ms == 20000 && outz[3].end_ms == 30000 && outz[3].action == SKIP_ACT_MUTE
+    chk(ok, "9. 3-way nested overlap sweep-line")
+}
+
+fn test_10_mute_blur_label_weekend() -> void {
+    let txt = "[Bookmark]\r\n0=5000*Weekend Trip*AA\r\n"
+    let orig = pbf_parse(txt.ptr as *u8, p_cstrlen(txt.ptr as *u8))
+    var zs: [2]SkipZone = [SkipZone{}; 2]
+    pbf_zone_set(&zs[0], 1, 20000, 30000, SKIP_ACT_BLUR, "Bad End mute".ptr as *u8, -1, -1)
+    pbf_zone_set(&zs[1], 2, 40000, 50000, SKIP_ACT_MUTE, "Stop talking".ptr as *u8, -1, -1)
+    let upd = pbf_build_updated(orig, &zs[0], 2)
+    var olen: usize = 0
+    let outb = pbf_serialize_utf16le(upd, &olen) as *u8
+    let rep = pbf_parse(outb, olen)
+    p_free(outb as ptr)
+    var wk = false
+    var i: usize = 0
+    while i < rep.bm_count {
+        if p_eq_ci(&rep.bookmarks[i].title[0], "Weekend Trip".ptr as *u8) && !rep.bookmarks[i].is_skip_ctrl { wk = true }
+        i += 1
+    }
+    let zones = p_alloc(8 * sizeof(SkipZone)) as *SkipZone
+    let zn = pbf_resolve_zones(rep, false, 0x7FFFFFFFFFFFFFFF, zones, 8)
+    let ok = wk && zn == 2 &&
+             zones[0].action == SKIP_ACT_BLUR && p_eq_ci(&zones[0].label[0], "Bad End mute".ptr as *u8) &&
+             zones[1].action == SKIP_ACT_MUTE && p_eq_ci(&zones[1].label[0], "Stop talking".ptr as *u8)
+    p_free(zones as ptr); pbf_doc_free(rep); pbf_doc_free(upd); pbf_doc_free(orig)
+    chk(ok, "10. Preserve Weekend Trip + MUTE/BLUR keyword labels")
+}
+
+fn test_11_empty_and_orphan() -> void {
+    let ed = pbf_parse("".ptr as *u8, 0)
+    let zbuf = p_alloc(8 * sizeof(SkipZone)) as *SkipZone
+    var ok = ed.bm_count == 0 && pbf_resolve_zones(ed, false, 0x7FFFFFFFFFFFFFFF, zbuf, 8) == 0
+    pbf_doc_free(ed)
+    let orphan = "[Bookmark]\r\n0=5000*End*\r\n1=15000*Skip Start*\r\n2=30000*Skip Start [mute]*\r\n3=40000*End*\r\n"
+    let od = pbf_parse(orphan.ptr as *u8, p_cstrlen(orphan.ptr as *u8))
+    let zn = pbf_resolve_zones(od, false, 0x7FFFFFFFFFFFFFFF, zbuf, 8)
+    ok = ok && zn == 1 && zbuf[0].start_ms == 30000 && zbuf[0].end_ms == 40000 && zbuf[0].action == SKIP_ACT_MUTE
+    p_free(zbuf as ptr); pbf_doc_free(od)
+    chk(ok, "11. Empty pbf & orphan tags")
+}
+
+fn test_12_range_and_shift() -> void {
+    let txt = "[Bookmark]\r\n0=10000*Point A*\r\n1=20000*Point B*\r\n2=50000*Point C*\r\n3=60000*Point D*\r\n"
+    let d = pbf_parse(txt.ptr as *u8, p_cstrlen(txt.ptr as *u8))
+    let zs = p_alloc(8 * sizeof(SkipZone)) as *SkipZone
+    let sh = p_alloc(8 * sizeof(SkipZone)) as *SkipZone
+    let zn = pbf_resolve_zones(d, true, 0x7FFFFFFFFFFFFFFF, zs, 8)
+    let sn = pbf_shift_zones(zs, zn, -15000, 0x7FFFFFFFFFFFFFFF, sh, 8)
+    let ok = zn == 2 && zs[0].start_ms == 10000 && zs[0].end_ms == 20000 && zs[1].start_ms == 50000 && zs[1].end_ms == 60000 &&
+             sn == 2 && sh[0].start_ms == 0 && sh[0].end_ms == 5000 && sh[1].start_ms == 35000 && sh[1].end_ms == 45000
+    p_free(sh as ptr); p_free(zs as ptr); pbf_doc_free(d)
+    chk(ok, "12. Range mode pairing & negative shift clamp")
+}
+
+fn test_13_rewind_chain_and_ab() -> void {
+    let c = p_alloc(sizeof(AsController)) as *AsController
+    var zs: [2]SkipZone = [SkipZone{}; 2]
+    pbf_zone_set(&zs[0], 1, 40000, 48000, SKIP_ACT_SKIP, "".ptr as *u8, 0, -1)
+    pbf_zone_set(&zs[1], 2, 50000, 60000, SKIP_ACT_SKIP, "".ptr as *u8, 1, -1)
+    as_configure(c, &zs[0], 2, as_default_settings())
+    let ok = as_on_user_seek(c, 62000, 52000, 180000) == 35000 &&
+             as_sanitize_ab_point(c, 54000, false) == 60000 &&
+             as_sanitize_ab_point(c, 54000, true) == 50000
+    p_free(c as ptr)
+    chk(ok, "13. Contiguous rewind guard & A-B sanitize")
+}
+
+fn test_14_subtitle_sjis_and_delay() -> void {
+    // Valid Shift-JIS sample (katakana + kanji) repeated 4x
+    let sjis_hdr = "1\r\n00:00:10,000 --> 00:00:14,000\r\n\x82\xb1\x82\xea\x82\xcd\x83\x65\x83\x58\x83\x67\x93\xfa\x96\x7b\x8c\xea\x8e\x9a\x96\x8b\r\n"
+    let sl = p_cstrlen(sjis_hdr.ptr as *u8)
+    let buf = p_alloc(sl * 4 + 1) as *u8
+    p_memcpy(buf, sjis_hdr.ptr as *u8, sl)
+    p_memcpy(((buf as usize) + sl) as *u8, sjis_hdr.ptr as *u8, sl)
+    p_memcpy(((buf as usize) + sl * 2) as *u8, sjis_hdr.ptr as *u8, sl)
+    p_memcpy(((buf as usize) + sl * 3) as *u8, sjis_hdr.ptr as *u8, sl)
+    let cs = sub_detect_charset(buf, sl * 4)
+    var cues: [16]SubCue = [SubCue{}; 16]
+    let cn = sub_parse_cues_bytes(buf, sl * 4, false, &cues[0], 16)
+    p_free(buf as ptr)
+    let c = p_alloc(sizeof(AsController)) as *AsController
+    var z: [1]SkipZone = [SkipZone{}]
+    pbf_zone_set(&z[0], 1, 15000, 20000, SKIP_ACT_MUTE, "".ptr as *u8, 0, -1)
+    as_configure(c, &z[0], 1, as_default_settings())
+    let ok = cs == SUB_CS_SHIFT_JIS && cn == 4 &&
+             !sub_should_hide_at(12000, 0, &cues[0], cn, c, false) &&
+             sub_should_hide_at(15500, 2000, &cues[0], cn, c, false)
+    p_free(c as ptr)
+    chk(ok, "14. Subtitle Shift-JIS detect + SRT delay suppress")
+}
+
+fn test_15_prompt_cooldown_undo() -> void {
+    let c = p_alloc(sizeof(AsController)) as *AsController
+    var z: [1]SkipZone = [SkipZone{}]
+    pbf_zone_set(&z[0], 99, 20000, 50000, SKIP_ACT_SKIP, "".ptr as *u8, 0, -1)
+    var st = as_default_settings()
+    st.profile = AS_PROFILE_CONVENIENCE; st.convenience_behavior = AS_CONV_PROMPT
+    as_configure(c, &z[0], 1, st)
+    var ov = AsOverlayState{}
+    let pcmd = as_on_position(c, 21000, 200000, 1.0, 1000, &ov)
+    var ok = pcmd.kind == AS_CMD_SHOW_PROMPT && ov.prompt_zone_idx == 0
+    let scmd = as_confirm_prompt(c, 0, 200000, 1000)
+    ok = ok && scmd.kind == AS_CMD_SEEK_TO && scmd.show_undo
+    let ccmd = as_on_position(c, 49500, 200000, 1.0, 1050, &ov)
+    ok = ok && ccmd.kind == AS_CMD_NONE && ov.undo_active
+    let u = as_undo_last_skip(c)
+    ok = ok && u == 20000 && !as_should_suppress_sub(c, 25000, 27000, 0)
+    p_free(c as ptr)
+    chk(ok, "15. ConfirmPromptSkip cooldown + undo allows sub")
+}
+
+fn test_16_initial_cooldown_unknown_dur() -> void {
+    let c = p_alloc(sizeof(AsController)) as *AsController
+    var z: [1]SkipZone = [SkipZone{}]
+    pbf_zone_set(&z[0], 5, 0, 15000, SKIP_ACT_SKIP, "".ptr as *u8, 0, -1)
+    as_configure(c, &z[0], 1, as_default_settings())
+    let ini = as_on_initial_load(c, 120000, 1000)
+    var ov = AsOverlayState{}
+    let tick = as_on_position(c, 0, 120000, 1.0, 1050, &ov)
+    let ok = ini.kind == AS_CMD_SEEK_TO && ini.target_ms == 15000 &&
+             tick.kind == AS_CMD_NONE &&
+             as_on_user_seek(c, 0, 45000, 0) == 45000
+    p_free(c as ptr)
+    chk(ok, "16. onInitialLoad cooldown & unknown duration seek")
+}
+
+fn test_17_pin_and_store() -> void {
+    let st = p_alloc(sizeof(PlayerStore)) as *PlayerStore
+    store_init(st, "build".ptr as *u8)
+    let set_ok = pin_set(st, "2580".ptr as *u8)
+    let kh = store_video_key("Movie.mkv".ptr as *u8, 1234567, "content://1".ptr as *u8)
+    store_put_hist(st, kh, 42500, 7200000, 2, true)
+    let save_ok = store_save(st)
+    let st2 = p_alloc(sizeof(PlayerStore)) as *PlayerStore
+    store_init(st2, "build".ptr as *u8)
+    let h = store_get_hist(st2, kh)
+    let ok = set_ok && save_ok && st2.has_pin && pin_verify(st2, "2580".ptr as *u8) && !pin_verify(st2, "9999".ptr as *u8) &&
+             h != null && h.last_pos_ms == 42500 && h.play_count == 1 && h.decoder_mode == 2
+    // Cleanup temp state file
+    p_unlink(&st2.path[0])
+    p_free(st2 as ptr); p_free(st as ptr)
+    chk(ok, "17. PBKDF2-HMAC-SHA256 PIN & atomic PlayerStore")
+}
+
+fn main() -> i32 {
+    test_1_utf16le_playinfo_star_hex()
+    test_2_bomless_unicode()
+    test_3_writer_nondestructive()
+    test_4_merge_skip_over_mute()
+    test_5_strict_controller()
+    test_6_convenience_undo()
+    test_7_zero_end_sub()
+    test_8_playskip_roundtrip()
+    test_9_threeway_overlap()
+    test_10_mute_blur_label_weekend()
+    test_11_empty_and_orphan()
+    test_12_range_and_shift()
+    test_13_rewind_chain_and_ab()
+    test_14_subtitle_sjis_and_delay()
+    test_15_prompt_cooldown_undo()
+    test_16_initial_cooldown_unknown_dur()
+    test_17_pin_and_store()
+    var msg: [64]u8 = [0; 64]
+    p_copy_str(&msg[0], 64, "TOTAL PASS=")
+    p_append_i64(&msg[0], 64, g_pass as i64)
+    p_append_str(&msg[0], 64, " FAIL=")
+    p_append_i64(&msg[0], 64, g_fail as i64)
+    p_append_str(&msg[0], 64, "\n")
+    p_print_z(&msg[0])
+    if g_fail == 0 { return 0 }
+    return 1
+}

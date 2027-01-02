@@ -6,6 +6,7 @@ use dl_plat
 use dl_engine
 use std.jni
 use app_ui
+use ui "main.czi"
 
 #if target.os == "android"
 
@@ -37,6 +38,11 @@ fn Java_com_czlang_host_CzActivity_czOnTick(env: ptr, thiz: ptr, now_ms: i64, on
 fn Java_com_czlang_host_CzActivity_czOnDestroy(env: ptr, thiz: ptr) -> void {
     let _t = thiz
     app_on_destroy(env)
+}
+
+fn Java_com_czlang_host_CzActivity_czOnBack(env: ptr, thiz: ptr) -> bool {
+    let _t = thiz
+    return app_on_back(env)
 }
 
 #else

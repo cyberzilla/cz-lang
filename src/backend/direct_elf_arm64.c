@@ -400,8 +400,8 @@ static bool a64_emit_asm_block(DirectBin *c, StrView raw, DiagList *diags) {
 static bool a64_elf64_emit_finish(
     const IrModule *mod, DirectBin *out, DiagList *diags,
     DirectBin code, A64FixList fl, size_t *fn_offs, size_t **lbl_offs,
-    DirectUiLayout ui_layout, bool has_ui, bool use_cairo, DirectBin ca_ro,
-    UiStubOffs ui_offs, size_t dlopen_stub_off, size_t dlsym_stub_off,
+    DirectUiLayout ui_layout, bool has_ui, bool has_czi_so, bool use_cairo, DirectBin ca_ro,
+    UiStubOffs ui_offs, CziJniOffs czi_jni, size_t dlopen_stub_off, size_t dlsym_stub_off,
     ElfDynTable dt, bool *reach, LineList lines,
     size_t s_read, size_t s_write, size_t s_open, size_t s_close, size_t s_mmap, size_t s_munm,
     size_t s_sock, size_t s_bind, size_t s_lstn, size_t s_acpt, size_t s_conn,
@@ -425,9 +425,11 @@ bool direct_emit_elf64_arm64_ui(const IrModule *mod, uint32_t opt_level, uint32_
     DirectUiLayout ui_layout;
     memset(&ui_layout, 0, sizeof(ui_layout));
     bool has_ui = !is_so && build_direct_ui_layout(mod, &ui_layout);
+    bool has_czi_so = is_so && build_direct_ui_layout(mod, &ui_layout);
     bool use_cairo = has_ui && (ui_mode == 1u || ui_mode == 2u);
     A64FmtOffs fmt_offs; memset(&fmt_offs, 0, sizeof(fmt_offs));
     UiStubOffs ui_offs; memset(&ui_offs, 0, sizeof(ui_offs));
+    CziJniOffs czi_jni; memset(&czi_jni, 0, sizeof(czi_jni));
     size_t lx_paint_off = 0, dlopen_stub_off = 0, dlsym_stub_off = 0;
     DirectBin ca_ro; memset(&ca_ro, 0, sizeof(ca_ro));
     CairoRoLayout ca_lay; memset(&ca_lay, 0, sizeof(ca_lay));
@@ -495,6 +497,9 @@ bool direct_emit_elf64_arm64_ui(const IrModule *mod, uint32_t opt_level, uint32_
     size_t s_exit = code.len;  a64_movz(&code, 8, 93, 0);  a64_i(&code, 0xD4000001u); a64_i(&code, 0xD4200000u);
 
     if (mod->needs_fmt_rt) a64_emit_fmt_stubs(&code, &fl, &fmt_offs);
+    if (has_czi_so) {
+        a64_emit_czi_so_stubs(&code, &fl, &ui_layout, &ui_offs, &czi_jni);
+    }
     if (has_ui) {
         a64_emit_lx_ui_stubs(&code, &fl, &ui_layout, &ui_offs, &lx_paint_off);
         if (use_cairo) {
@@ -572,8 +577,8 @@ bool direct_emit_elf64_arm64_ui(const IrModule *mod, uint32_t opt_level, uint32_
     }
     free(ext_used);
     return a64_elf64_emit_finish(
-        mod, out, diags, code, fl, fn_offs, lbl_offs, ui_layout, has_ui, use_cairo, ca_ro,
-        ui_offs, dlopen_stub_off, dlsym_stub_off,
+        mod, out, diags, code, fl, fn_offs, lbl_offs, ui_layout, has_ui, has_czi_so, use_cairo, ca_ro,
+        ui_offs, czi_jni, dlopen_stub_off, dlsym_stub_off,
         dt, reach, lines,
         s_read, s_write, s_open, s_close, s_mmap, s_munm, s_sock, s_bind, s_lstn,
         s_acpt, s_conn, s_ssopt, s_snto, s_rcvf, s_clk, s_slp, s_poll, s_unlink,
@@ -1024,8 +1029,8 @@ bool a64_emit_ir_funcs(
 static bool a64_elf64_emit_finish(
     const IrModule *mod, DirectBin *out, DiagList *diags,
     DirectBin code, A64FixList fl, size_t *fn_offs, size_t **lbl_offs,
-    DirectUiLayout ui_layout, bool has_ui, bool use_cairo, DirectBin ca_ro,
-    UiStubOffs ui_offs, size_t dlopen_stub_off, size_t dlsym_stub_off,
+    DirectUiLayout ui_layout, bool has_ui, bool has_czi_so, bool use_cairo, DirectBin ca_ro,
+    UiStubOffs ui_offs, CziJniOffs czi_jni, size_t dlopen_stub_off, size_t dlsym_stub_off,
     ElfDynTable dt, bool *reach, LineList lines,
     size_t s_read, size_t s_write, size_t s_open, size_t s_close, size_t s_mmap, size_t s_munm,
     size_t s_sock, size_t s_bind, size_t s_lstn, size_t s_acpt, size_t s_conn,
@@ -1052,6 +1057,15 @@ static bool a64_elf64_emit_finish(
     uint64_t sym_vas[A64S_COUNT]; memset(sym_vas, 0, sizeof(sym_vas));
     sym_vas[A64S_RT_TRUE] = ro_va + ro.len; db_bytes(&ro, "true", 4);
     sym_vas[A64S_RT_FALSE] = ro_va + ro.len; db_bytes(&ro, "false", 5);
+    sym_vas[A64S_RT_EMPTY] = ro_va + ro.len; db_u8(&ro, 0);
+    if (has_czi_so) {
+        StrBuf czi_spec;
+        (void)build_czi_tree_spec(mod, &ui_layout, &czi_spec);
+        sym_vas[A64S_CZI_SPEC] = ro_va + ro.len;
+        if (czi_spec.len > 0) db_bytes(&ro, czi_spec.data, czi_spec.len);
+        db_u8(&ro, 0);
+        strbuf_destroy(&czi_spec);
+    }
     if (has_ui) {
         sym_vas[A64S_LX_SOCK] = ro_va + ro.len;
         db_u16(&ro, 1u); db_bytes(&ro, "/tmp/.X11-unix/X0\0", 18);
@@ -1095,7 +1109,30 @@ static bool a64_elf64_emit_finish(
         for (uint32_t li = 0; li < dt.lib_cnt; li++) {
             dt.lib_str_offs[li] = (uint32_t)(ro.len - dynstr_off); db_bytes(&ro, dt.libs[li], strlen(dt.libs[li]) + 1u);
         }
-        uint32_t total_syms = dt.dyn_cnt + exp_cnt;
+        static const char *const CZI_JNI_NAMES[9] = {
+            "JNI_OnLoad",
+            "Java_com_czlang_host_CzCziActivity_czCziSpec",
+            "Java_com_czlang_host_CzCziActivity_czCziLoad",
+            "Java_com_czlang_host_CzCziActivity_czCziEvent",
+            "Java_com_czlang_host_CzCziActivity_czCziTick",
+            "Java_com_czlang_host_CzCziActivity_czCziGetText",
+            "Java_com_czlang_host_CzCziActivity_czCziGetVal",
+            "Java_com_czlang_host_CzCziActivity_czCziTakeDirty",
+            "Java_com_czlang_host_CzActivity_czCziSpec"
+        };
+        static const uint8_t CZI_JNI_SLOT[9] = { 0, 1, 2, 3, 4, 5, 6, 7, 1 };
+        uint32_t czi_map[9];
+        uint32_t czi_exp_cnt = 0u;
+        if (has_czi_so) {
+            for (uint32_t c = 0; c < 9u; c++) {
+                bool dup = false;
+                for (uint32_t e = 0; e < exp_cnt; e++) {
+                    if (str_eq_cstr(mod->funcs[exp_idx[e]].name, CZI_JNI_NAMES[c])) { dup = true; break; }
+                }
+                if (!dup) czi_map[czi_exp_cnt++] = c;
+            }
+        }
+        uint32_t total_syms = dt.dyn_cnt + exp_cnt + czi_exp_cnt;
         uint32_t *all_offs = (uint32_t *)calloc(total_syms ? total_syms : 1u, sizeof(uint32_t));
         for (uint32_t k = 0; k < dt.dyn_cnt; k++) {
             if (dt.dyn_raw_names[k]) {
@@ -1112,6 +1149,12 @@ static bool a64_elf64_emit_finish(
             db_bytes(&ro, fn_name.data, fn_name.len); db_u8(&ro, 0);
             if (all_offs) all_offs[dt.dyn_cnt + e] = noff;
         }
+        for (uint32_t c = 0; c < czi_exp_cnt; c++) {
+            uint32_t ci = czi_map[c];
+            uint32_t noff = (uint32_t)(ro.len - dynstr_off);
+            db_bytes(&ro, CZI_JNI_NAMES[ci], strlen(CZI_JNI_NAMES[ci]) + 1u);
+            if (all_offs) all_offs[dt.dyn_cnt + exp_cnt + c] = noff;
+        }
         dynstr_sz = ro.len - dynstr_off;
         db_pad_to(&ro, 8u); dynsym_off = ro.len; db_zeros(&ro, 24u);
         for (uint32_t k = 0; k < dt.dyn_cnt; k++) {
@@ -1124,6 +1167,11 @@ static bool a64_elf64_emit_finish(
                 ? (uint64_t)(fn_offs[fi + 1u] - fn_offs[fi]) : (uint64_t)(code.len - fn_offs[fi]);
             db_u32(&ro, all_offs ? all_offs[dt.dyn_cnt + e] : 0u); db_u8(&ro, 0x12u); db_u8(&ro, 0u);
             db_u16(&ro, 1u); db_u64(&ro, text_va + fn_offs[fi]); db_u64(&ro, fsz);
+        }
+        for (uint32_t c = 0; c < czi_exp_cnt; c++) {
+            uint32_t slot = CZI_JNI_SLOT[czi_map[c]];
+            db_u32(&ro, all_offs ? all_offs[dt.dyn_cnt + exp_cnt + c] : 0u); db_u8(&ro, 0x12u); db_u8(&ro, 0u);
+            db_u16(&ro, 1u); db_u64(&ro, text_va + czi_jni.offs[slot]); db_u64(&ro, (uint64_t)czi_jni.sizes[slot]);
         }
         dynsym_sz = ro.len - dynsym_off;
         db_pad_to(&ro, 4u); hash_off = ro.len;
@@ -1141,7 +1189,7 @@ static bool a64_elf64_emit_finish(
         glob_vas[i] = rw_va + rw.len;
         db_u64(&rw, mod->globals[i].init_u64);
     }
-    if (has_ui) {
+    if (has_ui || has_czi_so) {
         db_pad_to(&rw, 8u);
         sym_vas[A64S_UI_NODES] = rw_va + rw.len;
         for (uint32_t i = 0; i < ui_layout.count; i++) {
@@ -1150,6 +1198,19 @@ static bool a64_elf64_emit_finish(
             db_u32(&rw, (uint32_t)lf->x); db_u32(&rw, (uint32_t)lf->y);
             db_u32(&rw, (uint32_t)lf->w); db_u32(&rw, (uint32_t)lf->h);
             db_u32(&rw, lf->rgb); db_u32(&rw, (uint32_t)lf->flags);
+        }
+    }
+    if (has_czi_so) {
+        db_pad_to(&rw, 8u);
+        sym_vas[A64S_UI_DIRTY] = rw_va + rw.len;
+        db_u64(&rw, 0ULL);
+        sym_vas[A64S_UI_TEXTS] = rw_va + rw.len;
+        for (uint32_t i = 0; i < ui_layout.count; i++) {
+            const char *tx = ui_layout.leaves[i].text;
+            size_t tlen = 0;
+            while (tlen < CZ_UI_TEXT_CAP - 1u && tx[tlen] != '\0') tlen++;
+            if (tlen > 0) db_bytes(&rw, tx, tlen);
+            db_zeros(&rw, CZ_UI_TEXT_CAP - tlen);
         }
     }
     size_t got_off = 0, dyn_off = 0, dyn_sz = 0;
@@ -1191,7 +1252,7 @@ static bool a64_elf64_emit_finish(
     sym_vas[A64S_CA_STATE] = sym_vas[A64S_LX_STATE] + 32u;
     sym_vas[A64S_CA_PTRS]  = sym_vas[A64S_CA_STATE] + (use_cairo ? 64u : 0u);
     sym_vas[A64S_LX_SETUP] = sym_vas[A64S_CA_PTRS] + (use_cairo ? 512u : 0u);
-    sym_vas[A64S_UI_TEXTS] = sym_vas[A64S_LX_SETUP] + (has_ui ? 16384u : 0u);
+    if (!has_czi_so) sym_vas[A64S_UI_TEXTS] = sym_vas[A64S_LX_SETUP] + (has_ui ? 16384u : 0u);
     size_t ui_texts_sz = has_ui ? ((size_t)ui_layout.count * CZ_UI_TEXT_CAP) : 0u;
     size_t rw_memsz = align_up(rw.len, 8u) + 8u + 16384u + 32u + (use_cairo ? 576u : 0u) + (has_ui ? 16384u : 0u) + ui_texts_sz;
 

@@ -1,0 +1,85 @@
+// examples/cz_player/main.czi — Universal .czi v2 declarative UI for czPlayer
+// Fullscreen stack player (SurfaceView + Veil + TouchFrame + OSD + Gradient Scrim HUD + Canvas/SeekBar + Drawer)
+// plus MediaStore video browser.
+
+window CzPlayer(title: "czPlayer", width: 420, height: 780, theme: dark, bg: #FF000000) {
+    stack(id: rootFrame, w: match, h: match, bg: #FF000000) {
+        column(id: browserPane, w: match, h: match, bg: #FF000000, pad_l: 12, pad_t: 10, pad_r: 12, pad_b: 10, gap: 0) {
+            row(id: browserHdr, w: match, h: wrap, gap: 0, m_b: 8, gravity: center_v) {
+                label(id: logoTv, text: "czPlayer", size: 20, bold: true, color: #F8FAFC, flex: 1, h: wrap, m_r: 8)
+                button(id: btnOpenSaf, eid: 10, text: "Open", size: 12, bold: true, color: #FFFFFF, bg: #FF3B9EFF, bw: 0, radius: 8, pad_l: 12, pad_r: 12, w: wrap, h: 34, m_r: 6)
+                button(id: btnRefresh, eid: 11, text: "Scan", size: 12, color: #F8FAFC, bg: #FF191D24, bw: 0, radius: 8, pad_l: 12, pad_r: 12, w: wrap, h: 34, m_r: 6)
+                button(id: btnSettings, eid: 12, text: "Cfg", size: 12, color: #F8FAFC, bg: #FF191D24, bw: 0, radius: 8, pad_l: 12, pad_r: 12, w: wrap, h: 34)
+            }
+            row(id: searchRow, w: match, h: wrap, gap: 0, m_b: 8, gravity: center_v) {
+                input(id: searchEdit, text: "", hint: "Filter videos...", size: 13, color: #F8FAFC, bg: #FF191D24, bw: 0, radius: 8, pad_l: 10, pad_t: 6, pad_r: 10, pad_b: 6, flex: 1, h: 36, m_r: 6)
+                button(id: btnSearch, eid: 14, text: "Find", size: 12, color: #F8FAFC, bg: #FF191D24, bw: 0, radius: 8, pad_l: 12, pad_r: 12, w: wrap, h: 36)
+            }
+            button(id: permBanner, eid: 13, text: "Grant Video / .pbf Access Permission", size: 12, bold: true, color: #000000, bg: #FFF59E0B, bw: 0, radius: 8, pad_l: 12, pad_r: 12, w: match, h: 38, m_b: 8)
+            hscroll(id: chipScroll, w: match, h: wrap, m_b: 8, scrollbar: false) {
+                row(id: chipRow, w: wrap, h: wrap, gap: 0) {}
+            }
+            scroll(id: videoScroll, w: match, flex: 1) {
+                column(id: videoList, w: match, h: wrap, gap: 0) {}
+            }
+        }
+
+        stack(id: playerPane, w: match, h: match, bg: #FF000000, visible: false, gravity: fill) {
+            surface(id: surfView, eid: 1, w: match, h: match, gravity: center)
+            view(id: veilView, w: match, h: match, bg: #EE000000, visible: false, gravity: fill)
+            touch(id: touchFrame, eid: 2, w: match, h: match, gravity: fill)
+
+            label(id: curtainLbl, text: "AutoSkip Active", size: 14, color: #94A3B8, text_align: center, visible: false, w: wrap, h: wrap, gravity: center)
+            label(id: osdTv, text: "", size: 16, bold: true, color: #F8FAFC, bg: #CC111827, radius: 12, pad_l: 16, pad_t: 8, pad_r: 16, pad_b: 8, visible: false, w: wrap, h: wrap, gravity: center)
+
+            button(id: promptBtn, eid: 212, text: "Skip Segment ›", size: 13, bold: true, color: #000000, bg: #FFF59E0B, bw: 0, radius: 18, pad_l: 16, pad_r: 16, visible: false, w: wrap, h: 38, m_r: 16, m_b: 140, gravity: bottom_end)
+            button(id: undoBtn, eid: 211, text: "↺ Undo Skip", size: 12, bold: true, color: #FFFFFF, bg: #FF3B9EFF, bw: 0, radius: 18, pad_l: 14, pad_r: 14, visible: false, w: wrap, h: 34, m_t: 68, gravity: top_center)
+
+            row(id: hudTop, w: match, h: wrap, scrim: top, pad_l: 10, pad_t: 12, pad_r: 10, pad_b: 22, gap: 0, gravity: top) {
+                button(id: plBack, eid: 200, text: "‹", size: 18, bold: true, color: #F8FAFC, bg: #66191D24, bw: 0, radius: 18, w: 36, h: 36, m_r: 8)
+                label(id: plTitleTv, text: "", size: 14, bold: true, color: #F8FAFC, single_line: true, ellipsize: mid, flex: 1, h: wrap, m_r: 8)
+                label(id: plDecTv, eid: 222, text: "AUTO", size: 11, bold: true, color: #F59E0B, bg: #66191D24, radius: 6, pad_l: 8, pad_t: 4, pad_r: 8, pad_b: 4, clickable: true, w: wrap, h: wrap, m_r: 6)
+                button(id: plLock, eid: 206, text: "Lock", size: 11, color: #F8FAFC, bg: #66191D24, bw: 0, radius: 8, pad_l: 8, pad_r: 8, w: wrap, h: 32, m_r: 4)
+                button(id: plKid, eid: 207, text: "Kid", size: 11, color: #F8FAFC, bg: #66191D24, bw: 0, radius: 8, pad_l: 8, pad_r: 8, w: wrap, h: 32, m_r: 4)
+                button(id: plPip, eid: 208, text: "PiP", size: 11, color: #F8FAFC, bg: #66191D24, bw: 0, radius: 8, pad_l: 8, pad_r: 8, w: wrap, h: 32, m_r: 4)
+                button(id: plRot, eid: 209, text: "Rot", size: 11, color: #F8FAFC, bg: #66191D24, bw: 0, radius: 8, pad_l: 8, pad_r: 8, w: wrap, h: 32)
+            }
+
+            column(id: hudBottom, w: match, h: wrap, scrim: bottom, pad_l: 12, pad_t: 24, pad_r: 12, pad_b: 14, gap: 0, gravity: bottom) {
+                stack(id: seekStack, w: match, h: 30, m_b: 4) {
+                    canvas(id: plCanvas, w: match, h: 8, m_l: 16, m_r: 16, gravity: center_v)
+                    slider(id: plSeek, eid: 210, max: 1000, value: 0, w: match, h: wrap, gravity: center_v)
+                }
+                row(id: transportRow, w: match, h: wrap, gap: 0, m_b: 8, gravity: center_v) {
+                    label(id: plPosTv, text: "00:00", size: 12, color: #F8FAFC, w: wrap, h: wrap, m_r: 8)
+                    spacer(flex: 1, h: 1)
+                    button(id: plPrev, eid: 204, text: "⏮", size: 13, color: #F8FAFC, bg: #80191D24, bw: 0, radius: 18, w: 38, h: 36, m_r: 6)
+                    button(id: plRew, eid: 202, text: "−10", size: 12, color: #F8FAFC, bg: #80191D24, bw: 0, radius: 18, w: 42, h: 36, m_r: 6)
+                    button(id: plPlayBtn, eid: 201, text: "⏸", size: 15, bold: true, color: #FFFFFF, bg: #FF3B9EFF, bw: 0, radius: 21, w: 48, h: 42, m_r: 6)
+                    button(id: plFwd, eid: 203, text: "+10", size: 12, color: #F8FAFC, bg: #80191D24, bw: 0, radius: 18, w: 42, h: 36, m_r: 6)
+                    button(id: plNext, eid: 205, text: "⏭", size: 13, color: #F8FAFC, bg: #80191D24, bw: 0, radius: 18, w: 38, h: 36, m_r: 8)
+                    spacer(flex: 1, h: 1)
+                    label(id: plDurTv, text: "00:00", size: 12, color: #94A3B8, w: wrap, h: wrap)
+                }
+                row(id: toolTabs, w: match, h: wrap, gap: 0) {
+                    button(id: tabSub, eid: 220, text: "Sub", size: 12, color: #F8FAFC, bg: #99191D24, bw: 0, radius: 10, flex: 1, h: 34, m_r: 4)
+                    button(id: tabAud, eid: 221, text: "Aud", size: 12, color: #F8FAFC, bg: #99191D24, bw: 0, radius: 10, flex: 1, h: 34, m_r: 4)
+                    button(id: tabDec, eid: 222, text: "Dec", size: 12, color: #F8FAFC, bg: #99191D24, bw: 0, radius: 10, flex: 1, h: 34, m_r: 4)
+                    button(id: tabSpd, eid: 223, text: "Spd", size: 12, color: #F8FAFC, bg: #99191D24, bw: 0, radius: 10, flex: 1, h: 34, m_r: 4)
+                    button(id: tabPbf, eid: 225, text: "PBF", size: 12, bold: true, color: #F59E0B, bg: #99191D24, bw: 0, radius: 10, flex: 1, h: 34, m_r: 4)
+                    button(id: tabMore, eid: 224, text: "More", size: 12, color: #F8FAFC, bg: #99191D24, bw: 0, radius: 10, flex: 1, h: 34)
+                }
+            }
+
+            drawer(id: drawerPane, w: 280, h: match, bg: #F0101318, pad_l: 12, pad_t: 16, pad_r: 12, pad_b: 14, gap: 0, gravity: end, visible: false) {
+                row(id: drawerHdr, w: match, h: wrap, gap: 0, m_b: 8, gravity: center_v) {
+                    label(id: drawerTitle, text: "Panel", size: 15, bold: true, color: #F8FAFC, flex: 1, h: wrap, m_r: 8)
+                    button(id: drawerClose, eid: 213, text: "✕", size: 13, bold: true, color: #F8FAFC, bg: #FF191D24, bw: 0, radius: 16, w: 32, h: 32)
+                }
+                scroll(id: drawerScroll, w: match, flex: 1) {
+                    column(id: drawerBody, w: match, h: wrap, gap: 0) {}
+                }
+            }
+        }
+    }
+}

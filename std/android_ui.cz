@@ -23,7 +23,22 @@ const AU_VISIBLE: i32    = 0
 const AU_GONE: i32       = 8
 const AU_GRAV_CENTER: i32        = 17
 const AU_GRAV_CENTER_VERT: i32   = 16
+const AU_GRAV_TOP: i32           = 48
+const AU_GRAV_BOTTOM: i32        = 80
+const AU_GRAV_START: i32         = 8388611
+const AU_GRAV_END: i32           = 8388613
+const AU_GRAV_FILL: i32          = 119
 const AU_INPUT_TEXT_URI: i32     = 17  // TYPE_CLASS_TEXT | TYPE_TEXT_VARIATION_URI
+const AU_INPUT_NUM_PASS: i32     = 18  // TYPE_CLASS_NUMBER | TYPE_NUMBER_VARIATION_PASSWORD
+
+const AU_SURF_CREATED: i32       = 1
+const AU_SURF_CHANGED: i32       = 2
+const AU_SURF_DESTROYED: i32     = 3
+
+const AU_ORIENT_AUTO: i32        = 0
+const AU_ORIENT_LAND: i32        = 1
+const AU_ORIENT_PORT: i32        = 2
+const AU_ORIENT_SENSOR_LAND: i32 = 3
 
 struct AuCtx {
     env: ptr,
@@ -43,12 +58,50 @@ struct AuCtx {
     m_timer_start: ptr,
     m_timer_stop: ptr,
     m_fg_start: ptr,
+    m_fg_update: ptr,
     m_fg_stop: ptr,
     m_net_flags: ptr,
     m_clipboard: ptr,
     m_pref_get_b: ptr,
     m_pref_set_b: ptr,
-    m_set_content: ptr
+    m_pref_get_i: ptr,
+    m_pref_set_i: ptr,
+    m_pref_get_s: ptr,
+    m_pref_set_s: ptr,
+    m_set_content: ptr,
+    m_app_ctx: ptr,
+    m_back_cb: ptr,
+    m_create_frame: ptr,
+    m_add_frame: ptr,
+    m_create_surface: ptr,
+    m_create_touch: ptr,
+    m_view_alpha: ptr,
+    m_view_blur: ptr,
+    m_keep_screen: ptr,
+    m_orientation: ptr,
+    m_immersive: ptr,
+    m_get_bright: ptr,
+    m_set_bright: ptr,
+    m_get_vol: ptr,
+    m_get_max_vol: ptr,
+    m_set_vol: ptr,
+    m_enter_pip: ptr,
+    m_pick_doc: ptr,
+    m_create_doc: ptr,
+    m_open_fd: ptr,
+    m_has_media_perm: ptr,
+    m_req_media_perm: ptr,
+    m_has_all_files: ptr,
+    m_open_all_files: ptr,
+    m_query_videos: ptr,
+    m_extract_asset: ptr,
+    m_internal_dir: ptr,
+    m_czi_load: ptr,
+    m_czi_view: ptr,
+    m_vis_cached: ptr,
+    m_insets_pad: ptr,
+    m_seek_prog: ptr,
+    m_life_cb: ptr
 }
 
 fn au_init(ctx: *AuCtx, env: ptr, act_local: ptr) -> bool {
@@ -75,12 +128,50 @@ fn au_init(ctx: *AuCtx, env: ptr, act_local: ptr) -> bool {
     ctx.m_timer_start   = jni_method(env, c, "startTimer".ptr as *u8, "(I)V".ptr as *u8)
     ctx.m_timer_stop    = jni_method(env, c, "stopTimer".ptr as *u8, "()V".ptr as *u8)
     ctx.m_fg_start      = jni_method(env, c, "startFgService".ptr as *u8, "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;I)V".ptr as *u8)
+    ctx.m_fg_update     = jni_method(env, c, "updateFgServiceNotif".ptr as *u8, "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;I)V".ptr as *u8)
     ctx.m_fg_stop       = jni_method(env, c, "stopFgService".ptr as *u8, "()V".ptr as *u8)
     ctx.m_net_flags     = jni_method(env, c, "getNetworkFlags".ptr as *u8, "()I".ptr as *u8)
     ctx.m_clipboard     = jni_method(env, c, "readClipboard".ptr as *u8, "()Ljava/lang/String;".ptr as *u8)
     ctx.m_pref_get_b    = jni_method(env, c, "prefGetBool".ptr as *u8, "(Ljava/lang/String;Z)Z".ptr as *u8)
     ctx.m_pref_set_b    = jni_method(env, c, "prefSetBool".ptr as *u8, "(Ljava/lang/String;Z)V".ptr as *u8)
+    ctx.m_pref_get_i    = jni_method(env, c, "prefGetInt".ptr as *u8, "(Ljava/lang/String;I)I".ptr as *u8)
+    ctx.m_pref_set_i    = jni_method(env, c, "prefSetInt".ptr as *u8, "(Ljava/lang/String;I)V".ptr as *u8)
+    ctx.m_pref_get_s    = jni_method(env, c, "prefGetStr".ptr as *u8, "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;".ptr as *u8)
+    ctx.m_pref_set_s    = jni_method(env, c, "prefSetStr".ptr as *u8, "(Ljava/lang/String;Ljava/lang/String;)V".ptr as *u8)
     ctx.m_set_content   = jni_method(env, c, "setContentView".ptr as *u8, "(Landroid/view/View;)V".ptr as *u8)
+    ctx.m_app_ctx       = jni_method(env, c, "getAppCtx".ptr as *u8, "()Landroid/content/Context;".ptr as *u8)
+    ctx.m_back_cb       = jni_method(env, c, "enableBackCallback".ptr as *u8, "(Z)V".ptr as *u8)
+    ctx.m_create_frame  = jni_method(env, c, "createFrame".ptr as *u8, "()Landroid/widget/FrameLayout;".ptr as *u8)
+    ctx.m_add_frame     = jni_method(env, c, "addFrameChild".ptr as *u8, "(Landroid/widget/FrameLayout;Landroid/view/View;III)V".ptr as *u8)
+    ctx.m_create_surface = jni_method(env, c, "createSurfaceView".ptr as *u8, "(I)Landroid/view/SurfaceView;".ptr as *u8)
+    ctx.m_create_touch  = jni_method(env, c, "createTouchFrame".ptr as *u8, "(I)Lcom/czlang/host/CzTouchFrame;".ptr as *u8)
+    ctx.m_view_alpha    = jni_method(env, c, "setViewAlpha".ptr as *u8, "(Landroid/view/View;F)V".ptr as *u8)
+    ctx.m_view_blur     = jni_method(env, c, "setViewBlur".ptr as *u8, "(Landroid/view/View;F)Z".ptr as *u8)
+    ctx.m_keep_screen   = jni_method(env, c, "setKeepScreenOn".ptr as *u8, "(Z)V".ptr as *u8)
+    ctx.m_orientation   = jni_method(env, c, "setOrientation".ptr as *u8, "(I)V".ptr as *u8)
+    ctx.m_immersive     = jni_method(env, c, "setImmersive".ptr as *u8, "(Z)V".ptr as *u8)
+    ctx.m_get_bright    = jni_method(env, c, "getScreenBrightnessPermille".ptr as *u8, "()I".ptr as *u8)
+    ctx.m_set_bright    = jni_method(env, c, "setScreenBrightnessPermille".ptr as *u8, "(I)V".ptr as *u8)
+    ctx.m_get_vol       = jni_method(env, c, "getMediaVolume".ptr as *u8, "()I".ptr as *u8)
+    ctx.m_get_max_vol   = jni_method(env, c, "getMediaMaxVolume".ptr as *u8, "()I".ptr as *u8)
+    ctx.m_set_vol       = jni_method(env, c, "setMediaVolume".ptr as *u8, "(I)V".ptr as *u8)
+    ctx.m_enter_pip     = jni_method(env, c, "enterPip".ptr as *u8, "(II)Z".ptr as *u8)
+    ctx.m_pick_doc      = jni_method(env, c, "pickDocument".ptr as *u8, "(ILjava/lang/String;)V".ptr as *u8)
+    ctx.m_create_doc    = jni_method(env, c, "createDocument".ptr as *u8, "(ILjava/lang/String;Ljava/lang/String;)V".ptr as *u8)
+    ctx.m_open_fd       = jni_method(env, c, "openContentFd".ptr as *u8, "(Ljava/lang/String;Ljava/lang/String;)I".ptr as *u8)
+    ctx.m_has_media_perm = jni_method(env, c, "hasMediaPermission".ptr as *u8, "()Z".ptr as *u8)
+    ctx.m_req_media_perm = jni_method(env, c, "requestMediaPermission".ptr as *u8, "()V".ptr as *u8)
+    ctx.m_has_all_files = jni_method(env, c, "hasAllFilesAccess".ptr as *u8, "()Z".ptr as *u8)
+    ctx.m_open_all_files = jni_method(env, c, "openAllFilesSettings".ptr as *u8, "()V".ptr as *u8)
+    ctx.m_query_videos  = jni_method(env, c, "queryMediaVideos".ptr as *u8, "()Ljava/lang/String;".ptr as *u8)
+    ctx.m_extract_asset = jni_method(env, c, "extractAsset".ptr as *u8, "(Ljava/lang/String;Ljava/lang/String;)Z".ptr as *u8)
+    ctx.m_internal_dir  = jni_method(env, c, "getInternalFilesDir".ptr as *u8, "()Ljava/lang/String;".ptr as *u8)
+    ctx.m_czi_load      = jni_method(env, c, "loadNativeCzi".ptr as *u8, "()Landroid/view/View;".ptr as *u8)
+    ctx.m_czi_view      = jni_method(env, c, "cziView".ptr as *u8, "(Ljava/lang/String;)Landroid/view/View;".ptr as *u8)
+    ctx.m_vis_cached    = jni_method(env, c, "setViewVisCached".ptr as *u8, "(Landroid/view/View;Z)V".ptr as *u8)
+    ctx.m_insets_pad    = jni_method(env, c, "setViewInsetsPad".ptr as *u8, "(Landroid/view/View;IIIIZZZZ)V".ptr as *u8)
+    ctx.m_seek_prog     = jni_method(env, c, "setSeekProgress".ptr as *u8, "(Landroid/widget/SeekBar;I)V".ptr as *u8)
+    ctx.m_life_cb       = jni_method(env, c, "enableLifecycleCallbacks".ptr as *u8, "(Z)V".ptr as *u8)
     if jni_exc_check(env) { jni_exc_clear(env); return false }
     return true
 }
@@ -418,6 +509,14 @@ fn au_fg_start(ctx: *AuCtx, ch_z: *u8, title_z: *u8, text_z: *u8, notif_id: i32)
     jni_call_void(ctx.env, ctx.act, ctx.m_fg_start, &args[0])
     jni_del_local(ctx.env, jc); jni_del_local(ctx.env, jt); jni_del_local(ctx.env, jx)
 }
+fn au_fg_update(ctx: *AuCtx, ch_z: *u8, title_z: *u8, text_z: *u8, notif_id: i32) -> void {
+    let jc = jni_new_str_z(ctx.env, ch_z)
+    let jt = jni_new_str_z(ctx.env, title_z)
+    let jx = jni_new_str_z(ctx.env, text_z)
+    var args: [4]u64 = [jval_obj(jc), jval_obj(jt), jval_obj(jx), jval_i32(notif_id)]
+    jni_call_void(ctx.env, ctx.act, ctx.m_fg_update, &args[0])
+    jni_del_local(ctx.env, jc); jni_del_local(ctx.env, jt); jni_del_local(ctx.env, jx)
+}
 fn au_fg_stop(ctx: *AuCtx) -> void {
     jni_call_void(ctx.env, ctx.act, ctx.m_fg_stop, null as *u64)
 }
@@ -444,4 +543,197 @@ fn au_pref_set_bool(ctx: *AuCtx, key: str, val: bool) -> void {
 }
 fn au_net_flags(ctx: *AuCtx) -> i32 {
     return jni_call_int(ctx.env, ctx.act, ctx.m_net_flags, null as *u64)
+}
+
+fn au_pref_get_int(ctx: *AuCtx, key: str, def_val: i32) -> i32 {
+    let jk = jni_new_str(ctx.env, key)
+    var args: [2]u64 = [jval_obj(jk), jval_i32(def_val)]
+    let r = jni_call_int(ctx.env, ctx.act, ctx.m_pref_get_i, &args[0])
+    jni_del_local(ctx.env, jk)
+    return r
+}
+fn au_pref_set_int(ctx: *AuCtx, key: str, val: i32) -> void {
+    let jk = jni_new_str(ctx.env, key)
+    var args: [2]u64 = [jval_obj(jk), jval_i32(val)]
+    jni_call_void(ctx.env, ctx.act, ctx.m_pref_set_i, &args[0])
+    jni_del_local(ctx.env, jk)
+}
+fn au_pref_get_str(ctx: *AuCtx, key: str, def_z: *u8, out: *u8, cap: usize) -> usize {
+    let jk = jni_new_str(ctx.env, key)
+    let jd = jni_new_str_z(ctx.env, def_z)
+    var args: [2]u64 = [jval_obj(jk), jval_obj(jd)]
+    let jr = jni_call_obj(ctx.env, ctx.act, ctx.m_pref_get_s, &args[0])
+    let n = jni_copy_str(ctx.env, jr, out, cap)
+    jni_del_local(ctx.env, jr); jni_del_local(ctx.env, jd); jni_del_local(ctx.env, jk)
+    return n
+}
+fn au_pref_set_str_z(ctx: *AuCtx, key: str, val_z: *u8) -> void {
+    let jk = jni_new_str(ctx.env, key)
+    let jv = jni_new_str_z(ctx.env, val_z)
+    var args: [2]u64 = [jval_obj(jk), jval_obj(jv)]
+    jni_call_void(ctx.env, ctx.act, ctx.m_pref_set_s, &args[0])
+    jni_del_local(ctx.env, jv); jni_del_local(ctx.env, jk)
+}
+
+// ---------- Media, Surface, Touch, Display, Document & Asset Helpers ----------
+fn au_get_app_ctx(ctx: *AuCtx) -> ptr {
+    return jni_call_obj(ctx.env, ctx.act, ctx.m_app_ctx, null as *u64)
+}
+fn au_enable_back_cb(ctx: *AuCtx, enable: bool) -> void {
+    var args: [1]u64 = [jval_bool(enable)]
+    jni_call_void(ctx.env, ctx.act, ctx.m_back_cb, &args[0])
+}
+fn au_frame(ctx: *AuCtx) -> ptr {
+    return jni_call_obj(ctx.env, ctx.act, ctx.m_create_frame, null as *u64)
+}
+fn au_add_frame(ctx: *AuCtx, parent: ptr, child: ptr, w: i32, h: i32, grav: i32) -> void {
+    var args: [5]u64 = [jval_obj(parent), jval_obj(child), jval_i32(w), jval_i32(h), jval_i32(grav)]
+    jni_call_void(ctx.env, ctx.act, ctx.m_add_frame, &args[0])
+}
+fn au_surface_view(ctx: *AuCtx, id: i32) -> ptr {
+    var args: [1]u64 = [jval_i32(id)]
+    return jni_call_obj(ctx.env, ctx.act, ctx.m_create_surface, &args[0])
+}
+fn au_touch_frame(ctx: *AuCtx, id: i32) -> ptr {
+    var args: [1]u64 = [jval_i32(id)]
+    return jni_call_obj(ctx.env, ctx.act, ctx.m_create_touch, &args[0])
+}
+fn au_touch_ripple(ctx: *AuCtx, tf: ptr, x: f32, y: f32, argb: u32) -> void {
+    if tf == null { return }
+    let cls = jni_obj_class(ctx.env, tf)
+    let mid = jni_method(ctx.env, cls, "addRipple".ptr as *u8, "(FFI)V".ptr as *u8)
+    var args: [3]u64 = [jval_f32(x), jval_f32(y), jval_i32(argb as i32)]
+    jni_call_void(ctx.env, tf, mid, &args[0])
+    jni_del_local(ctx.env, cls)
+}
+fn au_touch_clear_ripples(ctx: *AuCtx, tf: ptr) -> void {
+    if tf == null { return }
+    jni_void_0(ctx.env, tf, "clearRipples".ptr as *u8, "()V".ptr as *u8)
+}
+fn au_set_alpha(ctx: *AuCtx, v: ptr, alpha: f32) -> void {
+    var args: [2]u64 = [jval_obj(v), jval_f32(alpha)]
+    jni_call_void(ctx.env, ctx.act, ctx.m_view_alpha, &args[0])
+}
+fn au_set_blur(ctx: *AuCtx, v: ptr, rad_px: f32) -> bool {
+    var args: [2]u64 = [jval_obj(v), jval_f32(rad_px)]
+    return jni_call_bool(ctx.env, ctx.act, ctx.m_view_blur, &args[0])
+}
+fn au_keep_screen_on(ctx: *AuCtx, enable: bool) -> void {
+    var args: [1]u64 = [jval_bool(enable)]
+    jni_call_void(ctx.env, ctx.act, ctx.m_keep_screen, &args[0])
+}
+fn au_set_orientation(ctx: *AuCtx, mode: i32) -> void {
+    var args: [1]u64 = [jval_i32(mode)]
+    jni_call_void(ctx.env, ctx.act, ctx.m_orientation, &args[0])
+}
+fn au_set_immersive(ctx: *AuCtx, enable: bool) -> void {
+    var args: [1]u64 = [jval_bool(enable)]
+    jni_call_void(ctx.env, ctx.act, ctx.m_immersive, &args[0])
+}
+fn au_get_brightness(ctx: *AuCtx) -> i32 {
+    return jni_call_int(ctx.env, ctx.act, ctx.m_get_bright, null as *u64)
+}
+fn au_set_brightness(ctx: *AuCtx, permille: i32) -> void {
+    var args: [1]u64 = [jval_i32(permille)]
+    jni_call_void(ctx.env, ctx.act, ctx.m_set_bright, &args[0])
+}
+fn au_get_media_vol(ctx: *AuCtx) -> i32 {
+    return jni_call_int(ctx.env, ctx.act, ctx.m_get_vol, null as *u64)
+}
+fn au_get_media_max_vol(ctx: *AuCtx) -> i32 {
+    return jni_call_int(ctx.env, ctx.act, ctx.m_get_max_vol, null as *u64)
+}
+fn au_set_media_vol(ctx: *AuCtx, vol: i32) -> void {
+    var args: [1]u64 = [jval_i32(vol)]
+    jni_call_void(ctx.env, ctx.act, ctx.m_set_vol, &args[0])
+}
+fn au_enter_pip(ctx: *AuCtx, w: i32, h: i32) -> bool {
+    var args: [2]u64 = [jval_i32(w), jval_i32(h)]
+    return jni_call_bool(ctx.env, ctx.act, ctx.m_enter_pip, &args[0])
+}
+fn au_pick_doc(ctx: *AuCtx, req_code: i32, mime: str) -> void {
+    let jm = jni_new_str(ctx.env, mime)
+    var args: [2]u64 = [jval_i32(req_code), jval_obj(jm)]
+    jni_call_void(ctx.env, ctx.act, ctx.m_pick_doc, &args[0])
+    jni_del_local(ctx.env, jm)
+}
+fn au_create_doc(ctx: *AuCtx, req_code: i32, mime: str, default_name_z: *u8) -> void {
+    let jm = jni_new_str(ctx.env, mime)
+    let jn = jni_new_str_z(ctx.env, default_name_z)
+    var args: [3]u64 = [jval_i32(req_code), jval_obj(jm), jval_obj(jn)]
+    jni_call_void(ctx.env, ctx.act, ctx.m_create_doc, &args[0])
+    jni_del_local(ctx.env, jn); jni_del_local(ctx.env, jm)
+}
+fn au_open_content_fd(ctx: *AuCtx, uri_z: *u8, mode: str) -> i32 {
+    let ju = jni_new_str_z(ctx.env, uri_z)
+    let jm = jni_new_str(ctx.env, mode)
+    var args: [2]u64 = [jval_obj(ju), jval_obj(jm)]
+    let fd = jni_call_int(ctx.env, ctx.act, ctx.m_open_fd, &args[0])
+    jni_del_local(ctx.env, jm); jni_del_local(ctx.env, ju)
+    return fd
+}
+fn au_has_media_perm(ctx: *AuCtx) -> bool {
+    return jni_call_bool(ctx.env, ctx.act, ctx.m_has_media_perm, null as *u64)
+}
+fn au_req_media_perm(ctx: *AuCtx) -> void {
+    jni_call_void(ctx.env, ctx.act, ctx.m_req_media_perm, null as *u64)
+}
+fn au_has_all_files(ctx: *AuCtx) -> bool {
+    return jni_call_bool(ctx.env, ctx.act, ctx.m_has_all_files, null as *u64)
+}
+fn au_open_all_files(ctx: *AuCtx) -> void {
+    jni_call_void(ctx.env, ctx.act, ctx.m_open_all_files, null as *u64)
+}
+fn au_query_videos_jstr(ctx: *AuCtx) -> ptr {
+    return jni_call_obj(ctx.env, ctx.act, ctx.m_query_videos, null as *u64)
+}
+fn au_extract_asset(ctx: *AuCtx, asset_z: *u8, dst_z: *u8) -> bool {
+    let ja = jni_new_str_z(ctx.env, asset_z)
+    let jd = jni_new_str_z(ctx.env, dst_z)
+    var args: [2]u64 = [jval_obj(ja), jval_obj(jd)]
+    let ok = jni_call_bool(ctx.env, ctx.act, ctx.m_extract_asset, &args[0])
+    jni_del_local(ctx.env, jd); jni_del_local(ctx.env, ja)
+    return ok
+}
+fn au_internal_dir(ctx: *AuCtx, out: *u8, cap: usize) -> usize {
+    let js = jni_call_obj(ctx.env, ctx.act, ctx.m_internal_dir, null as *u64)
+    let n = jni_copy_str(ctx.env, js, out, cap)
+    jni_del_local(ctx.env, js)
+    return n
+}
+
+fn au_czi_load(ctx: *AuCtx) -> ptr {
+    return jni_call_obj(ctx.env, ctx.act, ctx.m_czi_load, null as *u64)
+}
+
+fn au_czi_view(ctx: *AuCtx, id: str) -> ptr {
+    let jid = jni_new_str(ctx.env, id)
+    var args: [1]u64 = [jval_obj(jid)]
+    let v = jni_call_obj(ctx.env, ctx.act, ctx.m_czi_view, &args[0])
+    jni_del_local(ctx.env, jid)
+    return v
+}
+
+fn au_set_vis_cached(ctx: *AuCtx, v: ptr, vis: bool) -> void {
+    if v == null { return }
+    var args: [2]u64 = [jval_obj(v), jval_bool(vis)]
+    jni_call_void(ctx.env, ctx.act, ctx.m_vis_cached, &args[0])
+}
+
+fn au_set_insets_pad(ctx: *AuCtx, v: ptr, bl: i32, bt: i32, br: i32, bb: i32, ul: bool, ut: bool, ur: bool, ub: bool) -> void {
+    if v == null { return }
+    var args: [9]u64 = [jval_obj(v), jval_i32(bl), jval_i32(bt), jval_i32(br), jval_i32(bb),
+                        jval_bool(ul), jval_bool(ut), jval_bool(ur), jval_bool(ub)]
+    jni_call_void(ctx.env, ctx.act, ctx.m_insets_pad, &args[0])
+}
+
+fn au_set_seek(ctx: *AuCtx, sb: ptr, prog: i32) -> void {
+    if sb == null { return }
+    var args: [2]u64 = [jval_obj(sb), jval_i32(prog)]
+    jni_call_void(ctx.env, ctx.act, ctx.m_seek_prog, &args[0])
+}
+
+fn au_enable_lifecycle_cb(ctx: *AuCtx, enable: bool) -> void {
+    var args: [1]u64 = [jval_bool(enable)]
+    jni_call_void(ctx.env, ctx.act, ctx.m_life_cb, &args[0])
 }

@@ -876,7 +876,7 @@ static bool compile_internal(
         uint32_t *exp_idx = NULL, exp_cnt = 0;
         bool cok = cz_collect_exports(&ir, &exp_idx, &exp_cnt);
         free(exp_idx);
-        if (!cok || exp_cnt == 0u) {
+        if (!cok || (exp_cnt == 0u && !(is_android && ir.ui_doc != NULL))) {
             SourceSpan sp = { file_view, 1, 1, 0, 1 };
             diag_error(diags_out, 34, sp, src_view, "shared library (--mode=dll/so/dylib) wajib mengekspor minimal satu fungsi");
             goto cleanup;
@@ -1011,6 +1011,18 @@ static bool compile_internal(
                 }
                 strbuf_destroy(&js_buf); strbuf_destroy(&dts_buf);
                 strbuf_destroy(&js_path); strbuf_destroy(&dts_path);
+            } else if (is_wasm && ir.ui_doc != NULL) {
+                const char *bn = out_exe_path->data;
+                for (const char *p = out_exe_path->data; *p; p++) {
+                    if (*p == '/' || *p == '\\') bn = p + 1;
+                }
+                StrBuf html_buf, html_path;
+                strbuf_init(&html_buf); strbuf_init(&html_path);
+                if (direct_emit_wasm32_czi_html(&ir, bn, &html_buf)) {
+                    derive_path(out_exe_path->data, ".html", &html_path);
+                    (void)write_entire_file(html_path.data, html_buf.data ? html_buf.data : "", html_buf.len);
+                }
+                strbuf_destroy(&html_buf); strbuf_destroy(&html_path);
             } else if (is_linux && ir.ui_doc != NULL) {
                 write_linux_app_metadata(out_exe_path->data, &ir);
             }
